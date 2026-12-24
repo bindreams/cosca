@@ -459,6 +459,44 @@ unsafe fn set_ignore_in_child(signal: libc::c_int) -> Result<(), i32> {
     }
 }
 
+/// Gives each caught signal its [`caught_action`]. An ignored signal stays ignored, and one at `SIG_DFL` stays
+/// there, except one of [`STOPS`] in the child of a clone that holds its parent (Linux's `CloneKind::Vfork`), which
+/// gets [`ignore_in_child`]: stopped, it would hold the parent in a wait that cannot stop, with `spawn_lock`, until
+/// something continues the child. The parent of a plain child stops and continues with it.
+///
+/// Runs with every signal blocked. `Err` is the errno of the first call that failed, with the actions after it left
+/// as they were.
+///
+/// # Safety
+///
+/// Called only in the child of a clone of `kind`.
+unsafe fn reset_handlers(kind: CloneKind) -> Result<(), i32> {
+    for signal in 1..=platform::LAST_SIGNAL {
+        if signal == libc::SIGKILL || signal == libc::SIGSTOP {
+            continue;
+        }
+        // SAFETY: async-signal-safe.
+        let handler = unsafe { platform::handler_of(signal) }?;
+        if handler == libc::SIG_IGN {
+            continue;
+        }
+        if handler == libc::SIG_DFL {
+            if kind != CloneKind::Plain && STOPS.contains(&signal) {
+                // SAFETY: the caller's contract, with a signal libc accepts.
+                unsafe { set_ignore_in_child(signal) }?;
+            }
+            continue;
+        }
+        match caught_action(signal) {
+            // SAFETY: the caller's contract, with a signal libc accepts.
+            CaughtAction::DoNothing => unsafe { set_ignore_in_child(signal) }?,
+            // SAFETY: the caller's contract.
+            CaughtAction::Default => unsafe { platform::set_default(signal) }?,
+        }
+    }
+    Ok(())
+}
+
 /// Why [`Reporter::move_channel`] failed before its send: the old channel is intact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MoveFailure {

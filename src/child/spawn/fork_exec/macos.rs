@@ -29,7 +29,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
-use super::{caught_action, set_ignore_in_child, CaughtAction, Handlers, Record, SpawnError};
+use super::{reset_handlers, Handlers, Record, SpawnError};
 use crate::os_process::fork::CloneKind;
 
 /// The errno of the calling thread.
@@ -45,6 +45,7 @@ pub(super) unsafe fn errno() -> i32 {
 /// What the fork does about signals: `mask` is the one to put back in the parent and in the child, every signal
 /// being blocked across the fork. The child must not drop this: ending the companion is the parent's.
 pub(super) struct SignalPlan {
+    kind: CloneKind,
     mask: libc::sigset_t,
     /// `None` on the main thread (module docs).
     companion: Option<Companion>,
@@ -53,7 +54,7 @@ pub(super) struct SignalPlan {
 impl SignalPlan {
     /// Blocks every signal across the fork, so none is delivered to the child before its reset. The companion starts
     /// first: it inherits the mask of that moment.
-    pub(super) fn before_fork(_kind: CloneKind, handlers: Handlers) -> Result<SignalPlan, SpawnError> {
+    pub(super) fn before_fork(kind: CloneKind, handlers: Handlers) -> Result<SignalPlan, SpawnError> {
         let Handlers::Reset = handlers;
         // SAFETY: only asks which thread calls.
         let on_main_thread = unsafe { libc::pthread_main_np() } == 1;
@@ -69,7 +70,7 @@ impl SignalPlan {
             every
         };
         let mask = set_thread_mask(&every).map_err(SpawnError::Mask)?;
-        Ok(SignalPlan { mask, companion })
+        Ok(SignalPlan { kind, mask, companion })
     }
 
     /// Puts the spawning thread's mask back, in the parent, and then ends the companion.
@@ -90,7 +91,7 @@ impl SignalPlan {
     pub(super) unsafe fn in_child(&self) -> Result<(), i32> {
         // SAFETY: the caller's contract; `sigprocmask` is async-signal-safe, on a valid set.
         unsafe {
-            reset_handlers()?;
+            reset_handlers(self.kind)?;
             match libc::sigprocmask(libc::SIG_SETMASK, &self.mask, std::ptr::null_mut()) {
                 0 => Ok(()),
                 _ => Err(errno()),
@@ -147,37 +148,30 @@ fn set_thread_mask(set: &libc::sigset_t) -> Result<libc::sigset_t, i32> {
 
 /// The highest signal number: `<sys/signal.h>`'s `__DARWIN_NSIG` is 32 and counts 0. The libc crate has no `NSIG`
 /// for Apple targets.
-const LAST_SIGNAL: libc::c_int = 31;
+pub(super) const LAST_SIGNAL: libc::c_int = 31;
 
-/// Gives each caught signal its [`caught_action`]. An ignored signal stays ignored, and one at `SIG_DFL` stays
-/// there, a stop signal too: a Ctrl-Z stops this process with the child. Runs with every signal blocked. `Err` is
-/// the errno of the first call that failed, with the actions after it left as they were.
+/// The handler of `signal`: a function, `SIG_DFL` or `SIG_IGN`. `Err` is the errno.
+///
+/// # Safety
+///
+/// None to keep; callable in the child of the fork.
+pub(super) unsafe fn handler_of(signal: libc::c_int) -> Result<libc::sighandler_t, i32> {
+    // SAFETY: an all-zero `sigaction` is valid; a null new action only reads.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        sigaction(signal, std::ptr::null(), &mut action)?;
+        Ok(action.sa_sigaction)
+    }
+}
+
+/// Sets `signal`'s action to `SIG_DFL`. `Err` is the errno.
 ///
 /// # Safety
 ///
 /// Called only in the child of the fork.
-unsafe fn reset_handlers() -> Result<(), i32> {
-    for signal in 1..=LAST_SIGNAL {
-        if signal == libc::SIGKILL || signal == libc::SIGSTOP {
-            continue;
-        }
-        // SAFETY: an all-zero `sigaction` is valid; a null new action only reads.
-        let handler = unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            sigaction(signal, std::ptr::null(), &mut action)?;
-            action.sa_sigaction
-        };
-        if handler == libc::SIG_IGN || handler == libc::SIG_DFL {
-            continue;
-        }
-        match caught_action(signal) {
-            // SAFETY: the caller's contract, with a signal libc accepts.
-            CaughtAction::DoNothing => unsafe { set_ignore_in_child(signal) }?,
-            // SAFETY: an all-zero `sigaction` is `SIG_DFL` with an empty mask.
-            CaughtAction::Default => unsafe { sigaction(signal, &std::mem::zeroed(), std::ptr::null_mut()) }?,
-        }
-    }
-    Ok(())
+pub(super) unsafe fn set_default(signal: libc::c_int) -> Result<(), i32> {
+    // SAFETY: an all-zero `sigaction` is `SIG_DFL` with an empty mask.
+    unsafe { sigaction(signal, &std::mem::zeroed(), std::ptr::null_mut()) }
 }
 
 /// One `sigaction`, which is async-signal-safe. `Err` is the errno.
