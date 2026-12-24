@@ -2,9 +2,8 @@
 //! A shell fallback (`execvp`'s on `ENOEXEC`) runs it as a script. The test records; it asserts
 //! only its preconditions. Writes only in its own temp directory.
 //!
-//! The `absolute` case is what cosca's macOS spawn hands std (it finds the program itself), so it
-//! records the `/bin/sh` fallback that stays on macOS until macOS forks itself; Linux's own fork does
-//! not have it. The second test asserts it, through cosca's own spawn, on macOS and Linux.
+//! The `absolute` case records what std does and cosca does not: cosca finds the program itself and makes
+//! the fork itself, with no `/bin/sh` fallback. The second test asserts that, through cosca's own spawn.
 
 #[cfg(unix)]
 #[path = "common/mod.rs"]
@@ -101,17 +100,16 @@ fn raw_errno(error: &cosca::error::Error) -> Option<i32> {
     }
 }
 
-/// cosca's spawn of a bare name finds the program itself, in the parent, and gives std (macOS) or the
-/// child (Linux) its absolute path: the first file on the child's `PATH` is the program, whatever its mode,
-/// where std's own `execvp` would skip it for a later executable one. And the `/bin/sh` fallback is the
-/// stated macOS limit: a file with no `#!` and no binary format runs through the shell on macOS, and is
-/// `ENOEXEC` on Linux, whose child makes one `execve`.
+/// cosca's spawn of a bare name finds the program itself, in the parent, and gives the child its absolute
+/// path: the first file on the child's `PATH` is the program, whatever its mode, where std's own `execvp`
+/// would skip it for a later executable one. The child makes one exec, so a file with no `#!` and no binary
+/// format is `ENOEXEC`, and does not run through `/bin/sh`.
 ///
-/// Mutants: the spawn leaves the search to std on macOS (the first file is skipped for the second); the
-/// Linux child retries `ENOEXEC` through `/bin/sh`; the macOS spawn stops the shell fallback.
+/// Mutants: the child searches the `PATH` itself (the first file is skipped for the second); the Linux
+/// child retries `ENOEXEC` through `/bin/sh`; the macOS child does.
 #[cfg(unix)]
 #[skuld::test]
-fn a_cosca_spawn_finds_its_program_in_the_parent_and_only_macos_falls_back_to_the_shell() {
+fn a_cosca_spawn_finds_its_program_in_the_parent_and_never_falls_back_to_the_shell() {
     use std::os::unix::fs::PermissionsExt;
 
     let write = |dir: &std::path::Path, name: &str, body: &str, mode: u32| {
@@ -153,19 +151,11 @@ fn a_cosca_spawn_finds_its_program_in_the_parent_and_only_macos_falls_back_to_th
     );
     let mut cmd = common::command(common::Console::Hidden);
     cmd.args(["m18-script"]).env("PATH", dir.path());
-    let spawned = cmd.spawn();
-    #[cfg(target_os = "macos")]
-    {
-        let child = spawned.expect("macOS runs a file with no `#!` through the shell");
-        assert_eq!(child.wait().expect("wait").code(), Some(0));
-        assert!(marker.exists(), "the shell did not run the script");
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let error = spawned.expect_err("only macOS runs a file with no `#!` through the shell");
-        assert_eq!(raw_errno(&error), Some(libc::ENOEXEC), "{error:?}");
-        assert!(!marker.exists(), "the script ran");
-    }
+    let error = cmd
+        .spawn()
+        .expect_err("a file with no `#!` and no binary format is not run through the shell");
+    assert_eq!(raw_errno(&error), Some(libc::ENOEXEC), "{error:?}");
+    assert!(!marker.exists(), "the script ran");
 }
 
 /// A bare name stops at a `PATH` entry the search cannot examine (a symlink to itself: `ELOOP` for

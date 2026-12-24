@@ -45,7 +45,8 @@
 //! - a recorded report other than `Placed` or `Unknown` — the child either never entered (its write failed,
 //!   and a lenient slot's program then runs outside the leaf), or ended before reporting (its
 //!   placement may have been interrupted between the write and the record). Either way it never ran a
-//!   program that could fork into the leaf; or
+//!   program that could fork into the leaf. The latter child itself may still be listed in the leaf
+//!   until its exit finishes, so a report does not call what it finds there another party's; or
 //! - the leaf's own removal — `rmdir` succeeds only on a leaf with no live member.
 //!
 //! `Unknown` is the report of a channel the spawn could not read: it is no proof of either, so the
@@ -98,6 +99,14 @@ pub(crate) use degrade::*;
 mod dir;
 #[cfg(target_os = "linux")]
 pub(crate) use dir::*;
+
+#[cfg(target_os = "linux")]
+#[path = "cgroup/occupants.rs"]
+mod occupants;
+#[cfg(target_os = "linux")]
+use occupants::LEFT_BEHIND_CAUSES;
+#[cfg(target_os = "linux")]
+pub(crate) use occupants::*;
 
 #[cfg(target_os = "linux")]
 #[path = "cgroup/drain.rs"]

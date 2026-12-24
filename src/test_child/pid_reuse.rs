@@ -109,18 +109,6 @@ pub(crate) fn reuse(pid: u32) -> StdChild {
     reuser
 }
 
-/// What a reader of `id`'s pid finds there: the identity with `id`'s own start token if `same_tick`,
-/// else the next one.
-///
-/// A same-tick reuser is a state of a host whose ids are start times in ticks. On pidfs a reuser has
-/// its own inode, so a `same_tick` row forces a state that host cannot be in.
-pub(crate) fn reuser_id(
-    id: crate::identity::ProcessId,
-    same_tick: bool,
-) -> crate::identity::Resolved<crate::identity::ProcessId> {
-    crate::identity::Resolved::Found(if same_tick { id } else { id.with_other_value() })
-}
-
 /// Sends `SIGUSR1` to `reuser` and returns the signal it died of. The first fatal signal fixes the
 /// status, so anything that signalled it earlier shows here.
 pub(crate) fn sigusr1_and_wait(mut reuser: StdChild) -> Option<i32> {

@@ -134,8 +134,7 @@ impl Command {
     /// frozen and is returned as one.
     ///
     /// A file the exec refuses as not executable (`ENOEXEC`: no `#!` and no Mach-O header) fails the
-    /// spawn with that error, and never runs. [`spawn`](Self::spawn) on macOS hands such a file to
-    /// `/bin/sh`; this does not.
+    /// spawn with that error, and never runs.
     ///
     /// A program that another thread starts without cosca during the call can inherit the spawn's
     /// descriptors, unless it is started under [`spawn_lock`](crate::spawn_lock).

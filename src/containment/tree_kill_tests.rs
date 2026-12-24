@@ -408,7 +408,7 @@ fn the_edge_is_waited_for_after_the_root() {
 /// (Linux). A macOS kill wait has no edge: only [`TreeKill::listed`] (Linux, Windows) sets one, and the
 /// fd marker's kill names none. So the rows that use this are not built there.
 #[cfg(any(windows, target_os = "linux"))]
-struct FailingEdge {
+pub(super) struct FailingEdge {
     #[cfg(windows)]
     job: crate::containment::windows::JobHandle,
     // Before the fake: the leaf is closed before the directory it watches is removed.
@@ -420,7 +420,7 @@ struct FailingEdge {
 
 #[cfg(any(windows, target_os = "linux"))]
 impl FailingEdge {
-    fn new() -> FailingEdge {
+    pub(super) fn new() -> FailingEdge {
         #[cfg(windows)]
         {
             use windows::Win32::System::SystemServices::JOB_OBJECT_TERMINATE;
@@ -440,7 +440,7 @@ impl FailingEdge {
         }
     }
 
-    fn edge(&self) -> crate::containment::drain_edge::DrainEdge<'_> {
+    pub(super) fn edge(&self) -> crate::containment::drain_edge::DrainEdge<'_> {
         #[cfg(windows)]
         return crate::containment::drain_edge::DrainEdge::Job(&self.job);
         #[cfg(target_os = "linux")]

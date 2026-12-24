@@ -88,6 +88,10 @@ mod root_kill_record_tests;
 #[path = "child/kill_tree_timeout_tests.rs"]
 mod kill_tree_timeout_tests;
 
+#[cfg(test)]
+#[path = "child/reached_member_tests.rs"]
+mod reached_member_tests;
+
 #[cfg(all(test, target_os = "linux"))]
 #[path = "child/root_left_group_tests.rs"]
 mod root_left_group_tests;
@@ -452,16 +456,15 @@ impl Child {
     /// exited, of those that survived their kill by identity, with the walk's error beside them. A tree
     /// this handle already killed, by this call or by [`send_kill_tree`](Self::send_kill_tree), is sent
     /// nothing (except on Linux, where that kill reached a member with no identity and no call has seen its exit: see
-    /// below), and the call is `Ok` once what that kill reached has exited, as that kill's own wait would
-    /// have waited for it: the tree's drain where it proves the members gone (a cgroup, a Job Object),
-    /// else each member the kill reached (a macOS marker, whose drain a live member can hold off, a
-    /// process group or session, a tree walk); and the root only when that kill reached it. The exception on Linux:
-    /// where something else has reaped the root, that member can no longer be looked for (on 6.9+ the root's pidfd still
-    /// finds it: see below); where the root's handle cannot say whether it was reaped, or the pidfd's probe of the group
-    /// fails, it cannot be looked for in that call, and a later one can succeed. The tree stays killed, and each such
-    /// call is an [`Error::Unassessable`] saying that the member's exit was not seen and which of the two holds, with no
-    /// `warn`. A call that comes while another thread's kill of the tree runs waits for that kill to settle; one that
-    /// failed leaves the tree to this call.
+    /// below), and the call waits, as that kill's own wait would have, for each member the kill reached and identified
+    /// that no wait has seen exit, and for the tree's drain where it proves the tree empty (a cgroup, a Job Object);
+    /// and for the root only when that kill reached it. The exception on Linux: where something else has reaped the
+    /// root, that member can no longer be looked for (on 6.9+ the root's pidfd still finds it: see below); where the
+    /// root's handle cannot say whether it was reaped, or the pidfd's probe of the group fails, it cannot be looked for
+    /// in that call, and a later one can succeed. The tree stays killed, and each such call is an
+    /// [`Error::Unassessable`] saying that the member's exit was not seen and which of the two holds, with no `warn`. A
+    /// call that comes while another thread's kill of the tree runs waits for that kill to settle; one that failed
+    /// leaves the tree to this call.
     ///
     /// On the `TreeWalk` mechanism `Ok` says nothing of a process the walk does not reach
     /// ([`Containment::TreeWalk`] lists them), unless the handle holds it from an earlier walk.
@@ -573,8 +576,8 @@ impl Child {
     /// pins its number: a process group, a session and a macOS fd marker's group are killed by that
     /// number as for a running root, on every platform. The root's children were reparented at its
     /// exit, so no walk runs from its pid: a tree walk's kill walks nothing from an exited root (it
-    /// kills the members it finds, and is `Unassessable` when it finds none). A tree this handle
-    /// already killed is `Ok`. The zombie is consumed when the handle drops.
+    /// kills the members it finds, and is `Unassessable` when it finds none). A tree this handle already killed is sent
+    /// nothing, as above. The zombie is consumed when the handle drops.
     ///
     /// **A reap after the look.** All of this is decided on one look at the root. A
     /// [`wait`](Child::wait) on another thread consumes nothing, so it cannot free the root's number.
@@ -616,9 +619,23 @@ impl Child {
     /// it exit, a later `kill_tree` or `kill_tree_timeout` kills the group again to find such a member.
     /// A member whose exit cannot be observed (its identity cannot be read, or it cannot be opened or
     /// looked at) is an [`Error::Unassessable`] naming it, returned
-    /// once the others have been waited for. [`send_kill_tree`](Child::send_kill_tree) is the call
-    /// that only sends. A caller that cannot wait without a bound uses
-    /// [`kill_tree_timeout`](Child::kill_tree_timeout).
+    /// once the others have been waited for. In a cgroup or a Job Object there is one exception, for a member whose
+    /// identity the kill had read: a later open that shows only that some process holds its pid, and not which one (on
+    /// Windows the holder refuses even a query; on Linux below 6.9 `/proc` hides it, as under `hidepid`), is an error
+    /// only when the tree is not seen to drain. The drain shows that no member is left to run. A member that hid from
+    /// the kill's listing on is named, drained or not, by the call that makes that kill. In a cgroup or a Job Object a
+    /// repeat call answers only for the members, and the root, that the earlier kill identified and showed it had
+    /// reached; for any other, the tree's drain is the answer. [`send_kill_tree`](Child::send_kill_tree) is the call
+    /// that only sends. A caller that cannot wait without a bound uses [`kill_tree_timeout`](Child::kill_tree_timeout).
+    ///
+    /// **After [`send_kill_tree`](Child::send_kill_tree)** in a cgroup or a Job Object, `Ok` is the drain's and the
+    /// root's alone: that call named no member to wait for. In a cgroup below Linux 6.19 the drain can come before a
+    /// member's exit is reported, so `is_alive` can briefly read `Alive` for that member.
+    ///
+    /// **A member whose pid's holder is hidden**, as above, has only the drain to show its exit, so `Ok` can come
+    /// before that exit is reported. In a cgroup this is below Linux 6.9 alone: from there a pidfd tells whose the pid
+    /// is. In a Job Object it is a member that refuses every query after the kill's listing until its exit is over: once
+    /// the Job's list is empty the call cannot see it (the limit stated at [`wait_tree`](Child::wait_tree)).
     pub fn kill_tree(&self) -> Result<(), Error> {
         self.require_contained()?;
         self.kill_tree_after("kill_tree", None, None, RootSeen::MayRun)
@@ -1201,23 +1218,6 @@ impl Child {
     }
 }
 
-/// Whether the root has been reaped, from its inputs: the handle's own peek showed a reap by another
-/// (`handle_reaped`), or the root's number reads `Gone` or as another process.
-#[cfg(unix)]
-pub(crate) fn root_reaped(
-    handle_reaped: bool,
-    id: Option<ProcessId>,
-    now: crate::identity::Resolved<ProcessId>,
-) -> bool {
-    handle_reaped
-        || match now {
-            // With no identity to compare, a number that names a process says nothing: the handle decides.
-            crate::identity::Resolved::Found(now) => id.is_some_and(|id| now != id),
-            crate::identity::Resolved::Gone => true,
-            crate::identity::Resolved::Unknown => false,
-        }
-}
-
 /// With `kill_on_drop` set (the default), hard-kills the contained tree, then kills and reaps the
 /// root. See [`Command::kill_on_drop`](crate::Command::kill_on_drop) for the rest.
 ///
@@ -1277,11 +1277,17 @@ fn take_reader(pipes: &mut BTreeMap<Fd, ParentEnd>, fd: Fd) -> Option<PipeReader
 impl Command {
     /// Spawn the configured command.
     ///
-    /// # Linux
+    /// # Unix
     ///
     /// The child starts with `SIGPIPE` at its default, as std's does. A binary built with nightly
     /// `-Zon-broken-pipe=error` or `=inherit` still gets that here, where std would pass the parent's
     /// disposition.
+    ///
+    /// The call returns once the program has started or the child has ended. If a signal ends the child before
+    /// the program starts, the spawn fails with an error that says the program never ran. In the last moment
+    /// before that start it can instead succeed, and the child's wait reports the signal.
+    ///
+    /// # Linux
     ///
     /// No signal handler of this process runs in the child. A signal that reaches the child before the
     /// program starts acts as it would on the program, with two exceptions, for signals the calling thread
@@ -1291,13 +1297,18 @@ impl Command {
     ///   After a Ctrl-Z in that moment this process stops as usual, and the program starts and runs on.
     /// - `SIGPIPE` may do nothing if this process ignores it, as a Rust program does by default.
     ///
-    /// If a signal ends the child, the spawn fails with an error that says the program never ran. In the
-    /// last moment before the program starts it can instead succeed, and the child's wait reports the signal.
+    /// A child held up before the program starts, by a `SIGSTOP` or by a directory on a network mount that
+    /// does not answer, holds up this call and every other spawn of this process. The calling thread takes no
+    /// signal meanwhile. In a program with no other thread to take it, a `SIGTERM` acts only once the child
+    /// has gone on or ended; `SIGKILL` works at once.
     ///
-    /// The call returns once the program has started or the child has ended. A child held up before that, by
-    /// a `SIGSTOP` or by a directory on a network mount that does not answer, holds up this call and every
-    /// other spawn of this process. The calling thread takes no signal meanwhile. In a program with no other
-    /// thread to take it, a `SIGTERM` acts only once the child has gone on or ended; `SIGKILL` works at once.
+    /// # macOS
+    ///
+    /// Until the program starts, the child has this process's signal handlers and the calling thread's signal
+    /// mask. A signal that this process catches and the mask does not block runs that handler in the child,
+    /// and the program does not see it. A stop signal at its default stops the child. A child held up before
+    /// the program starts, by a stop or by a directory on a network mount that does not answer, holds up this
+    /// call and no other spawn.
     ///
     /// # Errors
     ///
@@ -1306,7 +1317,9 @@ impl Command {
     /// # Programs started without cosca
     ///
     /// On macOS and Windows, a program another thread starts without cosca during this call can inherit the
-    /// child's pipe ends: see [`spawn_lock`](crate::spawn_lock).
+    /// child's pipe ends. Reading such a pipe to its end, as [`output`](Command::output) does, then waits
+    /// until that program exits. Start the program through cosca or under
+    /// [`spawn_lock`](crate::spawn_lock), or not while cosca spawns with piped stdio.
     ///
     /// # Panics
     ///

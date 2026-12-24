@@ -94,7 +94,8 @@ impl Watches {
         unique: u64,
         tracer: &mut TracerWatch,
     ) -> Result<TryObserveOutcome<'_>, Error> {
-        let (reaped, _exited) = drain_exit_events(&self.reap, pid, tracer).map_err(Error::Io)?;
+        let (reaped, exited) = drain_exit_events(&self.reap, pid, tracer).map_err(Error::Io)?;
+        self.exit.debug_assert_contract(pid, exited);
         if reaped {
             return Ok(TryObserveOutcome::Foreign(Foreign::Gone));
         }
@@ -155,6 +156,7 @@ impl<K: Kernel + Send> ArmedChild<K> {
         // No tracer is watched before there is a box.
         let (reaped, exited) =
             drain_exit_events(&self.watches.reap, self.pid, &mut TracerWatch::default()).map_err(Error::Io)?;
+        self.watches.exit.debug_assert_contract(self.pid, exited);
         if reaped || exited {
             return Ok(Exit::Exited);
         }
@@ -205,9 +207,10 @@ impl<K> std::fmt::Debug for MacosChild<K> {
 }
 
 impl<K: Kernel + Send> MacosChild<K> {
-    /// Take over the child `pid`, whose unique id the spawn read as `unique`, asking `kernel`, which
+    /// Take over the child `pid`, which the test started, and whose unique id is `unique`, asking `kernel`, which
     /// the child then owns. A pid already past registration (`ESRCH`) is not a failure
-    /// ([`ChildKqueues::arm`]). Any other refusal is, and the caller tears the child down.
+    /// ([`ChildKqueues::arm`]). Any other refusal is.
+    #[cfg(test)]
     pub(crate) fn new(kernel: K, pid: u32, unique: u64) -> Result<MacosChild<K>, Error> {
         Ok(ChildKqueues::new(&kernel)?.arm(kernel, pid)?.adopt(unique))
     }
@@ -266,22 +269,13 @@ struct ChildExit<'a, K> {
     kq: Kqueue,
     /// The registration found the pid past registration (`ESRCH`): no event will come.
     unarmed: bool,
-    /// A drain read the child's `NOTE_EXIT`. The shared watch's knote may not be queued yet, so the
-    /// look it reads can still say `Running`: that is a recheck, never a wait on a kqueue whose
-    /// `NOTE_EXIT` is gone.
-    exit_seen: bool,
 }
 
 impl<'a, K: Kernel + Send> ChildExit<'a, K> {
     fn arm(child: &'a MacosChild<K>) -> Result<Self, Error> {
         let kq = Kqueue::new()?;
         let unarmed = register_exit_events(&child.kernel, &kq, child.pid).map_err(Error::Io)?;
-        Ok(Self {
-            child,
-            kq,
-            unarmed,
-            exit_seen: false,
-        })
+        Ok(Self { child, kq, unarmed })
     }
 }
 
@@ -292,11 +286,11 @@ impl<K: Kernel + Send> Waitable for ChildExit<'_, K> {
         // A `NOTE_REAP` is a foreign reap: the look below reads it as the pid gone.
         let (_reaped, exited) =
             drain_exit_events(&self.kq, self.child.pid, &mut TracerWatch::default()).map_err(Error::Io)?;
-        self.exit_seen |= exited;
+        self.child.watches.exit.debug_assert_contract(self.child.pid, exited);
         Ok(match self.child.exited()? {
             Exit::Exited => Step::Done(()),
             Exit::Recheck => Step::Recheck,
-            Exit::Running(_) if self.unarmed || self.exit_seen => Step::Recheck,
+            Exit::Running(_) if self.unarmed => Step::Recheck,
             Exit::Running(_) => Step::Wait(WaitFor::Readable(self.kq.as_fd())),
         })
     }

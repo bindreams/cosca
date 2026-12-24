@@ -333,6 +333,27 @@ fn exit_read_refused(pid: u32, failure: PidinfoFailure, situation: &str) -> Erro
 /// readable while its queue is non-empty, so a zero-timeout `poll` is the look and any number of
 /// threads may look, or wait on the descriptor, at once. A `kevent` read would take the event
 /// away from every other waiter.
+///
+/// # Contract
+///
+/// Once a drain of another kqueue of this process returns `NOTE_EXIT`, from a knote registered on
+/// the watched process after this watch was armed, [`exited`](Self::exited) is true. In
+/// xnu-10063.101.15 (macOS 14.4):
+///
+/// - `proc_knote` posts to all of a process's knotes in one pass under `proc_klist_lock`, and
+///   `filt_procprocess`, which reads a fired one, takes that lock: the drain returns after the pass.
+/// - Whether `filt_procevent` withholds `NOTE_EXIT` depends on the process's `p_oppid` and `p_ppid`
+///   and on the kqueue's owner, which is this process for both knotes. A `ptrace` attach or detach
+///   and a tracer's `proc_exit` write the two fields without `proc_klist_lock`, holding a process
+///   reference, which the watched process's `proc_exit` waits out (`proc_refdrain`) before it posts.
+///   One write takes no reference: a tracer's exit reparents to launchd a traced child whose own
+///   exit has already cleared `P_LTRACED`, so `p_ppid` can change during the pass. The verdict still
+///   cannot flip: `p_oppid` stays set, and neither the tracer nor launchd is this process.
+/// - The hand-back from a tracer (`reap_child_locked`) clears `p_oppid` before a pass of its own,
+///   which posts to both knotes.
+///
+/// [`MacosChild`](child::MacosChild) relies on it: without it, a reader would wait on a drained
+/// kqueue for a `NOTE_EXIT` already taken.
 #[derive(Debug)]
 pub(crate) struct ExitWatch {
     kq: Kqueue,
@@ -388,6 +409,15 @@ impl ExitWatch {
             return Ok(true);
         }
         crate::os_process::poll::is_readable(self.kq.as_fd()).map_err(Error::Io)
+    }
+
+    /// Debug-asserts the [contract](Self#contract) after a drain that answered `drained_exit` for
+    /// `pid`. A failed look is no breach, as it says nothing of the watch. Release builds do not look.
+    pub(crate) fn debug_assert_contract(&self, pid: u32, drained_exit: bool) {
+        debug_assert!(
+            !drained_exit || !matches!(self.exited(), Ok(false)),
+            "pid {pid}: NOTE_EXIT was drained, and the exit watch has not fired"
+        );
     }
 
     /// One look at the process `unique` names at `pid`, which this watch is armed for: the answer

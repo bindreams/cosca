@@ -401,71 +401,25 @@ pub(crate) struct DropView {
     /// The caller's name, prefixing its log lines.
     pub(crate) caller: TeardownCaller,
     pub(crate) root_pid: u32,
-    /// The root's state as the look found it: the handle's own answer
-    /// ([`RootState`](crate::signal::RootState)), or `Reaped` when the root's number shows the reap
-    /// the handle could not.
+    /// The root's state as the look found it: the handle's own answer.
     pub(crate) root: RootState,
 }
 
 #[cfg(unix)]
 impl DropView {
-    /// Read the state a drop or a failed-spawn cleanup decides on: the root's number first, then
-    /// the handle's own answer ([`RootState`](crate::signal::RootState)). The handle is exact
-    /// where the number is not: a foreign reap followed by a same-tick reuse still reads as this
-    /// root by its start token. A root with no identity (`id` is `None`) has nothing the number can
-    /// be compared with, so only a number that names no process shows it reaped, and the handle
-    /// decides alone otherwise.
-    ///
-    /// The number read is `root_pid`'s, whatever pid `proc`'s box has learned.
+    /// Read the state a drop or a failed-spawn cleanup decides on: the root's own handle's answer.
     ///
     /// Reading emits no `warn`: the caller reports once, with a
     /// [`DropReport`](crate::child::drop_report::DropReport). `caller` names itself in log lines.
-    pub(crate) fn read(
-        caller: TeardownCaller,
-        root_pid: u32,
-        id: Option<crate::identity::ProcessId>,
-        proc: &crate::child::owned::OwnedChild,
-    ) -> DropView {
-        let label = caller.label();
-        let (now, unread) = proc.number_holder(root_pid);
-        let state = proc.state();
-        let handle_reaped = matches!(state, RootState::Reaped);
-        let root = if crate::child::root_reaped(handle_reaped, id, now) {
-            // The number shows the reap where the handle could not say; say so in the log.
-            match &state {
-                RootState::Unknown(e) => log::debug!(
-                    "{label}: the root's own handle could not say whether it was reaped ({report}), but its number shows it reaped",
-                    report = crate::error::Report(e)
-                ),
-                RootState::Unpinned => log::debug!(
-                    "{label}: the root is not pinned by this process, but its number shows it reaped"
-                ),
-                RootState::Unreaped | RootState::Reaped => {}
-            }
-            RootState::Reaped
-        } else {
-            state
-        };
-        let view = DropView { caller, root_pid, root };
-        if now.is_unknown() && !handle_reaped {
-            let why = unread
-                .into_error(&format!("pid {root_pid}"))
-                .map_or_else(String::new, |e| format!(": {}", crate::error::Report(&e)));
-            if view.unsettled() {
-                log::debug!(
-                    "{label}: the root's number ({root_pid}) could not be read either; kills by that number are skipped{why}"
-                );
-            } else {
-                log::debug!(
-                    "{label}: the root's number ({root_pid}) could not be read; treating the root as not reaped{why}"
-                );
-            }
+    pub(crate) fn read(caller: TeardownCaller, root_pid: u32, proc: &crate::child::owned::OwnedChild) -> DropView {
+        DropView {
+            caller,
+            root_pid,
+            root: proc.state(),
         }
-        view
     }
 
-    /// The handle could not settle whether the root is still ours to act on, and nothing else did:
-    /// `Unknown`, or `Unpinned`.
+    /// The handle could not settle whether the root is still ours to act on: `Unknown`, or `Unpinned`.
     pub(crate) fn unsettled(&self) -> bool {
         matches!(self.root, RootState::Unknown(_) | RootState::Unpinned)
     }
@@ -515,9 +469,8 @@ impl DropView {
 ///
 /// Beside the state, the record that the root ended ([`root_ended`](Self::root_ended)), which holds
 /// whatever the state: a kill can end the root and leave a member running; and the members the kills
-/// reached on a tree whose drain edge does not prove them gone, or that has none
-/// ([`reached`](Self::reached)), which a later kill of a `Killed` tree waits for beside the edge. A member with no
-/// identity is not among them; see [`Locked::unidentified`].
+/// reached that no wait has settled ([`ReachedMembers`]), which a later kill of a `Killed` tree waits for beside the edge.
+/// A member with no identity is not among them; see [`Locked::unidentified`].
 #[derive(Debug, Default)]
 pub(crate) struct TreeKilled {
     state: std::sync::Mutex<Locked>,
@@ -525,12 +478,39 @@ pub(crate) struct TreeKilled {
     kill_ended: std::sync::Condvar,
     /// Set once the root is known not to run, and never cleared: an ended root does not run again.
     root_ended: RootEnded,
-    /// Every member a kill of this handle reached and has an identity for, on a tree whose drain edge does not prove
-    /// them gone ([`DrainEdge::proves_exit`](crate::containment::drain_edge::DrainEdge::proves_exit)). Written
-    /// before the settlement that may make the tree `Killed` (a re-kill's under its lock), so a reader
-    /// that sees `Killed` sees them. Never cleared: each was sent `SIGKILL`, so a wait for it waits for
-    /// an exit already caused.
-    reached: std::sync::Mutex<Vec<crate::identity::ProcessId>>,
+    /// Written before the settlement that may make the tree `Killed` (a re-kill's under its lock), so a reader
+    /// that sees `Killed` sees them.
+    reached: ReachedMembers,
+}
+
+/// The members the kills of a handle reached and have an identity for, less those a wait has settled, whatever the
+/// tree's drain edge proves: the edge can say that the tree is empty before a member's own exit shows. Each was sent
+/// its kill, so a wait for it waits for an exit already caused. A [`KillWait`](crate::containment::KillWait) borrows
+/// the record and takes each member out as it settles it: from then on the member's number may name another process.
+///
+/// For a wait alone, never for a send: absence here does not show that no kill reached a member.
+#[derive(Debug, Default)]
+pub(crate) struct ReachedMembers(std::sync::Mutex<Vec<crate::identity::ProcessId>>);
+
+impl ReachedMembers {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<crate::identity::ProcessId>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Adds `members`, which a kill reached. One reached again is held again.
+    pub(crate) fn record(&self, members: impl IntoIterator<Item = crate::identity::ProcessId>) {
+        self.lock().extend(members);
+    }
+
+    /// The members no wait has settled.
+    pub(crate) fn unsettled(&self) -> Vec<crate::identity::ProcessId> {
+        self.lock().clone()
+    }
+
+    /// Takes out every entry of `member`, which a wait settled. One settled already, by another wait, has none.
+    pub(crate) fn settle(&self, member: crate::identity::ProcessId) {
+        self.lock().retain(|&reached| reached != member);
+    }
 }
 
 /// The record that the root does not run: set and never cleared, shared by the tree
@@ -844,24 +824,10 @@ impl TreeKilled {
         self.root_ended.is_recorded()
     }
 
-    /// Records `members`, which a kill of this handle reached, for a later kill of the tree once it is
-    /// `Killed` ([`reached`](Self::reached)). Called only for a tree whose drain edge does not prove its
-    /// members gone, before the kill's settlement.
-    pub(crate) fn record_reached(&self, members: impl IntoIterator<Item = crate::identity::ProcessId>) {
-        self.reached
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(members);
-    }
-
-    /// The members the kills of this handle reached ([`record_reached`](Self::record_reached)): a kill
-    /// that finds the tree `Killed` sends nothing and waits for these, as the kill that reached them
-    /// would have.
-    pub(crate) fn reached(&self) -> Vec<crate::identity::ProcessId> {
-        self.reached
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+    /// The members the kills of this handle reached. A kill that finds the tree `Killed` sends nothing and waits for
+    /// the unsettled ones, as the kill that reached them would have.
+    pub(crate) fn reached(&self) -> &ReachedMembers {
+        &self.reached
     }
 
     /// Records that a walk of this handle met a process it could not read: the tree is
@@ -1617,7 +1583,7 @@ impl TreeKilled {
             killed_again.is_empty() || mechanism.is_none_or(|mechanism| mechanism.drain_edge().is_none()),
             "only a mechanism with no drain edge kills again"
         );
-        self.record_reached(killed_again.iter().copied());
+        self.reached.record(killed_again.iter().copied());
         *state = after;
         Settled { answer, killed_again }
     }
@@ -1709,7 +1675,7 @@ pub(crate) fn is_root_spawn(marker_present: bool, mode: Option<ContainMode>) -> 
 #[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum UnixSetup {
-    /// Add the `setsid` step to the spawn's in-child hook (ContainMode::Session). Must NOT be
+    /// Add the `setsid` step to the spawn's in-child steps (ContainMode::Session). Must NOT be
     /// combined with ProcessGroup on the same Command (EPERM on a session leader).
     Session,
     /// Add the process group step to the spawn's in-child steps (ContainMode::Strongest or default).
@@ -1722,7 +1688,7 @@ pub(crate) enum UnixSetup {
 
 /// Decide which Unix mechanism to apply for `mode` (root spawns only).
 /// Keeping this as a pure function makes the mutual-exclusivity invariant
-/// directly unit-testable without inspecting `std::process::Command` internals.
+/// directly unit-testable without a spawn.
 #[cfg(unix)]
 pub(crate) fn unix_setup_for(mode: Option<ContainMode>) -> UnixSetup {
     match mode {
@@ -1805,8 +1771,7 @@ pub(crate) fn child_marker_op(req: &ContainRequest, marker_present: bool) -> Mar
 
 /// Phase 1 (before spawn): env-marker root detection + pre-spawn OS setup. `marker_present` is
 /// whether the spawn's one reading of this process's environment carries the nesting marker. On
-/// Unix, what the child does for itself between `fork` and `exec` goes into `steps`, which the
-/// caller registers.
+/// Unix, what the child does for itself between `fork` and `exec` goes into `steps`.
 ///
 /// `teardown_warn_after` is the spawn policy's: the cgroup leaf made here warns once this long into
 /// each of its waits for its drain, whoever drops or abandons it (principle 2). The leaf owns a clone
@@ -2051,7 +2016,7 @@ pub(crate) struct AttachFailure {
     pub(crate) cleanup: Option<Failures>,
     /// The program never ran, and the attach proves it: on Linux the child's own report (a
     /// `Strongest` child stopped before `exec` because its placement in its leaf was refused, or a
-    /// child in any mode sent no report, which its hook only leaves unsent by ending the child
+    /// child in any mode sent no report, which its steps only leave unsent by ending the child
     /// before `exec`); on Windows a strict root that could not be put in its Job Object and is proved not
     /// to have run (`prove_not_started`). Every other failure may have started the program.
     #[cfg_attr(
@@ -2072,7 +2037,7 @@ pub(crate) struct AttachFailure {
 /// The not-started failure of a child that is not in its leaf (`reason`, in the leaf at `path`), or
 /// `reason` back when the child may have run its program.
 ///
-/// The program never ran when the child sent no report (its hook ends it before `exec` after every
+/// The program never ran when the child sent no report (its steps end it before `exec` after every
 /// report it can send), or, under `strict`, its placement write failed (it stops before `exec`). A
 /// failed write otherwise is a child that went on in the process group. The error names the leaf;
 /// the write's errno is its source, and a failed read of `cgroup.procs` for the diagnosis a second

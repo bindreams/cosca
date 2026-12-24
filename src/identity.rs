@@ -644,9 +644,9 @@ impl ProcessId {
     /// released its memory and files, before its exit is reported to its pidfd. So `Alive` is
     /// briefly reachable for a process that has already exited. cosca's own waits
     /// ([`Process::wait`](crate::Process::wait), `kill_tree`, and `wait_tree` for the root) return
-    /// only once the process is a zombie or gone, so this never reads `Alive` after one. Confirm a
-    /// process is finished after any other exit event by reaping it, or by
-    /// `waitid(WEXITED | WNOWAIT)` — never by asking this.
+    /// only once the process is a zombie or gone, so this never reads `Alive` after one
+    /// ([`Child::kill_tree`](crate::Child::kill_tree) states its exceptions). Confirm a process is finished after any
+    /// other exit event by reaping it, or by `waitid(WEXITED | WNOWAIT)` — never by asking this.
     pub fn is_alive(&self) -> Liveness {
         self.is_alive_with(&HostKernel)
     }
@@ -719,8 +719,8 @@ pub(crate) use backend::peb::{read_peb as windows_read_peb, PebField, StartupRea
 #[cfg(windows)]
 pub(crate) use backend::{
     exit_look as windows_exit_look, handle_rights as windows_handle_rights,
-    open_dropping_refused as windows_open_dropping_refused, terminate_held as windows_terminate_held, Look, Opened,
-    Termination,
+    is_access_denied as windows_is_access_denied, open_dropping_refused as windows_open_dropping_refused,
+    terminate_held as windows_terminate_held, Look, Opened, Termination,
 };
 
 #[cfg(all(windows, test))]
@@ -875,6 +875,10 @@ pub(crate) struct UnknownCause {
     /// The `stat` read that failed, beyond absence and refusal, and left the read `Unknown`.
     #[cfg(target_os = "linux")]
     unreadable: Option<Box<backend::pid_file::Unreadable>>,
+    /// The `stat` read found the pid's record hidden (`hidepid`), or absent while the pid was held, and that left the
+    /// read `Unknown`.
+    #[cfg(target_os = "linux")]
+    record_hidden: bool,
     /// The failed `proc_pidinfo` read that left the read `Unknown`.
     #[cfg(target_os = "macos")]
     pidinfo: Option<PidinfoFailure>,
@@ -977,6 +981,22 @@ impl UnknownCause {
             call: Some(call),
             ..UnknownCause::default()
         }
+    }
+
+    /// The cause of a read that a hidden or absent `stat` of a held pid left `Unknown`: no error of its own
+    /// ([`into_error`](Self::into_error)).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn of_hidden_record() -> UnknownCause {
+        UnknownCause {
+            record_hidden: true,
+            ..UnknownCause::default()
+        }
+    }
+
+    /// Whether the read is `Unknown` because the pid's record is hidden ([`of_hidden_record`](Self::of_hidden_record)).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_hidden_record(&self) -> bool {
+        self.record_hidden
     }
 
     /// The cause of a read whose `stat` was refused (`openat2`) and left it `Unknown`.
@@ -1268,9 +1288,7 @@ pub(crate) fn unreadable_opened(pid: RawPid) -> FakeKernel<'static> {
 
 /// The assert-free identity reads every `exit_only` check uses.
 #[cfg(target_os = "macos")]
-pub(crate) use backend::{
-    held_by, link, origin, own_unique_id, ExitState, Held, Link, Origin, PidinfoFailure, UniqInfo, LAUNCHD,
-};
+pub(crate) use backend::{held_by, link, own_unique_id, ExitState, Held, Link, PidinfoFailure, UniqInfo, LAUNCHD};
 
 /// What a unique-id read answers, for the rows a test states.
 #[cfg(all(test, target_os = "macos"))]

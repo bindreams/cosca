@@ -170,7 +170,8 @@ pub enum Containment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeDrain {
     /// Every member of the tree has exited, confirmed by a kernel-owned membership count. Statuses have
-    /// NOT been collected.
+    /// NOT been collected. On a cgroup leaf below Linux 6.19 this can come before a member's exit is reported to its
+    /// parent and to those who wait on its pidfd.
     AllMembersExited,
     /// The macOS fd marker's last held copy of the marker descriptor closed. Advisory, not
     /// authoritative — see this type's own doc.
@@ -436,10 +437,7 @@ pub(crate) use dispatch::DropView;
 pub(crate) use dispatch::{attach, prepare, Attachment, Prepared, TreeKilled};
 #[cfg(unix)]
 pub(crate) use dispatch::{child_marker_op, MarkerOp};
-#[allow(
-    unused_imports,
-    reason = "a mechanism is named outside containment/ only by tests and the macOS late spawn"
-)]
+#[allow(unused_imports, reason = "a mechanism is named outside containment/ only by tests")]
 pub(crate) use mechanism::{Contains, Mechanism};
 #[cfg(all(test, unix))]
 pub(crate) use root::Refusal;

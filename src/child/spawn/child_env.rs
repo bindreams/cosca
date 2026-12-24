@@ -2,9 +2,7 @@
 //! environment the spawn makes (`vars_os`), changed by the command's ops. The program lookup
 //! ([`super::program`]) and the child share it, so the `PATH` that is searched is the `PATH` the child has.
 //!
-//! The reading drops an `environ` entry with no `=`, so no Unix child gets one. A Linux child gets every
-//! entry; `one_per_name` says what a macOS child gets. [`child_env_over`] says which entry of a
-//! duplicated name a child gets.
+//! The reading drops an `environ` entry with no `=` after its first byte, so no Unix child gets one.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -28,10 +26,9 @@ pub(super) fn child_env_of(cmd: &Command, inherited: Vec<(OsString, OsString)>) 
 
 /// `inherited` with `ops` applied in order, then `marker`.
 ///
-/// When nothing changes it, this is `inherited` as it is, in its order with duplicates kept: a Linux child
-/// gets every entry, and a macOS child the first entry of a duplicated name (`one_per_name`). When
-/// anything changes it (an op, or a `marker` other than `Keep`), it is in name order with one entry per
-/// name, the last, on both.
+/// When nothing changes it, this is `inherited` as it is, in its order with duplicates kept. When anything
+/// changes it (an op, or a `marker` other than `Keep`), it is in name order with one entry per name, the
+/// last.
 pub(super) fn child_env_over(
     inherited: impl Iterator<Item = (OsString, OsString)>,
     ops: &[EnvOp],
@@ -62,19 +59,6 @@ pub(super) fn child_env_over(
         }
     }
     env.into_iter().collect()
-}
-
-/// `env` with one entry per name, the first (`getenv`'s answer, the one [`path_of`](crate::lookup::env::path_of) reads), in name order:
-/// the environment of every macOS child. std keeps a command's environment as a map in name order and
-/// builds its envp from that, so the child std execs and the start-suspended one, both handed this, get
-/// the same envp.
-#[cfg(not(target_os = "linux"))]
-pub(super) fn one_per_name(env: &[(OsString, OsString)]) -> BTreeMap<&OsStr, &OsStr> {
-    let mut kept = BTreeMap::new();
-    for (key, value) in env {
-        kept.entry(key.as_os_str()).or_insert(value.as_os_str());
-    }
-    kept
 }
 
 #[cfg(test)]

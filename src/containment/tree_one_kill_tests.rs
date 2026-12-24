@@ -507,7 +507,7 @@ fn a_skip_whose_root_refuses_its_kill_and_cannot_be_looked_at_answers_the_skip_o
     );
 }
 
-/// A second `kill_tree` over a killed tree whose drain edge proves no exit (a macOS marker's EOF, which an
+/// A second `kill_tree` over a killed tree whose drain edge does not prove it empty (a macOS marker's EOF, which an
 /// orphan holding the marker keeps from firing) waits for the members the first kill reached, not for the
 /// edge, which the first kill never waited on either. The first block of the second call ends the orphan,
 /// so a call that waits on the edge returns, and the assertion names it.
@@ -547,10 +547,7 @@ fn a_second_kill_tree_over_an_advisory_edge_waits_for_the_reached_members_alone(
     member.wait().expect("the member exits on its own and is reaped");
     let root = root_signalling(0, []);
     let (fake, sends) = FakeContains::new(Containment::FdMarker, false);
-    let child = child_with(
-        &root,
-        fake.missing_the_root().reaching([member_id]).with_marker_edge(marker),
-    );
+    let child = child_with(&root, fake.missing_the_root().reaching([member_id]).with_edge(marker));
     child.kill_tree().expect("the mechanism's kill completed");
 
     let blocked = Rc::new(Cell::new(false));

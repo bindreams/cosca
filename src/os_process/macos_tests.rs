@@ -1191,12 +1191,6 @@ fn a_running_child_with_a_watch(
     (child, stdin, id, mac, kernel)
 }
 
-/// The host's kernel, except that the exit watch of `pid` is made and never fires: the shared watch
-/// of a child whose `NOTE_EXIT` has not reached it yet, while another kqueue has the event.
-fn a_kernel_with_a_silent_exit_watch(pid: u32) -> FakeKernel<'static> {
-    FakeKernel::over(&HostKernel).on_subscribe(ExitWatch::registration(pid))
-}
-
 /// An exit wait whose registration found the pid past registration (`ESRCH`, a refusal row) has no
 /// event to come, so a look at a running child is a recheck, never a wait on its kqueue.
 ///
@@ -1226,39 +1220,9 @@ fn an_exit_wait_that_found_no_registration_rechecks_instead_of_waiting() {
     drop(stdin);
 }
 
-/// A drain that read the child's `NOTE_EXIT` while the shared watch still says `Running` (its knote
-/// is not queued yet) is a recheck, never a wait on the drained kqueue, whose `NOTE_EXIT` is gone.
-/// The shared watch is made silent (it never fires), the child exits, and the wait's own kqueue is
-/// the only one that has the event. The look's record is stated as that of the window after
-/// `NOTE_EXIT` and before the zombie: held by this process, running.
-///
-/// Mutant: `ChildExit::look` drops the `exit_seen` branch, so the look is `Step::Wait` on the drained
-/// kqueue and the wake is lost.
-#[skuld::test]
-fn an_exit_wait_whose_drain_read_the_exit_rechecks_while_the_shared_watch_says_running() {
-    use crate::os_process::drive::Step;
-
-    let (_child, stdin, id, mac, kernel) = a_running_child_with_a_watch(|pid| {
-        a_kernel_with_a_silent_exit_watch(pid).on_short_bsd(pid, Ok(short_info(std::process::id(), libc::SRUN)))
-    });
-    let mut wait = mac.exit_wait().expect("arm the wait");
-    drop(stdin);
-    // `NOTE_EXIT` precedes the zombie state, so the event is queued on the wait's kqueue by now.
-    wait_until_zombie(id.pid());
-    assert!(
-        matches!(wait.look(), Ok(Step::Recheck)),
-        "the drain read NOTE_EXIT and the shared watch says Running"
-    );
-    assert!(
-        kernel.all_rows_taken(),
-        "the adoption armed the silent exit watch, and the look read the stated record"
-    );
-    drop(wait);
-}
-
 /// A drain that read the child's `NOTE_EXIT` and `NOTE_REAP` (the child was reaped after the wait
-/// was armed) is read as the pid gone: the look is `Done`, not the recheck a drained `NOTE_EXIT`
-/// alone gets. The shared watch is silent, so the answer is the exit read's and not the watch's.
+/// was armed) is read as the pid gone: the look is `Done`. The gone pid is what answers: the fired
+/// shared watch alone would be a `Recheck`.
 ///
 /// Mutant: `ChildExit::look` answers `Recheck` for any drained `NOTE_EXIT` before it asks `exited`,
 /// so a reaped child is rechecked for ever.
@@ -1266,7 +1230,7 @@ fn an_exit_wait_whose_drain_read_the_exit_rechecks_while_the_shared_watch_says_r
 fn an_exit_wait_whose_drain_read_the_reap_is_done_because_the_pid_is_gone() {
     use crate::os_process::drive::Step;
 
-    let (mut child, stdin, id, mac, kernel) = a_running_child_with_a_watch(a_kernel_with_a_silent_exit_watch);
+    let (mut child, stdin, id, mac, _kernel) = a_running_child_with_a_watch(|_| FakeKernel::over(&HostKernel));
     let mut wait = mac.exit_wait().expect("arm the wait");
     drop(stdin);
     wait_until_zombie(id.pid());
@@ -1275,7 +1239,6 @@ fn an_exit_wait_whose_drain_read_the_reap_is_done_because_the_pid_is_gone() {
         matches!(wait.look(), Ok(Step::Done(()))),
         "NOTE_EXIT and NOTE_REAP were drained, and the pid is gone"
     );
-    assert!(kernel.all_rows_taken(), "the adoption armed the silent exit watch");
 }
 
 /// A pid past registration at the reap registration (`ESRCH`, a refusal row) is not a failure either,

@@ -17,6 +17,8 @@ use crate::containment::tree_kill::refused_unobserved;
 use crate::containment::treewalk::{Left, Sighting};
 use crate::containment::{Containment, MemberName, Root, TerminateOutcome, TreeKill, TreeStop};
 use crate::identity::{spawn_kernel, HostKernel, ProcessId, SpawnKernel};
+#[cfg(windows)]
+use crate::test_child::over_fake::live_member;
 
 /// The sends a [`FakeContains`] was asked for, in order: `"kill"`, `"terminate"`, `"disarm"` and
 /// `"release"`.
@@ -60,9 +62,87 @@ pub(crate) struct FakeContains {
     kernel: SpawnKernel,
     /// Holds its first kill until the gate opens ([`held_at_first_kill`](FakeContains::held_at_first_kill)).
     gate: Option<KillGate>,
-    /// macOS: the marker whose EOF it lends as its drain edge ([`with_marker_edge`](FakeContains::with_marker_edge)).
+    /// What it lends its drain edge from ([`with_edge`](FakeContains::with_edge)).
+    edge: Option<EdgeOwner>,
+}
+
+/// What this platform's drain edge watches, and the kind of the tree that has it.
+#[cfg(target_os = "linux")]
+pub(crate) type EdgeOwner = crate::containment::cgroup::CgroupLeaf;
+#[cfg(target_os = "linux")]
+pub(crate) const EDGE_KIND: Containment = Containment::CgroupV2;
+#[cfg(windows)]
+pub(crate) type EdgeOwner = crate::containment::windows::JobHandle;
+#[cfg(windows)]
+pub(crate) const EDGE_KIND: Containment = Containment::JobObject;
+#[cfg(target_os = "macos")]
+pub(crate) type EdgeOwner = crate::containment::fdmarker::Marker;
+#[cfg(target_os = "macos")]
+pub(crate) const EDGE_KIND: Containment = Containment::FdMarker;
+
+/// The drain edge that watches `owner`.
+pub(crate) fn edge_of(owner: &EdgeOwner) -> DrainEdge<'_> {
+    #[cfg(target_os = "linux")]
+    return DrainEdge::Cgroup(owner);
+    #[cfg(windows)]
+    return DrainEdge::Job(owner);
     #[cfg(target_os = "macos")]
-    edge: Option<crate::containment::fdmarker::Marker>,
+    return DrainEdge::Marker(owner);
+}
+
+/// What lends a drain edge that reads "empty", over no process, and what must outlive it.
+#[cfg(target_os = "linux")]
+pub(crate) fn drained_edge() -> (crate::containment::cgroup::test_support::FakeLeaf, EdgeOwner) {
+    use crate::containment::cgroup::test_support::{entered_leaf_at, FakeLeaf};
+
+    let files = FakeLeaf::new("cosca-drained-edge", false);
+    let leaf = entered_leaf_at(files.leaf.clone());
+    // Its drop writes no kill.
+    leaf.disarm();
+    (files, leaf)
+}
+
+#[cfg(windows)]
+pub(crate) fn drained_edge() -> ((), EdgeOwner) {
+    ((), EdgeOwner::create_empty_for_test())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn drained_edge() -> ((), EdgeOwner) {
+    use crate::containment::fdmarker::fdmarker_tests::{inert_root, marker_without_holders};
+
+    // The marker's pipe is made under the spawn lock, as every install is.
+    let _serialize = crate::spawn_lock();
+    let kernel = crate::identity::spawn_kernel(crate::identity::HostKernel);
+    ((), marker_without_holders(inert_root(), None, kernel))
+}
+
+/// What lends a drain edge that reads "not empty", what must outlive it, and what empties it.
+#[cfg(target_os = "linux")]
+pub(crate) fn undrained_edge() -> (
+    crate::containment::cgroup::test_support::FakeLeaf,
+    EdgeOwner,
+    impl FnOnce() + 'static,
+) {
+    use crate::containment::cgroup::test_support::{entered_leaf_at, FakeLeaf};
+
+    let files = FakeLeaf::new("cosca-undrained-edge", true);
+    let leaf = entered_leaf_at(files.leaf.clone());
+    // Its drop writes no kill.
+    leaf.disarm();
+    let events = files.events.clone();
+    (files, leaf, move || FakeLeaf::set_populated(&events, false))
+}
+
+#[cfg(windows)]
+pub(crate) fn undrained_edge() -> (crate::Child, EdgeOwner, impl FnOnce() + 'static) {
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+
+    let (late, writer, _) = live_member();
+    let job = EdgeOwner::create_empty_for_test();
+    job.assign_for_test(late.as_handle().as_raw_handle())
+        .expect("assign a process to the job");
+    (late, job, move || drop(writer))
 }
 
 /// Holds a [`FakeContains`]'s first kill, after it records the send, until the test or a later kill
@@ -157,7 +237,6 @@ impl FakeContains {
             sends: sends.clone(),
             kernel: spawn_kernel(HostKernel),
             gate: None,
-            #[cfg(target_os = "macos")]
             edge: None,
         };
         (fake, sends)
@@ -169,12 +248,17 @@ impl FakeContains {
         self
     }
 
-    /// macOS: a mechanism whose drain edge is `marker`'s EOF, an edge that proves no exit. A fake of
-    /// kind [`FdMarker`](Containment::FdMarker), as a tree with an edge must be.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn with_marker_edge(mut self, marker: crate::containment::fdmarker::Marker) -> FakeContains {
-        debug_assert_eq!(self.kind, Containment::FdMarker, "a marker edge is a marker tree's");
-        self.edge = Some(marker);
+    /// A mechanism whose drain edge is `owner`'s: what it reads is the test's to state. A fake of kind
+    /// [`EDGE_KIND`], as a tree with that edge must be.
+    pub(crate) fn with_edge(mut self, owner: EdgeOwner) -> FakeContains {
+        debug_assert_eq!(self.kind, EDGE_KIND, "the edge is of another kind of tree");
+        self.edge = Some(owner);
+        self
+    }
+
+    /// A mechanism whose kill's wait re-opens the members through `kernel`.
+    pub(crate) fn through(mut self, kernel: SpawnKernel) -> FakeContains {
+        self.kernel = kernel;
         self
     }
 
@@ -404,12 +488,9 @@ impl Contains for FakeContains {
         }
     }
 
-    /// None, unless [`with_marker_edge`](FakeContains::with_marker_edge) lent one (macOS).
+    /// None, unless [`with_edge`](FakeContains::with_edge) lent one.
     fn drain_edge(&self) -> Option<DrainEdge<'_>> {
-        #[cfg(target_os = "macos")]
-        return self.edge.as_ref().map(DrainEdge::Marker);
-        #[cfg(not(target_os = "macos"))]
-        None
+        self.edge.as_ref().map(edge_of)
     }
 
     fn kernel(&self) -> &dyn crate::identity::Kernel {

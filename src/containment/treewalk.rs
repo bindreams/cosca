@@ -748,6 +748,7 @@ fn member_error(pid: RawPid, failure: crate::os_process::OpenFailure) -> Error {
     match failure {
         #[cfg(target_os = "linux")]
         OpenFailure::Call(call) => crate::identity::call_error(&format!("pid {pid}"), call),
+        OpenFailure::HolderHidden(error) => error,
         #[cfg(target_os = "linux")]
         OpenFailure::Finished(error @ (Error::Unassessable { .. } | Error::Unsupported { .. })) => error,
         #[cfg(target_os = "linux")]
@@ -908,7 +909,7 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
         .collect();
     let mut root_left: Option<Error> = None;
     // Forced-incomplete seam: fabricates a refused member.
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, target_os = "linux"))]
     if let Some(forced) = fault::take_force_incomplete() {
         let forced_error = |pid| {
             not_killed(
@@ -1215,12 +1216,12 @@ impl Root for ByIdentity<'_> {
 /// Test-only faults of the walk, each armed on one thread and taken by the next walk there.
 #[cfg(test)]
 pub(crate) mod fault {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     use std::cell::Cell;
     use std::cell::RefCell;
     thread_local! {
         static WALKS: RefCell<Option<Vec<u32>>> = const { RefCell::new(None) };
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         static FORCE_INCOMPLETE: Cell<Option<LeftBehind>> = const { Cell::new(None) };
         #[cfg(windows)]
         static BEFORE_TERMINATE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
@@ -1241,7 +1242,7 @@ pub(crate) mod fault {
     }
 
     /// Which member a forced-incomplete walk leaves behind.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum LeftBehind {
         /// The root only.
@@ -1249,17 +1250,15 @@ pub(crate) mod fault {
         /// A non-root member.
         Descendant,
         /// The root and a non-root member.
-        #[cfg(not(target_os = "macos"))]
         RootAndDescendant,
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     impl LeftBehind {
         pub(super) fn leaves_root(self) -> bool {
             match self {
                 LeftBehind::Root => true,
                 LeftBehind::Descendant => false,
-                #[cfg(not(target_os = "macos"))]
                 LeftBehind::RootAndDescendant => true,
             }
         }
@@ -1268,7 +1267,6 @@ pub(crate) mod fault {
             match self {
                 LeftBehind::Root => false,
                 LeftBehind::Descendant => true,
-                #[cfg(not(target_os = "macos"))]
                 LeftBehind::RootAndDescendant => true,
             }
         }
@@ -1276,12 +1274,12 @@ pub(crate) mod fault {
 
     /// Make the next `hard_kill` on this thread leave `left` behind, as a refused kill would. Consumed
     /// by that call.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn force_incomplete_once(left: LeftBehind) {
         FORCE_INCOMPLETE.with(|f| f.set(Some(left)));
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(super) fn take_force_incomplete() -> Option<LeftBehind> {
         FORCE_INCOMPLETE.with(|f| f.take())
     }

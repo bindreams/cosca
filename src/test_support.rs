@@ -11,6 +11,10 @@ pub(crate) mod exits_refusing;
 #[cfg(target_os = "macos")]
 pub(crate) mod tracer;
 
+// A contained root whose grandchild holds its marker.
+#[cfg(target_os = "macos")]
+pub(crate) mod marked_tree;
+
 // The foreign tracer: see the module doc.
 #[cfg(target_os = "linux")]
 pub(crate) mod foreign_tracer;
@@ -222,13 +226,4 @@ pub(crate) fn close_every_descriptor_above_stdio() {
             }
         }
     }
-}
-
-/// The read of `pid` a policy test states as "could not be read": the identity read's own answer
-/// when its `pidfd_open` is refused with `EMFILE`, cause included.
-#[cfg(target_os = "linux")]
-pub(crate) fn emfile_number_read(pid: u32) -> crate::identity::NumberRead {
-    use crate::identity::{FakeKernel, HostKernel, ProcessId};
-    let refused = FakeKernel::over(&HostKernel).on_pidfd_open(pid, Err(rustix::io::Errno::MFILE));
-    ProcessId::of_with(&refused, pid)
 }

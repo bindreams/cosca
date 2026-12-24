@@ -484,8 +484,7 @@ fn a_refused_openat2_fails_a_held_spawn_before_any_child() {
 }
 
 /// A drop whose group listing is refused warns of the refusal once, in its teardown warn: the listing does
-/// not warn of it too. Only warns are counted: below Linux 6.9 the drop also reads the root's number
-/// through `/proc` and says at debug that it could not.
+/// not warn of it too.
 ///
 /// Mutant: the listing warns of the refusal as well (two warns name it).
 #[cfg(target_os = "linux")]

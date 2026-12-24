@@ -129,12 +129,12 @@ What a child's cooperative stop sends is an action it stores, not a rule inside 
   plus real or tokio clock) on the `StopTarget`; only the target reads or converts it. The waits for an answer
   (`wait_proxy`, `wait_exit`) end by it; per-wait behavior is in their docs. `graceful_shutdown_timeout` /
   `graceful_shutdown_tree_timeout` are the graceful shutdowns with one `Deadline` for the whole call: the same
-  `shutdown_lone` / `shutdown_tree` take it (`None`: no bound) and every wait ends by it. The kill is always sent;
-  a wait that runs out answers `Error::TimedOut`, and what was not seen to exit stays with the handle. An
-  action's `Error::TimedOut` ends the call unless the deadline has cut one of the action's waits
-  (`StopTarget::timed_out`, the one maker of a deadline's `TimedOut` in an action, records the cut); after a
-  cut, any `TimedOut` the action answers goes on to the kill. Any other action error ends a lone shutdown; for a
-  tree shutdown the table of `Child::after_tree_stop` (`src/child/graceful.rs`) says whether it does. A foreign
+  `shutdown_lone` / `shutdown_tree` take it (`None`: no bound) and every wait ends by it. The timeout never stops
+  the kill; a wait that runs out answers `Error::TimedOut`, and what was not seen to exit stays with the handle.
+  Once the deadline has cut one of the action's waits (`StopTarget::timed_out`, the one maker of a deadline's
+  `TimedOut` in an action, records the cut), the call goes on to the kill whatever error the action answers.
+  Without a cut, an action's error ends a lone shutdown; for a tree shutdown the table of `Child::after_tree_stop`
+  (`src/child/graceful.rs`) says whether it does. A foreign
   `Process`, which has no stop action, takes the same `Deadline` in `kill_tree_timeout` and
   `graceful_shutdown_tree_timeout`: the untimed call's code with a deadline, the kill always sent, `TimedOut` at
   expiry, and nothing kept by the handle. `Child::kill_tree_timeout` is `kill_tree` with that `Deadline` on its
@@ -181,13 +181,11 @@ In order:
      read, kill and reap of the child goes through it, the identity check
      (`resolve_identity`) and the cgroup placement probe's child included. Linux: in
      `fork_spawn`, over the pidfd the clone gave it, for every arm. macOS:
-     right after the child's unique id is adopted; a child whose id came late gets a box of its
-     own, its tree swept around the root's kill (`late_child.rs`). A start-suspended child's box is
-     built from the id it sends, once the wait for its moved status channel has ended
+     from the unique id the child sends, once the wait for the channel's move has ended
      (`fork_spawn/macos.rs`). Windows: right after the
-     process is created, a UAC launch right after `ShellExecuteEx` returns. Two looks
-     are by number alone, through `exit_only::Target`, before the unique id is known: macOS's
-     `unique_report`, and the start-suspended spawn's wait for the move (`ArmedChild::look`, on the
+     process is created, a UAC launch right after `ShellExecuteEx` returns. One look
+     is by number alone, through `exit_only::Target`, before the unique id is known: that of the macOS
+     spawn's wait for the move (`ArmedChild::look`, on the
      watches the box then takes over), which also asks whether this process forked the live process that
      has the pid (`Kernel::live_parent_id`), never who holds it. `OwnedChild::tear_down`
      is the one kill-then-settle policy, split at its one wait (`begin_tear_down` returns the
@@ -202,7 +200,7 @@ In order:
      wrote on the spawn core's status channel, which `fork_spawn` reads and records on the leaf. On
      macOS the identity and attach arms tear down through `held_teardown` as Linux's do (a refused
      kill, or a front still running, comes back as an `Unreaped`), and so does every failure of a
-     start-suspended child in its box (`fork_spawn`'s `not_started` and `may_have_started`). One that
+     macOS child in its box (`fork_spawn`'s `not_started` and `may_have_started`). One that
      may have started its program first has its tree killed, unless it is a group's or session's root
      with no marker, and what was killed is waited for once the child is reaped; the same goes for a
      child that fails its identity check (`fork_spawn`'s `swept_and_torn_down` for both).
@@ -237,19 +235,14 @@ In order:
      failed.
    - macOS children with no box are stated limits.
      - One whose unique id never reached this process is left: neither signalled nor waited on by
-       pid, so it is not collected. A start-suspended child sends its id before anything else, so it
-       does not arrive when the child's `proc_pidinfo` is refused (after this process's own read,
-       before the fork, was granted), when the child is killed before that send or the send fails, or
-       when this process cannot read the gate, or look at the child's exit, before it has the id. On
-       std's route it is a child whose report holds no id
-       although std's spawn succeeded.
-     - A start-suspended child with no id that may have started, and is a contained root with an fd
-       marker, has the marker's holders swept and waited for, the child among them when it held the
-       marker. Its fate is `Killed` only if the sweep's kill and wait succeeded with the child among
-       the holders; otherwise it is `Running { id: None }`.
-     - One whose kqueue the kernel refused is killed through its unique id, its marker's holders
-       swept, warned of and never waited on. This is std's route: a start-suspended spawn makes its
-       kqueues before its fork, so a refusal leaves no child.
+       pid, so it is not collected. A child sends its id before anything else, so it does not arrive
+       when the child's `proc_pidinfo` is refused (after this process's own read, before the fork,
+       was granted), when the child is killed before that send or the send fails, or when this
+       process cannot read the gate, or look at the child's exit, before it has the id.
+     - A child with no id that may have started, and is a contained root with an fd marker, has the
+       marker's holders swept and waited for, the child among them when it held the marker. Its fate
+       is `Killed` only if the sweep's kill and wait succeeded with the child among the holders;
+       otherwise it is `Running { id: None }`.
    - Under `MacosChild` ([#877](https://github.com/bindreams/cosca/issues/877), the macOS
      kernel-view slice): macOS's `Kernel` is threaded through the spawn: the box and the fd
      marker's sweeps ask the kernel the spawn started with.
@@ -279,7 +272,13 @@ In order:
    outcome with the members its own walk tried (`KillReport`, which the settlement takes whole, so it tries
    none of them again), and the identities of the members it reached, which `kill_tree` re-opens by identity, one
    at a time, to wait for each (then the root through its owner's handle, then the tree's own drain
-   edge, where its kill landed on one); the async `kill_tree`s and the async `graceful_shutdown_tree`
+   edge, where its kill landed on one). The member wait tells whether each process the kill reached has been
+   reported exited; the edge, whether anything is left in the tree, a process forked after the listing included. A
+   `kill_tree` of a tree already killed waits for those of the same members that no wait has seen exit
+   (`ReachedMembers`, which the tree owns and each wait borrows), and for the edge where it proves the
+   tree empty. A member the kill identified whose later open shows only that some process holds its pid
+   (`OpenFailure::HolderHidden`) is left to such an edge: a drain settles it, and without one the refusal
+   is in the answer. The async `kill_tree`s and the async `graceful_shutdown_tree`
    escalations await the same wait (`KillWait::wait_async`, which shares everything but the awaited calls
    with `wait`). The send-only callers (the drop, `send_kill_tree`, sync or async) call
    `Contains::send_kill`, which returns the outcome alone: the same kill, and for a cgroup leaf and a
@@ -297,14 +296,7 @@ In order:
    over a `Waits` trait (`child/graceful/shutdown.rs`): the sync `Child` runs them with blocking waits
    through `run_ready` (one poll, a panic on `Pending`), and the async `Child` awaits them. `Waits`
    extends `StopWaits` (`stop/waits.rs`), the waits a stop action makes: `BlockingDriver` blocks,
-   `tokio::stop::AsyncDriver` awaits. The root's identity read by number, which a drop uses to catch a
-   reap by another that the handle cannot report, is `OsChild::number_holder`. The OS box reads the
-   number through the kernel it owns (`OsChild::kernel()`), and `OwnedChild` asks the box. A test
-   states the read on the fake of the layer it holds, as it states peeks. For a spawned child that
-   is its `FakeProcess`: `number_reads` answers one read each, and `number_reads_always` answers
-   every later one. Only the identity read's own tests state `FakeKernel` rows for it, and the one
-   helper that gives a policy test a real read's cause: `test_support::emfile_number_read` runs
-   `ProcessId::of_with` over a refused `pidfd_open` row.
+   `tokio::stop::AsyncDriver` awaits.
 5. **Spawn:** produces an `OsChild`, its pipes, its containment and its elevation, for both halves.
    The one fork that execs is `child::spawn::fork_exec` ([#383](https://github.com/bindreams/cosca/issues/383)
    S2): a clone kind (Linux: a raw clone, vfork without `CLONE_VM` or plain; macOS: plain, by
@@ -312,12 +304,12 @@ In order:
    status channel of errno, ready and report records read without blocking.
    `child::spawn::fork_spawn` starts a spawn on it. On Linux every spawn does: the ordinary one with
    the vfork kind, its outcome the core's records alone, and the held one with the plain kind. The
-   elevation shim, Linux only, uses the core too. On macOS only the start-suspended spawn runs on
-   it. Its child's first step reads the child's unique id and sends it over a socket pair made
+   elevation shim, Linux only, uses the core too. On macOS every spawn runs on it.
+   The child's first step reads the child's unique id and sends it over a socket pair made
    before the fork, then moves the status channel onto a pipe of the child's own and sends the new
    read end the same way (`child::spawn::moved_channel`). The parent waits for that message or the child's exit, then
-   for the moved channel's end. After its ready record the child execs with
-   `posix_spawn(POSIX_SPAWN_SETEXEC | POSIX_SPAWN_START_SUSPENDED)`. Program
+   for the moved channel's end. After its ready record the child makes its exec: an `execve`, or for a
+   start-suspended program `posix_spawn(POSIX_SPAWN_SETEXEC | POSIX_SPAWN_START_SUSPENDED)`. Program
    lookup is the public `cosca::lookup`: `lookup::posix` and `lookup::windows` each hold their host's
    rules, read paths through the `cosca-path` crate, the one path grammar, and share one walk over the
    candidates (`first_file`). Every unix spawn finds its program in the parent with the public
@@ -332,9 +324,7 @@ In order:
    cannot be examined is kept as the cause of the `BackendUnavailable` for a front the plan picks, or
    for a request it leaves open (the table in `Backend::Auto`'s doc). The
    core's child execs only the one path it is given, with no `/bin/sh` retry of `ENOEXEC` (a file
-   removed after the search fails with `ENOENT`). Every macOS spawn that is not start-suspended
-   launches through std, which is handed the path and whose `execvp` gives a file with no `#!` to
-   `/bin/sh`. A Windows
+   removed after the search fails with `ENOENT`). A Windows
    spawn reads this process's environment once, before its routes split, and completes
    `current_dir` in the child's (`windows_raw::SpawnEnv`); every route, std, raw and elevated, runs
    the child there. The uncontained std route, where std reads the environment again at

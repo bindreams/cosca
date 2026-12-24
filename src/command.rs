@@ -22,17 +22,18 @@ mod getters;
 /// # The child's environment
 ///
 /// A Unix child gets this process's environment, read once by the spawn, with the [`env`](Command::env)
-/// calls applied in order. An `environ` entry with no `=` is not passed on. A macOS child gets one entry
-/// per name, in name order, a limit of the std spawn macOS still goes through. Of a name this process
-/// carries twice, when nothing changes the environment a Linux child gets every entry and a macOS child
-/// the first; when an `env` call or the [nesting](Command::nesting) marker changes it, the child gets the
-/// last.
+/// calls applied in order. An `environ` entry with no `=` after its first byte is not passed on. When
+/// nothing changes the environment, the child gets every entry in this process's order, those of a name
+/// carried twice included. When an `env` call or the [nesting](Command::nesting) marker changes it, the
+/// child gets it in name order, and only the last entry of such a name.
 ///
 /// # Programs started without cosca
 ///
 /// On macOS and Windows, a program this process starts without cosca while a spawn runs on another
-/// thread can inherit the child's pipe ends, and such a pipe does not reach its end while that program
-/// holds it: see [the crate's notes](crate#programs-started-without-cosca).
+/// thread can inherit the child's pipe ends. Reading such a pipe to its end, as [`output`](Command::output)
+/// does, then waits until that program exits. Start such programs through cosca or under
+/// [`spawn_lock`](crate::spawn_lock), or not while cosca spawns with piped stdio. See also
+/// [the crate's notes](crate#programs-started-without-cosca).
 #[derive(Debug)]
 pub struct Command {
     arguments: Arguments,
@@ -329,10 +330,9 @@ impl Command {
     ///   not part of the search. If it cannot be started the spawn fails with that error (`EACCES` is
     ///   [`std::io::ErrorKind::PermissionDenied`]), and no later candidate is tried in its place. That
     ///   holds for a script whose interpreter is missing (`ENOENT`: the script exists). A file that is
-    ///   no executable format and has no `#!` line fails with `ENOEXEC` on Linux, and is not handed to
-    ///   `/bin/sh`. (On macOS [`spawn`](Self::spawn) still hands it to `/bin/sh`, through std;
-    ///   [`spawn_suspended_with`](Self::spawn_suspended_with) does not.) A file removed after the
-    ///   search fails the spawn with `ENOENT`, after the child exists.
+    ///   no executable format and has no `#!` line fails with `ENOEXEC`, and is not handed to
+    ///   `/bin/sh`. A file removed after the search fails the spawn with `ENOENT`, after the child
+    ///   exists.
     /// - Under the default [`on_lookup_error`](Self::on_lookup_error), a candidate that cannot be
     ///   examined (`EACCES` on a `PATH` directory, `ELOOP`, an I/O error) ends the search with an error
     ///   that names the entry and the candidate. The top [`std::io::Error`] has no OS code of its own
@@ -680,7 +680,7 @@ impl Command {
     /// pidfd names the group exactly, whoever reaped the root, so the drop kills the group while it
     /// has a member left, and sends nothing and logs no skipped kill once it has none. A root whose
     /// handle cannot say whether it was reaped has its group killed the same way while the group has
-    /// a member.
+    /// a member; once it has none, the drop logs the skipped kill.
     ///
     /// The reaper is one outside the handle: nothing pins the number after its reap, so a `killpg` to
     /// it could hit an unrelated process that reused it. That covers a process group, and a macOS fd
@@ -689,9 +689,9 @@ impl Command {
     /// root still holds its pid, so a reaped root walks nothing (on macOS it is skipped for a root
     /// launchd holds or whose handle cannot say). A cgroup and a Job Object name their tree without
     /// the number, and still kill. A descendant that outlived a root reaped elsewhere keeps running.
-    /// The evidence is the child's own handle (on Linux its pidfd), or the number no longer reading as
-    /// the root. If the handle cannot say (a failed peek), the same kills are skipped and a warning
-    /// says so; the root itself is still killed through its handle, and a tree walk walks as usual.
+    /// The evidence is the child's own handle (on Linux its pidfd). If the handle cannot say (a failed
+    /// peek), the same kills are skipped and a warning says so; the root itself is still killed through
+    /// its handle, and a tree walk walks as usual.
     ///
     /// **On macOS, a root whose zombie launchd holds** (its tracer died, so this process no longer
     /// pins its pid) is neither signalled, waited for nor reaped by the drop, which logs one `warn`
@@ -774,8 +774,8 @@ impl Command {
     /// action's last prepared send went out, in which case a `graceful_shutdown_tree` goes on to its
     /// grace and sweep and keeps the error as its cooperative error. When the last prepared send met a
     /// cgroup tree's freeze that fell short, and none went out (see `stop::send_signal`), a
-    /// `graceful_shutdown_tree` goes straight to its sweep, which kills the tree. A timed shutdown goes on to
-    /// its kill after the deadline's `TimedOut` too; see
+    /// `graceful_shutdown_tree` goes straight to its sweep, which kills the tree. A timed shutdown whose timeout
+    /// has cut one of the action's waits goes on to its kill whatever the action answers; see
     /// [`graceful_shutdown_timeout`](crate::Child::graceful_shutdown_timeout).
     ///
     /// An action that answers `Ok`, or an error of its own, in place of a prepared function's error is the

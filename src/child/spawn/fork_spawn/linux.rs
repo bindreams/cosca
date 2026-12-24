@@ -92,7 +92,7 @@ pub(super) const fn mark_kind(call: MarkCall) -> u8 {
 }
 
 /// A spawned child, in the box over the pidfd its clone gave it.
-pub(in crate::child::spawn) struct Started {
+pub(crate) struct Started {
     pub(in crate::child::spawn) pid: u32,
     pub(in crate::child::spawn) owned: OwnedChild,
 }
@@ -528,7 +528,7 @@ pub(in crate::child::spawn) fn keep_or_tear_down(
     };
     // Settle the leaf's verdict before any kill, so the kill never races its reads.
     let never_ran = prepared.settle_verdict(handle);
-    // A child the leaf's verdict says never ran its program (its hook ended it before
+    // A child the leaf's verdict says never ran its program (its steps ended it before
     // `exec`) is the attach's not-started failure, whoever reaped it: its zombie is gone,
     // but the verdict is not. So is a held child, never released.
     if never_ran.is_some() || held {

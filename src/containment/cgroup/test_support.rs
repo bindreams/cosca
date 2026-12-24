@@ -440,7 +440,8 @@ pub(crate) fn entered_leaf_at(leaf_path: std::path::PathBuf) -> crate::containme
 /// Its `cgroup.events` is a symlink to a file outside the leaf, so removing the leaf leaves that
 /// file, and every fd and watch on it, untouched: as removing a real leaf neither modifies its
 /// `cgroup.events` nor delivers any event on it. [`rmdir`](FakeLeaf::rmdir) answers as cgroupfs
-/// does, through [`fault::set_rmdir_hook`](super::fault::set_rmdir_hook).
+/// does, through [`fault::set_rmdir_hook`](super::fault::set_rmdir_hook). Its `cgroup.procs` lists
+/// nothing until a test writes it: a leaf without one is a removed leaf.
 #[cfg(target_os = "linux")]
 pub(crate) struct FakeLeaf {
     _dir: tempfile::TempDir,
@@ -461,6 +462,7 @@ impl FakeLeaf {
         let events = dir.path().join(format!("{name}.events"));
         std::fs::write(&events, format!("populated {}\nfrozen 0\n", u8::from(populated))).expect("write cgroup.events");
         std::os::unix::fs::symlink(&events, leaf.join("cgroup.events")).expect("link cgroup.events");
+        std::fs::write(leaf.join("cgroup.procs"), "").expect("write cgroup.procs");
         let kill = dir.path().join(format!("{name}.kill"));
         std::fs::write(&kill, b"").expect("create cgroup.kill");
         std::os::unix::fs::symlink(&kill, leaf.join("cgroup.kill")).expect("link cgroup.kill");

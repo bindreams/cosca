@@ -78,7 +78,9 @@ impl Job {
     /// job's own edge, with no deadline. A child created while the kill ran was not listed: it is
     /// terminated too, and the call waits for it only until it leaves the job's list. A member whose
     /// exit cannot be observed is an [`Error::Unassessable`] naming it, returned once the others have
-    /// been waited for. [`send_kill_tree`](Job::send_kill_tree) only sends.
+    /// been waited for. One that the job's listing identified, and whose pid's holder then refuses every open, even for a
+    /// query, is an error only when the job is not seen to drain. If it drains, `Ok` can come before that member's exit
+    /// is over. [`send_kill_tree`](Job::send_kill_tree) only sends.
     ///
     /// Whether a killed job accepts an explicit `AssignProcessToJobObject` varies by Windows build
     /// (accepted on 10.0.26100, refused with `ACCESS_DENIED` on the CI's Windows arm64 runner);
