@@ -47,7 +47,7 @@ impl Boot {
 ///
 /// | Platform | Boot | Namespaces |
 /// |---|---|---|
-/// | Linux | `/proc/sys/kernel/random/boot_id`, and whether that is the kernel's file or one mounted over it | the inodes of `/proc/self/ns/pid` and `/proc/self/ns/time` |
+/// | Linux | `/proc/sys/kernel/random/boot_id`, and whether that is the kernel's file or one mounted over it | the inodes of `/proc/thread-self/ns/pid` and `/proc/thread-self/ns/time` |
 /// | macOS | the `kern.bootsessionuuid` sysctl | none |
 /// | Windows | the system's `BootId` | none |
 ///

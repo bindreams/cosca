@@ -385,7 +385,6 @@ fn namespaces_a_child_in_a_new_time_namespace_has_another_session(#[fixture(name
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn fixture_new_time_ns_outer() {
-    use crate::identity::backend::{session_at, BOOT_ID_PATH, PID_NS_PATH, TIME_NS_PATH};
     use std::os::unix::fs::MetadataExt as _;
     if !crate::test_child::namespaces::is_child() {
         return;
@@ -398,10 +397,8 @@ fn fixture_new_time_ns_outer() {
         inode("/proc/thread-self/ns/time_for_children"),
         "precondition: the children's namespace is a new one"
     );
-    // `unshare` changed this thread, which skuld started; `/proc/self` shows the main thread.
-    let of_this_thread = TIME_NS_PATH.replace("/self/", "/thread-self/");
-    let after = session_at(BOOT_ID_PATH.as_ref(), PID_NS_PATH.as_ref(), of_this_thread.as_ref());
-    assert_eq!(after.expect("this session"), before);
+    // The unshare was this thread's, and it moved its children only.
+    assert_eq!(Session::current().expect("this session"), before);
 
     let inner = crate::test_child::fixture_path!(fixture_new_time_ns_inner);
     let mut cmd = crate::test_child::fixture_command(inner);

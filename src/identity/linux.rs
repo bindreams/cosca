@@ -984,14 +984,15 @@ fn boot_time_secs() -> Option<u64> {
 // The current session =====
 
 pub(super) const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
-pub(super) const PID_NS_PATH: &str = "/proc/self/ns/pid";
-pub(super) const TIME_NS_PATH: &str = "/proc/self/ns/time";
+pub(super) const PID_NS_PATH: &str = "/proc/thread-self/ns/pid";
+pub(super) const TIME_NS_PATH: &str = "/proc/thread-self/ns/time";
 
 /// The boot scopes the key, since the pidfs inodes and the clock ticks both start over with it. The pid namespace
 /// scopes the pid, since a container numbers its processes itself, and most have the host's boot id. The time
 /// namespace scopes a start time, since the namespace shifts the boot time it is counted from.
 ///
-/// No `hidepid` mount hides a task's own `/proc` entries from it.
+/// The namespaces are the calling thread's: `/proc/self` shows the leader thread's, which go when that thread
+/// exits, although others run on. No `hidepid` mount hides a task's own `/proc` entries from it.
 pub(super) fn session() -> Result<Session, Error> {
     session_at(BOOT_ID_PATH.as_ref(), PID_NS_PATH.as_ref(), TIME_NS_PATH.as_ref())
 }
