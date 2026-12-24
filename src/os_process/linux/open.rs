@@ -61,15 +61,15 @@ pub(crate) fn open_verified_with(
     }
     let raw = Pid::from_raw(id.pid() as i32).expect("a resolvable ProcessId is never pid 0");
     match kernel.pidfd_open(raw, PidfdFlags::empty()) {
-        Ok(pidfd) => verify_pidfd_target(kernel, id, pidfd).map_err(OpenFailure::Finished),
+        Ok(pidfd) => verify_pidfd_target(kernel, id, pidfd),
         Err(rustix::io::Errno::SRCH) => Ok(None),
         // pidfd_open needs a pid that resolves to a thread-group leader task. EINVAL (< 6.16) /
         // ENOENT (>= 6.16) means either a reaped process-group leader whose pid lives on as a PGID
         // (gone), or a non-leader tid: live, or a ptraced zombie thread kept until its tracer
         // waits. Errno alone can't tell, so re-verify.
-        Err(e @ (rustix::io::Errno::INVAL | rustix::io::Errno::NOENT)) => verify_without_pidfd(kernel, id, e)
-            .map(|()| None)
-            .map_err(OpenFailure::Finished),
+        Err(e @ (rustix::io::Errno::INVAL | rustix::io::Errno::NOENT)) => {
+            verify_without_pidfd(kernel, id, e).map(|()| None)
+        }
         Err(e) => Err(OpenFailure::Call(FailedCall::pidfd_open(e))),
     }
 }
@@ -132,13 +132,22 @@ pub(crate) fn open_in_group(
         Err(Errno::SRCH | Errno::INVAL | Errno::NOENT) => return Ok(None),
         Err(e) => return Err(OpenFailure::Call(FailedCall::pidfd_open(e))),
     };
-    match kernel.process_group(raw) {
-        Ok(group) if group == pgid => Ok(Some(pidfd)),
-        Ok(_) | Err(Errno::SRCH) => Ok(None),
+    match group_of_number(kernel, raw) {
+        Ok(group) if group == Some(pgid) => Ok(Some(pidfd)),
+        Ok(_) => Ok(None),
         Err(e) => Err(OpenFailure::Finished(Error::Io(crate::error::io_context(
             "getpgid",
             std::io::Error::from(e),
         )))),
+    }
+}
+
+/// The process group the number `pid` is in now ([`Kernel::process_group`]). `None`: no task holds the number.
+pub(crate) fn group_of_number(kernel: &dyn Kernel, pid: Pid) -> Result<Option<i32>, rustix::io::Errno> {
+    match kernel.process_group(pid) {
+        Ok(group) => Ok(Some(group)),
+        Err(rustix::io::Errno::SRCH) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -199,31 +208,37 @@ const EXISTENCE_UNREAD: &str = "the existence query could not be read";
 ///   time is a non-leader thread's, and says whether it runs: `Dead` (a ptraced zombie) is exited, `Alive`
 ///   is [`Error::NotThreadGroupLeader`]. A read that shows the pid changed holder is gone: another start
 ///   time, or `ESRCH` while `kill(pid, 0)`, asked once after a read that fails, finds a task. `kill`
-///   answering `ESRCH` is gone too; a process still there after any other failure is `Unassessable`.
+///   answering `ESRCH` is gone too; a process still there after any other failure is [`existence_unread`]'s.
 /// - Any other `/proc`, or a view that could not be established: `kill(pid, 0)` answering `ESRCH` is
 ///   `Gone` whatever `/proc` shows; otherwise `Unassessable` naming the view and the `pidfd_open` errno.
 ///   A raw `Io` here would surface as a bare `NotFound` on 6.16+, which reads as "gone".
-fn verify_without_pidfd(kernel: &dyn Kernel, id: ProcessId, errno: rustix::io::Errno) -> Result<(), Error> {
+fn verify_without_pidfd(kernel: &dyn Kernel, id: ProcessId, errno: rustix::io::Errno) -> Result<(), OpenFailure> {
     match crate::identity::proc_view_with(kernel).into_dir() {
         Ok(proc_dir) => match id.occupant_in(kernel, &proc_dir, Task::Thread) {
             Occupant::Gone => Ok(()),
-            Occupant::Present(liveness) => leading_no_group(id.pid(), liveness, errno),
+            Occupant::Present(liveness) => Ok(leading_no_group(id.pid(), liveness, errno)?),
             Occupant::Unknown(cause) => Err(existence_unread(id.pid(), cause, Some(errno))),
         },
         Err(_) if id.signal_says_no_such_process(kernel) => Ok(()),
-        Err(why) => Err(view_unreadable(id.pid(), why, Some(errno))),
+        Err(why) => Err(view_unreadable(id.pid(), why, Some(errno)).into()),
     }
 }
 
-/// [`Error::Unassessable`] for an existence read of `pid` that said nothing: `cause` is its source,
-/// beside the `pidfd_open` errno when there is one.
-fn existence_unread(pid: RawPid, cause: UnknownCause, pidfd_errno: Option<rustix::io::Errno>) -> Error {
-    unassessable(
+/// The open's failure for an existence read of `pid` that said nothing: [`Error::Unassessable`], with `cause` its
+/// source, beside the `pidfd_open` errno when there is one. [`OpenFailure::HolderHidden`] when `{pid}/stat` is hidden.
+fn existence_unread(pid: RawPid, cause: UnknownCause, pidfd_errno: Option<rustix::io::Errno>) -> OpenFailure {
+    let hidden = cause.is_hidden_record();
+    let error = unassessable(
         pid,
         EXISTENCE_UNREAD,
         cause.into_error(&format!("pid {pid}")).map(std::sync::Arc::new),
         pidfd_errno,
-    )
+    );
+    if hidden {
+        OpenFailure::HolderHidden(error)
+    } else {
+        OpenFailure::Finished(error)
+    }
 }
 
 /// A thread leading no group at `pid`, which `pidfd_open` refused with `errno`, as `liveness` says:
@@ -253,7 +268,7 @@ fn verify_pidfd_target(
     kernel: &dyn Kernel,
     id: ProcessId,
     pidfd: rustix::fd::OwnedFd,
-) -> Result<Option<rustix::fd::OwnedFd>, Error> {
+) -> Result<Option<rustix::fd::OwnedFd>, OpenFailure> {
     let proc_dir = kernel
         .open_proc()
         .map_err(|why| view_unreadable(id.pid(), why.into(), None))?;
@@ -261,7 +276,7 @@ fn verify_pidfd_target(
         Ok(Numbering::Matches) => {}
         // Reaped after `pidfd_open`: gone, and nothing to signal.
         Ok(Numbering::Reaped) => return Ok(None),
-        Err(why) => return Err(view_unreadable(id.pid(), why, None)),
+        Err(why) => return Err(view_unreadable(id.pid(), why, None).into()),
     }
     // A pid recycled before open means the original is already gone. An unassessable pid
     // (hidepid, EPERM) is NOT gone and must not be treated as one.

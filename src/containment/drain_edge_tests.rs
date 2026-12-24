@@ -1,36 +1,36 @@
-//! What a tree's drain edge says once it has drained: whether it proves its members gone
-//! ([`DrainEdge::proves_exit`]; a kill of a tree already killed waits for the members the earlier kill
-//! reached wherever it does not), and what it says of its root.
+//! What a tree's drain edge says once it has drained: whether it proves the tree empty
+//! ([`DrainEdge::proves_empty`]; a kill of a tree already killed waits for the edge only where it does), and
+//! what it says of its root.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::DrainEdge;
 
-/// A cgroup leaf's `populated` is kernel-owned membership: its drain proves the members gone.
+/// A cgroup leaf's `populated` is kernel-owned membership: its drain proves the leaf empty.
 ///
 /// Mutant: the leaf's edge is advisory.
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn a_cgroup_leafs_drain_proves_its_members_exited() {
+fn a_cgroup_leafs_drain_proves_it_empty() {
     let dir = tempfile::tempdir().expect("tempdir");
     let leaf = crate::containment::cgroup::CgroupLeaf::for_test_at(dir.path().to_path_buf());
 
-    assert!(DrainEdge::Cgroup(&leaf).proves_exit());
+    assert!(DrainEdge::Cgroup(&leaf).proves_empty());
 }
 
-/// A Job's membership is kernel-owned, so its drain proves the members gone; a macOS marker's EOF is
+/// A Job's membership is kernel-owned, so its drain proves the Job empty; a macOS marker's EOF is
 /// advisory, for a live member can close its copy of the marker.
 ///
-/// Mutant: the Job's edge is advisory; the marker's edge proves its members gone.
+/// Mutant: the Job's edge is advisory; the marker's edge proves its tree empty.
 #[cfg(any(windows, target_os = "macos"))]
 #[skuld::test]
-fn a_job_drain_proves_its_members_exited_and_a_markers_does_not() {
+fn a_job_drain_proves_it_empty_and_a_markers_does_not() {
     let (child, writer) = crate::test_child::held_contained_blocker(crate::Stdio::null());
 
     let proves = child
         .tree
         .drain_edge()
         .expect("a contained tree has an edge")
-        .proves_exit();
+        .proves_empty();
 
     let expected = match child.tree.containment() {
         crate::Containment::JobObject => true,
@@ -110,16 +110,17 @@ fn marker_a_root_that_closed_its_marker_is_not_shown() {
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn marker_a_root_whose_exit_cannot_be_read_is_unassessable() {
-    use crate::containment::fdmarker::{fdmarker_tests, Marker};
+    use crate::containment::fdmarker::{fdmarker_tests, install, Marker};
 
     let (child, writer) = crate::test_child::held_contained_blocker(crate::Stdio::null());
     let id = child.id.expect("the root's identity");
     let (rootless, refused) = {
         // Each marker's pipe is made under the spawn lock, as every install is.
         let _serialize = crate::child::spawn::spawn_lock();
-        let mut cmd = std::process::Command::new("true");
-        let prepared = fdmarker_tests::install_on(&mut cmd, &[]).expect("install a scratch marker");
-        drop(cmd);
+        let mut steps = crate::child::spawn::in_child::InChild::default();
+        let host = crate::identity::spawn_kernel(crate::identity::HostKernel);
+        let prepared = install(&mut steps, &[], &host).expect("install a scratch marker");
+        drop(steps);
         let refused = fdmarker_tests::marker_without_holders(
             id,
             None,

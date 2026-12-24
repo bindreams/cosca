@@ -4,7 +4,7 @@
 //! a mechanism and a root of stated answers.
 
 use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
-use crate::containment::fake::{FakeContains, KillGate};
+use crate::containment::fake::{FakeContains, SendGate};
 use crate::containment::Containment;
 use crate::error::Error;
 use crate::os_process::fake::{Answer, FakeProcess};
@@ -259,7 +259,7 @@ fn a_walk_with_no_root_whose_root_kill_failed_leaves_the_tree_to_a_later_kill() 
 fn two_kill_trees_at_once_send_one_kill() {
     let root = root_signalling(0, []);
     let (fake, sends) = FakeContains::new(Containment::Session, false);
-    let gate = KillGate::default();
+    let gate = SendGate::default();
     let child = child_with(&root, fake.missing_the_root().held_at_first_kill(gate.clone()));
 
     std::thread::scope(|scope| {
@@ -283,6 +283,275 @@ fn two_kill_trees_at_once_send_one_kill() {
     });
 
     assert_eq!(*sends.lock().unwrap(), ["kill"], "one kill of the tree");
+}
+
+/// A stated member, which no process is.
+#[cfg(unix)]
+fn member(pid: u32) -> crate::identity::ProcessId {
+    crate::identity::ProcessId::from_parts_for_test(pid, crate::identity::Key::for_test(1))
+}
+
+/// The sighting of a `SIGTERM` walk that found `members` and read every process it met, from a root that ran.
+#[cfg(unix)]
+fn whole(members: &[crate::identity::ProcessId]) -> crate::containment::treewalk::Sighting {
+    crate::containment::treewalk::Sighting::Listing(crate::test_child::over_fake::whole_listing(members.to_vec()))
+}
+
+fn tree_of(fake: FakeContains) -> crate::containment::Tree {
+    crate::containment::Tree::contained(crate::containment::Mechanism::Fake(fake))
+}
+
+/// A send-only kill of `tree`: the sweep of the graceful shutdown `walk`, or (`None`) another caller's kill.
+fn kill_of(
+    tree: &crate::containment::Tree,
+    walk: Option<&crate::containment::treewalk::WalkToken>,
+) -> Result<(), Error> {
+    use crate::containment::{Call, KillTree};
+    let walk_follows = &|| false;
+    tree.kill(None, Call { walk, walk_follows }, KillTree::SendOnly).answer
+}
+
+/// Another thread's kill of `tree`, sent while the stop of `call` is held at `gate` inside the mechanism. The
+/// stop goes on when the kill waits for the tree's claim, or once the kill has returned. Answers the kill's
+/// answer, and whether it waited.
+fn kill_during_a_stop(
+    tree: &crate::containment::Tree,
+    gate: &SendGate,
+    call: Option<&crate::containment::treewalk::WalkToken>,
+) -> (Result<(), Error>, bool) {
+    std::thread::scope(|scope| {
+        let stop = scope.spawn(|| {
+            let how = crate::child::graceful::fault::default_stop();
+            tree.terminate(ABSENT_PID, None, call, how)
+        });
+        gate.wait_entered();
+        let kill = scope.spawn(|| {
+            let waited = std::rc::Rc::new(std::cell::Cell::new(false));
+            let _opens = crate::wait::block_probe::on_condvar_block({
+                let (gate, waited) = (gate.clone(), waited.clone());
+                move || {
+                    waited.set(true);
+                    gate.open();
+                }
+            });
+            (kill_of(tree, None), waited.get())
+        });
+        let killed = kill.join();
+        gate.open();
+        let stopped = stop.join().expect("the stop did not panic");
+        assert!(
+            matches!(
+                stopped,
+                crate::containment::TerminateOutcome::Sent { result: Ok(()), .. }
+            ),
+            "{stopped:?}"
+        );
+        killed.expect("the kill did not panic")
+    })
+}
+
+/// A `kill_tree` that comes while a graceful shutdown's `SIGTERM` walk is still sending kills a member the
+/// walk did not list, under a root whose exit has begun. The shutdown's sweep does not vouch for the tree: what
+/// else was forked since the walk may run.
+///
+/// Mutants: the walk takes no claim; it takes the claim only to record its list.
+#[cfg(unix)]
+#[skuld::test]
+fn a_kill_during_a_shutdowns_walk_that_meets_an_unlisted_member_leaves_the_sweep_unassessable() {
+    let (listed, forked) = (member(8), member(9));
+    let gate = SendGate::default();
+    let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
+    let tree = tree_of(
+        fake.seeing([whole(&[listed])])
+            .held_at_first_terminate(gate.clone())
+            .answering_kills([
+                TreeKillOutcome::RootExiting(ABSENT_PID, None),
+                TreeKillOutcome::NoRoot(ABSENT_PID, None),
+            ])
+            .handling([vec![listed, forked]]),
+    );
+    let shutdown = tree.shutdown_call();
+
+    let (killed, _) = kill_during_a_stop(&tree, &gate, Some(&shutdown.1));
+    let swept = kill_of(&tree, Some(&shutdown.1));
+
+    assert!(matches!(killed, Err(Error::Unassessable { .. })), "{killed:?}");
+    assert!(matches!(swept, Err(Error::Unassessable { .. })), "{swept:?}");
+    assert_ne!(tree.state(), crate::containment::dispatch::TreeStatus::Killed);
+}
+
+/// A `kill_tree` that comes while a graceful shutdown's `SIGTERM` walk is still sending finds the root gone, and
+/// ends a member that an earlier `terminate_tree` left held. The shutdown listed that member while the root ran,
+/// so its sweep vouches for the tree.
+///
+/// Mutants: the walk takes no claim; it takes the claim only to record its list.
+#[cfg(unix)]
+#[skuld::test]
+fn a_kill_during_a_shutdowns_walk_that_ends_a_listed_member_leaves_the_sweep_ok() {
+    let listed = member(8);
+    let gate = SendGate::default();
+    let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
+    let tree = tree_of(
+        fake.seeing([whole(&[listed])])
+            .held_at_first_terminate(gate.clone())
+            .answering_kills([
+                TreeKillOutcome::NoRoot(ABSENT_PID, None),
+                TreeKillOutcome::NoRoot(ABSENT_PID, None),
+            ])
+            .killing_again([listed]),
+    );
+    tree.hold_walked(whole(&[listed]), None);
+    let shutdown = tree.shutdown_call();
+
+    let (killed, _) = kill_during_a_stop(&tree, &gate, Some(&shutdown.1));
+    let swept = kill_of(&tree, Some(&shutdown.1));
+
+    assert!(matches!(killed, Err(Error::Unassessable { .. })), "{killed:?}");
+    swept.expect("the shutdown's walk listed the member");
+    assert_eq!(tree.state(), crate::containment::dispatch::TreeStatus::Killed);
+}
+
+/// A `kill_tree` comes while a `terminate_tree` is still sending to a tree that a graceful shutdown has listed. The
+/// kill vouches for the tree, and the list that the `terminate_tree` made before it takes nothing from that: the
+/// shutdown's sweep is `Ok`.
+///
+/// Mutants: the walk takes no claim; it takes the claim only to record its list.
+#[cfg(unix)]
+#[skuld::test]
+fn a_kill_during_a_separate_terminate_tree_leaves_the_tree_killed_for_a_shutdowns_sweep() {
+    let listed = member(8);
+    let gate = SendGate::default();
+    let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
+    let tree = tree_of(
+        fake.seeing([whole(&[listed])])
+            .held_at_first_terminate(gate.clone())
+            .answering_kills([TreeKillOutcome::Ran(Ok(())), TreeKillOutcome::NoRoot(ABSENT_PID, None)])
+            .handling([vec![listed]]),
+    );
+    let shutdown = tree.shutdown_call();
+    tree.hold_walked(whole(&[listed]), Some(&shutdown.1));
+
+    let (killed, _) = kill_during_a_stop(&tree, &gate, None);
+    let swept = kill_of(&tree, Some(&shutdown.1));
+
+    killed.expect("the kill's walk left nothing");
+    swept.expect("the kill vouched for the tree");
+    assert_eq!(tree.state(), crate::containment::dispatch::TreeStatus::Killed);
+}
+
+/// A `terminate_tree` that comes while a `kill_tree` runs waits for it and then sends nothing: the members it would
+/// find are dying from the kill. It is `Ok`, and so is the sweep of a graceful shutdown that listed the tree before.
+///
+/// Mutant: a killed tree is walked.
+#[cfg(unix)]
+#[skuld::test]
+fn a_terminate_tree_during_a_kill_tree_sends_nothing_to_the_killed_tree() {
+    let listed = member(8);
+    let gate = SendGate::default();
+    let root = root_looking([]);
+    let (fake, sends) = FakeContains::new(Containment::TreeWalk, false);
+    let child = child_with(&root, fake.seeing([whole(&[listed])]).held_at_first_kill(gate.clone()));
+    let shutdown = child.tree.shutdown_call();
+    child.tree.hold_walked(whole(&[listed]), Some(&shutdown.1));
+
+    let stopped = std::thread::scope(|scope| {
+        let kill = scope.spawn(|| kill_of(&child.tree, None));
+        gate.wait_entered();
+        let stop = scope.spawn(|| {
+            let _opens = crate::wait::block_probe::on_condvar_block({
+                let gate = gate.clone();
+                move || gate.open()
+            });
+            child.terminate_tree()
+        });
+        let stopped = stop.join();
+        gate.open();
+        kill.join()
+            .expect("the kill did not panic")
+            .expect("the kill's walk left nothing");
+        stopped.expect("the stop did not panic")
+    });
+    let swept = kill_of(&child.tree, Some(&shutdown.1));
+
+    assert_eq!(*sends.lock().unwrap(), ["kill"], "the killed tree is sent nothing");
+    assert_eq!(root.signal_calls(), [], "nor is its root");
+    stopped.expect("a killed tree answers Ok");
+    swept.expect("the kill vouched for the tree");
+}
+
+/// A `terminate_tree_timeout` that comes while a `kill_tree` runs waits for it with no bound, though its timeout has
+/// passed. The kill fails and leaves the tree to the stop, which is then sent.
+///
+/// Mutants: the wait ends at the deadline; a deadline that passed refuses the send.
+#[cfg(unix)]
+#[skuld::test]
+fn a_timed_terminate_tree_waits_for_a_kill_past_its_timeout_and_is_then_sent() {
+    let gate = SendGate::default();
+    let root = root_looking([]);
+    let failed = TreeKillOutcome::Ran(Err(Unkilled::from(Error::Containment {
+        detail: "the stated kill failed".to_owned(),
+        source: None,
+    })));
+    let (fake, sends) = FakeContains::new(Containment::TreeWalk, false);
+    let child = child_with(&root, fake.held_at_first_kill(gate.clone()).answering_kills([failed]));
+
+    let (killed, stopped, armed) = std::thread::scope(|scope| {
+        let kill = scope.spawn(|| kill_of(&child.tree, None));
+        gate.wait_entered();
+        let stop = scope.spawn(|| {
+            let armed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let _opens = crate::wait::block_probe::on_condvar_block_with({
+                let (gate, armed) = (gate.clone(), armed.clone());
+                move |timeout| {
+                    armed.borrow_mut().push(timeout);
+                    gate.open();
+                }
+            });
+            let stopped = child.terminate_tree_timeout(std::time::Duration::ZERO);
+            (stopped, armed.take())
+        });
+        let stopped = stop.join();
+        gate.open();
+        let killed = kill.join().expect("the kill did not panic");
+        let (stopped, armed) = stopped.expect("the stop did not panic");
+        (killed, stopped, armed)
+    });
+
+    assert_eq!(armed, [None], "the stop waited for the kill, with no bound");
+    killed.expect_err("the stated kill failed");
+    assert_eq!(*sends.lock().unwrap(), ["kill", "terminate"]);
+    stopped.expect("the stop was sent");
+}
+
+/// A kill does not wait for a stop that makes no walk: that stop has nothing to record on the tree, so its order
+/// with the kill does not matter. On Windows no stop makes one, a tree walk's included.
+///
+/// Mutants: the stop of every mechanism takes the tree's claim; a tree walk's takes it on Windows too.
+#[skuld::test]
+fn a_kill_does_not_wait_for_a_stop_that_makes_no_walk() {
+    let mut waits = Vec::new();
+    for kind in [
+        Containment::CgroupV2,
+        Containment::JobObject,
+        Containment::ProcessGroup,
+        Containment::Session,
+        Containment::FdMarker,
+        #[cfg(windows)]
+        Containment::TreeWalk,
+    ] {
+        let gate = SendGate::default();
+        let (fake, sends) = FakeContains::new(kind, false);
+        let tree = tree_of(fake.held_at_first_terminate(gate.clone()));
+
+        let (killed, waited) = kill_during_a_stop(&tree, &gate, None);
+
+        killed.expect("the mechanism's kill completed");
+        assert_eq!(*sends.lock().unwrap(), ["terminate", "kill"], "{kind:?}");
+        if waited {
+            waits.push(kind);
+        }
+    }
+    assert!(waits.is_empty(), "the kill waited for the stop: {waits:?}");
 }
 
 /// A walk that found no root kills the root through its handle, and the root's record is written when
@@ -345,6 +614,84 @@ fn a_skip_that_kills_the_root_alone_records_the_root_ended_when_its_kill_was_del
         assert_eq!(root.signal_calls(), [Sig::Kill], "{row}: the root was killed alone");
         assert_eq!(child.tree.root_ended(), ended, "{row}: the root's record");
     }
+}
+
+/// A kill that made no walk ends a member that a graceful shutdown listed, and kills the root through its handle.
+/// Every answer of that send but an error shows that the root does not run, one that finds it gone included, so the
+/// shutdown's sweep still stands on its list. After an error the root may run, and start others.
+///
+/// Mutant, for each kill: a root found gone is not taken to have ended.
+#[skuld::test]
+fn a_kill_that_made_no_walk_keeps_a_calls_list_unless_the_roots_own_kill_failed() {
+    use crate::containment::treewalk::{Sighting, WalkToken};
+    use crate::containment::{Call, KillTree};
+    use crate::identity::{Key, ProcessId};
+    use crate::os_process::fake::SignalAnswer;
+
+    type Outcome = fn() -> TreeKillOutcome;
+    let kills: &[(&str, Outcome)] = &[
+        ("a walk not made", || {
+            TreeKillOutcome::Unwalked(Error::Unassessable {
+                detail: "the process table could not be read".into(),
+                source: None,
+            })
+        }),
+        #[cfg(unix)]
+        ("a skip that leaves the root to its handle", || {
+            use crate::containment::{Refusal, Skip, Why};
+            TreeKillOutcome::Skipped(Skip {
+                action: format!("signal its process group (pgid {ABSENT_PID})"),
+                why: Why::MayNameAnother(Refusal::Unpinned(ABSENT_PID), None),
+                root_alone: true,
+                no_holder_reached: false,
+                holders: None,
+            })
+        }),
+    ];
+    let member = ProcessId::from_parts_for_test(8, Key::for_test(1));
+    let mut wrong = Vec::new();
+    for (kill, outcome) in kills {
+        let answers: [(&str, SignalAnswer, bool); 4] = [
+            ("delivered", Ok(Sent::Delivered), true),
+            ("exit begun", Ok(Sent::Exited), true),
+            ("gone", Ok(Sent::Gone), true),
+            ("refused", Err(std::io::Error::other("refused")), false),
+        ];
+        for (answer, sent, stands) in answers {
+            let root = root_looking([]).signals([sent, Ok(Sent::Gone)]);
+            let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
+            let child = child_with(
+                &root,
+                fake.answering_kills([outcome(), TreeKillOutcome::NoRoot(ABSENT_PID, None)])
+                    .killing_again([member]),
+            );
+            let shutdown = WalkToken::new();
+            let listing = crate::test_child::over_fake::whole_listing(vec![member]);
+            child.tree.hold_walked(Sighting::Listing(listing), Some(&shutdown));
+            let handle = child.proc.hold(child.pid());
+            let kill_of = |walk| {
+                let walk_follows = &|| false;
+                let killed = child
+                    .tree
+                    .kill(Some(&handle), Call { walk, walk_follows }, KillTree::SendOnly);
+                killed.answer
+            };
+
+            _ = kill_of(None);
+            let swept = kill_of(Some(&shutdown));
+
+            assert_eq!(root.signal_calls(), [Sig::Kill, Sig::Kill], "{kill}, {answer}");
+            let as_stated = match &swept {
+                Ok(()) => stands,
+                Err(Error::Unassessable { .. }) => !stands,
+                Err(_) => false,
+            };
+            if !as_stated {
+                wrong.push((*kill, answer, swept));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 /// `kill_tree` over an elevation front the rule found exited, whose root kill the OS refuses (a root-owned
@@ -507,7 +854,7 @@ fn a_skip_whose_root_refuses_its_kill_and_cannot_be_looked_at_answers_the_skip_o
     );
 }
 
-/// A second `kill_tree` over a killed tree whose drain edge proves no exit (a macOS marker's EOF, which an
+/// A second `kill_tree` over a killed tree whose drain edge does not prove it empty (a macOS marker's EOF, which an
 /// orphan holding the marker keeps from firing) waits for the members the first kill reached, not for the
 /// edge, which the first kill never waited on either. The first block of the second call ends the orphan,
 /// so a call that waits on the edge returns, and the assertion names it.
@@ -547,10 +894,7 @@ fn a_second_kill_tree_over_an_advisory_edge_waits_for_the_reached_members_alone(
     member.wait().expect("the member exits on its own and is reaped");
     let root = root_signalling(0, []);
     let (fake, sends) = FakeContains::new(Containment::FdMarker, false);
-    let child = child_with(
-        &root,
-        fake.missing_the_root().reaching([member_id]).with_marker_edge(marker),
-    );
+    let child = child_with(&root, fake.missing_the_root().reaching([member_id]).with_edge(marker));
     child.kill_tree().expect("the mechanism's kill completed");
 
     let blocked = Rc::new(Cell::new(false));

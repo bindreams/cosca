@@ -4,10 +4,10 @@
 //!
 //! Three kinds of kqueue, deliberately, so that a kqueue that is read has one reader. The exit kqueue
 //! ([`ExitWatch`]) is never read, so a look at it is a zero-timeout `poll` that takes nothing from
-//! any waiter. The reap kqueue is drained by the one waiter that holds the reap, inside
+//! any other look. The reap kqueue is drained by the one waiter that holds the reap, inside
 //! [`OsChild::try_observe`], and waited on by it afterwards. Before there is a box, that one reader is the
 //! spawn ([`ArmedChild::look`]). Each exit wait ([`OsProcess::exit_wait`])
-//! arms and drains one of its own.
+//! that finds the child not exited arms and drains one of its own.
 //!
 //! The first two are the box's. They are made apart from the registrations on the child's pid
 //! ([`ChildKqueues`]), so that a spawn can make them before its fork.
@@ -15,17 +15,15 @@
 use std::os::fd::AsFd;
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
+use super::exit_events::{ExitEvents, SharedWatch};
 use super::{ExitWatch, Kqueue};
 use crate::error::Error;
 use crate::identity::{Kernel, ReadErr};
 use crate::os_process::child::{Foreign, KillRefusal, OsChild, PeekOutcome, TryObserveOutcome};
-use crate::os_process::drive::{Step, Waitable};
 use crate::os_process::{Exit, ExitWait, OsProcess, WaitFor};
 use crate::signal::{via_audit_token, Sent, Sig};
 use crate::wait::exit_only::{self, Reap, Target};
-use crate::wait::macos::{
-    drain_exit_events, register_child, register_exit_events, register_signals, OnTracer, TracerWatch,
-};
+use crate::wait::macos::{drain_exit_events, register_child, register_signals, OnTracer, TracerWatch};
 
 /// The two kqueues of a child's box before they know the child: the exit watch's and the reap
 /// waiter's, both at 3 or above, with `SIGCHLD` subscribed on the reap waiter's. A spawn makes them
@@ -94,7 +92,8 @@ impl Watches {
         unique: u64,
         tracer: &mut TracerWatch,
     ) -> Result<TryObserveOutcome<'_>, Error> {
-        let (reaped, _exited) = drain_exit_events(&self.reap, pid, tracer).map_err(Error::Io)?;
+        let (reaped, exited) = drain_exit_events(&self.reap, pid, tracer).map_err(Error::Io)?;
+        self.exit.debug_assert_contract(pid, exited);
         if reaped {
             return Ok(TryObserveOutcome::Foreign(Foreign::Gone));
         }
@@ -155,6 +154,7 @@ impl<K: Kernel + Send> ArmedChild<K> {
         // No tracer is watched before there is a box.
         let (reaped, exited) =
             drain_exit_events(&self.watches.reap, self.pid, &mut TracerWatch::default()).map_err(Error::Io)?;
+        self.watches.exit.debug_assert_contract(self.pid, exited);
         if reaped || exited {
             return Ok(Exit::Exited);
         }
@@ -205,9 +205,10 @@ impl<K> std::fmt::Debug for MacosChild<K> {
 }
 
 impl<K: Kernel + Send> MacosChild<K> {
-    /// Take over the child `pid`, whose unique id the spawn read as `unique`, asking `kernel`, which
+    /// Take over the child `pid`, which the test started, and whose unique id is `unique`, asking `kernel`, which
     /// the child then owns. A pid already past registration (`ESRCH`) is not a failure
-    /// ([`ChildKqueues::arm`]). Any other refusal is, and the caller tears the child down.
+    /// ([`ChildKqueues::arm`]). Any other refusal is.
+    #[cfg(test)]
     pub(crate) fn new(kernel: K, pid: u32, unique: u64) -> Result<MacosChild<K>, Error> {
         Ok(ChildKqueues::new(&kernel)?.arm(kernel, pid)?.adopt(unique))
     }
@@ -248,57 +249,10 @@ impl<K: Kernel + Send> OsProcess for MacosChild<K> {
         self.watches.exit.look(&self.kernel, self.pid, self.unique)
     }
 
-    /// The wait that catches what a look cannot: a tracer attaching after the look (the attach's
-    /// `SIGSTOP` is a `NOTE_SIGNAL`, and from then on no `NOTE_EXIT` reaches this process). It owns a
-    /// kqueue armed before its first look, and no other wait or look reads it.
-    fn exit_wait(&self) -> Result<ExitWait<'_>, Error> {
-        Ok(Box::new(ChildExit::arm(self)?))
-    }
-}
-
-/// One wait for a [`MacosChild`]'s exit, on a kqueue of its own: armed for `NOTE_EXIT`, `NOTE_SIGNAL`
-/// and `NOTE_REAP` of the child and for `SIGCHLD`, as the reap waiter's is. Every look drains it
-/// first, so what woke the wait is taken, and what comes after the drain stays queued for the wait
-/// the look returns: no wake is lost, and none is taken from another waiter. The shared exit watch
-/// is still only polled.
-struct ChildExit<'a, K> {
-    child: &'a MacosChild<K>,
-    kq: Kqueue,
-    /// The registration found the pid past registration (`ESRCH`): no event will come.
-    unarmed: bool,
-    /// A drain read the child's `NOTE_EXIT`. The shared watch's knote may not be queued yet, so the
-    /// look it reads can still say `Running`: that is a recheck, never a wait on a kqueue whose
-    /// `NOTE_EXIT` is gone.
-    exit_seen: bool,
-}
-
-impl<'a, K: Kernel + Send> ChildExit<'a, K> {
-    fn arm(child: &'a MacosChild<K>) -> Result<Self, Error> {
-        let kq = Kqueue::new()?;
-        let unarmed = register_exit_events(&child.kernel, &kq, child.pid).map_err(Error::Io)?;
-        Ok(Self {
-            child,
-            kq,
-            unarmed,
-            exit_seen: false,
-        })
-    }
-}
-
-impl<K: Kernel + Send> Waitable for ChildExit<'_, K> {
-    type Output = ();
-
-    fn look(&mut self) -> Result<Step<'_, ()>, Error> {
-        // A `NOTE_REAP` is a foreign reap: the look below reads it as the pid gone.
-        let (_reaped, exited) =
-            drain_exit_events(&self.kq, self.child.pid, &mut TracerWatch::default()).map_err(Error::Io)?;
-        self.exit_seen |= exited;
-        Ok(match self.child.exited()? {
-            Exit::Exited => Step::Done(()),
-            Exit::Recheck => Step::Recheck,
-            Exit::Running(_) if self.unarmed || self.exit_seen => Step::Recheck,
-            Exit::Running(_) => Step::Wait(WaitFor::Readable(self.kq.as_fd())),
-        })
+    /// [`ExitEvents`].
+    fn exit_wait(&self) -> ExitWait<'_> {
+        let watch = SharedWatch::Child(&self.watches.exit);
+        Box::new(ExitEvents::new(&self.kernel, self.pid, self, watch))
     }
 }
 

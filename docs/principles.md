@@ -50,14 +50,12 @@ dropping thread. Exactly these of the failed spawn's blocking waits for
 something it killed warn once past 1 s, as the drop's does, each naming what it waits for:
 
 - the wait for the root, once the spawn has a child handle;
-- on macOS, the wait for the root of a child whose unique id arrived only after the spawn returned
-  (`abandon_late_child` in [`late_child.rs`](../src/child/spawn/late_child.rs), which waits for the
-  root to exit before the second sweep of its tree, then settles the reap as every failed spawn's
-  teardown does);
 - on macOS, the wait for the killed holders of the fd marker of a child with no unique id, the child
-  among them when it held the marker, and of a start-suspended child whose start failed after its
-  program may have started, once the child itself is reaped (`wait_for_killed_holders` in
-  [`spawn.rs`](../src/child/spawn.rs)): a holder slow to finish exiting holds it;
+  among them when it held the marker, and for the killed tree (the marker's holders, or the
+  descendants of a tree walk's root with no marker) of a child whose start failed after its program
+  may have started, and of a child that failed its identity check, once the child itself is reaped
+  (`wait_for_killed_members` in [`spawn.rs`](../src/child/spawn.rs)): a member slow to finish exiting
+  holds it;
 - on Linux, the wait for a child it killed that its status channel showed never ran the program
   ([`conclude`](../src/child/spawn/fork_spawn/linux.rs)), after `spawn_lock` is released;
 - on Linux, the wait for an elevation front its leaf's kill ended, in the teardown after the handle
@@ -69,29 +67,24 @@ Each runs through [`wait_warning`](../src/wait/teardown_warn.rs), as the armed d
 drain do on Unix: it takes the wait as an argument and warns before it if what it waits for has not
 ended within the threshold.
 
-What the spawn waits for on the pool is bounded by the child's own progress: the clone itself (the
-kernel holds the parent until the child's `exec` or exit) completes at `exec`, so a child stopped or
-stuck in D state between the clone and `exec` holds the pool thread. Cosca's placement report is a
-record on the status channel the spawn reads when the clone returns: it waits for nothing. A Linux
-held spawn's clone does not wait for `exec`: the spawn waits instead for the child to reach its hold
-([`await_move`](../src/child/spawn/moved_channel.rs)), bounded by the child's progress through its
-steps as the clone is, after `spawn_lock` is released, and reads the placement report once the child
-is held. A macOS start-suspended spawn's `fork` does not wait for the child either. After
-`spawn_lock` is released, the spawn waits for the child to move its status channel or exit
+What the spawn waits for on the pool is bounded by the child's own progress. An ordinary Linux
+spawn's clone completes at the child's `exec` or exit (the kernel holds the parent until then), so a
+child stopped by `SIGSTOP`, or stuck in D state, between the clone and `exec` holds the pool thread.
+Cosca's placement report is a record on the status channel the spawn reads when the clone returns: it
+waits for nothing. A Linux held spawn's clone does not wait for `exec`: the spawn waits instead for the
+child to reach its hold ([`await_move`](../src/child/spawn/moved_channel.rs)), bounded by the
+child's progress through its steps as the clone is, after `spawn_lock` is released, and reads the
+placement report once the child is held. A macOS spawn's `fork` does not wait for the child either.
+After `spawn_lock` is released, the spawn waits for the child to move its status channel or exit
 (`await_move`), then for the moved channel's end, which the child's exec or exit closes
-([`ExecWait`](../src/child/spawn/moved_channel/exec_wait.rs)), and last to see the child stopped
-([`await_frozen`](../src/child/suspended/macos.rs)). The child's progress bounds each. For a child
-killed before its move while another process holds a copy of the status channel, only the exit ends
-the first wait: a child past its exit ends it, whoever holds the child, a live tracer included. That wait
-has one accepted residual: if something else in this program reaps the child before the wait's watch is
-registered, and another child of this process takes its pid, or any process does while a sandbox refuses
-the read that tells them apart, the wait lasts until that process exits or the channel ends. The wait
-for macOS's unique-id report, which every other macOS spawn makes
-([`unique_report::await_report`](../src/child/spawn/unique_report.rs)), is bounded by the child's
-progress too, with accepted residuals: if something else reaps the child and another child of this
-process takes its pid before the wait registers its watch, the wait lasts as long as that process;
-and a tracer holding the child's zombie keeps it waiting until the tracer hands the zombie back. It
-runs after `spawn_lock` is released, so it holds up only its own spawn.
+([`ExecWait`](../src/child/spawn/moved_channel/exec_wait.rs)). A start-suspended spawn then waits to
+see the child stopped ([`await_frozen`](../src/child/suspended/macos.rs)). The child's progress
+bounds each. For a child killed before its move while another process holds a copy of the status
+channel, only the exit ends the first wait: a child past its exit ends it, whoever holds the child,
+a live tracer included. That wait has one accepted residual: if something else in this program reaps
+the child before the wait's watch is registered, and another child of this process takes its pid, or
+any process does while a sandbox refuses the read that tells them apart, the wait lasts until that
+process exits or the channel ends. It holds up only its own spawn.
 
 The pool holds bounded work only: no exit wait of cosca's own occupies it, because a wait for a child
 that exits only after another wait returned would queue behind it for ever on a pool of any size.
@@ -284,7 +277,9 @@ cleanup of an abandoned spawn does the same while its child is unreaped, and sen
 reaped child nothing. The cleanup of a spawn that fails at its identity read sends the group
 nothing, whatever the root's state. These last two `warn` once that members of the root's process
 group may be left running. On macOS, which has no exact kill of a group, the cleanup of a group
-root whose spawn fails at its identity read warns the same.
+root whose spawn fails at its identity read warns the same; if the root is contained with an fd
+marker, the marker's holders are killed first, by their own identities. A tree walk's root with no
+marker has its descendants killed first instead, by a walk from the unique id the child reported.
 On Linux a member's identity is told through a pidfd on every kernel (its inode on 6.9+), so a
 member whose own `pidfd_open` fails (`EMFILE`) is not signalled: it is reported unassessable, and the
 other members are signalled. Where `pidfd_open` is refused, the group cannot be listed. A member
@@ -574,6 +569,10 @@ gets exactly two promises, both checked against a monotonic clock:
   kqueue wait ([#240]) has no seam: what it does after a `kevent` that returned no event is a pure
   function with a value table, and real-clock tests cover the rest.
 
+  A send to a tree is not cut. A timeout never stops a tree kill ([#1076]), and a kill or a tree walk's
+  stop that comes while another call is sending to the same tree waits for its turn: those sends are
+  finite and wait for no exit.
+
 cosca promises no upper bound on how late after the deadline it actually reports the outcome —
 scheduler, load, a suspended process, or a waiting primitive's own rounding below its API can delay
 that by any amount. No test may assert one, including a "returns promptly" check: an assertion of
@@ -600,3 +599,4 @@ stacked fix PR that resolves it.
 [#210]: https://github.com/bindreams/cosca/pull/210
 [#240]: https://github.com/bindreams/cosca/pull/240
 [#242]: https://github.com/bindreams/cosca/issues/242
+[#1076]: https://github.com/bindreams/cosca/issues/1076

@@ -1,7 +1,9 @@
 //! A [`Child`] or an [`Unreaped`] over a [`FakeProcess`]: no process exists, so every wait, look and
 //! signal the child makes is answered from the fake's stated tables.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::policy::SpawnPolicy;
@@ -12,6 +14,7 @@ use crate::identity::{Key, ProcessId};
 use crate::os_process::child::ExitRecord;
 use crate::os_process::fake::{Answer, FakeProcess, ReapAnswer};
 use crate::signal::Sent;
+use crate::wait::block_probe;
 use crate::{Child, Unreaped};
 
 /// No process has this number, so a call that went by number instead of through the fake would
@@ -100,7 +103,7 @@ pub(crate) fn child_reaching(root: &FakeProcess, members: &[ProcessId]) -> Child
 
 /// A child over `root` whose tree is `fake`.
 pub(crate) fn child_with(root: &FakeProcess, fake: FakeContains) -> Child {
-    in_tree(child_over(root), fake)
+    in_tree(child_over(root), Mechanism::Fake(fake))
 }
 
 /// Has the tree of `child` hold `member`, as a separate `terminate_tree` whose walk reached it does.
@@ -117,11 +120,12 @@ pub(crate) fn front_with(root: &FakeProcess, fake: FakeContains) -> Child {
 /// [`child_with`], launched by `backend`.
 pub(crate) fn elevated_with(backend: crate::elevation::Backend, root: &FakeProcess, fake: FakeContains) -> Child {
     let report = crate::elevation::elevation_tests::report(crate::elevation::ElevatedVia::Wrapped(backend));
-    in_tree(child_reported(root, Some(report)), fake)
+    in_tree(child_reported(root, Some(report)), Mechanism::Fake(fake))
 }
 
-fn in_tree(mut child: Child, fake: FakeContains) -> Child {
-    child.tree = Tree::contained(Mechanism::Fake(fake));
+/// `child`, whose tree is `mechanism`'s.
+pub(crate) fn in_tree(mut child: Child, mechanism: Mechanism) -> Child {
+    child.tree = Tree::contained(mechanism);
     // The new tree is the one the root's handle writes to, as at a spawn.
     child.proc.link_tree(child.tree.root_ended_record());
     child
@@ -209,8 +213,11 @@ pub(crate) fn walker_and_unreachable_member(kills: usize) -> (Mechanism, Process
     #[cfg(windows)]
     let (pid, kernel) = {
         let refused = windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_ACCESS_DENIED.0);
-        let kernel = (0..kills).fold(FakeKernel::new(), |kernel, _| kernel.on_creation_token(Err(refused)));
-        (std::process::id(), kernel)
+        let pid = std::process::id();
+        let kernel = (0..kills).fold(FakeKernel::new(), |kernel, _| {
+            kernel.on_creation_token(pid, Err(refused))
+        });
+        (pid, kernel)
     };
     #[cfg(target_os = "linux")]
     let (pid, kernel) = {
@@ -237,6 +244,19 @@ pub(crate) fn live_member() -> (Child, crate::PipeWriter, ProcessId) {
     let (member, writer) = super::held_uncontained_blocker(false);
     let id = member.id().expect(super::IDENTITY_READ);
     (member, writer, id)
+}
+
+/// Ends the member `writer` holds at this thread's next block, and says whether that block came.
+pub(crate) fn ended_at_the_block(writer: crate::PipeWriter) -> (block_probe::Armed, Rc<Cell<bool>>) {
+    let blocked = Rc::new(Cell::new(false));
+    let armed = block_probe::on_blocking({
+        let blocked = blocked.clone();
+        move || {
+            blocked.set(true);
+            drop(writer);
+        }
+    });
+    (armed, blocked)
 }
 
 pub(crate) fn unreaped_over(fake: &FakeProcess, id: Option<ProcessId>) -> Unreaped {

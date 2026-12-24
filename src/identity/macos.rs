@@ -3,7 +3,7 @@
 //! come from flavor 13 (`PROC_PIDT_SHORTBSDINFO`), read between two unique-id reads ([`read_short`]).
 //! Both flavors answer for any user's process and for a zombie (`arg = 1`), and neither waits on an
 //! exec in transit (see [`pidinfo`]). `sysctl(KERN_PROC_PID)` (the `kinfo` module) is read only for
-//! what flavors 13 and 17 do not have: `p_oppid`, by [`origin`] and [`link`].
+//! what flavors 13 and 17 do not have: `p_oppid`, by [`link`].
 //!
 //! Every call goes through the [`Kernel`].
 
@@ -445,51 +445,6 @@ fn parents(kernel: &dyn Kernel, pid: RawPid) -> Parents {
     }
 }
 
-/// What [`origin`] saw.
-#[derive(Debug)]
-pub(crate) enum Origin {
-    /// This process forked it: its parent is this process, or was when a tracer attached.
-    /// `parent` holds it now: this process, a tracer, or launchd (a child whose tracer exited while
-    /// the child was exiting).
-    Ours { parent: RawPid },
-    /// Another process's, or not the same process from one read to the next.
-    NotOurs,
-    /// No process has the pid.
-    Gone,
-    /// A unique-id or flavor-13 read failed.
-    Refused(PidinfoFailure),
-    /// The `kinfo_proc` read failed with this error.
-    Unreadable(std::io::Error),
-}
-
-/// Whether the process `pid` names was forked by this process, for a pid whose unique id is not
-/// known yet. A tracer takes a child from its parent: the child's `p_ppid` names the tracer, and
-/// `p_oppid` keeps the parent it had at the attach (xnu-12377.121.6 `mach_process.c`, `PT_ATTACH`).
-/// So the child is ours when either names this process and its unique id is above this process's
-/// own, which excludes a stale `p_oppid` left by an earlier holder of this process's pid: ids are
-/// allocated in increasing order and never reused, so only a process created after this one has a
-/// higher one. The parents are [`parents`]'.
-pub(crate) fn origin(kernel: &dyn Kernel, pid: RawPid) -> Origin {
-    let own = match own_unique_id() {
-        Ok(own) => own,
-        Err(errno) => return Origin::Refused(PidinfoFailure::Errno(errno)),
-    };
-    match parents(kernel, pid) {
-        Parents::Held { unique, now, at_attach } => {
-            let me = std::process::id();
-            if unique > own && (at_attach == me || now == me) {
-                Origin::Ours { parent: now }
-            } else {
-                Origin::NotOurs
-            }
-        }
-        Parents::Other => Origin::NotOurs,
-        Parents::Gone => Origin::Gone,
-        Parents::Refused(failure) => Origin::Refused(failure),
-        Parents::Unreadable(failure) => Origin::Unreadable(failure),
-    }
-}
-
 /// What [`link`] saw.
 #[derive(Debug)]
 pub(crate) enum Link {
@@ -679,8 +634,8 @@ mod ppid_tests;
 mod read_tests;
 
 #[cfg(test)]
-#[path = "macos/origin_tests.rs"]
-mod origin_tests;
+#[path = "macos/link_tests.rs"]
+mod link_tests;
 
 #[cfg(test)]
 #[path = "macos/session_tests.rs"]

@@ -15,6 +15,10 @@ pub use public::Signal;
 #[cfg(target_os = "linux")]
 pub(crate) const NOT_TERMINATING: [libc::c_int; 4] = [libc::SIGCHLD, libc::SIGURG, libc::SIGWINCH, libc::SIGCONT];
 
+/// The signals whose default action stops the process, `SIGSTOP` aside, which cannot be caught.
+#[cfg(target_os = "linux")]
+pub(crate) const STOPS: [libc::c_int; 3] = [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU];
+
 /// A signal cosca sends to an owned process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Sig {
@@ -202,8 +206,7 @@ pub(crate) fn send_pidfd(
 
 /// A process's unique id by pid: the 64-bit id that is never reused and survives `exec`, which is
 /// the only identity macOS checks a by-pid action against. `Ok(None)` is a pid with no process
-/// (`ESRCH`); `Err` is a failed read. Tests only: production spawns take the child's own
-/// report (`child::spawn::unique_report`).
+/// (`ESRCH`); `Err` is a failed read. Tests only: a spawn takes the id the child sends.
 #[cfg(all(target_os = "macos", test))]
 pub(crate) fn read_identity(
     kernel: &dyn crate::identity::Kernel,
@@ -213,7 +216,7 @@ pub(crate) fn read_identity(
 }
 
 /// The error for adopting a child whose by-pid identity read failed as `failure`. Tests
-/// only: a spawn takes the child's own report.
+/// only: a spawn takes the id the child sends.
 #[cfg(all(target_os = "macos", test))]
 pub(crate) fn identity_unreadable(pid: u32, failure: crate::identity::PidinfoFailure) -> crate::error::Error {
     crate::error::Error::Unassessable {

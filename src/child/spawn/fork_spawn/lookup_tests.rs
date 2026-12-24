@@ -1,12 +1,13 @@
-//! How the ordinary Linux spawn finds its program: the parent searches ([`crate::lookup::posix`]),
-//! and the child only `execve`s what was found. One test per lookup rule.
+//! How the ordinary spawn finds its program: the parent searches for a bare name
+//! ([`crate::lookup::posix`]), and the child only execs the file found, or a name with a `/` as written.
+//! One test per lookup rule.
 
 use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::error::Error;
-use crate::Stdio;
 
 /// A script in `dir` called `name`, with `body` and `mode`.
 fn script(dir: &Path, name: &str, body: &str, mode: u32) -> PathBuf {
@@ -152,7 +153,7 @@ fn a_located_name_is_read_against_the_childs_directory() {
 /// A located or absolute name that names an existing entry which is no file (a directory, a device)
 /// fails the spawn with the launch's own error, `EACCES`: not as a missing program.
 ///
-/// Mutant: a located name must name a regular file to be the match.
+/// Mutant: the parent looks such a name up and takes anything but a regular file for a miss (`ENOENT`).
 #[skuld::test]
 fn a_located_name_that_names_a_non_file_is_permission_denied() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -176,19 +177,44 @@ fn a_located_name_that_names_a_non_file_is_permission_denied() {
     }
 }
 
-/// `argv[0]` is the name the caller wrote, not the path the search found.
+/// A program named through a descriptor the command maps is the child's descriptor, though this process
+/// has none of that number. Linux only: `Command::executable` promises it there alone.
+///
+/// Mutant: this process looks the name up, through its own descriptors (`ENOENT`).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_program_named_through_a_mapped_descriptor_is_the_childs() {
+    // Below the usual soft descriptor limit (1024), above any number open here.
+    const MAPPED: i32 = 700;
+    // SAFETY: `F_GETFD` only reads this process's descriptor table.
+    let open_here = unsafe { libc::fcntl(MAPPED, libc::F_GETFD) };
+    assert_eq!(open_here, -1, "precondition: this process has no descriptor {MAPPED}");
+    for directory in ["/proc/self/fd", "/dev/fd"] {
+        let mut cmd = command();
+        cmd.executable(format!("{directory}/{MAPPED}"))
+            .args(["sh", "-c", "exit 7"]);
+        let shell = std::fs::File::open("/bin/sh").expect("open /bin/sh");
+        cmd.fd(MAPPED, crate::Stdio::from_file(shell))
+            .expect("map the descriptor");
+        assert_eq!(exit_code(cmd), Some(7), "{directory}");
+    }
+}
+
+/// `argv[0]` is the name the caller wrote, not the path the search found. Linux only: the program reads its
+/// own `/proc/self/cmdline`.
 ///
 /// Mutant: `argv[0]` is the found path.
+#[cfg(target_os = "linux")]
 #[skuld::test]
 fn argv0_is_the_written_name_not_the_found_path() {
     let mut cmd = command();
     cmd.args(["cat", "/proc/self/cmdline"]).env("PATH", "/usr/bin:/bin");
-    cmd.stdout(Stdio::pipe()).expect("stdout");
+    cmd.stdout(crate::Stdio::pipe()).expect("stdout");
     let out = cmd.spawn().expect("spawn").communicate(None).expect("communicate");
     assert_eq!(out.stdout, b"cat\0/proc/self/cmdline\0");
 }
 
-/// A program that cannot be found fails the spawn before anything is made: a stdio setup the spawn would
+/// A bare name that cannot be found fails the spawn before anything is made: a stdio setup the spawn would
 /// refuse (a merge into a merge, which the spawn refuses before any clone) is not reached, so the error
 /// is the program's `NotFound`. The same setup with a program that exists is the stdio refusal, so
 /// the refusal is reachable. (The cgroup lane's
@@ -219,6 +245,25 @@ fn a_miss_fails_the_spawn_before_the_stdio_is_set_up() {
     );
 }
 
+/// A name with a `/` is not looked up, so a stdio setup the spawn refuses is the error even when the program
+/// is missing.
+///
+/// Mutant: the parent looks such a name up, and its miss is reported first (`NotFound`).
+#[skuld::test]
+fn a_stdio_refusal_is_reported_before_a_missing_located_program() {
+    use crate::stdio::{Fd, Stdio};
+
+    let mut cmd = command();
+    cmd.args(["/nonexistent/tool"]);
+    cmd.stdout(Stdio::merge(Fd::STDERR)).expect("stdout");
+    cmd.stderr(Stdio::merge(Fd::STDOUT)).expect("stderr");
+    let error = spawn_error(cmd, "a missing located program");
+    assert!(
+        matches!(error, Error::Unsupported { .. }),
+        "the refused stdio setup is the error: {error:?}"
+    );
+}
+
 // An inherited environment with `PATH` twice =====
 
 const TWICE_MARKER: &str = "COSCA_TESTCFG_LOOKUP_PATH_TWICE";
@@ -229,7 +274,8 @@ const TWICE_CASE_ENV: &str = "COSCA_TESTCFG_LOOKUP_PATH_TWICE_CASE";
 /// contained root's, which carries the nesting marker, gets the sorted map, whose one `PATH` is the
 /// last. Each case runs in a fresh re-exec: the environment is process-wide.
 ///
-/// Mutant: the program is searched over the environment as an unmarked spawn would have it.
+/// Mutants: the program is searched over the environment as an unmarked spawn would have it; a child
+/// gets one entry of a name.
 #[skuld::test]
 fn the_program_found_is_in_the_path_the_child_gets() {
     if !crate::test_child::is_marked_fixture_reexec(TWICE_MARKER) {
@@ -261,12 +307,29 @@ fn the_program_found_is_in_the_path_the_child_gets() {
         other => panic!("no case {other:?}"),
     };
     assert_eq!(exit_code(cmd), Some(want), "{case}");
+
+    if case == "plain" {
+        let mut env = command();
+        env.args(["/usr/bin/env"]);
+        let out = env.output().expect("run env");
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let paths: Vec<&[u8]> = out
+            .stdout
+            .split(|&b| b == b'\n')
+            .filter(|line| line.starts_with(b"PATH="))
+            .collect();
+        let entry = |dir: &Path| [b"PATH=", dir.as_os_str().as_bytes()].concat();
+        assert_eq!(
+            paths,
+            [entry(first.path()), entry(last.path())],
+            "the child's own entries"
+        );
+    }
 }
 
 /// Replaces this process's environment with its own, but `PATH` twice: `first`, then `last`. A
 /// throwaway re-exec: nothing else reads the environment meanwhile.
 fn install_environment_with_path_twice(first: &Path, last: &Path) {
-    use std::os::unix::ffi::OsStrExt;
     let entry = |key: &[u8], value: &[u8]| {
         std::ffi::CString::new([key, b"=", value].concat()).expect("no NUL in an environment entry")
     };
@@ -283,7 +346,15 @@ fn install_environment_with_path_twice(first: &Path, last: &Path) {
     std::mem::forget(entries);
     // SAFETY: `environ` is this process's own, and nothing else reads or writes the environment while
     // this re-exec runs its one test; the array is NULL-terminated and never freed.
-    unsafe { libc::environ = pointers.as_mut_ptr() };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::environ = pointers.as_mut_ptr()
+    };
+    // SAFETY: as above; `_NSGetEnviron` is the address of `environ`.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        *libc::_NSGetEnviron() = pointers.as_mut_ptr()
+    };
 }
 
 // A located name in a process whose own directory has no path =====
@@ -295,8 +366,8 @@ const UNLINKED_CWD_MARKER: &str = "COSCA_FIXTURE_UNLINKED_CWD";
 /// with or without a relative `current_dir`. `./tool` would name a file in the removed directory:
 /// nothing can be there.
 ///
-/// Mutant: the search reads this process's directory path (`std::env::current_dir`) to make the name
-/// absolute. Runs in a process of its own: removing the directory is process-wide.
+/// Mutant: the parent completes a relative name with this process's directory path
+/// (`std::env::current_dir`). Runs in a process of its own: removing the directory is process-wide.
 #[skuld::test]
 fn a_located_name_spawns_from_a_process_whose_directory_has_no_path() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -341,7 +412,11 @@ fn fixture_a_located_name_spawns_from_a_process_whose_directory_has_no_path() {
 /// Mutant: the child goes on to a later `PATH` entry when the file found is gone.
 #[skuld::test]
 fn a_file_removed_after_the_search_fails_the_spawn_with_enoent() {
-    use crate::child::spawn::{child_env, fork_spawn, in_child::InChild, policy::SpawnPolicy, program::Program};
+    use crate::child::spawn::{
+        child_env,
+        in_child::{start_uncontained, InChild},
+        program::Program,
+    };
 
     let root = tempfile::tempdir().expect("tempdir");
     let (first, second) = (root.path().join("first"), root.path().join("second"));
@@ -372,19 +447,7 @@ fn a_file_removed_after_the_search_fails_the_spawn_with_enoent() {
     );
     let program = Program::of(&exec, env).expect("no NUL");
     std::fs::remove_file(&found).expect("remove the file the search found");
-    let lock = crate::child::spawn::spawn_lock();
-    let started = fork_spawn::start(
-        &program,
-        InChild::default(),
-        crate::identity::spawn_kernel(crate::identity::HostKernel),
-        fork_spawn::OnFailure {
-            policy: SpawnPolicy::SYNC,
-            elevation: None,
-            placement: None,
-            refusing_placement: false,
-        },
-        lock,
-    );
+    let started = start_uncontained(&program, InChild::default());
     let failure = match started {
         Err(failure) => failure,
         Ok(started) => panic!(

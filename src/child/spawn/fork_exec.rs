@@ -39,31 +39,41 @@
 //!
 //! # The moved channel
 //!
-//! Two spawns clone with [`CloneKind::Plain`] and have a step move the channel
+//! Two kinds of spawn clone with [`CloneKind::Plain`] and have a step move the channel
 //! ([`Reporter::move_channel`]) onto a pipe the child makes after the clone and sends to the parent,
-//! which reads on from it ([`Status::move_to`]). Linux's held spawn, with `Handlers::Reset`, does so
-//! in its last step, which holds the child before the `execve` until the parent releases it
-//! (`child::spawn::hold`). macOS's start-suspended spawn does so in its first step, which sends the
-//! child's unique id before it makes the pipe (`fork_spawn`'s `MoveStep`). The child is single-threaded and
-//! never forks, so its copy is the new pipe's only write end: the end means its exec happened or it
-//! ended, and the parent may wait for it.
+//! which reads on from it ([`Status::move_to`]). Linux's held spawn does so in its last step, which holds
+//! the child before the `execve` until the parent releases it (`child::spawn::hold`). Every
+//! macOS spawn does so in its first step, which sends the child's unique id before it makes the
+//! pipe (`fork_spawn`'s `MoveStep`). The child is single-threaded and never forks, so its copy is the new
+//! pipe's only write end: the end means its exec happened or it ended, and the parent may wait for it.
 //!
 //! # Before the steps
 //!
 //! The child first closes the channel's read end and the [`CloneOptions::parent_end`], if any.
 //!
-//! With [`Handlers::Kept`], the only kind on macOS, the child keeps this process's handlers and mask
-//! until the `execve`. With Linux's `Handlers::Reset` no handler of this process runs in the child, and
-//! the program inherits the dispositions, mask and pending signals that a spawn with its handlers kept
-//! gives it. The parent blocks every signal on the calling thread across the clone, or fails with
-//! `SpawnError::Mask` before it, and then restores its mask; the child, with every signal still
-//! blocked, leaves each signal's action as `execve` would (`SIG_DFL` for a caught one, ignored ones and
-//! `SIG_DFL` kept), and then restores the spawning thread's mask. A caught signal of `NOT_TERMINATING`
-//! gets a handler of the child's own that does nothing instead of `SIG_DFL`: the kernel discards a
-//! pending one of these, `SIGCONT` included, when its action is set to `SIG_DFL`, and `execve` keeps
-//! it. `execve` resets that handler too. A signal sent to the child from then on acts as it would on
-//! the program at its first instruction. A call of the reset that fails (one a seccomp filter refuses)
-//! is a [`Failure::Reset`] record, and the child exits with the step code before its steps.
+//! With [`Handlers::Kept`], the only kind on macOS and the elevation shim's on Linux, the child keeps
+//! this process's handlers and mask until the `execve`. With Linux's `Handlers::Reset` no handler of this
+//! process runs in the child, and the program inherits the dispositions, mask and pending signals that a
+//! spawn with its handlers kept gives it. The parent blocks every signal on the calling thread across the
+//! clone, or fails with `SpawnError::Mask` before it, and then restores its mask (for a vfork clone, after
+//! the child's `execve` or exit: until then only `SIGKILL` ends a caller with no other thread to take a
+//! signal); the child, with every signal still blocked, leaves each signal's action as `execve` would
+//! (`SIG_DFL` for a caught one, ignored ones and `SIG_DFL` kept), and then restores the spawning thread's
+//! mask. A caught signal of `NOT_TERMINATING` gets a handler of the child's own that does nothing instead
+//! of `SIG_DFL`: the kernel discards a pending one of these, `SIGCONT` included, when its action is set to
+//! `SIG_DFL`, and `execve` keeps it.
+//!
+//! A caught `SIGTSTP`, `SIGTTIN` or `SIGTTOU` gets that handler too: at `SIG_DFL` it would stop the child
+//! while this process, which handles the signal, runs on and waits for it. With `CloneKind::Vfork` the
+//! three get it at `SIG_DFL` as well: a stopped vfork child holds the parent in a wait that cannot stop,
+//! with `spawn_lock`, until something continues the child. The parent of a plain child stops and
+//! continues with it.
+//!
+//! `execve` resets the handler. A signal sent to the child from then on acts as it would on the program at
+//! its first instruction, except a stop signal with that handler, which does nothing, and one whose action
+//! a step still changes: a `SIGPIPE` this process ignores is dropped until the caller's step sets its
+//! default. A call of the reset that fails (one a seccomp filter refuses) is a [`Failure::Reset`] record,
+//! and the child exits with the step code before its steps.
 //!
 //! # The child's contract
 //!
@@ -82,9 +92,11 @@
 //!
 //! The program is not searched for in the child (libc's `execvp` is not async-signal-safe: it calls
 //! `getenv`, and an older glibc's allocates past its stack cutoff, so a lock another thread held at the
-//! clone could deadlock the child): the parent finds the file, and the child `execve`s that one file,
-//! with no `/bin/sh` retry of `ENOEXEC`. Any failure of the `execve` (`ENOENT` for a file removed after
-//! the search) is the spawn's error.
+//! clone could deadlock the child): the parent finds a bare name's file, and the child `execve`s that
+//! file. A name with a `/` is `execve`d as written, and a `raw_executable()` one as anchored
+//! ([`anchor_posix`](crate::lookup::exact::anchor_posix)). Neither way retries an `ENOEXEC` through
+//! `/bin/sh`. Any failure of the `execve` (`ENOENT` for a missing file, one removed after the search
+//! among them) is the launch's error.
 //!
 //! The vfork kind's child never waits on the parent: the parent is suspended until the child's `execve`
 //! or exit, so a wait on it never ends. The kernel releases the parent when the child's address space
@@ -387,7 +399,9 @@ pub(crate) struct CloneOptions {
 pub(crate) enum Handlers {
     /// The child runs with this process's handlers until its `execve`.
     Kept,
-    /// Linux: before its steps, the child leaves every signal's action as `execve` would.
+    /// Linux: before its steps, the child leaves every signal's action as `execve` would, except where that
+    /// would lose a pending signal or let one stop the child. Whether a stop signal at its default may stop
+    /// the child is the clone kind's (module docs, "Before the steps").
     #[cfg(target_os = "linux")]
     Reset,
 }
@@ -515,7 +529,7 @@ pub(crate) unsafe fn spawn(
     } = options;
     let (status, write) =
         channel(kind, keep_off).map_err(|e| SpawnError::Pipe(e.raw_os_error().unwrap_or(libc::EIO)))?;
-    let signals = SignalPlan::before_fork(handlers)?;
+    let signals = SignalPlan::before_fork(kind, handlers)?;
     // SAFETY: the caller's contract.
     match unsafe { fork(kind) } {
         Err(errno) => {

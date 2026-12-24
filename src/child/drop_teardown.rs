@@ -273,15 +273,14 @@ impl Child {
         // decides on the view's look, the one its report is worded from.
         let mut read = None;
         let gated = self.proc.kill_contained(Some(&self.tree), RootSeen::MayRun, |need| {
-            let view = crate::containment::DropView::read(caller, self.pid(), self.id, &self.proc);
+            let view = crate::containment::DropView::read(caller, self.pid(), &self.proc);
             let root = self.proc.hold_for_kill(self.pid(), need);
             let seen = crate::containment::Seen::new(&root, view.look());
             read = Some(view);
             self.tree.kill(Some(&seen), DROP_CALL, KillTree::SendOnly)
         });
         // Refused: read after the rule, which sent nothing.
-        let mut view =
-            read.unwrap_or_else(|| crate::containment::DropView::read(caller, self.pid(), self.id, &self.proc));
+        let mut view = read.unwrap_or_else(|| crate::containment::DropView::read(caller, self.pid(), &self.proc));
         let untold = |view| DropParts {
             view,
             skipped: None,
@@ -382,7 +381,7 @@ impl Child {
             },
             RootStep::Answered,
         );
-        let view = crate::containment::DropView::read(caller, self.pid(), self.id, &self.proc);
+        let view = crate::containment::DropView::read(caller, self.pid(), &self.proc);
         let parts = DropParts {
             view,
             skipped: None,

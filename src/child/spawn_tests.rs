@@ -395,11 +395,11 @@ fn assert_a_refused_teardown_kill_is_handed_back(
 /// the only one left. The child's box answers from a stated row (Linux, macOS: for a pid no host
 /// process can have; Windows: a `terminate` row, one per backend), and the identity read is counted:
 /// on Linux a `pidfs_ino` of the held pidfd, on macOS a unique-id read of the child's pid, on Windows
-/// the `creation_token` row of the held handle, one per backend (each backend's own key, and every row
+/// one `creation_token` call per backend, of the handle the box holds (each backend's own key, and every row
 /// consumed). The cgroup leaf's kernel is `cgroup_a_created_leaf_reads_through_the_kernel_it_was_created_over`'s.
 ///
 /// Mutants: the child's box is built over its own kernel; `resolve_identity` reads through a host
-/// kernel; the box is leaked.
+/// kernel, or by pid; the box is leaked.
 #[skuld::test]
 fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
     use std::sync::Arc;
@@ -420,8 +420,8 @@ fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
     #[cfg(windows)]
     let kernel = Arc::new(
         FakeKernel::new()
-            .on_creation_token(Ok(crate::identity::Key::from_raw(1)))
-            .on_creation_token(Ok(crate::identity::Key::from_raw(2)))
+            .on_any_creation_token(Ok(crate::identity::Key::from_raw(1)))
+            .on_any_creation_token(Ok(crate::identity::Key::from_raw(2)))
             .on_terminate(Err(stated))
             .on_terminate(Err(stated)),
     );
@@ -438,6 +438,8 @@ fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
     let backends = [false];
     #[cfg(windows)]
     let backends = [false, true];
+    #[cfg(windows)]
+    let mut held = Vec::new();
     for raw in backends {
         let mut c = crate::test_child::command(Console::Hidden);
         #[cfg(unix)]
@@ -489,6 +491,17 @@ fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
                 Some((child.pid(), crate::identity::Key::from_raw(if raw { 2 } else { 1 }))),
                 "the identity is the stated row's, read through the spawn's kernel (raw backend: {raw})"
             );
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle as _;
+
+                held.push(child.proc.os_handle().as_raw_handle() as isize);
+                assert_eq!(
+                    kernel.creation_token_handles(),
+                    held,
+                    "the identity is read from the handle the box holds, once (raw backend: {raw})"
+                );
+            }
             assert!(child.wait().expect("wait").success());
         }
         assert_eq!(
@@ -497,7 +510,7 @@ fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
             "no box or leaf of the spawn outlives its child (raw backend: {raw})"
         );
     }
-    // Every row answered: a spawn that read by pid or through a host kernel leaves its `creation_token` row.
+    // Every row answered: a spawn that read through a host kernel leaves its `creation_token` row.
     #[cfg(windows)]
     assert!(kernel.all_rows_taken(), "each backend's spawn consumed its stated rows");
 }
@@ -555,8 +568,10 @@ fn a_windows_raw_tree_walk_spawn_walks_through_the_kernel_the_spawn_was_started_
     let kernel = Arc::new(
         FakeKernel::new()
             .on_terminate(Ok(()))
-            .on_creation_token(Ok(Key::from_raw(1)))
-            .on_creation_token(Ok(Key::from_raw(1)))
+            // The spawn's identity, the walk's proof of its root, and the wait's settlement of it.
+            .on_any_creation_token(Ok(Key::from_raw(1)))
+            .on_any_creation_token(Ok(Key::from_raw(1)))
+            .on_any_creation_token(Ok(Key::from_raw(1)))
             .on_processes(Ok(Vec::new())),
     );
     let child = super::spawn_with(&mut cmd, Arc::clone(&kernel)).expect("spawn");
@@ -1188,32 +1203,37 @@ fn a_failed_tree_kill_and_an_unknown_root_share_one_warn() {
     handed_back.wait();
 }
 
-/// macOS: a unique-id read the child itself is refused fails the spawn as `Unassessable`, naming
-/// the errno, and the hook stops the child before `exec`: the program did not run, and there is no
-/// child to leave behind.
+/// A piped stdout made while fds 0 and 1 are closed is a pipe on those two numbers, whose child end is
+/// already on fd 1: the program starts, and what it writes reaches the parent. Runs in a process of its own:
+/// closing 0 and 1 is process-wide.
 ///
-/// Mutant: the hook execs anyway (a child is left running); `Unassessable` mapped to `Io`; a spawn
-/// that succeeds with no identity.
-#[cfg(target_os = "macos")]
+/// Mutant: a source already on its own number keeps close-on-exec.
+#[cfg(unix)]
 #[skuld::test]
-fn a_refused_own_identity_read_is_unassessable_and_the_program_does_not_run() {
-    use crate::child::spawn::identity_macos_tests::{ran_marker, RAN_ARGV};
-    let (stdout, reader) = ran_marker();
-    let mut cmd = crate::test_child::command(Console::Hidden);
-    cmd.args(RAN_ARGV);
-    cmd.stdout(stdout).expect("set stdout");
-    let forced = crate::child::spawn::unique_report::seams::force_child_read_errno(libc::EPERM);
-    let err = cmd.spawn().err();
-    drop(forced);
+fn a_piped_stdout_with_fds_0_and_1_closed_reaches_the_parent() {
+    use crate::stdio::Stdio;
+    use crate::test_own_process::{own_process, test_path};
 
-    match expect_not_started(err.expect("a refused identity read must fail the spawn")) {
-        Error::Unassessable { detail, source } => {
-            assert!(detail.contains("did not start"), "{detail}");
-            assert_eq!(source.and_then(|e| crate::error::first_os_code(&*e)), Some(libc::EPERM));
-        }
-        other => panic!("expected Unassessable, got {other:?}"),
-    }
-    crate::child::spawn::identity_macos_tests::assert_program_did_not_run(cmd, reader);
+    let Some(done) = own_process(
+        test_path!(a_piped_stdout_with_fds_0_and_1_closed_reaches_the_parent),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let mut cmd = crate::test_child::command(Console::Hidden);
+    cmd.args(["/bin/sh", "-c", "printf out"]);
+    // Opened before the close, so it is above stdio.
+    cmd.stdin(Stdio::from_file(
+        std::fs::File::open("/dev/null").expect("open /dev/null"),
+    ))
+    .expect("stdin");
+    cmd.stdout(Stdio::pipe()).expect("stdout");
+    let restore = crate::test_stdio::RestoreStdio::close(&done, &[0, 1]);
+    let output = cmd.spawn().and_then(|mut child| child.communicate(None));
+    drop(restore);
+    let output = output.expect("the program starts");
+    assert_eq!(output.stdout, b"out");
+    assert_eq!(output.status.code(), Some(0));
 }
 
 /// How many descriptors this process has open, from `/dev/fd`.
@@ -1469,10 +1489,10 @@ fn spawn_pid_is_cleared_once_the_hook_has_run() {
 /// A bare program name no `PATH` holds.
 const MISSING_PROGRAM: &str = "cosca-no-such-program-142";
 
-/// A program that cannot be executed fails the spawn before it could start: std collected the
-/// child whose `exec` failed.
+/// A program that is nowhere fails the spawn before it could start: on Unix the search in the parent
+/// finds no file, and on Windows std's spawn fails.
 ///
-/// Mutant: a failed `std` spawn answers that the program may have started.
+/// Mutant: that failure answers that the program may have started.
 #[skuld::test]
 fn a_failed_exec_did_not_start_the_program() {
     let mut cmd = crate::test_child::command(Console::Hidden);
@@ -1655,7 +1675,7 @@ fn a_note_owed_after_a_keep_is_warned_and_the_kept_check_is_not() {
     assert_eq!(
         crate::log_capture::levels_since(mark, "check 6d1f, kept"),
         [log::Level::Debug],
-        "the kept check is logged once, at debug"
+        "the carried check is logged once, at debug"
     );
 }
 

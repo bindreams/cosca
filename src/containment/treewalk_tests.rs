@@ -1131,6 +1131,14 @@ fn shell_over_more() -> (crate::test_child::StdTree, std::process::ChildStdin, P
     (shell, stdin, root)
 }
 
+/// `kernel` with one `creation_token` row for each read of `id` that must go through it: `own` of them, and a
+/// walk's proof of `id` for each of its children.
+#[cfg(windows)]
+fn on_reads_of(kernel: crate::identity::FakeKernel<'_>, id: ProcessId, own: usize) -> crate::identity::FakeKernel<'_> {
+    let proofs = id.children(crate::Recursive::No).expect("the children").len();
+    (0..own + proofs).fold(kernel, |kernel, _| kernel.on_creation_token(id.pid(), Ok(id.key())))
+}
+
 /// A root that exits while its handle is held is walked, and its running child is killed. Windows
 /// does not reparent: the child's creator pid is still the root's. Windows does not list an exited
 /// process whose handle is held (measured on Windows 11 26100.10251), so the snapshot has no row for
@@ -1205,25 +1213,26 @@ fn a_root_that_exited_while_its_handle_is_held_is_walked_and_its_child_killed() 
     );
 }
 
-/// A walk sends each descendant's kill through the kernel it was given: one `creation_token` row (the
-/// open by identity) and one `terminate` row per descendant, taken by its kill. The process list it states is
-/// the host's, which has those descendants. The root's kill is the host's (a `ByIdentity` over the host
-/// kernel) and ends the root.
+/// A walk sends each descendant's kill through the kernel it was given. The root's kill is the host's and
+/// ends it.
 ///
-/// Mutant: `kill_one` asks the host kernel instead of the walk's.
+/// Mutants: `kill_one` asks the host kernel instead of the walk's; the kill's open verifies its handle through
+/// the host kernel.
 #[cfg(windows)]
 #[skuld::test]
 fn a_walk_kills_each_descendant_through_its_kernel_on_windows() {
-    use crate::identity::{FakeKernel, HostKernel, Kernel as _};
+    use crate::identity::{FakeKernel, HostKernel};
     use crate::Recursive;
 
     let (_shell, _stdin, root) = shell_over_more();
     let descendants = root.children(Recursive::Yes).expect("the root's descendants");
     assert!(!descendants.is_empty(), "precondition: the root has descendants");
-    let listed = FakeKernel::new().on_processes(HostKernel.processes());
-    let kernel = descendants.iter().fold(listed, |kernel, descendant| {
-        kernel.on_creation_token(Ok(descendant.key())).on_terminate(Ok(()))
-    });
+    // A member's own reads: the walk's and the kill's open.
+    let kernel = descendants
+        .iter()
+        .fold(FakeKernel::over(&HostKernel), |kernel, &descendant| {
+            on_reads_of(kernel, descendant, 2).on_terminate(Ok(()))
+        });
 
     let outcome = super::hard_kill(&kernel, root, &super::ByIdentity::new(&HostKernel, root))
         .outcome()
@@ -1240,7 +1249,8 @@ fn a_walk_kills_each_descendant_through_its_kernel_on_windows() {
 /// such a member: a timeout that runs out names it. The kernel states the refusal for every descendant, so
 /// nothing ends them, and each is running at the one look. The root's kill is the host's.
 ///
-/// Mutant: a refusal by an exiting member is `Gone`, so the call does not wait for it.
+/// Mutants: a refusal by an exiting member is `Gone`, so the call does not wait for it; the wait re-opens a
+/// member through the host kernel.
 #[cfg(windows)]
 #[skuld::test]
 fn a_foreign_kill_tree_waits_for_the_members_whose_exit_had_begun() {
@@ -1253,17 +1263,18 @@ fn a_foreign_kill_tree_waits_for_the_members_whose_exit_had_begun() {
     let (_shell, _stdin, root) = shell_over_more();
     let descendants = root.children(Recursive::Yes).expect("the root's descendants");
     assert!(!descendants.is_empty(), "precondition: the root has descendants");
-    let listed = FakeKernel::new().on_processes(HostKernel.processes());
-    let killed = descendants.iter().fold(listed, |kernel, descendant| {
-        kernel
-            .on_creation_token(Ok(descendant.key()))
-            .on_terminate(Err(HRESULT::from_win32(ERROR_ACCESS_DENIED.0)))
+    // Unfiltered, the walk could reach a host process with no `creation_token` row, such as an orphan whose
+    // creator's pid the root now has.
+    let tree: Vec<RawPid> = descendants.iter().chain([&root]).map(|id| id.pid()).collect();
+    let list = HostKernel
+        .processes()
+        .map(|rows| rows.into_iter().filter(|row| tree.contains(&row.id.pid())).collect());
+    // The root's own reads: the walk's proof of its anchor and the wait's settlement.
+    let listed = on_reads_of(FakeKernel::new().on_processes(list), root, 2);
+    // A member's own reads: the walk's, the kill's open and the wait's re-open.
+    let kernel = descendants.iter().fold(listed, |kernel, &descendant| {
+        on_reads_of(kernel, descendant, 3).on_terminate(Err(HRESULT::from_win32(ERROR_ACCESS_DENIED.0)))
     });
-    // The wait opens each member again, then reads the root's identity.
-    let kernel = descendants
-        .iter()
-        .chain([&root])
-        .fold(killed, |kernel, waited| kernel.on_creation_token(Ok(waited.key())));
     let process = crate::Process::open(root)
         .expect("open the root")
         .expect("the root runs");
@@ -1283,7 +1294,10 @@ fn a_foreign_kill_tree_waits_for_the_members_whose_exit_had_begun() {
             "{descendant:?} is waited for: {members:?}"
         );
     }
-    assert!(kernel.all_rows_taken(), "each descendant's kill was refused");
+    assert!(
+        kernel.all_rows_taken(),
+        "a read or a kill did not ask the call's kernel"
+    );
 }
 
 /// The handle a walk sends a member's kill through is open for the member's exit: it can be waited
@@ -1841,7 +1855,7 @@ fn kill_by_identity_reports_a_member_that_is_exiting_but_not_signalled_as_exited
     )
     .expect("the owned handle always yields an identity");
     // The member is opened by its identity, which reads the handle's token through the kernel.
-    let kernel = crate::identity::refusing_the_next_terminate().on_creation_token(Ok(id.key()));
+    let kernel = crate::identity::refusing_the_next_terminate().on_creation_token(id.pid(), Ok(id.key()));
     let outcome = super::kill_by_identity(&kernel, id);
 
     assert!(

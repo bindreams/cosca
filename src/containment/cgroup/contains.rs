@@ -2,16 +2,16 @@
 
 use std::os::fd::BorrowedFd;
 
-use super::CgroupLeaf;
+use super::{CgroupLeaf, PlacedIn};
 use crate::child::owned::teardown::Reach;
 use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
 use crate::containment::drain_edge::DrainEdge;
 #[cfg(feature = "tokio")]
 use crate::containment::mechanism::AwaitableRelease;
 use crate::containment::mechanism::{Contains, Release};
-use crate::containment::tree_kill::Unnamed;
+use crate::containment::tree_kill::{Listed, Placing, Unnamed};
 use crate::containment::treewalk::Sighting;
-use crate::containment::{Containment, Root, RootReach, TerminateOutcome, TreeFreezer, TreeKill, TreeStop};
+use crate::containment::{Containment, Root, TerminateOutcome, TreeFreezer, TreeKill, TreeStop};
 
 // The leaf's `Debug` hides its path; `subject` names it.
 impl std::fmt::Debug for CgroupLeaf {
@@ -62,12 +62,15 @@ impl Contains for CgroupLeaf {
     /// [`hard_kill`](CgroupLeaf::hard_kill)). The members `cgroup.procs` lists, in the leaf and in
     /// every cgroup under it, are read before the kill, each proved through its pidfd and named by
     /// its identity, so that a wait over it can wait for each member's own exit. The listing is kept
-    /// because the edge alone does not prove each listed member has exited.
+    /// because the leaf can read empty before a member's own exit shows (below Linux 6.19), and because it names
+    /// the members still running when a wait runs out.
     ///
     /// Once the kill has landed, each listed member is placed through its pidfd
     /// ([`reached_by_kill`](CgroupLeaf::reached_by_kill)): one still in the leaf was reached whatever
     /// its credentials, and is waited for; one found outside is not waited for (see there); one that
-    /// cannot be placed is an error saying its exit cannot be observed.
+    /// cannot be placed is an error saying its exit cannot be observed, which the drain settles if the member's number
+    /// hid its holder. A later call that waits
+    /// places such a member again ([`place`](Self::place)).
     ///
     /// The root is not a listed member: its owner waits for it. It is reported killed when the kill
     /// reached it ([`TreeKill::root_reach`]), as its place after the kill says
@@ -80,44 +83,52 @@ impl Contains for CgroupLeaf {
         let root_pid = root.map(Root::pid);
         let (mut listed, mut unobserved) = self.list_members();
         listed.retain(|member| Some(member.id.pid()) != root_pid);
-        unobserved.retain(|unnamed| root_pid.is_none() || unnamed.pid != root_pid);
+        unobserved.retain(|unnamed| root_pid.is_none() || unnamed.pid() != root_pid);
         let sent = self.bare_kill();
-        let members = match sent {
-            TreeKillOutcome::Ran(Ok(())) => {
-                let (reached, unplaced) = self.reached_by_kill(listed);
-                unobserved.extend(unplaced);
-                reached
-            }
-            _ => listed.into_iter().map(|member| member.id).collect(),
+        let (placing, (reach, unplaced_root)) = match sent {
+            TreeKillOutcome::Ran(Ok(())) => (self.reached_by_kill(listed, PlacedIn::KillsCall), self.root_reach(root)),
+            // It reached nothing.
+            _ => Default::default(),
         };
-        let reach = match root.map(|root| (root, self.root_reached_by_kill(&sent, root))) {
-            Some((_, Ok(true))) => RootReach::Reached,
-            None | Some((_, Ok(false))) => RootReach::NotReached,
-            Some((root, Err(why))) => {
-                unobserved.push(Unnamed::member(root.pid(), why));
-                RootReach::Unknown
-            }
-        };
-        TreeKill::listed(sent, members, unobserved, DrainEdge::Cgroup(self), &*self.kernel).root_reach(reach)
+        unobserved.extend(placing.unplaced.into_iter().map(Unnamed::Unplaced));
+        unobserved.extend(unplaced_root.map(Unnamed::Root));
+        TreeKill::listed(
+            sent,
+            placing.reached,
+            unobserved,
+            DrainEdge::Cgroup(self),
+            &*self.kernel,
+        )
+        .root_reach(reach)
     }
 
     /// The bare `cgroup.kill`: no member is listed, for a caller that waits for none. It reached the root
     /// as [`kill`](Self::kill) decides it.
     fn send_kill(&self, root: Option<&dyn Root>) -> TreeKill<'_> {
         let sent = self.bare_kill();
-        // A send waits for nothing, so a place that cannot be read is no answer of its own.
-        let reach = match root.map(|root| self.root_reached_by_kill(&sent, root)) {
-            Some(Ok(true)) => RootReach::Reached,
-            None | Some(Ok(false)) => RootReach::NotReached,
-            Some(Err(why)) => {
-                log::debug!(
-                    "cgroup kill: the root's place could not be read, so whether the send reached it is not known: {report}",
-                    report = crate::error::Report(&why)
-                );
-                RootReach::Unknown
-            }
+        let (reach, unplaced_root) = match sent {
+            TreeKillOutcome::Ran(Ok(())) => self.root_reach(root),
+            // It reached nothing.
+            _ => Default::default(),
         };
-        TreeKill::of(sent, &*self.kernel).root_reach(reach)
+        // A send waits for nothing, so a place that cannot be read is no answer of its own: a later call that waits
+        // reads it again.
+        if let Some(unplaced) = &unplaced_root {
+            log::debug!(
+                "cgroup kill: the root's place could not be read, so whether the send reached it is not known: {report}",
+                report = crate::error::Report(&unplaced.why)
+            );
+        }
+        TreeKill::of(sent, &*self.kernel)
+            .missing(unplaced_root.map(Unnamed::Root).into_iter().collect())
+            .root_reach(reach)
+    }
+
+    fn place(&self, members: Vec<Listed>, root: Option<&dyn Root>) -> Placing {
+        Placing {
+            root: root.map(|root| self.place_root(root)),
+            ..self.reached_by_kill(members, PlacedIn::LaterCall)
+        }
     }
 
     fn send_terminate(&self, _pid: u32, _root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Sighting) {

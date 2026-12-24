@@ -328,11 +328,11 @@ const FAILURES_SAY: [&str; 4] = [
 ];
 #[cfg(target_os = "macos")]
 const FAILURES_SAY: [&str; 4] = [
-    "the start-suspended child's status channel arrived without its descriptor: this process is at \
+    "the child's status channel arrived without its descriptor: this process is at \
      RLIMIT_NOFILE, or a security module refused it",
-    "moving the start-suspended child's status channel above stdio",
-    "reading the start-suspended child's gate or status channel",
-    "looking at the start-suspended child's exit",
+    "moving the child's status channel above stdio",
+    "reading the child's gate or status channel",
+    "looking at the child's exit",
 ];
 
 /// Each way the wait for a move fails is an `Io` error that says what failed, with the errno if there is one.

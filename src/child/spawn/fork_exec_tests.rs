@@ -37,7 +37,7 @@ fn start_reporting(
     program: &Program,
     steps: ReportingSteps<'_>,
 ) -> Result<Spawned, SpawnError> {
-    start_with(kept(kind), fork, program, steps)
+    start_with(reset(kind), fork, program, steps)
 }
 
 /// [`start_reporting`] with the clone's `options`.
@@ -53,19 +53,10 @@ fn start_with(
     unsafe { spawn(options, fork, program, &[], &mut |reporter| steps(reporter), STEP_EXIT) }
 }
 
-/// The clone that keeps this process's handlers and closes nothing of the parent's.
-fn kept(kind: CloneKind) -> CloneOptions {
+/// The ordinary spawn's clone (`Vfork`), and the held spawn's (`Plain`) without its gate.
+fn reset(kind: CloneKind) -> CloneOptions {
     CloneOptions {
         kind,
-        handlers: Handlers::Kept,
-        parent_end: None,
-    }
-}
-
-/// The held spawn's clone.
-fn reset() -> CloneOptions {
-    CloneOptions {
-        kind: CloneKind::Plain,
         handlers: Handlers::Reset,
         parent_end: None,
     }

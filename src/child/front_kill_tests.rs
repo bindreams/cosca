@@ -977,25 +977,9 @@ impl Drop for IdentityFindsGone {
     }
 }
 
-/// macOS: a spawn whose own read of the front's unique-id report fails cannot adopt it, and leaves
-/// it as any unadopted child: sent nothing, and unreaped. The error, its variant kept, says so. The
-/// `cat`'s stdin is a pipe this test owns, so the front is shown unsignalled by its exit.
-#[cfg(target_os = "macos")]
-#[skuld::test]
-fn macos_a_front_whose_report_read_fails_is_left_and_noted() {
-    let (err, detail, id, fate) = fail_a_front_spawn(|_| {}, fail_the_report_read, |cmd| cmd.spawn().map(drop));
-    // No unique id was read, so no identity names it.
-    assert_eq!(
-        fate,
-        crate::error::ChildFate::Running { id: None },
-        "the front is left running"
-    );
-    assert_unadopted_front_noted(&err, &detail, id.pid());
-}
-
-/// macOS: a contained spawn whose check of the front's identity is refused (`Unknown`) cannot attach
-/// its marker, which needs the identity, so it fails the attach with the read's error and tears the
-/// front down as every front is: sent nothing, and looked at. The refusal is forced to last into that
+/// macOS: a tree-walk spawn whose check of the front's identity is refused (`Unknown`) fails with the
+/// read's error, as its containment needs the identity, and tears the front down as every front is:
+/// sent nothing, and looked at. The refusal is forced to last into that
 /// look too (a peek row of the spawn's kernel), which cannot say whether the front exited, so the
 /// front is handed back, its fate unknown, and the error says so. (An uncontained front is kept, with
 /// no identity.)
@@ -1005,7 +989,10 @@ fn macos_a_contained_front_whose_identity_is_refused_is_handed_back_and_noted() 
     use crate::identity::{FakeKernel, HostKernel};
     let kernel = std::sync::Arc::new(FakeKernel::over(&HostKernel));
     let (err, detail, id, fate) = fail_a_front_spawn(
-        |cmd| _ = cmd.contain(),
+        |cmd| {
+            // A front is started with no marker.
+            cmd.contain_with(ContainMode::TreeWalk).suppress_fd_marker();
+        },
         || refuse_the_identity(&kernel),
         |cmd| crate::child::spawn::identity_macos_tests::spawn_over(cmd, std::sync::Arc::clone(&kernel)).map(drop),
     );
@@ -1026,12 +1013,6 @@ fn macos_a_contained_front_whose_identity_is_refused_is_handed_back_and_noted() 
         detail.contains("could not be waited on") && detail.contains("handed back to the caller in the error"),
         "{detail}"
     );
-}
-
-/// While it lives, this thread's reads of a spawned child's own unique-id report fail.
-#[cfg(target_os = "macos")]
-pub(crate) fn fail_the_report_read() -> crate::child::spawn::unique_report::seams::FailedParentRead {
-    crate::child::spawn::unique_report::seams::fail_parent_read(libc::EIO)
 }
 
 /// While it lives, this thread's reads of a spawned child's identity are refused: the spawn's own
@@ -1082,34 +1063,12 @@ pub(crate) fn fail_a_front_spawn<G>(
     };
     // Every failure this forces comes after the front ran.
     let detail = crate::test_child::detail_of(&err);
-    // A front still running is handed back in the error, with `writer` to release it by; one the spawn
-    // could not adopt is left, and reaped here.
+    // The front is handed back in the error, with `writer` to release it by.
     let (err, fate, handed_back) = crate::test_child::expect_may_have_started_parts(err, writer);
     let crate::identity::Resolved::Found(id) = fault::take_captured().expect("the spawn captured the child") else {
         panic!("the spawn must capture a resolved identity");
     };
-    let status = if handed_back.is_none() {
-        drop(handed_back);
-        reap(id.pid()).expect("the front was left unreaped")
-    } else {
-        handed_back.wait()
-    };
+    let status = handed_back.wait();
     assert!(status.success(), "the front was signalled: {status:?}");
     (err, detail, id, fate)
-}
-
-/// `err`, the cause, is an `Unassessable`, and `text`, the `detail`, notes that the front `pid` is left
-/// unreaped.
-#[cfg(target_os = "macos")]
-#[track_caller]
-pub(crate) fn assert_unadopted_front_noted(err: &Error, text: &str, pid: u32) {
-    assert!(
-        matches!(err, Error::Unassessable { .. }),
-        "the cause is an Unassessable: {err:?}"
-    );
-    assert!(text.contains(&format!("pid {pid} is what sudo left")), "{text}");
-    assert!(
-        text.contains("the elevated program may be running; left unreaped"),
-        "{text}"
-    );
 }

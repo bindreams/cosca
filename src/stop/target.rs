@@ -204,7 +204,7 @@ pub(crate) enum TreeCall<'a> {
     /// `terminate_tree`: the send is the whole call.
     SignalOnly,
     /// `graceful_shutdown_tree`: the call goes on to wait and sweep from what the send left. `walk` is
-    /// this call's own token, which its complete walk's listing is held under; `grace` is the call's.
+    /// this call's own token, which its walks are held under; `grace` is the call's.
     Shutdown {
         walk: &'a WalkToken,
         #[cfg_attr(
@@ -247,14 +247,12 @@ struct TreeSends {
 /// What the last prepared send of a call on the tree did, for the call to go on from.
 pub(crate) enum TreeRecord {
     /// A send to the tree was made, whoever it reached, or found nothing to send: the grace, the sweep and
-    /// the reap follow. `earlier` names what the sweep's error says was sent before it; `walk` is the token
-    /// of this call's complete walk, which the sweep may stand on. `outcome` is how the send went: `Sent`, or
-    /// `Unknown`, or `NotSent` when the call goes on though nothing went out (the send reached no process:
-    /// an empty group or leaf, every member gone or refusing it; the root had exited; the tree was already
-    /// killed; or its freeze fell short after an earlier send of the call went out).
+    /// the reap follow. `earlier` names what the sweep's error says was sent before it. `outcome` is how the
+    /// send went: `Sent`, or `Unknown`, or `NotSent` when the call goes on though nothing went out (the send
+    /// reached no process: an empty group or leaf, every member gone or refusing it; the root had exited; the tree
+    /// was already killed; or its freeze fell short after an earlier send of the call went out).
     Sent {
         earlier: Option<String>,
-        walk: Option<WalkToken>,
         outcome: SendOutcome,
     },
     /// The send was refused, or found nothing that names the tree, and answered an error (its report):
@@ -323,14 +321,9 @@ impl TreeRecord {
         matches!(self.outcome(), SendOutcome::Sent | SendOutcome::Unknown)
     }
 
-    /// The record of a send after which the call goes on from nothing the send found (no earlier stop,
-    /// no listing), and which went as `outcome`.
+    /// The record of a send that names no earlier stop, and which went as `outcome`.
     fn bare(outcome: SendOutcome) -> TreeRecord {
-        TreeRecord::Sent {
-            earlier: None,
-            walk: None,
-            outcome,
-        }
+        TreeRecord::Sent { earlier: None, outcome }
     }
 
     /// A send that answered `refusal`.
@@ -467,7 +460,7 @@ impl<'a> StopTarget<'a> {
 
     /// The [`Error::TimedOut`] of a wait of the action that the call's deadline cut, with no source; the target
     /// keeps that the deadline cut it, for a graceful shutdown to go on to the kill
-    /// ([`ran_into_deadline`](Self::ran_into_deadline)).
+    /// ([`deadline_cut`](Self::deadline_cut)).
     pub(crate) fn timed_out(&self, detail: String, members: Vec<ProcessId>) -> Error {
         self.deadline_cut.store(true, Ordering::Relaxed);
         Error::TimedOut {
@@ -477,12 +470,9 @@ impl<'a> StopTarget<'a> {
         }
     }
 
-    /// Whether `error`, which the action answered, is the action running into the call's deadline: an
-    /// [`Error::TimedOut`] once the deadline has cut one of the action's waits ([`timed_out`](Self::timed_out)),
-    /// whichever call of the action made it. The rule is
-    /// [`graceful_shutdown_timeout`](Child::graceful_shutdown_timeout)'s.
-    pub(crate) fn ran_into_deadline(&self, error: &Error) -> bool {
-        matches!(error, Error::TimedOut { .. }) && self.deadline_cut.load(Ordering::Relaxed)
+    /// Whether the call's deadline has cut one of the action's waits ([`timed_out`](Self::timed_out)).
+    pub(crate) fn deadline_cut(&self) -> bool {
+        self.deadline_cut.load(Ordering::Relaxed)
     }
 
     /// `wait_exit`'s answer for a wait that `bound` ended; [`wait_exit_with`] is its only caller.
@@ -533,7 +523,6 @@ impl<'a> StopTarget<'a> {
             Scope::Root => self.note_root_unknown(),
             Scope::Tree(_) => self.note_tree(TreeRecord::Sent {
                 earlier: Some(crate::containment::earlier_of(name)),
-                walk: None,
                 outcome: SendOutcome::Unknown,
             }),
         }
@@ -587,7 +576,7 @@ impl<'a> StopTarget<'a> {
                 sends.freeze_fell_short |= attempted;
                 if !sends.last.as_ref().is_some_and(TreeRecord::may_have_gone_out) {
                     sends.last = Some(if sends.any_went_out {
-                        // It names no walk and no earlier stop: the sweep of a cgroup leaf reads neither.
+                        // It names no earlier stop: the sweep of a cgroup leaf reads none.
                         TreeRecord::bare(SendOutcome::NotSent)
                     } else {
                         TreeRecord::Unfrozen {
@@ -735,7 +724,7 @@ impl<'a> StopTarget<'a> {
         let name = how.name();
         #[cfg(unix)]
         let sig = how.sig();
-        let (outcome, walk) = child.tree.terminate(child.pid(), root, token, how);
+        let outcome = child.tree.terminate(child.pid(), root, token, how);
         match call {
             TreeCall::SignalOnly => self.signal_only_answer(
                 outcome,
@@ -744,7 +733,6 @@ impl<'a> StopTarget<'a> {
             ),
             TreeCall::Shutdown { .. } => self.shutdown_answer(
                 outcome,
-                walk,
                 name,
                 #[cfg(unix)]
                 sig,
@@ -791,18 +779,11 @@ impl<'a> StopTarget<'a> {
 
     /// `graceful_shutdown_tree`'s answer to the route's `outcome`: what the signal did, as the call
     /// that goes on to wait and sweep reads it, and the record it goes on from.
-    fn shutdown_answer(
-        &self,
-        outcome: TerminateOutcome,
-        walk: Option<WalkToken>,
-        name: &str,
-        #[cfg(unix)] sig: Sig,
-    ) -> Result<(), Error> {
+    fn shutdown_answer(&self, outcome: TerminateOutcome, name: &str, #[cfg(unix)] sig: Sig) -> Result<(), Error> {
         match outcome {
             TerminateOutcome::Sent { result, earlier } => {
                 self.note_tree(TreeRecord::Sent {
                     earlier,
-                    walk,
                     outcome: SendOutcome::Sent,
                 });
                 result
@@ -812,7 +793,6 @@ impl<'a> StopTarget<'a> {
             TerminateOutcome::Unknown { error, earlier } => {
                 self.note_tree(TreeRecord::Sent {
                     earlier,
-                    walk,
                     outcome: SendOutcome::Unknown,
                 });
                 Err(error)
@@ -822,7 +802,6 @@ impl<'a> StopTarget<'a> {
             TerminateOutcome::NoneReached { result } => {
                 self.note_tree(TreeRecord::Sent {
                     earlier: None,
-                    walk,
                     outcome: SendOutcome::NotSent,
                 });
                 result

@@ -191,9 +191,10 @@ impl Process {
         let landed = wait.root_reach() == crate::containment::RootReach::Reached;
         // The root is left as any member is, and the error holds every member.
         let answer = match call {
-            Some(Settling { tree, walk, .. }) => {
+            Some(Settling { tree, walks, .. }) => {
                 // A foreign handle has no retry of its own to keep anything for.
-                let settled = tree.settle_for_kill_tree(report.in_call(walk.as_ref()), landed, Keeping::Nothing);
+                let report = report.in_call(Some(walks)).root_ended(landed);
+                let settled = tree.settle_for_kill_tree(report, Keeping::Nothing);
                 wait.reaching(settled.killed_again);
                 settled.answer
             }
@@ -319,10 +320,12 @@ impl Process {
             }
         };
         let tree = Tree::contained(Mechanism::Walk(Walker::new(self.id, Arc::clone(kernel))));
-        let walk = tree.hold_walked(sighting, Some(&WalkToken::new()));
+        let walks = WalkToken::new();
+        // Held with no claim: the tree is made after its walk, and no other thread has it.
+        tree.hold_walked(sighting, Some(&walks));
         Ok(Settling {
             tree,
-            walk,
+            walks,
             refusal,
             kernel: Arc::clone(kernel),
         })
@@ -351,7 +354,9 @@ impl Process {
     /// As for a `Child` on a `TreeWalk` tree ([`Child::graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree)): the members the call's
     /// own `SIGTERM` walk found are killed by identity if the root exits within the grace, and the call
     /// is `Ok` when that walk read every process it met and every one is gone. A process forked after that
-    /// walk is not seen, and may still run after an `Ok`. A root that had exited before the call is
+    /// walk is not seen, and may still run after an `Ok`. Where the call's own sweep does meet one under a root
+    /// whose exit has begun, it kills it and the call is [`Error::Unassessable`]: what else was forked since may
+    /// still run. A root that had exited before the call is
     /// [`Error::Unassessable`]. A foreign handle keeps nothing for a retry: the members the call's own
     /// `SIGTERM` walk found are killed by identity on every sweep, walked or not. When the sweep's walk
     /// cannot be made (the process table cannot be read), they are killed and waited for, the root's
@@ -403,12 +408,12 @@ impl Process {
 }
 
 /// A graceful shutdown's settlement ([`Process::begin_graceful`]): the tree its `SIGTERM` walk held its
-/// members in, and the token of that walk, if it read every candidate. It holds the walk's kernel for the
+/// members in, and the token of the call, which that tree knows its walk by. It holds the walk's kernel for the
 /// sweep, and the walk's `refusal`: the error of a process that refused the `SIGTERM` or could not be read,
 /// which the call takes out for its answer.
 pub(crate) struct Settling {
     tree: Tree,
-    walk: Option<WalkToken>,
+    walks: WalkToken,
     pub(crate) refusal: Option<Error>,
     kernel: SpawnKernel,
 }

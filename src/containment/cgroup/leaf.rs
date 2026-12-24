@@ -6,7 +6,7 @@ use std::io;
 use std::path::PathBuf;
 
 use super::*;
-use crate::containment::tree_kill::Unnamed;
+use crate::containment::tree_kill::{exit_unobserved, Listed, Placing, Unnamed, UnplacedMember, UnplacedRoot};
 use crate::containment::{SendAnswer, UnsentKind};
 use crate::identity::ProcessId;
 
@@ -302,17 +302,6 @@ pub(crate) fn block_on_steps<T: LeafWaitAnswer>(
     }
 }
 
-/// A member [`CgroupLeaf::list_members`] found in the leaf's subtree: its identity, and the cgroup id
-/// that placed it there (`None` where `/proc` did, or the kernel gives no id), which a check made
-/// after a kill compares with the member's id then, so that a member that has not moved is not
-/// walked for.
-#[cfg(target_os = "linux")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Listed {
-    pub(crate) id: ProcessId,
-    seen: Option<u64>,
-}
-
 /// What [`CgroupLeaf::listed_pids`] read: one walk for the signal and the kill alike.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Default)]
@@ -327,19 +316,11 @@ struct Listing {
 
 #[cfg(target_os = "linux")]
 impl Listing {
-    /// The listing of `lines`, each pid kept once, where first listed: a member that moved from one
-    /// cgroup to another between their reads is listed by both, and the kernel documents that one
-    /// `cgroup.procs` may list a pid twice.
+    /// The listing of `lines`, each pid kept once, where first listed ([`first_listed`]).
     fn new(lines: impl IntoIterator<Item = ProcsLine>, unlisted: Option<io::Error>) -> Listing {
         let mut seen = std::collections::HashSet::new();
         Listing {
-            lines: lines
-                .into_iter()
-                .filter(|line| match line {
-                    ProcsLine::Pid(pid) => seen.insert(*pid),
-                    ProcsLine::Unseen | ProcsLine::NoPid(_) => true,
-                })
-                .collect(),
+            lines: lines.into_iter().filter(|line| first_listed(line, &mut seen)).collect(),
             unlisted,
         }
     }
@@ -371,7 +352,7 @@ pub(crate) struct CgroupLeaf {
     /// the pump this watcher owns, which broadcasts each change to every wait.
     /// Boxed: its pump would make every `Mechanism` as large as a leaf.
     pub(super) watch: Box<Watcher>,
-    /// Pre-opened `cgroup.procs` fd for the `pre_exec` write. Close-on-exec: the write happens
+    /// Pre-opened `cgroup.procs` fd for the child's placement write. Close-on-exec: the write happens
     /// between `fork` and `exec`, and no program this process starts may inherit it. Numbered
     /// 3 or above, so it never shares a number with the child's stdio. `None` once the
     /// placement verdict is taken.
@@ -380,11 +361,8 @@ pub(crate) struct CgroupLeaf {
     /// [`NotReported`](PlacementReport::NotReported) until it records one. `Some` until the placement
     /// verdict is taken.
     pub(super) verdict: Option<PlacementReport>,
-    /// Whether the child may be in the leaf (it reported entering it, or the spawn could not read its
-    /// report), recorded when the verdict is taken: the leaf is killed through unless it is false.
-    pub(super) entered: bool,
-    /// Whether `entered` rests on an unreadable report rather than the child's own.
-    pub(super) unproven: bool,
+    /// The report the verdict was taken from; `NotReported` until it is.
+    settled: PlacementReport,
     /// The leaf's unified-hierarchy path, as `/proc/<pid>/cgroup` prints it. `None` for a leaf
     /// created outside the cgroup filesystem.
     cgroup_path: Option<String>,
@@ -392,7 +370,7 @@ pub(crate) struct CgroupLeaf {
     /// abandoned before its verdict, or it was torn down.
     pub(super) abandoned: bool,
     /// Whether the caller still wants cosca to manage the tree. Cleared by `disarm`, for
-    /// `detach()` and `kill_on_drop(false)`. `Drop` kills only while this and `entered` both hold.
+    /// `detach()` and `kill_on_drop(false)`. `Drop` kills only while this holds and the child may be in the leaf.
     armed: AtomicBool,
     /// What [`hard_kill`](Self::hard_kill)'s `cgroup.kill` writes answered. A teardown of the leaf
     /// reads it, and writes only if none was made. A disarmed `Drop` reads it to tell a tree the
@@ -475,13 +453,6 @@ impl CgroupLeaf {
         }
     }
 
-    /// Takes `report` as the verdict's answer: whether the child may be in the leaf, and whether that
-    /// is only because the report could not be read.
-    fn settle(&mut self, report: PlacementReport) {
-        self.entered = matches!(report, PlacementReport::Placed | PlacementReport::Unknown(_));
-        self.unproven = matches!(report, PlacementReport::Unknown(_));
-    }
-
     /// Returns the raw `cgroup.procs` fd for the in-child placement step. Only before the
     /// placement verdict is taken.
     pub(crate) fn procs_fd(&self) -> RawFd {
@@ -492,14 +463,22 @@ impl CgroupLeaf {
     /// report could not be read.
     pub(crate) fn child_entered(&self) -> bool {
         debug_assert!(self.verdict.is_none(), "the verdict is not taken yet");
-        self.entered
+        matches!(self.settled, PlacementReport::Placed | PlacementReport::Unknown(_))
+    }
+
+    /// Whether the child is proven never to have entered this leaf, once the verdict is taken. `false`
+    /// for one that ended before it reported: its write may have landed, and it then stays listed until
+    /// its exit finishes.
+    fn child_proven_out(&self) -> bool {
+        debug_assert!(self.verdict.is_none(), "the verdict is not taken yet");
+        matches!(self.settled, PlacementReport::WriteFailed(_))
     }
 
     /// Whether the child reported entering this leaf, so that the leaf is its whole containment, once
     /// the verdict is taken. `false` for a child whose report could not be read, in either mode.
     pub(crate) fn child_proven_in(&self) -> bool {
         debug_assert!(self.verdict.is_none(), "the verdict is not taken yet");
-        self.entered && !self.unproven
+        matches!(self.settled, PlacementReport::Placed)
     }
 
     /// Neutralize `Drop`'s kill, for `detach()`.
@@ -552,7 +531,7 @@ impl CgroupLeaf {
         fault::run_on_take_placement();
         let report = self.verdict.take().expect(RELEASED);
         self.procs_fd = None;
-        self.settle(report);
+        self.settled = report;
         let report = match report {
             PlacementReport::Placed => return Ok(()),
             PlacementReport::NotReported => NotEntered::NotReported,
@@ -1067,45 +1046,40 @@ impl CgroupLeaf {
         let listing = match self.listed_pids() {
             Ok(listing) => listing,
             Err(e) => {
-                let why = Error::Unassessable {
-                    detail: format!(
-                        "cgroup leaf {}: its members could not be listed before the kill, so their exit cannot be observed",
-                        self.leaf_path.display()
-                    ),
-                    source: Some(Error::io_cause(e)),
-                };
-                return (Vec::new(), vec![Unnamed::nameless(why)]);
+                let detail = format!(
+                    "cgroup leaf {}: its members could not be listed before the kill, so their exit cannot be observed",
+                    self.leaf_path.display()
+                );
+                return (Vec::new(), vec![Unnamed::nameless(detail, Some(Error::io_cause(e)))]);
             }
         };
         let subtree = self.listing_subtree();
         let (mut members, mut unobserved) = (Vec::new(), Vec::new());
         if let Some(e) = listing.unlisted {
-            unobserved.push(Unnamed::nameless(Error::Unassessable {
-                detail: format!(
-                    "cgroup leaf {}: the cgroups under it could not all be listed before the kill, so the exit of \
-                     their members cannot be observed",
-                    self.leaf_path.display()
-                ),
-                source: Some(Error::io_cause(e)),
-            }));
+            let detail = format!(
+                "cgroup leaf {}: the cgroups under it could not all be listed before the kill, so the exit of \
+                 their members cannot be observed",
+                self.leaf_path.display()
+            );
+            unobserved.push(Unnamed::nameless(detail, Some(Error::io_cause(e))));
         }
         for line in listing.lines {
             match line {
-                ProcsLine::Unseen => unobserved.push(Unnamed::nameless(Error::Unassessable {
-                    detail: "a member of the leaf in a pid namespace this process cannot see was killed, but its exit \
-                             cannot be observed"
-                        .to_owned(),
-                    source: None,
-                })),
+                ProcsLine::Unseen => {
+                    let detail = "a member of the leaf in a pid namespace this process cannot see was killed, but its \
+                                  exit cannot be observed";
+                    unobserved.push(Unnamed::nameless(detail.to_owned(), None));
+                }
                 ProcsLine::Pid(pid) => match self.listed_member(pid, &subtree) {
                     Ok(Some(id)) => members.push(id),
                     Ok(None) => {}
                     Err(why) => unobserved.push(Unnamed::member(pid, why)),
                 },
-                ProcsLine::NoPid(line) => unobserved.push(Unnamed::nameless(Error::Unassessable {
-                    detail: format!("cgroup.procs line {line:?} is no pid, so that member's exit cannot be observed"),
-                    source: None,
-                })),
+                ProcsLine::NoPid(line) => {
+                    let detail =
+                        format!("cgroup.procs line {line:?} is no pid, so that member's exit cannot be observed");
+                    unobserved.push(Unnamed::nameless(detail, None));
+                }
             }
         }
         (members, unobserved)
@@ -1139,28 +1113,60 @@ impl CgroupLeaf {
     }
 
     /// Of the `members` [`list_members`](Self::list_members) named before a `cgroup.kill` that landed,
-    /// those the kill reached, which exit whatever their credentials, and the members whose place
-    /// cannot be told, as errors saying their exit cannot be observed. Each is opened by identity and
+    /// those the kill reached, which exit whatever their credentials, and those of which that cannot be told, each with
+    /// its error. Each is opened by identity and
     /// placed through its pidfd ([`Subtree::reached_by`]). One still in the leaf or under it was
-    /// reached. One found outside is taken to have left before the kill: it is no part of the tree, so
-    /// it is neither waited for nor, by this check, known to have been killed. One another process
-    /// moved out after the kill reached it reads the same: it was sent `SIGKILL` and is not waited
-    /// for (a stated limit, see [`Child::kill_tree`](crate::Child::kill_tree)). One already gone was in
-    /// the tree and has exited: it is kept, and its wait ends at once.
-    pub(crate) fn reached_by_kill(&self, members: Vec<Listed>) -> (Vec<ProcessId>, Vec<Unnamed>) {
+    /// reached. What one outside shows depends on the call, `placed_in`. One already gone was in
+    /// the tree and has exited: it is kept, and its wait ends at once. One whose number hides its holder is left to the
+    /// leaf's drain ([`UnplacedMember::held_back`]).
+    pub(crate) fn reached_by_kill(&self, members: Vec<Listed>, placed_in: PlacedIn) -> Placing {
         let subtree = self.listing_subtree();
-        let (mut reached, mut unobserved) = (Vec::new(), Vec::new());
+        let mut placing = Placing::default();
         for member in members {
-            match kill_reached(&*self.kernel, &subtree, member) {
-                Ok(true) => reached.push(member.id),
+            match kill_reached(&*self.kernel, &subtree, member, placed_in) {
+                Ok(true) => placing.reached.push(member.id),
                 Ok(false) => {}
-                Err(why) => unobserved.push(Unnamed::member(member.id.pid(), why)),
+                Err(unplaced) => placing.unplaced.push(*unplaced),
             }
         }
-        (reached, unobserved)
+        placing
     }
 
-    /// Whether the `cgroup.kill` that answered `sent` landed and reached the root `root`: the root is in
+    /// How far the leaf's `cgroup.kill`, which landed, reached `root`, for the kill's own call, with the root where
+    /// [`root_reached_by_kill`](Self::root_reached_by_kill) cannot tell.
+    pub(crate) fn root_reach(
+        &self,
+        root: Option<&dyn crate::containment::Root>,
+    ) -> (crate::containment::RootReach, Option<UnplacedRoot>) {
+        use crate::containment::RootReach;
+        let Some(root) = root else {
+            return (RootReach::NotReached, None);
+        };
+        match self.root_reached_by_kill(root) {
+            Ok(true) => (RootReach::Reached, None),
+            Ok(false) => (RootReach::NotReached, None),
+            Err(cause) => {
+                let pid = root.pid();
+                let why = exit_unobserved(pid, cause);
+                (RootReach::Unknown, Some(UnplacedRoot { pid, why }))
+            }
+        }
+    }
+
+    /// Whether `root` does not run, for a call after the kill's own: the kill, which landed, reached it
+    /// ([`root_reached_by_kill`](Self::root_reached_by_kill)), or it is outside the leaf and has exited
+    /// ([`exited_outside`]).
+    pub(crate) fn place_root(&self, root: &dyn crate::containment::Root) -> Result<(), UnplacedRoot> {
+        let pid = root.pid();
+        match self.root_reached_by_kill(root) {
+            Ok(true) => Ok(()),
+            Ok(false) => exited_outside(pid, root.exited()),
+            Err(cause) => Err(exit_unobserved(pid, cause)),
+        }
+        .map_err(|why| UnplacedRoot { pid, why })
+    }
+
+    /// Whether the leaf's `cgroup.kill`, which landed, reached the root `root`: the root is in
     /// the leaf or under it after the kill, placed through its own pidfd where it has one
     /// ([`Subtree::reached_by`]).
     /// This is no read of `cgroup.procs`, which drops a task whose exit has begun before the task is a
@@ -1169,19 +1175,17 @@ impl CgroupLeaf {
     /// (`kernel/cgroup/cgroup.c:6773`, matched by the `cgroup.procs` iterator at `:4950`), and only then
     /// `exit_notify` (`kernel/exit.c:959`), which makes it waitable. The task keeps its cgroup until it is
     /// freed, so a root exiting by itself in that window is placed in the leaf, and its exit, already
-    /// begun, is waited for through its handle. A root placed outside was moved out before the kill; one
+    /// begun, is waited for through its handle. A root placed outside right after the kill was moved out before it, and
+    /// in a later call it may have been moved out since ([`place_root`](Self::place_root)); one
     /// `/proc` hides was reached ([`ProcPlace::root_inside`](super::ProcPlace::root_inside)), and so was
     /// one whose place cannot be read because it was reaped. A root whose exit the call already saw
     /// ([`Root::exit_seen`](crate::containment::Root::exit_seen)) counts as reached, and its place is not read.
     /// `Err` is the error of a place that cannot otherwise be read.
     pub(crate) fn root_reached_by_kill(
         &self,
-        sent: &crate::containment::dispatch::TreeKillOutcome,
         root: &dyn crate::containment::Root,
     ) -> Result<bool, crate::error::Error> {
-        let crate::containment::dispatch::TreeKillOutcome::Ran(Ok(())) = sent else {
-            return Ok(false);
-        };
+        debug_assert!(self.kill.landed(), "a root is placed after a kill that landed");
         if root.exit_seen() {
             return Ok(true);
         }
@@ -1308,32 +1312,75 @@ fn root_in_tree(
     }
 }
 
+/// The call that places a member after a `cgroup.kill` that landed, which decides what a member outside the leaf shows.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PlacedIn {
+    /// The kill's own, right after it. A member outside is taken to have left before the kill: it is no part of the
+    /// tree, and is neither waited for nor, by this check, known to have been killed. One another process moved out
+    /// after the kill reached it reads the same: it was sent `SIGKILL` and is not waited for (a stated limit, see
+    /// [`Child::kill_tree`](crate::Child::kill_tree)).
+    KillsCall,
+    /// A later one. A member outside may have been moved out at any time since the kill, so only its exit settles it
+    /// ([`exited_outside`]).
+    LaterCall,
+}
+
+/// `Ok` if the process `pid`, which a call after the kill's own found outside the leaf, has `exited`, reaped or not, by
+/// one look. The error of one not seen to exit does not say that it was killed, which nobody knows.
+fn exited_outside(pid: u32, exited: Result<bool, crate::error::Error>) -> Result<(), crate::error::Error> {
+    let source = match exited {
+        Ok(true) => return Ok(()),
+        Ok(false) => None,
+        Err(look) => Some(std::sync::Arc::new(look)),
+    };
+    Err(crate::error::Error::Unassessable {
+        detail: format!(
+            "pid {pid} was found outside its cgroup by a call after the cgroup's kill, and was not seen to exit: \
+             whether the kill reached it is not known"
+        ),
+        source,
+    })
+}
+
 /// Whether a `cgroup.kill` that landed reached the listed `member`: it is opened by identity and asked
 /// of [`Subtree::reached_by`] through its pidfd, with the cgroup id it had when listed. One that is
-/// gone was in the tree and has exited, so a wait finds nothing to wait on.
+/// gone was in the tree and has exited, so a wait finds nothing to wait on. `false`: it left before the kill, which only
+/// [`PlacedIn::KillsCall`] can say.
 fn kill_reached(
     kernel: &dyn crate::identity::Kernel,
     subtree: &Subtree,
     member: Listed,
-) -> Result<bool, crate::error::Error> {
+    placed_in: PlacedIn,
+) -> Result<bool, Box<UnplacedMember>> {
     let pid = member.id.pid();
-    let Some(os) =
-        crate::os_process::open_with(kernel, member.id).map_err(crate::os_process::OpenFailure::into_open_error)?
-    else {
+    let opened = crate::os_process::open_with(kernel, member.id);
+    let Some(os) = opened.map_err(|failure| Box::new(UnplacedMember::unopened(member, failure)))? else {
         return Ok(true);
     };
     let pidfd = os.os_handle();
     let reached = subtree
         .reached_by(kernel, pid, Some(pidfd), member.seen)
         .and_then(super::ProcPlace::shown_inside);
-    match placed_or_exited(pidfd, reached)? {
-        PlacedOrExitedOutcome::Placed(false) => {
-            log::debug!(
-                "cgroup kill: pid {pid} is outside the leaf after the kill, so it is taken to have left it before, \
-                 is no part of the tree and is not waited for"
-            );
-            Ok(false)
-        }
+    let placed =
+        placed_or_exited(pidfd, reached).map_err(|why| Box::new(UnplacedMember::unopened(member, why.into())))?;
+    match placed {
+        PlacedOrExitedOutcome::Placed(false) => match placed_in {
+            PlacedIn::KillsCall => {
+                log::debug!(
+                    "cgroup kill: pid {pid} is outside the leaf after the kill, so it is taken to have left it before, \
+                     is no part of the tree and is not waited for"
+                );
+                Ok(false)
+            }
+            PlacedIn::LaterCall => match exited_outside(pid, crate::os_process::has_exited(&*os)) {
+                Ok(()) => Ok(true),
+                Err(why) => Err(Box::new(UnplacedMember {
+                    member,
+                    why,
+                    held_back: false,
+                })),
+            },
+        },
         PlacedOrExitedOutcome::Placed(true) | PlacedOrExitedOutcome::Exited(_) => Ok(true),
     }
 }
@@ -1455,8 +1502,7 @@ impl CgroupLeaf {
             leaf_path,
             procs_fd: None,
             verdict: Some(PlacementReport::NotReported),
-            entered: false,
-            unproven: false,
+            settled: PlacementReport::NotReported,
             cgroup_path: None,
             abandoned: false,
             armed: AtomicBool::new(true),
@@ -1530,8 +1576,8 @@ impl CgroupLeaf {
         }
         // Remove the leaf. If still occupied, fire cgroup.kill (unless a write was made, whose
         // answer stands: one write per teardown), wait for the leaf to drain, then retry — but only
-        // if the child entered it: a final report other than `Placed` proves nothing of the
-        // child's is there. A leaf that outlives the removal is reported.
+        // if the child entered it: a child whose final report is a failed write or none ran no program
+        // that could fork into it. A leaf that outlives the removal is reported.
         //
         // The kill is not written again after one landed. A leaf that repopulates after it (a
         // fork-race escapee on a kernel without `b69bb476dee9`, or a process that migrated in)
@@ -1552,7 +1598,7 @@ impl CgroupLeaf {
         // | true    | true  | –      | rmdir; if it fails, cgroup.kill unless written, drain, sweep, rmdir         |
         // | true    | false | true   | rmdir; if it fails, wait for the drain, sweep, rmdir                        |
         // | true    | false | false  | rmdir; if `populated 0` already, sweep, rmdir; else one rmdir, left running |
-        // | false   | –     | –      | one rmdir: the child never entered the leaf                                 |
+        // | false   | –     | –      | one rmdir: the child did not report entering the leaf                       |
         if !self.child_entered() {
             if !removed_after_drain(&first) {
                 self.report_left_unkilled(false, &first, None);
@@ -1572,6 +1618,7 @@ impl CgroupLeaf {
             }
             if self.kill_landed() {
                 self.drain_and_remove(
+                    &first,
                     "after an explicit kill through a handle that opted out of Drop's own teardown",
                     warn,
                     false,
@@ -1587,7 +1634,7 @@ impl CgroupLeaf {
             // caller asked for this, so it is not a leak.
             match self.drain_now() {
                 Ok(crate::containment::TreeDrain::AllMembersExited) => {
-                    self.sweep_and_retry_rmdir("after a caller-opted-out tree exited on its own");
+                    self.sweep_and_retry_rmdir(&first, "after a caller-opted-out tree exited on its own");
                 }
                 // Still populated (or unreadable): the tree was never killed.
                 Ok(_) => self.report_left_unkilled(true, &first, None),
@@ -1598,7 +1645,7 @@ impl CgroupLeaf {
         // Armed: kill through the leaf, wait for it to drain, and only then remove it. A leaf
         // that is already gone left nothing behind.
         if !removed_after_drain(&first) {
-            self.drain_and_remove("after its handle's teardown", warn, kill_owed);
+            self.drain_and_remove(&first, "after its handle's teardown", warn, kill_owed);
         }
         refused_kill
     }
@@ -1620,7 +1667,7 @@ impl CgroupLeaf {
         };
         self.procs_fd = None;
         self.abandoned = true;
-        self.settle(report);
+        self.settled = report;
         // What the abandonment finds wrong on the way, warned once when it ends.
         let mut why = crate::child::spawn::Diagnosis::default();
         self.kill_entered(&mut why);
@@ -1635,7 +1682,7 @@ impl CgroupLeaf {
     /// a failed write the removal neither waits for the drain nor sweeps child cgroups: the leaf is
     /// left behind (see [`drain_and_remove`](Self::drain_and_remove)).
     fn kill_entered(&self, why: &mut crate::child::spawn::Diagnosis) {
-        if !self.entered {
+        if !self.child_entered() {
             return;
         }
         if let Err(e) = self.kill_unless_written() {
@@ -1651,7 +1698,7 @@ impl CgroupLeaf {
     /// did so, and owes its failure to the abandonment's one warn), and otherwise holding nothing
     /// of the child's.
     fn remove_abandoned(&mut self, warn: &mut dyn TeardownWarn) {
-        if self.entered {
+        if self.child_entered() {
             self.remove_killing_through("after its spawn was abandoned", warn, true);
         } else {
             self.remove_holding_nothing();
@@ -1666,11 +1713,12 @@ impl CgroupLeaf {
         match self.rmdir_leaf() {
             Ok(()) => {}
             Err(e) if removed_after_drain(&e) => {}
-            Err(_) => self.drain_and_remove(context, warn, kill_owed),
+            Err(first) => self.drain_and_remove(&first, context, warn, kill_owed),
         }
     }
 
-    /// [`remove_killing_through`](Self::remove_killing_through) after an `rmdir` that failed.
+    /// [`remove_killing_through`](Self::remove_killing_through) after an `rmdir` that failed with
+    /// `first`.
     ///
     /// Kills through the leaf, in one write ([`kill_unless_written`](Self::kill_unless_written));
     /// a failed write is final and
@@ -1679,24 +1727,52 @@ impl CgroupLeaf {
     /// however long the drain takes, with `warn`
     /// ([`wait_drained_then_warn`](Self::wait_drained_then_warn)), removes the leaf's child
     /// cgroups, and makes one more `rmdir`. Any failure of that `rmdir` is final and reported:
-    /// after the drain and the sweep, an `EBUSY` means something another party did since
-    /// ([`LEFT_BEHIND_CAUSES`]), which another attempt would only make rarer, never impossible.
+    /// after the drain and the sweep, an `EBUSY` means something another party did since, which
+    /// another attempt would only make rarer, never impossible. Each report here of an `EBUSY` leaf
+    /// names what holds it ([`report_left_behind`]), judged by the last `rmdir`'s error, or by `first` if
+    /// this gives up before that `rmdir`.
     ///
     /// `kill_owed` says the caller reports a failed `cgroup.kill` itself (the abandonment's one
     /// warn, or a failed spawn's error or warn), so the report of the leaf left behind does not repeat why.
-    fn drain_and_remove(&mut self, context: &str, warn: &mut dyn TeardownWarn, kill_owed: bool) {
+    /// Without it, no returned error carries the refusal, so it is warned of even where the look finds
+    /// the leaf gone: a process moved out of the leaf before that may still run.
+    fn drain_and_remove(&mut self, first: &io::Error, context: &str, warn: &mut dyn TeardownWarn, kill_owed: bool) {
         if let Err(e) = self.kill_unless_written() {
-            let failed = if kill_owed {
-                "the kill through it failed, as reported with its failed spawn".to_string()
-            } else {
-                format!("cgroup.kill failed ({})", crate::error::Report(&*e))
-            };
-            warn_leaf_left_behind(&self.leaf_path, format_args!("rmdir failed {context}; {failed}"));
+            if kill_owed {
+                report_left_behind(
+                    &self.leaf_path,
+                    &self.dir,
+                    first,
+                    Arrival::Unknown,
+                    format_args!(
+                        "rmdir failed {context}; the kill through it failed, as reported with its failed spawn"
+                    ),
+                );
+            } else if warn_unless_gone(
+                &self.leaf_path,
+                &self.dir,
+                first,
+                Arrival::Unknown,
+                format_args!(
+                    "rmdir failed {context}; cgroup.kill failed ({})",
+                    crate::error::Report(&*e)
+                ),
+            ) {
+                log::warn!(
+                    "cgroup.kill of leaf {} failed ({}), and the leaf is gone since: a process moved out of it \
+                     before that may still run",
+                    self.leaf_path.display(),
+                    crate::error::Report(&*e)
+                );
+            }
             return;
         }
         if let Err(e) = self.wait_drained_then_warn(warn) {
-            warn_leaf_left_behind(
+            report_left_behind(
                 &self.leaf_path,
+                &self.dir,
+                first,
+                Arrival::Unknown,
                 format_args!(
                     "rmdir failed {context}; its drain could not be watched ({})",
                     crate::error::Report(&e)
@@ -1705,8 +1781,11 @@ impl CgroupLeaf {
             return;
         }
         if let Err(e) = self.dir.remove_children() {
-            warn_leaf_left_behind(
+            report_left_behind(
                 &self.leaf_path,
+                &self.dir,
+                first,
+                Arrival::MovedInSince,
                 format_args!(
                     "rmdir failed {context}; a child cgroup could not be removed ({})",
                     crate::error::Report(&e)
@@ -1717,16 +1796,15 @@ impl CgroupLeaf {
         match self.rmdir_leaf() {
             Ok(()) => {}
             Err(e) if removed_after_drain(&e) => {}
-            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => warn_leaf_left_behind(
+            Err(e) => report_left_behind(
                 &self.leaf_path,
+                &self.dir,
+                &e,
+                Arrival::MovedIn,
                 format_args!(
-                    "rmdir failed ({}) {context}, after its kill, drain and sweep: {LEFT_BEHIND_CAUSES}",
+                    "rmdir failed ({}) {context}, after its kill, drain and sweep",
                     crate::error::Report(&e)
                 ),
-            ),
-            Err(e) => warn_leaf_left_behind(
-                &self.leaf_path,
-                format_args!("rmdir failed ({}) {context}", crate::error::Report(&e)),
             ),
         }
     }
@@ -1736,10 +1814,13 @@ impl CgroupLeaf {
     /// cgroups and makes one more `rmdir`; any failure of that `rmdir` other than the leaf already
     /// being gone is reported, the same way [`drain_and_remove`](Self::drain_and_remove)'s own
     /// post-drain sweep is.
-    fn sweep_and_retry_rmdir(&mut self, context: &str) {
+    fn sweep_and_retry_rmdir(&mut self, first: &io::Error, context: &str) {
         if let Err(e) = self.dir.remove_children() {
-            return warn_leaf_left_behind(
+            return report_left_behind(
                 &self.leaf_path,
+                &self.dir,
+                first,
+                Arrival::MovedInSince,
                 format_args!(
                     "rmdir failed {context}; a child cgroup could not be removed ({})",
                     crate::error::Report(&e)
@@ -1749,16 +1830,12 @@ impl CgroupLeaf {
         match self.rmdir_leaf() {
             Ok(()) => {}
             Err(e) if removed_after_drain(&e) => {}
-            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => warn_leaf_left_behind(
+            Err(e) => report_left_behind(
                 &self.leaf_path,
-                format_args!(
-                    "rmdir failed ({}) {context}, after its sweep: {LEFT_BEHIND_CAUSES}",
-                    crate::error::Report(&e)
-                ),
-            ),
-            Err(e) => warn_leaf_left_behind(
-                &self.leaf_path,
-                format_args!("rmdir failed ({}) {context}", crate::error::Report(&e)),
+                &self.dir,
+                &e,
+                Arrival::MovedIn,
+                format_args!("rmdir failed ({}) {context}, after its sweep", crate::error::Report(&e)),
             ),
         }
     }
@@ -1768,7 +1845,7 @@ impl CgroupLeaf {
     ///
     /// | child entered | a kill failed | said                                                  |
     /// |---------------|---------------|-------------------------------------------------------|
-    /// | no            | –             | warn: nothing of the child's is in it                 |
+    /// | no            | –             | warn: not killed, and why ([`never_entered`](Self::never_entered)) |
     /// | yes           | yes           | warn: the tree that opted out is still running        |
     /// | yes           | no            | debug: left behind for a tree that opted out          |
     ///
@@ -1777,20 +1854,24 @@ impl CgroupLeaf {
     /// last two.
     fn report_left_unkilled(&self, entered: bool, first: &io::Error, unread: Option<&crate::error::Error>) {
         if !entered {
-            return warn_leaf_left_behind(
+            let (arrival, unkilled) = self.never_entered();
+            return report_left_behind(
                 &self.leaf_path,
-                format_args!(
-                    "rmdir failed ({}); cgroup.kill not written: nothing of the child's is in it",
-                    crate::error::Report(first)
-                ),
+                &self.dir,
+                first,
+                arrival,
+                format_args!("rmdir failed ({}); {unkilled}", crate::error::Report(first)),
             );
         }
         let unread = unread.map_or(String::new(), |e| {
             format!("; its drain could not be read ({})", crate::error::Report(e))
         });
         if let Some(Err(_)) = self.kill.answer() {
-            warn_leaf_left_behind(
+            report_left_behind(
                 &self.leaf_path,
+                &self.dir,
+                first,
+                Arrival::Unknown,
                 format_args!(
                     "rmdir failed ({}); its cgroup.kill failed, so the tree that opted out of \
                      Drop's own teardown is still running{unread}",
@@ -1806,6 +1887,22 @@ impl CgroupLeaf {
         }
     }
 
+    /// What a report says of a leaf its child did not enter, or did not report entering: how it speaks
+    /// of what is in it, and why it was not killed through.
+    fn never_entered(&self) -> (Arrival, &'static str) {
+        if self.child_proven_out() {
+            (
+                Arrival::MovedIn,
+                "cgroup.kill not written: nothing of the child's is in it",
+            )
+        } else {
+            (
+                Arrival::Unknown,
+                "cgroup.kill not written: no child reported entering it",
+            )
+        }
+    }
+
     /// Remove an abandoned leaf that holds nothing of its child's: never killed through — an
     /// occupant is not cosca's — though its empty child cgroups are removed.
     fn remove_holding_nothing(&mut self) {
@@ -1814,20 +1911,29 @@ impl CgroupLeaf {
             Err(e) if removed_after_drain(&e) => return,
             Err(e) => e,
         };
+        let (arrival, unkilled) = self.never_entered();
+        let mut again = None;
         let why = match self.dir.remove_children() {
             Ok(removed) if removed > 0 => match self.rmdir_leaf() {
                 Ok(()) => return,
                 Err(e) if removed_after_drain(&e) => return,
-                Err(e) => format!(
-                    "its child cgroups were removed, but rmdir failed again ({})",
-                    crate::error::Report(&e)
-                ),
+                Err(e) => {
+                    let why = format!(
+                        "its child cgroups were removed, but rmdir failed again ({})",
+                        crate::error::Report(&e)
+                    );
+                    again = Some(e);
+                    why
+                }
             },
-            Ok(_) => "cgroup.kill not written: nothing of the child's is in it".to_string(),
+            Ok(_) => unkilled.to_owned(),
             Err(e) => format!("a child cgroup could not be removed ({})", crate::error::Report(&e)),
         };
-        warn_leaf_left_behind(
+        report_left_behind(
             &self.leaf_path,
+            &self.dir,
+            again.as_ref().unwrap_or(&first),
+            arrival,
             format_args!(
                 "rmdir failed ({}) after its spawn was abandoned; {why}",
                 crate::error::Report(&first)
@@ -1836,13 +1942,49 @@ impl CgroupLeaf {
     }
 }
 
-/// What can make a leaf refuse its `rmdir` after its tree was killed and drained and its child
-/// cgroups removed. cgroupfs refuses with `EBUSY` only while the leaf holds a process or a child
-/// cgroup (`cgroup_destroy_locked`, kernel v6.12), and the VFS gives the same errno, before
-/// cgroupfs is asked, for a directory something is mounted on.
+/// [`warn_unless_gone`], and for a leaf found gone, which was not left behind and has no process left
+/// in it ([`removed_after_drain`]), says that at debug, with what the removal met before.
 #[cfg(target_os = "linux")]
-pub(crate) const LEFT_BEHIND_CAUSES: &str = "another party did something since: a process moved into it after the \
-     kill, a child cgroup created in it after the sweep, or a mount on it or on a child cgroup";
+fn report_left_behind(
+    leaf_path: &Path,
+    dir: &LeafDir,
+    rmdir: &io::Error,
+    arrival: Arrival,
+    what_failed: fmt::Arguments<'_>,
+) {
+    if warn_unless_gone(leaf_path, dir, rmdir, arrival, what_failed) {
+        log::debug!(
+            "cgroup leaf {} is gone since its removal failed: {what_failed}",
+            leaf_path.display()
+        );
+    }
+}
+
+/// Warn that the leaf at `leaf_path`, held as `dir`, was left behind by an `rmdir` that failed with
+/// `rmdir`. Where that is `EBUSY`, the warning says what a look finds holding the leaf
+/// ([`LeafDir::occupants`]). A leaf the look finds gone was not left behind: nothing is said of it here,
+/// and the answer is `true`.
+#[cfg(target_os = "linux")]
+#[must_use]
+fn warn_unless_gone(
+    leaf_path: &Path,
+    dir: &LeafDir,
+    rmdir: &io::Error,
+    arrival: Arrival,
+    what_failed: fmt::Arguments<'_>,
+) -> bool {
+    if rmdir.raw_os_error() != Some(libc::EBUSY) {
+        warn_leaf_left_behind(leaf_path, what_failed);
+        return false;
+    }
+    match dir.occupants(arrival) {
+        OccupantsOutcome::Found(occupants) => {
+            warn_leaf_left_behind(leaf_path, format_args!("{what_failed}; {occupants}"));
+            false
+        }
+        OccupantsOutcome::Gone => true,
+    }
+}
 
 /// Report a `cosca-*` leaf cosca failed to remove. Nothing revisits a leaf by name, so this
 /// record, made as it happens, is all a host accumulating them has to go on.
@@ -1942,15 +2084,36 @@ pub(crate) fn create_leaf_under(
     let leaf_path = current.join(&leaf_name);
 
     let dir = LeafDir::create(parent, &leaf_name).map_err(|e| match e {
-        CreateError::Hold(Openat2Failure::Refused(refusal)) => LeafError::HoldLeafDir {
-            path: leaf_path.clone(),
-            requirement: refusal.requirement().to_owned(),
-            source: refusal.os_error(),
-        },
-        CreateError::Hold(Openat2Failure::Other(errno)) => LeafError::CreateLeafDir {
-            path: leaf_path.clone(),
-            source: errno.into(),
-        },
+        CreateError::Hold { open, left } => {
+            if let Some(rmdir) = left {
+                warn_leaf_left_behind(
+                    &leaf_path,
+                    format_args!(
+                        "rmdir failed ({}) after it could not be opened ({}){}",
+                        crate::error::Report(&rmdir),
+                        crate::error::Report(&open),
+                        // Nothing of a child's was ever in it, and with no descriptor on it there is
+                        // no look.
+                        match (rmdir, open) {
+                            (rustix::io::Errno::BUSY, rustix::io::Errno::XDEV) => "; a mount is on it".to_owned(),
+                            (rustix::io::Errno::BUSY, _) => format!("; it was one of: {LEFT_BEHIND_CAUSES}"),
+                            _ => String::new(),
+                        }
+                    ),
+                );
+            }
+            match Openat2Failure::of(open) {
+                Openat2Failure::Refused(refusal) => LeafError::HoldLeafDir {
+                    path: leaf_path.clone(),
+                    requirement: refusal.requirement().to_owned(),
+                    source: refusal.os_error(),
+                },
+                Openat2Failure::Other(errno) => LeafError::CreateLeafDir {
+                    path: leaf_path.clone(),
+                    source: errno.into(),
+                },
+            }
+        }
         CreateError::Mkdir(source) => LeafError::CreateLeafDir {
             path: leaf_path.clone(),
             source,
@@ -1966,8 +2129,12 @@ pub(crate) fn create_leaf_under(
         }
         if let Err(e) = dir.rmdir() {
             if !removed_after_drain(&e) {
-                warn_leaf_left_behind(
+                report_left_behind(
                     leaf_path,
+                    &dir,
+                    &e,
+                    // Nothing of a child's was ever in it.
+                    Arrival::MovedIn,
                     format_args!(
                         "rmdir failed ({}) after its creation failed ({})",
                         crate::error::Report(&e),
@@ -2023,8 +2190,8 @@ pub(crate) fn create_leaf_under(
     // and before exec, where the fd is still open.
     //
     // Then move it to fd 3 or above. `open` takes the lowest free number, so with 0, 1 or 2
-    // closed here the fd would share its number with one of the child's stdio slots, which std
-    // `dup2`s into place before any pre_exec runs: the placement write would land in the
+    // closed here the fd would share its number with one of the child's stdio slots, which the
+    // child `dup2`s into place before its placement step: the placement write would land in the
     // caller's stdio target instead, and report a placement that never happened.
     let procs_path = leaf_path.join("cgroup.procs");
     let procs_fd = dir
@@ -2074,8 +2241,7 @@ pub(crate) fn create_leaf_under(
         watch: Box::new(Watcher::new(Some(watch), leaf_name.clone().into())),
         procs_fd: Some(procs_fd),
         verdict: Some(PlacementReport::NotReported),
-        entered: false,
-        unproven: false,
+        settled: PlacementReport::NotReported,
         cgroup_path: None,
         abandoned: false,
         armed: AtomicBool::new(true),
@@ -2191,6 +2357,10 @@ mod leaf_state_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "leaf_kernel_tests.rs"]
 mod leaf_kernel_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "leaf_hidden_member_tests.rs"]
+mod leaf_hidden_member_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "leaf_drained_root_tests.rs"]

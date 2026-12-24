@@ -1,6 +1,8 @@
 //! The batch gate: refuse every program token Windows would resolve to a `.bat`/`.cmd`, because
 //! `std::process` hands those to cmd.exe, whose escaping this crate does not implement
 //! (CVE-2024-24576).
+//!
+//! Only a Windows spawn asks it. The rule itself reads nothing of the host, so its tests run on every host.
 
 use crate::error::Error;
 
@@ -13,7 +15,7 @@ use streams::is_batch_program;
 use walk::win32_effective_file_name;
 
 /// The prefix Win32 acts on: everything before the first interior NUL, where `CreateProcessW` and
-/// `PCWSTR` stop. Equal (and borrowed) when there is no NUL, which is how [`reject_batch_path_on`]
+/// `PCWSTR` stop. Equal (and borrowed) when there is no NUL, which is how [`reject_batch_path`]
 /// detects one without a platform-specific byte view at its own call site.
 ///
 /// Host-independent on purpose — it computes the same prefix everywhere, which is what lets a
@@ -62,20 +64,8 @@ const VERBATIM_DOTDOT: &str = "a \\\\?\\ path is never normalised, so `..` is a 
 /// (`build_std_command`), the raw one (`windows_raw::reject_batch_program`), and the elevated
 /// `ShellExecuteEx` launch.
 ///
-/// The rule, and why each half is a fact about Win32, is in [`reject_batch_path_on`]; this asks it
-/// for the running host's verdict.
-pub(crate) fn reject_batch_path(prog: &std::path::Path) -> Result<(), Error> {
-    reject_batch_path_on(prog, cfg!(windows))
-}
-
-/// PURE given `win32`: the gate's rule with the platform as DATA rather than a `cfg!` buried in
-/// it, so one host can ask for either verdict — the same reason `elevation::plan::Host` carries
-/// its `Os`. Both are pinned from any host by `batch_gate_tests`, which matters because the Windows
-/// branch — the whole `win32_effective_file_name` -> `is_batch_program` composition, where every
-/// subtlety lives — would otherwise be covered by the two Windows CI lanes alone. Reading `cfg!`
-/// here would have let a regression back to the extension-based reading pass unnoticed off
-/// Windows; see `reject_batch_path_on_windows_refuses_every_spelling_that_reaches_a_batch_file`
-/// for the cross-platform harness that catches it.
+/// Both halves are facts about Win32, so no other host asks: a `.bat` is an ordinary executable there, and a
+/// NUL is refused by `crate::lookup` (`refuse_nul`), which reads every program name on Linux and macOS.
 ///
 /// This gate is LIVE on the std path today, not merely a guard for some future backend. Rust's
 /// own `std::process` detects a `.bat`/`.cmd` program, swaps it for `cmd.exe` and builds a batch
@@ -83,7 +73,7 @@ pub(crate) fn reject_batch_path(prog: &std::path::Path) -> Result<(), Error> {
 /// anything slipping past here is handed to exactly the quoting layer cosca has not implemented.
 /// It goes live a second way once `ShellExecuteEx` is gated, which has no such backstop.
 ///
-/// An interior NUL is refused FIRST, under both verdicts, because `\0` is not a path separator
+/// An interior NUL is refused FIRST, because `\0` is not a path separator
 /// and neither `Path::extension()` nor the component walk below stops at one — so the name tested
 /// is the INVERSE of what Win32 loads on each of the two NUL/batch shapes:
 ///
@@ -93,16 +83,9 @@ pub(crate) fn reject_batch_path(prog: &std::path::Path) -> Result<(), Error> {
 ///   no batch file — so the batch refusal would blame CVE-2024-24576 for a program that does not
 ///   carry that vector, and interpolate a raw U+0000 into a message bound for logs and terminals.
 ///
-/// Refusing the NUL outright settles both shapes, and makes this gate SELF-SUFFICIENT rather than
-/// a rule each caller must order its own NUL check in front of — the std backend, the DEFAULT
-/// Windows path, has none to order. The reason given differs by verdict because the facts do: off
-/// Win32 nothing truncates, so the token simply names no file.
-///
-/// The batch half is `win32`-only, because it too is a fact about Win32 rather than the request:
-/// Win32 routes a `.bat`/`.cmd` through cmd.exe, which is what CVE-2024-24576 needs. Elsewhere a
-/// clean `deploy.bat` is an ordinary executable the host runs, so refusing it would report "not
-/// supported on windows" about a Linux or macOS host that runs it fine — and send its caller to
-/// audit a batch vector that cannot reach them.
+/// Refusing the NUL outright settles both shapes, so no caller has to order a NUL check of its own in
+/// front of this gate. For a `raw_executable()` program and for the elevated launch it is the only refusal
+/// in a release build. The std backend's `lookup::windows::Name::new`, after the gate, refuses a NUL too.
 ///
 /// A path that resolves to NO NAME of its own is refused too, not accepted. std does not test the
 /// string it was given: it runs the program through `GetFullPathNameW` (or the PATH search) and
@@ -119,22 +102,15 @@ pub(crate) fn reject_batch_path(prog: &std::path::Path) -> Result<(), Error> {
 /// other — see [`win32_effective_file_name`].
 ///
 /// A verbatim (`\\?\`) path is judged by a rule of its own — see [`verbatim_refusal`].
-pub(super) fn reject_batch_path_on(prog: &std::path::Path, win32: bool) -> Result<(), Error> {
+pub(crate) fn reject_batch_path(prog: &std::path::Path) -> Result<(), Error> {
     let loaded = win32_prefix(prog);
     if loaded.as_os_str() != prog.as_os_str() {
         // A literal: interpolating the token would put a raw U+0000 into a message bound for logs
         // and terminals, which is half of what this gate is removing.
         return Err(Error::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            if win32 {
-                "the program path contains an embedded NUL, which Win32 would silently truncate"
-            } else {
-                "the program path contains an embedded NUL, so it names no file"
-            },
+            "the program path contains an embedded NUL, which Win32 would silently truncate",
         )));
-    }
-    if !win32 {
-        return Ok(());
     }
     // Past the early return `loaded` and `prog` are the same string, so the rest reads `prog`.
     let text = prog.as_os_str().to_string_lossy();

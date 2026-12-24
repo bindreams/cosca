@@ -4,6 +4,8 @@ use std::os::fd::AsFd as _;
 use crate::containment::cgroup::test_support::{entered_leaf_at, handle_of, pidfd_of};
 #[cfg(target_os = "linux")]
 use crate::containment::cgroup::test_support::{entered_real_leaf, entered_real_leaf_of};
+#[cfg(target_os = "linux")]
+use crate::containment::cgroup::PlacedIn;
 use crate::containment::cgroup::{DrainStep, LeafError, NotEntered, NotPlaced, PlacementReport};
 #[cfg(target_os = "linux")]
 use crate::test_child::{blocker, blocker_with, StdChild};
@@ -1031,10 +1033,11 @@ fn a_member_still_in_the_leaf_is_reached_by_the_kill_and_one_that_left_is_not(#[
     gone.wait().expect("reap the member");
     leaf.kill.record(Ok(()));
 
-    let (reached, unobserved) = leaf.reached_by_kill([inside_id, outside_id, gone_id].map(listed_before).to_vec());
+    let listed = [inside_id, outside_id, gone_id].map(listed_before).to_vec();
+    let placing = leaf.reached_by_kill(listed, PlacedIn::KillsCall);
 
-    assert_eq!(reached, [inside_id, gone_id]);
-    assert!(unobserved.is_empty(), "every member could be placed: {unobserved:?}");
+    assert_eq!(placing.reached, [inside_id, gone_id]);
+    assert!(placing.unplaced.is_empty(), "every member could be placed: {placing:?}");
     for (member, who) in [
         (&mut inside, "the member in the leaf"),
         (&mut outside, "the member outside"),
@@ -1074,12 +1077,12 @@ fn a_member_of_another_uid_still_in_the_leaf_is_reached_by_the_kill(#[fixture(cg
     );
     leaf.kill.record(Ok(()));
 
-    let (reached, unplaced) = leaf.reached_by_kill(listed);
+    let placing = leaf.reached_by_kill(listed, PlacedIn::KillsCall);
 
-    assert_eq!(reached, [other_id]);
+    assert_eq!(placing.reached, [other_id]);
     assert!(
-        unobserved.is_empty() && unplaced.is_empty(),
-        "{unobserved:?} {unplaced:?}"
+        unobserved.is_empty() && placing.unplaced.is_empty(),
+        "{unobserved:?} {placing:?}"
     );
     assert_eq!(
         other.try_wait().expect("look at the member"),
@@ -1106,22 +1109,22 @@ fn a_member_whose_place_cannot_be_checked_after_the_kill_is_an_unobserved_error(
     let leaf = leaf.asking_for_test(spawn_kernel(kernel));
     leaf.kill.record(Ok(()));
 
-    let (reached, unobserved) = leaf.reached_by_kill(vec![listed_before(unplaced_id)]);
+    let placing = leaf.reached_by_kill(vec![listed_before(unplaced_id)], PlacedIn::KillsCall);
+    let unobserved = placing.unplaced;
 
     assert!(
-        reached.is_empty(),
+        placing.reached.is_empty(),
         "a member that cannot be placed is not claimed reached"
     );
     assert_eq!(unobserved.len(), 1, "it is reported: {unobserved:?}");
-    let report = crate::error::said(unobserved[0].why());
+    let report = crate::error::said(&unobserved[0].why);
     assert!(
         report.contains(&unplaced_id.pid().to_string()) && report.contains("exit cannot be observed"),
         "the error names the member and what is left undone: {report}"
     );
     assert_eq!(
-        unobserved[0].pid,
-        Some(unplaced_id.pid()),
-        "the member's pid is carried with the error: {unobserved:?}"
+        unobserved[0].member.id, unplaced_id,
+        "the member is carried with the error: {unobserved:?}"
     );
     unplaced.kill().expect("end the member");
     _ = unplaced.wait();
@@ -1179,7 +1182,7 @@ fn the_wait_over_a_leafs_listed_members_blocks_on_a_running_member(#[fixture(cgr
 }
 
 /// The parent's `cgroup.procs` fd stays close-on-exec for as long as the parent holds it. The
-/// child's `pre_exec` write needs it only between `fork` and `exec`, where a CLOEXEC fd is still
+/// child's placement write needs it only between `fork` and `exec`, where a CLOEXEC fd is still
 /// open; any other program this process starts meanwhile must not inherit a writable
 /// `cgroup.procs`, through which it could move itself into the leaf and be killed with it.
 #[cfg(target_os = "linux")]
@@ -1350,6 +1353,108 @@ fn create_leaf_under_reports_a_leaf_its_unwind_could_not_remove() {
     );
 }
 
+/// A leaf whose creation failed and that cannot be removed names what holds it, as every removal
+/// does. Nothing of a child's was ever in it, so a look that names nothing lists the outside causes.
+///
+/// Mutants: that report does not say what holds the leaf; it lists no outside cause.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_leaf_left_by_its_failed_creation_names_who_holds_it(#[fixture(cgroup)] _group: &Group) {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::WalkStep;
+
+    crate::log_capture::install();
+    let probe = lane_leaf();
+    let own = probe.leaf_path.parent().expect("a leaf has a parent").to_path_buf();
+    drop(probe);
+
+    for unlisted in [false, true] {
+        fault::set_force_kill_check_errno(libc::EIO);
+        // A child cgroup: the kernel refuses the unwind's `rmdir` with `EBUSY`.
+        fault::set_force_occupy_before_unwind(true);
+        let listing = unlisted.then(|| fault::fail_walk_step(".", WalkStep::List, libc::EIO));
+
+        let mark = crate::log_capture::mark();
+        let err = match crate::containment::cgroup::create_leaf_under(
+            &own,
+            &crate::identity::spawn_kernel(crate::identity::HostKernel),
+            None,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("the forced cgroup.kill check must fail the creation"),
+        };
+        drop(listing);
+        let LeafError::CheckKill { path, .. } = err else {
+            panic!("got {err:?}");
+        };
+        let leaf = path.parent().expect("cgroup.kill is in the leaf");
+        let name = leaf.file_name().expect("a name").to_string_lossy().into_owned();
+        let warns = crate::log_capture::warns_since(mark, &name);
+        std::fs::remove_dir(leaf.join("occupant")).expect("remove the child cgroup");
+        std::fs::remove_dir(leaf).expect("remove the leaf");
+
+        assert_eq!(warns.len(), 1, "the leaf left behind is reported, once: {warns:?}");
+        let warning = &warns[0];
+        assert!(warning.contains("after its creation failed ("), "{warning}");
+        if unlisted {
+            assert!(
+                warning.contains("its child cgroups could not all be listed ("),
+                "{warning}"
+            );
+            assert!(warning.contains(ANY_OF_THEM), "{warning}");
+        } else {
+            assert!(warning.contains("; child cgroup \"occupant\" made in it"), "{warning}");
+        }
+    }
+}
+
+/// A leaf that was made, could not be opened and cannot be removed says what holds it: a mount, where the
+/// open met one, and otherwise the outside causes, since nothing of a child's was ever in it.
+///
+/// Mutants: that report says neither; it lists the causes where the open met a mount.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_leaf_that_can_be_neither_opened_nor_removed_says_what_holds_it(#[fixture(cgroup)] _group: &Group) {
+    use crate::containment::cgroup::fault;
+
+    crate::log_capture::install();
+    let probe = lane_leaf();
+    let own = probe.leaf_path.parent().expect("a leaf has a parent").to_path_buf();
+    drop(probe);
+
+    for (errno, held) in [(libc::EXDEV, "a mount is on it"), (libc::EMFILE, ANY_OF_THEM)] {
+        fault::set_force_leaf_open_failure(errno);
+        // A child cgroup: the kernel refuses the `rmdir` with `EBUSY`.
+        fault::set_force_occupy_before_unwind(true);
+
+        let mark = crate::log_capture::mark();
+        let err = match crate::containment::cgroup::create_leaf_under(
+            &own,
+            &crate::identity::spawn_kernel(crate::identity::HostKernel),
+            None,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("the forced open failure must fail the creation"),
+        };
+        assert!(!fault::occupy_before_unwind_armed(), "the leaf was not occupied");
+        let LeafError::CreateLeafDir { path, .. } = err else {
+            panic!("got {err:?}");
+        };
+        let name = path.file_name().expect("a name").to_string_lossy().into_owned();
+        let warns = crate::log_capture::warns_since(mark, &name);
+        std::fs::remove_dir(path.join("occupant")).expect("remove the child cgroup");
+        std::fs::remove_dir(&path).expect("remove the leaf");
+
+        assert_eq!(warns.len(), 1, "the leaf left behind is reported, once: {warns:?}");
+        let said = format!(
+            "rmdir failed ({}) after it could not be opened ({}); {held}; it stays on this host",
+            std::io::Error::from_raw_os_error(libc::EBUSY),
+            std::io::Error::from_raw_os_error(errno)
+        );
+        assert!(warns[0].contains(&said), "{said:?} in {}", warns[0]);
+    }
+}
+
 /// A `cgroup.kill` the kernel cannot even look up is not a missing one: the errno is the
 /// diagnosis, and "the kernel is older than 5.14" would be a confident false cause. The lookup is
 /// through the held leaf directory, where a temp directory yields only `ENOENT`, so the fault
@@ -1469,7 +1574,7 @@ fn terminate_reads_an_already_removed_leaf_as_a_completed_teardown() {
     assert!(
         matches!(
             tree.terminate(0, None, None, crate::containment::TreeStop::default()),
-            (crate::containment::TerminateOutcome::NoneReached { result: Ok(()) }, _)
+            crate::containment::TerminateOutcome::NoneReached { result: Ok(()) }
         ),
         "terminate and hard_kill must agree about an already-gone leaf"
     );
@@ -2185,17 +2290,33 @@ fn an_armed_drop_whose_leaf_a_third_party_removes_reports_nothing() {
     );
 }
 
-/// An `rmdir` that fails `EBUSY` after the kill, drain and sweep is terminal: `Drop` tries once,
-/// then reports the leaf once, naming what can have held it. A retry would only make a third
-/// party's race rarer, never impossible.
+/// The report of a child whose placement write failed: it never entered the leaf.
 #[cfg(target_os = "linux")]
-#[skuld::test]
-fn an_armed_drop_reports_an_rmdir_refused_after_its_drain_once_without_retrying() {
+const WRITE_FAILED: PlacementReport = PlacementReport::WriteFailed(libc::EBADF);
+
+/// What a report of a leaf left behind lists when a look finds nothing that holds it.
+#[cfg(target_os = "linux")]
+const ANY_OF_THEM: &str = "it was one of: a process moved into it, a child cgroup made in it, or a mount on it \
+                           or on a child cgroup";
+
+/// What a report of a leaf left behind says when a look finds nothing that holds it.
+#[cfg(target_os = "linux")]
+const NOTHING_FOUND: &str =
+    "a look after it found no process, child cgroup or mount (what held it is gone since, or it \
+                             has a mount that the directory cosca holds does not show, such as one made in a mount \
+                             namespace entered after the leaf was made)";
+
+/// Drops an armed fake leaf whose `rmdir` answers `EBUSY` once it has drained, after `shape` has put
+/// into its directory what the look is to find there. Asserts that the drop tries that `rmdir` once
+/// and warns once, and answers the warning.
+#[cfg(target_os = "linux")]
+fn warning_of_a_fake_leaf_refused_after_its_drain(name: &str, shape: impl FnOnce(&std::path::Path)) -> String {
     use crate::containment::cgroup::fault;
     use crate::containment::cgroup::test_support::FakeLeaf;
 
     crate::log_capture::install();
-    let fake = FakeLeaf::new("cosca-refused-after-drain", true);
+    let fake = FakeLeaf::new(name, true);
+    shape(&fake.leaf);
     let (leaf, events) = (fake.leaf.clone(), fake.events.clone());
     let drained_rmdirs = std::rc::Rc::new(std::cell::Cell::new(0));
     let counted = drained_rmdirs.clone();
@@ -2215,20 +2336,1193 @@ fn an_armed_drop_reports_an_rmdir_refused_after_its_drain_once_without_retrying(
     drop(actor);
     fault::take_rmdir_hook();
 
-    let records = crate::log_capture::records_since(mark, "cosca-refused-after-drain");
+    let records = crate::log_capture::records_since(mark, name);
     assert_eq!(drained_rmdirs.get(), 1, "one rmdir after the drain, no retry");
     assert_eq!(
-        crate::log_capture::levels_since(mark, "cosca-refused-after-drain"),
+        crate::log_capture::levels_since(mark, name),
         vec![log::Level::Warn],
         "reported once, got {records:?}"
     );
-    for cause in ["moved into it after the kill", "child cgroup", "mount"] {
-        assert!(
-            records[0].contains(cause),
-            "the report must name {cause:?}: {}",
-            records[0]
-        );
+    records[0].clone()
+}
+
+/// An `rmdir` that fails `EBUSY` after the kill, drain and sweep is terminal: `Drop` tries once,
+/// then reports the leaf once. A retry would only make a third party's race rarer, never
+/// impossible. A look that finds nothing holding the leaf says so, and lists what can have held it.
+///
+/// Mutant: a look that found nothing lists nothing.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn an_armed_drop_reports_an_rmdir_refused_after_its_drain_once_without_retrying() {
+    let warning = warning_of_a_fake_leaf_refused_after_its_drain("cosca-refused-after-drain", |_| {});
+    assert!(
+        warning.contains("a look after it found no process, child cgroup or mount"),
+        "{warning}"
+    );
+    assert!(warning.contains(ANY_OF_THEM), "{warning}");
+}
+
+/// Each pid the leaf lists is named once, and a member with no pid in this namespace, or a line that
+/// is no pid, is said as what it is.
+///
+/// Mutants: a pid listed twice is named twice; a listed `0` is named as a pid; a line that is no pid
+/// is dropped.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_leaf_left_behind_names_each_listed_process_once() {
+    let warning = warning_of_a_fake_leaf_refused_after_its_drain("cosca-refused-listing", |leaf| {
+        std::fs::write(leaf.join("cgroup.procs"), "7\n0\n7\nx\n").expect("write cgroup.procs");
+    });
+    assert!(
+        warning.contains(
+            "process 7 moved into it, a process in a pid namespace this one cannot see moved into it, \
+             its cgroup.procs listed \"x\", which is no pid"
+        ),
+        "{warning}"
+    );
+    assert!(!warning.contains(ANY_OF_THEM), "{warning}");
+}
+
+/// A look that cannot read something names it with its error, and lists what can have held the leaf.
+///
+/// Mutants: a failed read is taken for an empty one; its error is left out.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_leaf_left_behind_names_what_could_not_be_read() {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::WalkStep;
+
+    // The sweep lists the leaf once before the look does.
+    let _listing = fault::fail_walk_step_after(".", WalkStep::List, libc::EIO, 1);
+    let warning = warning_of_a_fake_leaf_refused_after_its_drain("cosca-refused-unread", |leaf| {
+        let procs = leaf.join("cgroup.procs");
+        std::fs::remove_file(&procs).expect("remove cgroup.procs");
+        // Through a link: the sweep removes an empty directory.
+        std::os::unix::fs::symlink("/", &procs).expect("make a cgroup.procs that cannot be read");
+    });
+
+    for (read, errno) in [
+        ("its cgroup.procs could not be read", libc::EISDIR),
+        ("its child cgroups could not all be listed", libc::EIO),
+    ] {
+        let clause = format!("{read} ({}", std::io::Error::from_raw_os_error(errno));
+        assert!(warning.contains(&clause), "{clause:?} in {warning}");
     }
+    assert!(warning.contains(ANY_OF_THEM), "{warning}");
+    assert!(!warning.contains("found no process"), "{warning}");
+}
+
+/// Runs `end`, a teardown of the leaf at `path`, and answers the one warning it made about it.
+#[cfg(target_os = "linux")]
+fn the_one_warning_about(path: &std::path::Path, end: impl FnOnce()) -> String {
+    crate::log_capture::install();
+    let name = path.file_name().expect("a name").to_string_lossy().into_owned();
+    let mark = crate::log_capture::mark();
+    end();
+    let warns = crate::log_capture::warns_since(mark, &name);
+    assert_eq!(warns.len(), 1, "the leaf left behind is reported, once: {warns:?}");
+    warns[0].clone()
+}
+
+/// Does `act` just before the second `rmdir` of a leaf on this thread, the one after a teardown's
+/// sweep, and lets the production removal run.
+#[cfg(target_os = "linux")]
+fn before_the_second_rmdir(mut act: impl FnMut() + 'static) -> crate::containment::cgroup::fault::ObserveRmdirs {
+    let mut rmdirs = 0;
+    crate::containment::cgroup::fault::observe_rmdirs(move |_| {
+        rmdirs += 1;
+        if rmdirs == 2 {
+            act();
+        }
+    })
+}
+
+/// Moves `pid` into the leaf at `path` once its teardown has swept it.
+#[cfg(target_os = "linux")]
+fn move_in_after_the_sweep(path: &std::path::Path, pid: u32) -> crate::containment::cgroup::fault::ObserveRmdirs {
+    let procs = path.join("cgroup.procs");
+    before_the_second_rmdir(move || std::fs::write(&procs, pid.to_string()).expect("move a process in"))
+}
+
+/// A process another party moves into a drained leaf is what holds it: the report names it, and no
+/// cause that does not apply.
+///
+/// Mutant: the look finds nothing.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_leaf_refused_after_its_drain_names_the_process_that_moved_in(#[fixture(cgroup)] _group: &Group) {
+    let (leaf, member) = entered_real_leaf();
+    let path = leaf.leaf_path.clone();
+    let (intruder, _) = cat_member();
+    let pid = intruder.id();
+
+    let moving = move_in_after_the_sweep(&path, pid);
+    let warning = the_one_warning_about(&path, || drop(leaf));
+    drop(moving);
+    drop((member, intruder));
+    crate::containment::cgroup::test_support::remove_drained_leaf(&path);
+
+    assert!(warning.contains(&format!("process {pid} moved into it")), "{warning}");
+    assert!(
+        !warning.contains("child cgroup") && !warning.contains("mount"),
+        "{warning}"
+    );
+}
+
+/// A child cgroup another party makes in a swept leaf is named; the cgroups under it are not.
+///
+/// Mutants: the look does not list the leaf's children; it names their descendants.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_leaf_refused_after_its_drain_names_the_child_cgroup_made_in_it(#[fixture(cgroup)] _group: &Group) {
+    let (leaf, member) = entered_real_leaf();
+    let path = leaf.leaf_path.clone();
+    let (late, deeper) = (path.join("late"), path.join("late/deeper"));
+
+    let (made_late, made_deeper) = (late.clone(), deeper.clone());
+    let making = before_the_second_rmdir(move || {
+        std::fs::create_dir(&made_late).expect("make a cgroup in the leaf");
+        std::fs::create_dir(&made_deeper).expect("make a cgroup under it");
+    });
+    let warning = the_one_warning_about(&path, || drop(leaf));
+    drop(making);
+    drop(member);
+    std::fs::remove_dir(&deeper).expect("remove the deeper cgroup");
+    std::fs::remove_dir(&late).expect("remove the child cgroup");
+    crate::containment::cgroup::test_support::remove_drained_leaf(&path);
+
+    assert!(warning.contains("child cgroup \"late\" made in it"), "{warning}");
+    assert!(
+        !warning.contains("deeper") && !warning.contains("process") && !warning.contains("mount"),
+        "{warning}"
+    );
+}
+
+/// The leaf of a tree that opted out of teardown and exited on its own is swept and removed without a
+/// kill: a process that moves in after the sweep is named.
+///
+/// Mutant: the report after that sweep does not say what holds the leaf.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_leaf_refused_after_a_tree_exited_on_its_own_names_the_process_that_moved_in(#[fixture(cgroup)] _group: &Group) {
+    let (leaf, mut member) = entered_real_leaf();
+    let path = leaf.leaf_path.clone();
+    // Closes the member's stdin: it exits on its own.
+    member.wait().expect("reap the member");
+    // An empty child cgroup, so that the first `rmdir` of the drained leaf fails.
+    std::fs::create_dir(path.join("early")).expect("make a cgroup in the leaf");
+    leaf.disarm();
+    let (intruder, _) = cat_member();
+    let pid = intruder.id();
+
+    let moving = move_in_after_the_sweep(&path, pid);
+    let warning = the_one_warning_about(&path, || drop(leaf));
+    drop(moving);
+    drop(intruder);
+    crate::containment::cgroup::test_support::remove_drained_leaf(&path);
+
+    assert!(warning.contains("after its sweep"), "{warning}");
+    assert!(warning.contains(&format!("process {pid} moved into it")), "{warning}");
+}
+
+/// A leaf its child never entered is removed without a kill: whatever holds it is another party's,
+/// and is named.
+///
+/// Mutant: the report of a never-entered leaf does not say what holds it.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_leaf_its_child_never_entered_names_who_holds_it(#[fixture(cgroup)] _group: &Group) {
+    let mut leaf = lane_leaf();
+    let path = leaf.leaf_path.clone();
+    let (intruder, _) = cat_member();
+    let pid = intruder.id();
+    place(&intruder, &path);
+    leaf.record_placement(WRITE_FAILED);
+    leaf.take_placement(handle_of(std::process::id(), &pidfd_of(std::process::id())))
+        .expect_err("a child that reported a failed write never entered");
+
+    let warning = the_one_warning_about(&path, || leaf.remove_unentered());
+    drop(intruder);
+    crate::containment::cgroup::test_support::remove_drained_leaf(&path);
+
+    assert!(warning.contains("cgroup.kill not written"), "{warning}");
+    assert!(warning.contains(&format!("process {pid} moved into it")), "{warning}");
+}
+
+/// An abandoned spawn's leaf that holds nothing of its child's names who holds it.
+///
+/// Mutant: that report does not say what holds the leaf.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn an_abandoned_leaf_holding_nothing_of_its_childs_names_who_holds_it(#[fixture(cgroup)] _group: &Group) {
+    let mut leaf = lane_leaf();
+    let path = leaf.leaf_path.clone();
+    let (intruder, _) = cat_member();
+    let pid = intruder.id();
+    place(&intruder, &path);
+
+    leaf.record_placement(WRITE_FAILED);
+    let warning = the_one_warning_about(&path, || {
+        leaf.abandon_without_child(&mut crate::containment::cgroup::NoWarn)
+    });
+    drop(leaf);
+    drop(intruder);
+    crate::containment::cgroup::test_support::remove_drained_leaf(&path);
+
+    assert!(warning.contains("after its spawn was abandoned"), "{warning}");
+    assert!(warning.contains(&format!("process {pid} moved into it")), "{warning}");
+}
+
+/// An abandoned spawn's leaf whose child cgroups were swept, and whose `rmdir` still fails, names who
+/// holds it.
+///
+/// Mutant: the report of that second failure does not say what holds the leaf.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn an_abandoned_leaf_refused_after_its_sweep_names_who_holds_it(#[fixture(cgroup)] _group: &Group) {
+    let mut leaf = lane_leaf();
+    let path = leaf.leaf_path.clone();
+    std::fs::create_dir(path.join("early")).expect("make a cgroup in the leaf");
+    let (intruder, _) = cat_member();
+    let pid = intruder.id();
+
+    let moving = move_in_after_the_sweep(&path, pid);
+    leaf.record_placement(WRITE_FAILED);
+    let warning = the_one_warning_about(&path, || {
+        leaf.abandon_without_child(&mut crate::containment::cgroup::NoWarn)
+    });
+    drop(moving);
+    drop(leaf);
+    drop(intruder);
+    crate::containment::cgroup::test_support::remove_drained_leaf(&path);
+
+    assert!(warning.contains("but rmdir failed again"), "{warning}");
+    assert!(warning.contains(&format!("process {pid} moved into it")), "{warning}");
+}
+
+/// An abandoned spawn's leaf whose child cgroups could not be swept names who holds it.
+///
+/// Mutant: that report does not say what holds the leaf.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn an_abandoned_leaf_that_cannot_be_swept_names_who_holds_it(#[fixture(cgroup)] _group: &Group) {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::WalkStep;
+
+    let mut leaf = lane_leaf();
+    let path = leaf.leaf_path.clone();
+    let (intruder, _) = cat_member();
+    let pid = intruder.id();
+    place(&intruder, &path);
+    let listing = fault::fail_walk_step(".", WalkStep::List, libc::EIO);
+
+    leaf.record_placement(WRITE_FAILED);
+    let warning = the_one_warning_about(&path, || {
+        leaf.abandon_without_child(&mut crate::containment::cgroup::NoWarn)
+    });
+    drop(listing);
+    drop(leaf);
+    drop(intruder);
+    crate::containment::cgroup::test_support::remove_drained_leaf(&path);
+
+    assert!(warning.contains("a child cgroup could not be removed"), "{warning}");
+    assert!(warning.contains(&format!("process {pid} moved into it")), "{warning}");
+}
+
+/// An `rmdir` refused for another reason than `EBUSY` is not blamed on anything in the leaf.
+///
+/// Mutant: the leaf is looked into whatever the `rmdir` answered.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn an_rmdir_refused_for_another_reason_is_reported_without_a_look() {
+    use crate::containment::cgroup::fault;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cosca-refused-otherwise");
+    std::fs::create_dir(&path).expect("create the leaf");
+    std::fs::write(path.join("cgroup.procs"), "7\n").expect("write cgroup.procs");
+    let mut leaf = crate::containment::cgroup::CgroupLeaf::for_test_at(path.clone());
+    leaf.record_placement(WRITE_FAILED);
+    fault::set_rmdir_hook(|_| Err(std::io::Error::from_raw_os_error(libc::EPERM)));
+
+    let warning = the_one_warning_about(&path, || {
+        leaf.abandon_without_child(&mut crate::containment::cgroup::NoWarn)
+    });
+    fault::take_rmdir_hook();
+
+    assert!(
+        !warning.contains("process 7") && !warning.contains("it was one of"),
+        "{warning}"
+    );
+}
+
+/// A tree that opted out and whose kill failed still runs in the leaf: its processes are named as in
+/// it, not as having moved in.
+///
+/// Mutants: that report does not say what holds the leaf; it says the processes moved in.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_leaf_whose_kill_failed_names_the_processes_still_in_it(#[fixture(cgroup)] _group: &Group) {
+    let (leaf, member) = entered_real_leaf();
+    let path = leaf.leaf_path.clone();
+    let pid = member.id();
+    {
+        let _refused = crate::containment::cgroup::fault::fail_next_kill_write();
+        leaf.hard_kill().expect_err("the kill write fails");
+    }
+    leaf.disarm();
+
+    let warning = the_one_warning_about(&path, || drop(leaf));
+    drop(member);
+    crate::containment::cgroup::test_support::remove_drained_leaf(&path);
+
+    assert!(warning.contains("is still running"), "{warning}");
+    assert!(warning.contains(&format!("process {pid} is in it")), "{warning}");
+    assert!(!warning.contains("moved into it"), "{warning}");
+}
+
+/// Drops an armed real leaf with a mount over its cgroup `mounted`, a child or one under a child, and
+/// answers the warning. The cgroup `late`, relative to the leaf, is made after the sweep, and `unread`,
+/// as the look's walk names it, has a `cgroup.procs` that fails with `EIO`.
+#[cfg(target_os = "linux")]
+fn warning_of_a_leaf_with_a_mount_on(
+    mounted: &'static str,
+    late: Option<&'static str>,
+    unread: Option<&str>,
+) -> String {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::WalkStep;
+
+    crate::log_capture::install();
+    let unread = unread.map(str::to_owned);
+    let (path, warning) = std::thread::spawn(move || {
+        enter_a_private_mount_namespace();
+        let (leaf, mut member) = entered_real_leaf();
+        let stdin = member.stdin.take().expect("piped stdin");
+        let path = leaf.leaf_path.clone();
+        std::fs::create_dir_all(path.join(mounted)).expect("make the cgroups to mount over");
+        mount_a_tmpfs_over(&path.join(mounted));
+        // Released after Drop's `hard_kill()`; see `drop_under_a_mount`.
+        let mut stdin = Some(stdin);
+        let _guard = on_each_drain_block(move || {
+            if let Some(mut s) = stdin.take() {
+                crate::test_child::write_to_possibly_dead_stdin(&mut s, b"x");
+            }
+        });
+        let made = late.map(|late| path.join(late));
+        let _making = before_the_second_rmdir(move || {
+            if let Some(made) = &made {
+                std::fs::create_dir(made).expect("make a cgroup in the leaf");
+            }
+        });
+        let _read = unread.map(|at| fault::fail_walk_step(&at, WalkStep::Procs, libc::EIO));
+        let warning = the_one_warning_about(&path, || drop(leaf));
+        (path, warning)
+    })
+    .join()
+    .expect("the dropping thread");
+    // Outside the dropping thread's namespace nothing is mounted.
+    if let Some(late) = late {
+        std::fs::remove_dir(path.join(late)).expect("remove the cgroup made late");
+    }
+    for cgroup in std::path::Path::new(mounted).ancestors() {
+        if cgroup.as_os_str().is_empty() {
+            continue;
+        }
+        std::fs::remove_dir(path.join(cgroup)).expect("remove a cgroup of the leaf");
+    }
+    crate::containment::cgroup::test_support::remove_drained_leaf(&path);
+    warning
+}
+
+/// A mount on a child cgroup keeps the sweep from removing it: the report names the child and its
+/// mount.
+///
+/// Mutants: the child is named alone; the mount is said as the `errno` it is met with.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn cgroup_a_leaf_held_by_a_mount_on_a_child_cgroup_names_both(#[fixture(cgroup)] _group: &Group) {
+    let warning = warning_of_a_leaf_with_a_mount_on("late", None, None);
+    assert!(
+        warning.contains("child cgroup \"late\" (a mount is on it or under it) made in it"),
+        "{warning}"
+    );
+}
+
+/// A mount under a child cgroup is said beside a failed read of the child's processes, in it or under
+/// it.
+///
+/// Mutants: a failed read of the child's own processes hides the mount; one under the child does.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn cgroup_a_mount_under_a_child_whose_processes_cannot_be_read_is_said(#[fixture(cgroup)] _group: &Group) {
+    // The walk of a child's subtree names a cgroup relative to that child: `./unread`.
+    for unread in ["./child", "./unread"] {
+        let warning = warning_of_a_leaf_with_a_mount_on("child/mounted", Some("child/unread"), Some(unread));
+        let said = format!(
+            "child cgroup \"child\" (a mount is on it or under it, its processes could not all be read: {}) made in it",
+            std::io::Error::from_raw_os_error(libc::EIO)
+        );
+        assert!(warning.contains(&said), "{unread}: {said:?} in {warning}");
+    }
+}
+
+/// The processes in a child cgroup, and in the cgroups under it, hold the leaf as much as the child
+/// does: each is named with that child, and a child with none is named alone.
+///
+/// Mutants: a child's processes are not read; only those in it are; only those under it are.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_leaf_left_behind_names_the_processes_in_and_under_each_child(#[fixture(cgroup)] _group: &Group) {
+    let (leaf, member) = entered_real_leaf();
+    let path = leaf.leaf_path.clone();
+    let (late, deeper, bare) = (path.join("late"), path.join("late/deeper"), path.join("bare"));
+    let (in_late, _) = cat_member();
+    let (in_deeper, _) = cat_member();
+    let pids = [in_late.id(), in_deeper.id()];
+
+    let (made_late, made_deeper, made_bare) = (late.clone(), deeper.clone(), bare.clone());
+    let making = before_the_second_rmdir(move || {
+        for dir in [&made_late, &made_deeper, &made_bare] {
+            std::fs::create_dir(dir).expect("make a cgroup in the leaf");
+        }
+        for (pid, dir) in [(pids[0], &made_late), (pids[1], &made_deeper)] {
+            std::fs::write(dir.join("cgroup.procs"), pid.to_string()).expect("move a process in");
+        }
+    });
+    let warning = the_one_warning_about(&path, || drop(leaf));
+    drop(making);
+    drop((member, in_late, in_deeper));
+    for dir in [&deeper, &late, &bare] {
+        crate::containment::cgroup::test_support::remove_drained_leaf(dir);
+    }
+    crate::containment::cgroup::test_support::remove_drained_leaf(&path);
+
+    let held = format!("\"late\" (holding processes {}, {})", pids[0], pids[1]);
+    assert!(warning.contains(&held), "{held:?} in {warning}");
+    assert!(warning.contains("child cgroups "), "{warning}");
+    assert!(warning.contains("\"bare\""), "{warning}");
+    assert!(
+        !warning.contains("\"bare\" (") && !warning.contains("deeper") && !warning.contains("moved into it"),
+        "{warning}"
+    );
+}
+
+/// A child cgroup whose processes cannot be read, or those of a cgroup under it, says so.
+///
+/// Mutants: the failure of the child's own read is dropped; that of a cgroup under it is.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_leaf_left_behind_says_that_a_childs_processes_could_not_be_read(#[fixture(cgroup)] _group: &Group) {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::WalkStep;
+
+    // The walk of a child's subtree names a cgroup relative to that child: `./deeper`.
+    for failing in ["./late", "./deeper"] {
+        let (leaf, member) = entered_real_leaf();
+        let path = leaf.leaf_path.clone();
+        let (late, deeper) = (path.join("late"), path.join("late/deeper"));
+
+        let (made_late, made_deeper) = (late.clone(), deeper.clone());
+        let making = before_the_second_rmdir(move || {
+            std::fs::create_dir(&made_late).expect("make a cgroup in the leaf");
+            std::fs::create_dir(&made_deeper).expect("make a cgroup under it");
+        });
+        let read = fault::fail_walk_step(failing, WalkStep::Procs, libc::EIO);
+        let warning = the_one_warning_about(&path, || drop(leaf));
+        drop(read);
+        drop(making);
+        drop(member);
+        std::fs::remove_dir(&deeper).expect("remove the deeper cgroup");
+        std::fs::remove_dir(&late).expect("remove the child cgroup");
+        crate::containment::cgroup::test_support::remove_drained_leaf(&path);
+
+        let said = format!(
+            "child cgroup \"late\" (its processes could not all be read: {}) made in it",
+            std::io::Error::from_raw_os_error(libc::EIO)
+        );
+        assert!(warning.contains(&said), "{failing}: {said:?} in {warning}");
+    }
+}
+
+/// A process listed by the leaf and by a child cgroup, as one that moved between the two reads is, is
+/// named once, where first listed.
+///
+/// Mutant: a child's processes are not deduplicated against the leaf's.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_process_listed_by_the_leaf_and_a_child_is_named_once() {
+    use crate::containment::cgroup::fault;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cosca-listed-twice");
+    std::fs::create_dir_all(path.join("late")).expect("create the leaf and a child");
+    std::fs::write(path.join("cgroup.events"), "populated 0\n").expect("write cgroup.events");
+    std::fs::write(path.join("cgroup.procs"), "7\n").expect("write cgroup.procs");
+    // The sweep cannot remove a directory with a file in it, so the child is still there to look at.
+    std::fs::write(path.join("late/cgroup.procs"), "7\n8\n0\n").expect("write the child's cgroup.procs");
+    let mut leaf = crate::containment::cgroup::CgroupLeaf::for_test_at(path.clone());
+    fault::set_rmdir_hook(|_| Err(std::io::Error::from_raw_os_error(libc::EBUSY)));
+
+    leaf.record_placement(WRITE_FAILED);
+    let warning = the_one_warning_about(&path, || {
+        leaf.abandon_without_child(&mut crate::containment::cgroup::NoWarn)
+    });
+    fault::take_rmdir_hook();
+
+    let found = "process 7 moved into it, child cgroup \"late\" (holding process 8, holding a process in a pid \
+                 namespace this one cannot see) made in it";
+    assert!(warning.contains(found), "{warning}");
+}
+
+/// An armed `Drop` whose `cgroup.kill` fails gives the leaf up with its tree still running: the
+/// processes are named as in it.
+///
+/// Mutants: that report does not say what holds the leaf; it says the processes moved in.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn an_armed_drop_whose_kill_fails_names_the_processes_still_in_the_leaf(#[fixture(cgroup)] _group: &Group) {
+    let (leaf, member) = entered_real_leaf();
+    let path = leaf.leaf_path.clone();
+    let pid = member.id();
+
+    let refused = crate::containment::cgroup::fault::fail_next_kill_write();
+    let warning = the_one_warning_about(&path, || drop(leaf));
+    drop(refused);
+    drop(member);
+    crate::containment::cgroup::test_support::remove_drained_leaf(&path);
+
+    assert!(warning.contains("cgroup.kill failed ("), "{warning}");
+    assert!(warning.contains(&format!("; process {pid} is in it")), "{warning}");
+}
+
+/// An armed `Drop` that cannot watch the drain has not seen it: the leaf's processes are named as in
+/// it.
+///
+/// Mutants: that report does not say what holds the leaf; it says the processes moved in.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn an_armed_drop_that_cannot_watch_the_drain_names_the_processes_in_the_leaf() {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::test_support::FakeLeaf;
+
+    let fake = FakeLeaf::new("cosca-unwatched-drain", true);
+    std::fs::write(fake.leaf.join("cgroup.procs"), "7\n8\n").expect("write cgroup.procs");
+    fault::set_rmdir_hook(|_| Err(std::io::Error::from_raw_os_error(libc::EBUSY)));
+    let leaf = entered_leaf_at(fake.leaf.clone());
+    // The watch's read of a `cgroup.events` with no `populated` field fails.
+    FakeLeaf::set_unreadable(&fake.events);
+
+    let warning = the_one_warning_about(&fake.leaf, || drop(leaf));
+    fault::take_rmdir_hook();
+
+    assert!(warning.contains("its drain could not be watched ("), "{warning}");
+    assert!(warning.contains("; processes 7, 8 are in it"), "{warning}");
+}
+
+/// An armed `Drop` whose sweep of the drained leaf fails says what holds it: whatever is in it moved
+/// in.
+///
+/// Mutants: that report does not say what holds the leaf; it says the processes are in it.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn an_armed_drop_that_cannot_sweep_the_drained_leaf_names_who_holds_it() {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::test_support::FakeLeaf;
+    use crate::containment::cgroup::WalkStep;
+
+    let fake = FakeLeaf::new("cosca-unswept-drained", true);
+    std::fs::write(fake.leaf.join("cgroup.procs"), "7\n").expect("write cgroup.procs");
+    let (leaf, events) = (fake.leaf.clone(), fake.events.clone());
+    fault::set_rmdir_hook(move |_| FakeLeaf::rmdir(&leaf, &events));
+    let events = fake.events.clone();
+    let _drain = on_each_drain_block(move || FakeLeaf::set_populated(&events, false));
+    let leaf = entered_leaf_at(fake.leaf.clone());
+
+    let _listing = fault::fail_walk_step(".", WalkStep::List, libc::EIO);
+    let warning = the_one_warning_about(&fake.leaf, || drop(leaf));
+    fault::take_rmdir_hook();
+
+    assert!(warning.contains("a child cgroup could not be removed ("), "{warning}");
+    assert!(warning.contains("; process 7 moved into it"), "{warning}");
+}
+
+/// The leaf of a tree that opted out of teardown and exited on its own, whose sweep fails, says what
+/// holds it: whatever is in it moved in.
+///
+/// Mutants: that report does not say what holds the leaf; it says the processes are in it.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_leaf_of_an_exited_tree_that_cannot_be_swept_names_who_holds_it() {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::test_support::FakeLeaf;
+    use crate::containment::cgroup::WalkStep;
+
+    let fake = FakeLeaf::new("cosca-unswept-exited", false);
+    std::fs::write(fake.leaf.join("cgroup.procs"), "7\n").expect("write cgroup.procs");
+    fault::set_rmdir_hook(|_| Err(std::io::Error::from_raw_os_error(libc::EBUSY)));
+    let leaf = entered_leaf_at(fake.leaf.clone());
+    leaf.disarm();
+
+    let _listing = fault::fail_walk_step(".", WalkStep::List, libc::EIO);
+    let warning = the_one_warning_about(&fake.leaf, || drop(leaf));
+    fault::take_rmdir_hook();
+
+    assert!(
+        warning.contains("after a caller-opted-out tree exited on its own; a child cgroup could not be removed ("),
+        "{warning}"
+    );
+    assert!(warning.contains("; process 7 moved into it"), "{warning}");
+}
+
+/// Tears a fake leaf down with `end`, its `cgroup.procs` listing nothing and every `rmdir` of it
+/// answering `EBUSY`, and answers the one warning made about it. A look then finds nothing that holds
+/// it, but for what `end` puts into it.
+#[cfg(target_os = "linux")]
+fn warning_of_an_empty_fake_leaf(
+    name: &str,
+    populated: bool,
+    end: impl FnOnce(&crate::containment::cgroup::test_support::FakeLeaf),
+) -> String {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::test_support::FakeLeaf;
+
+    let fake = FakeLeaf::new(name, populated);
+    fault::set_rmdir_hook(|_| Err(std::io::Error::from_raw_os_error(libc::EBUSY)));
+    let warning = the_one_warning_about(&fake.leaf, || end(&fake));
+    fault::take_rmdir_hook();
+    warning
+}
+
+/// Given up before the leaf was seen drained, what refused its `rmdir` may have been the child's own:
+/// a look that finds nothing lists no outside cause.
+///
+/// Mutant: one of these reports lists them.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_leaf_given_up_before_its_drain_was_seen_lists_no_outside_cause() {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::test_support::FakeLeaf;
+
+    let unkilled = warning_of_an_empty_fake_leaf("cosca-empty-unkilled", true, |fake| {
+        let leaf = entered_leaf_at(fake.leaf.clone());
+        let _refused = fault::fail_next_kill_write();
+        drop(leaf);
+    });
+    let unwatched = warning_of_an_empty_fake_leaf("cosca-empty-unwatched", true, |fake| {
+        let leaf = entered_leaf_at(fake.leaf.clone());
+        FakeLeaf::set_unreadable(&fake.events);
+        drop(leaf);
+    });
+    let opted_out = warning_of_an_empty_fake_leaf("cosca-empty-opted-out", true, |fake| {
+        let leaf = entered_leaf_at(fake.leaf.clone());
+        {
+            let _refused = fault::fail_next_kill_write();
+            leaf.hard_kill().expect_err("the kill write fails");
+        }
+        leaf.disarm();
+        drop(leaf);
+    });
+
+    for (site, warning) in [
+        ("cgroup.kill failed (", unkilled),
+        ("its drain could not be watched (", unwatched),
+        ("is still running", opted_out),
+    ] {
+        assert!(warning.contains(site), "{site:?} in {warning}");
+        assert!(warning.contains(NOTHING_FOUND), "{warning}");
+        assert!(!warning.contains("it was one of"), "{warning}");
+    }
+}
+
+/// A leaf seen drained only after the refused `rmdir`, whose sweep then failed: what refused it may have
+/// been the child's own, so a look that finds nothing lists no outside cause. The sweep's failure and
+/// the look's each say their cause, also when it is the same.
+///
+/// Mutant: one of these reports lists outside causes.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_leaf_whose_sweep_failed_lists_no_outside_cause() {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::WalkStep;
+
+    let eio = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+    let swept = format!("a child cgroup could not be removed ({eio})");
+
+    for (name, armed) in [("cosca-empty-swept", true), ("cosca-empty-exited", false)] {
+        let warning = warning_of_an_empty_fake_leaf(name, false, |fake| {
+            let leaf = entered_leaf_at(fake.leaf.clone());
+            if !armed {
+                leaf.disarm();
+            }
+            let _listing = fault::fail_walk_step(".", WalkStep::List, libc::EIO);
+            drop(leaf);
+        });
+        let said = format!("{swept}; its child cgroups could not all be listed ({eio})");
+        assert!(warning.contains(&said), "{said:?} in {warning}");
+        assert!(!warning.contains("it was one of"), "{warning}");
+    }
+
+    let warning = warning_of_an_empty_fake_leaf("cosca-empty-unopened", false, |fake| {
+        std::fs::create_dir(fake.leaf.join("late")).expect("make a child");
+        let leaf = entered_leaf_at(fake.leaf.clone());
+        let _open = fault::fail_walk_step("./late", WalkStep::Open, libc::EIO);
+        drop(leaf);
+    });
+    let said = format!("{swept}; child cgroup \"late\" (its processes could not all be read: {eio}) made in it");
+    assert!(warning.contains(&said), "{said:?} in {warning}");
+    assert!(!warning.contains("it was one of"), "{warning}");
+}
+
+/// A look that fails with another error than the sweep did says that error.
+///
+/// Mutant: after a failed sweep, a failure of the look is said without its cause.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_sweep_and_a_look_that_fail_differently_say_both_causes() {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::WalkStep;
+
+    let warning = warning_of_an_empty_fake_leaf("cosca-failed-differently", false, |fake| {
+        let procs = fake.leaf.join("cgroup.procs");
+        std::fs::remove_file(&procs).expect("remove cgroup.procs");
+        std::fs::create_dir(&procs).expect("make a cgroup.procs that cannot be read");
+        let leaf = entered_leaf_at(fake.leaf.clone());
+        let _listing = fault::fail_walk_step(".", WalkStep::List, libc::EIO);
+        drop(leaf);
+    });
+    let said = format!(
+        "a child cgroup could not be removed ({}); its cgroup.procs could not be read ({})",
+        std::io::Error::from_raw_os_error(libc::EIO),
+        std::io::Error::from_raw_os_error(libc::EISDIR)
+    );
+    assert!(warning.contains(&said), "{said:?} in {warning}");
+}
+
+/// Tears down a leaf at `path` whose child's placement write failed, so that it never entered.
+#[cfg(target_os = "linux")]
+fn drop_a_never_entered_leaf(path: &std::path::Path) {
+    let mut leaf = crate::containment::cgroup::CgroupLeaf::for_test_at(path.to_path_buf());
+    leaf.record_placement(WRITE_FAILED);
+    leaf.take_placement(handle_of(std::process::id(), &pidfd_of(std::process::id())))
+        .expect_err("a child that reported a failed write never entered");
+    leaf.remove_unentered();
+}
+
+/// A look for a mount on the leaf that fails says so with its error, and is not taken for none.
+///
+/// Mutant: a failed look for a mount is taken for no mount.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_leaf_left_behind_says_that_a_mount_could_not_be_looked_for() {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::WalkStep;
+
+    // A never-entered leaf is not swept, so only the look opens it.
+    let _open = fault::fail_walk_step(".", WalkStep::Open, libc::EACCES);
+    let warning = warning_of_an_empty_fake_leaf("cosca-unlooked-mount", false, |fake| {
+        drop_a_never_entered_leaf(&fake.leaf)
+    });
+    let said = format!(
+        "a mount on it could not be looked for ({})",
+        std::io::Error::from_raw_os_error(libc::EACCES)
+    );
+    assert!(warning.contains(&said), "{said:?} in {warning}");
+    assert!(warning.contains(ANY_OF_THEM), "{warning}");
+}
+
+/// A child cgroup listed and gone since, before it is opened or before its `cgroup.procs` is read, is
+/// named: nothing of it could not be read.
+///
+/// Mutants: a child gone before its open is said as a failed read; one gone before its `cgroup.procs`
+/// is read is.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_child_cgroup_gone_during_the_look_is_named_without_a_failed_read() {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::WalkStep;
+
+    for (step, errno) in [
+        (WalkStep::Open, libc::ENOENT),
+        (WalkStep::Procs, libc::ENOENT),
+        (WalkStep::Procs, libc::ENODEV),
+    ] {
+        let warning = warning_of_an_empty_fake_leaf("cosca-child-gone", false, |fake| {
+            std::fs::create_dir(fake.leaf.join("late")).expect("make a child");
+            let _gone = fault::fail_walk_step("./late", step, errno);
+            drop_a_never_entered_leaf(&fake.leaf);
+        });
+        assert!(
+            warning.contains("; child cgroup \"late\" made in it"),
+            "{step:?} {errno}: {warning}"
+        );
+        assert!(!warning.contains("could not"), "{step:?} {errno}: {warning}");
+    }
+}
+
+/// The look reads the cgroups under the leaf without recording them as the leaf's: what places a task
+/// in the leaf's subtree is not changed by a report.
+///
+/// Mutant: the look records the cgroups it visits.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_look_at_what_holds_a_leaf_records_no_cgroup(#[fixture(cgroup)] _group: &Group) {
+    let (leaf, member) = entered_real_leaf();
+    let path = leaf.leaf_path.clone();
+    let swept = leaf.dir.swept();
+    let (late, deeper) = (path.join("late"), path.join("late/deeper"));
+
+    let made = deeper.clone();
+    let making = before_the_second_rmdir(move || std::fs::create_dir_all(&made).expect("make cgroups in the leaf"));
+    let warning = the_one_warning_about(&path, || drop(leaf));
+    drop(making);
+    drop(member);
+    std::fs::remove_dir(&deeper).expect("remove the deeper cgroup");
+    std::fs::remove_dir(&late).expect("remove the child cgroup");
+    crate::containment::cgroup::test_support::remove_drained_leaf(&path);
+
+    assert!(warning.contains("child cgroup \"late\" made in it"), "{warning}");
+    assert!(swept.is_empty(), "{swept:?}");
+}
+
+/// Tears a fake leaf down with `end`, every `rmdir` of it answering `EBUSY` and another party removing
+/// it at the `removed_at`th. Answers what is warned of it, and everything said of it.
+#[cfg(target_os = "linux")]
+fn said_of_a_fake_leaf_removed_at(
+    name: &str,
+    populated: bool,
+    removed_at: u32,
+    end: impl FnOnce(&crate::containment::cgroup::test_support::FakeLeaf),
+) -> (Vec<String>, Vec<String>) {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::test_support::FakeLeaf;
+
+    crate::log_capture::install();
+    let fake = FakeLeaf::new(name, populated);
+    let mut rmdirs = 0;
+    fault::set_rmdir_hook(move |leaf| {
+        rmdirs += 1;
+        if rmdirs == removed_at {
+            FakeLeaf::remove(leaf);
+        }
+        Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+    });
+    let mark = crate::log_capture::mark();
+    end(&fake);
+    fault::take_rmdir_hook();
+    assert!(
+        !fake.leaf.exists(),
+        "{name}: the leaf was not removed at `rmdir` {removed_at}"
+    );
+
+    (
+        crate::log_capture::warns_since(mark, name),
+        crate::log_capture::records_since(mark, name),
+    )
+}
+
+/// [`said_of_a_fake_leaf_removed_at`] for a teardown that warns of nothing, which it asserts. Answers
+/// what is said of the leaf.
+#[cfg(target_os = "linux")]
+fn records_of_a_fake_leaf_removed_at(
+    name: &str,
+    populated: bool,
+    removed_at: u32,
+    end: impl FnOnce(&crate::containment::cgroup::test_support::FakeLeaf),
+) -> Vec<String> {
+    let (warns, records) = said_of_a_fake_leaf_removed_at(name, populated, removed_at, end);
+    assert!(warns.is_empty(), "{name}: a leaf that is gone is warned of: {warns:?}");
+    records
+}
+
+/// A leaf that another party removes after the refused `rmdir`, so that the look finds it gone, was not
+/// left behind: no report of a leaf left behind is given for it, as none is for an `rmdir` that finds it
+/// gone. What the teardown met is said at debug. A refused kill that no returned error carries is warned
+/// of besides ([`a_refused_kill_of_a_leaf_then_found_gone_is_warned_of`]).
+///
+/// Mutants: the look takes a gone leaf for one it could not read; a gone leaf is warned of.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_leaf_the_look_finds_gone_is_not_reported_as_left_behind() {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::test_support::FakeLeaf;
+    use crate::containment::cgroup::NoWarn;
+    use crate::containment::cgroup::WalkStep;
+
+    let abandon = |fake: &FakeLeaf| {
+        let mut leaf = crate::containment::cgroup::CgroupLeaf::for_test_at(fake.leaf.clone());
+        leaf.record_placement(WRITE_FAILED);
+        leaf.abandon_without_child(&mut NoWarn);
+    };
+    let unwatched = records_of_a_fake_leaf_removed_at("cosca-gone-unwatched", true, 1, |fake| {
+        let leaf = entered_leaf_at(fake.leaf.clone());
+        FakeLeaf::set_unreadable(&fake.events);
+        drop(leaf);
+    });
+    let unswept = records_of_a_fake_leaf_removed_at("cosca-gone-unswept", false, 1, |fake| {
+        let leaf = entered_leaf_at(fake.leaf.clone());
+        let _listing = fault::fail_walk_step(".", WalkStep::List, libc::EIO);
+        drop(leaf);
+    });
+    let drained = records_of_a_fake_leaf_removed_at("cosca-gone-drained", false, 2, |fake| {
+        drop(entered_leaf_at(fake.leaf.clone()));
+    });
+    let exited_unswept = records_of_a_fake_leaf_removed_at("cosca-gone-exited-unswept", false, 1, |fake| {
+        let leaf = entered_leaf_at(fake.leaf.clone());
+        leaf.disarm();
+        let _listing = fault::fail_walk_step(".", WalkStep::List, libc::EIO);
+        drop(leaf);
+    });
+    let exited = records_of_a_fake_leaf_removed_at("cosca-gone-exited", false, 2, |fake| {
+        let leaf = entered_leaf_at(fake.leaf.clone());
+        leaf.disarm();
+        drop(leaf);
+    });
+    let never_entered = records_of_a_fake_leaf_removed_at("cosca-gone-never-entered", false, 1, |fake| {
+        drop_a_never_entered_leaf(&fake.leaf)
+    });
+    // Gone once its processes are read: the end of the listing finds it.
+    let while_listed = records_of_a_fake_leaf_removed_at("cosca-gone-while-listed", false, 2, |fake| {
+        let _alive = fault::fail_walk_step(".", WalkStep::Alive, libc::ENODEV);
+        drop_a_never_entered_leaf(&fake.leaf);
+        FakeLeaf::remove(&fake.leaf);
+    });
+    let bare = records_of_a_fake_leaf_removed_at("cosca-gone-abandoned", false, 1, abandon);
+    let retried = records_of_a_fake_leaf_removed_at("cosca-gone-retried", false, 2, |fake| {
+        std::fs::create_dir(fake.leaf.join("early")).expect("make a child");
+        abandon(fake);
+    });
+    let abandoned_unswept = records_of_a_fake_leaf_removed_at("cosca-gone-abandoned-unswept", false, 1, |fake| {
+        let _listing = fault::fail_walk_step(".", WalkStep::List, libc::EIO);
+        abandon(fake);
+    });
+
+    for (site, records) in [
+        ("its drain could not be watched (", unwatched),
+        (
+            "after its handle's teardown; a child cgroup could not be removed (",
+            unswept,
+        ),
+        ("after its handle's teardown, after its kill, drain and sweep", drained),
+        (
+            "exited on its own; a child cgroup could not be removed (",
+            exited_unswept,
+        ),
+        ("exited on its own, after its sweep", exited),
+        ("; cgroup.kill not written", never_entered),
+        ("; cgroup.kill not written", while_listed),
+        ("after its spawn was abandoned; cgroup.kill not written", bare),
+        ("but rmdir failed again (", retried),
+        (
+            "after its spawn was abandoned; a child cgroup could not be removed (",
+            abandoned_unswept,
+        ),
+    ] {
+        let said = records.iter().filter(|record| record.contains(site)).count();
+        assert_eq!(said, 1, "{site:?} in {records:?}");
+    }
+}
+
+/// A refused `cgroup.kill` that no returned error carries is warned of when the look finds the leaf gone:
+/// a process moved out of it may still run. The leaf was not left behind, so the warning does not say so.
+///
+/// Mutant: the warning is dropped.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_refused_kill_of_a_leaf_then_found_gone_is_warned_of() {
+    use crate::containment::cgroup::fault;
+
+    let mut path = std::path::PathBuf::new();
+    let (warns, _) = said_of_a_fake_leaf_removed_at("cosca-gone-unkilled", true, 1, |fake| {
+        path = fake.leaf.clone();
+        let leaf = entered_leaf_at(fake.leaf.clone());
+        let _refused = fault::fail_next_kill_write();
+        drop(leaf);
+    });
+    assert_eq!(warns.len(), 1, "the refused kill is warned of, once: {warns:?}");
+    let warning = &warns[0];
+    let refusal = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+    assert!(warning.contains(&path.display().to_string()), "{warning}");
+    assert!(warning.contains("cgroup.kill"), "{warning}");
+    assert!(warning.contains(&refusal), "{warning}");
+    assert!(!warning.contains("was not removed"), "{warning}");
+    assert!(!warning.contains("stays on this host"), "{warning}");
+}
+
+/// Where the caller reports a refused kill itself, a leaf the look then finds gone adds no warning to
+/// that report: an abandoned spawn's one warning stays one, and a failed spawn's error carries the
+/// refusal with none.
+///
+/// Mutant: the refused kill is warned of where the caller reports it too.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_refused_kill_the_caller_reports_is_not_warned_of_again_for_a_leaf_then_found_gone() {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::NoWarn;
+
+    let (abandoned, _) = said_of_a_fake_leaf_removed_at("cosca-gone-owed-abandoned", true, 1, |fake| {
+        let mut leaf = crate::containment::cgroup::CgroupLeaf::for_test_at(fake.leaf.clone());
+        leaf.record_placement(PlacementReport::Placed);
+        let _refused = fault::fail_next_kill_write();
+        leaf.abandon_without_child(&mut NoWarn);
+    });
+    assert_eq!(abandoned.len(), 1, "the abandonment warns once: {abandoned:?}");
+    assert!(abandoned[0].contains("cgroup.kill failed ("), "{abandoned:?}");
+
+    let failed_spawn = records_of_a_fake_leaf_removed_at("cosca-gone-owed-failed-spawn", true, 1, |fake| {
+        let leaf = entered_leaf_at(fake.leaf.clone());
+        let _refused = fault::fail_next_kill_write();
+        assert!(
+            leaf.tear_down_failed_spawn().is_some(),
+            "the refusal goes to the caller"
+        );
+    });
+    let owed = failed_spawn
+        .iter()
+        .filter(|record| record.contains("the kill through it failed, as reported with its failed spawn"))
+        .count();
+    assert_eq!(owed, 1, "{failed_spawn:?}");
+}
+
+/// A child that ended before it reported its placement may have entered the leaf: a report calls what is
+/// in the leaf neither moved in nor another party's, and lists no outside cause.
+///
+/// Mutants: one of these reports takes the child for one that never entered.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_leaf_whose_child_never_reported_is_not_said_to_hold_nothing_of_it() {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::test_support::FakeLeaf;
+    use crate::containment::cgroup::NoWarn;
+    use crate::containment::cgroup::WalkStep;
+
+    let abandon = |fake: &FakeLeaf| {
+        crate::containment::cgroup::CgroupLeaf::for_test_at(fake.leaf.clone()).abandon_without_child(&mut NoWarn);
+    };
+    for (procs, held) in [("", NOTHING_FOUND), ("7\n", "process 7 is in it")] {
+        let list = |fake: &FakeLeaf| std::fs::write(fake.leaf.join("cgroup.procs"), procs).expect("write cgroup.procs");
+        let attached = warning_of_an_empty_fake_leaf("cosca-unreported", false, |fake| {
+            list(fake);
+            let mut leaf = crate::containment::cgroup::CgroupLeaf::for_test_at(fake.leaf.clone());
+            leaf.take_placement(handle_of(std::process::id(), &pidfd_of(std::process::id())))
+                .expect_err("the child reported nothing");
+            leaf.remove_unentered();
+        });
+        let bare = warning_of_an_empty_fake_leaf("cosca-unreported-abandoned", false, |fake| {
+            list(fake);
+            abandon(fake);
+        });
+        let retried = warning_of_an_empty_fake_leaf("cosca-unreported-retried", false, |fake| {
+            list(fake);
+            std::fs::create_dir(fake.leaf.join("early")).expect("make a child");
+            abandon(fake);
+        });
+        let unswept = warning_of_an_empty_fake_leaf("cosca-unreported-unswept", false, |fake| {
+            list(fake);
+            let _listing = fault::fail_walk_step(".", WalkStep::List, libc::EIO);
+            abandon(fake);
+        });
+
+        for (site, warning) in [
+            ("cgroup.kill not written", &attached),
+            ("after its spawn was abandoned; cgroup.kill not written", &bare),
+            ("but rmdir failed again", &retried),
+            ("a child cgroup could not be removed (", &unswept),
+        ] {
+            assert!(warning.contains(site), "{site:?} in {warning}");
+            assert!(
+                !warning.contains("nothing of the child's")
+                    && !warning.contains("moved into it")
+                    && !warning.contains("it was one of"),
+                "{warning}"
+            );
+        }
+        // The failed listing is what that look has to say of an empty leaf.
+        for warning in [&attached, &bare, &retried] {
+            assert!(warning.contains(held), "{held:?} in {warning}");
+        }
+    }
+}
+
+/// Where nothing of the child's can have refused the `rmdir` (it came after the leaf was seen drained,
+/// or the child never entered it), a look that finds nothing lists the outside causes.
+///
+/// Mutant: one of these reports lists none.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_leaf_held_by_nothing_of_its_childs_lists_the_outside_causes() {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::NoWarn;
+    use crate::containment::cgroup::WalkStep;
+
+    let exited = warning_of_an_empty_fake_leaf("cosca-empty-exited-swept", false, |fake| {
+        let leaf = entered_leaf_at(fake.leaf.clone());
+        leaf.disarm();
+        drop(leaf);
+    });
+    let never_entered = warning_of_an_empty_fake_leaf("cosca-empty-never-entered", false, |fake| {
+        drop_a_never_entered_leaf(&fake.leaf)
+    });
+    let abandoned = |fake: &crate::containment::cgroup::test_support::FakeLeaf| {
+        let mut leaf = crate::containment::cgroup::CgroupLeaf::for_test_at(fake.leaf.clone());
+        leaf.record_placement(WRITE_FAILED);
+        leaf.abandon_without_child(&mut NoWarn);
+    };
+    let bare = warning_of_an_empty_fake_leaf("cosca-empty-abandoned", false, abandoned);
+    let retried = warning_of_an_empty_fake_leaf("cosca-empty-retried", false, |fake| {
+        std::fs::create_dir(fake.leaf.join("early")).expect("make a child");
+        abandoned(fake);
+    });
+    let unswept = warning_of_an_empty_fake_leaf("cosca-empty-unswept", false, |fake| {
+        let _listing = fault::fail_walk_step(".", WalkStep::List, libc::EIO);
+        abandoned(fake);
+    });
+
+    for (site, warning) in [
+        (
+            "after a caller-opted-out tree exited on its own, after its sweep",
+            exited,
+        ),
+        ("cgroup.kill not written", never_entered),
+        ("after its spawn was abandoned; cgroup.kill not written", bare),
+        ("but rmdir failed again", retried),
+        ("a child cgroup could not be removed (", unswept),
+    ] {
+        assert!(warning.contains(site), "{site:?} in {warning}");
+        assert!(warning.contains(ANY_OF_THEM), "{warning}");
+    }
+}
+
+/// A child cgroup that cannot be opened is said once, at that child.
+///
+/// Mutant: the look opens it a second time, to list the leaf's children.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_child_cgroup_that_cannot_be_opened_is_said_once(#[fixture(cgroup)] _group: &Group) {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::WalkStep;
+
+    let (leaf, member) = entered_real_leaf();
+    let path = leaf.leaf_path.clone();
+    let late = path.join("late");
+    // Made after the sweep, so that only the look meets it.
+    let made = late.clone();
+    let making = before_the_second_rmdir(move || std::fs::create_dir(&made).expect("make a cgroup in the leaf"));
+    let open = fault::fail_walk_step("./late", WalkStep::Open, libc::EIO);
+
+    let warning = the_one_warning_about(&path, || drop(leaf));
+    drop(open);
+    drop(making);
+    drop(member);
+    std::fs::remove_dir(&late).expect("remove the child cgroup");
+    crate::containment::cgroup::test_support::remove_drained_leaf(&path);
+
+    let said = format!(
+        "child cgroup \"late\" (its processes could not all be read: {}) made in it",
+        std::io::Error::from_raw_os_error(libc::EIO)
+    );
+    assert!(warning.contains(&said), "{said:?} in {warning}");
+    assert!(!warning.contains("could not all be listed"), "{warning}");
 }
 
 /// A child-cgroup sweep of a leaf that is already gone removes nothing, and is no failure.
@@ -2319,6 +3613,11 @@ fn drop_under_a_mount(
 /// A mount over the leaf itself: `rmdir` of its name fails `EBUSY` in the VFS, before cgroupfs is
 /// asked. `Drop` kills the real tree through the held leaf, and reports the leaf it cannot remove
 /// rather than retrying forever.
+///
+/// The stated limit of that report: this mount is made in a namespace entered after the leaf was
+/// made, so the held directory does not show it, and the report names no holder.
+///
+/// Mutant: the report does not say that such a mount is not seen.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn cgroup_an_armed_drop_under_a_mount_over_its_leaf_kills_the_tree_and_reports_the_leaf(
@@ -2338,11 +3637,9 @@ fn cgroup_an_armed_drop_under_a_mount_over_its_leaf_kills_the_tree_and_reports_t
 
     assert_eq!(status.signal(), Some(libc::SIGKILL), "the real tree must be killed");
     assert_eq!(levels, vec![log::Level::Warn], "the leaf left behind is reported, once");
-    assert!(
-        records[0].contains("mount"),
-        "the report must name a mount as a cause: {}",
-        records[0]
-    );
+    let nothing_found = format!("{NOTHING_FOUND}; {ANY_OF_THEM}");
+    assert!(records[0].contains(&nothing_found), "{}", records[0]);
+    assert!(!records[0].contains("a mount is on it"), "{}", records[0]);
 }
 
 /// A mount over the leaf's name in the namespace its held descriptors were opened in: the name
@@ -2387,11 +3684,8 @@ fn cgroup_an_armed_drop_under_a_mount_over_its_name_in_its_own_namespace_kills_t
 
     assert_eq!(status.signal(), Some(libc::SIGKILL), "the real tree must be killed");
     assert_eq!(levels, vec![log::Level::Warn], "the leaf left behind is reported, once");
-    assert!(
-        records[0].contains("mount"),
-        "the report must name a mount as a cause: {}",
-        records[0]
-    );
+    assert!(records[0].contains("a mount is on it"), "{}", records[0]);
+    assert!(!records[0].contains("process"), "{}", records[0]);
 }
 
 /// A mount over the leaf's parent: the leaf's path finds nothing, which says nothing about the
@@ -3146,7 +4440,7 @@ fn run_placement_step(procs_fd: std::os::fd::RawFd, refusing: bool) -> crate::ch
         spawn(
             CloneOptions {
                 kind: CloneKind::Vfork,
-                handlers: Handlers::Kept,
+                handlers: Handlers::Reset,
                 parent_end: None,
             },
             fork_with_pidfd,
@@ -3369,7 +4663,7 @@ fn drop_removes_an_empty_leaf_whose_report_is_in_flight_without_a_kill() {
 }
 
 /// A real leaf dropped before its verdict, occupied by a process that is not its child: the spawn
-/// recorded no report on it, so nothing of the child's is there, and the occupant is not cosca's to
+/// recorded no report on it, so no program of its child's ran there, and the occupant is not cosca's to
 /// kill. It survives — proven by an echo — and the leaf is reported, not killed.
 #[cfg(target_os = "linux")]
 #[skuld::test]
@@ -3431,7 +4725,8 @@ fn a_gone_leafs_kill_is_the_teardowns_one_write() {
     let _next_write_fails = fault::fail_next_kill_write();
 
     let mark = crate::log_capture::mark();
-    leaf.drain_and_remove("in a test", &mut crate::containment::cgroup::NoWarn, false);
+    let first = std::io::Error::from_raw_os_error(libc::EBUSY);
+    leaf.drain_and_remove(&first, "in a test", &mut crate::containment::cgroup::NoWarn, false);
 
     let warns = crate::log_capture::records_since_on_current_thread(mark, "cgroup.kill failed");
     assert!(warns.is_empty(), "the removal wrote again: {warns:?}");

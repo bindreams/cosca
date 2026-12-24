@@ -42,6 +42,10 @@ mod forward_kernel;
 #[cfg_attr(target_os = "macos", path = "identity/macos.rs")]
 mod backend;
 
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[path = "identity/fake_rows.rs"]
+mod fake_rows;
+
 #[cfg(all(windows, test))]
 #[path = "identity/windows_fixture.rs"]
 pub(crate) mod windows_fixture;
@@ -326,13 +330,7 @@ impl OrderedRead {
 /// The backend's one read of `pid`, asking for its parent number when `ask_parent`. `expected`: see
 /// [`ProcessId::of_ordered_with`].
 fn read_ordered(kernel: &dyn Kernel, pid: RawPid, expected: Option<Key>, ask_parent: bool) -> OrderedRead {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let read = backend::ordered_read(kernel, pid, expected, ask_parent);
-    #[cfg(windows)]
-    let read = {
-        let _ = kernel;
-        backend::ordered_read(pid, expected, ask_parent)
-    };
     debug_assert!(
         match &read.read {
             Resolved::Found((_, order)) => order.is_some() == ORDER_AFTER_PARENT,
@@ -412,7 +410,7 @@ impl ProcessId {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let (read, cause) = start_token_explained(kernel, pid);
+            let (read, cause) = backend::start_token(kernel, pid);
             (read.map(|key| ProcessId { pid, key }), cause)
         }
     }
@@ -495,8 +493,8 @@ impl ProcessId {
     /// `Gone`; the [`UnknownCause`] says why when the read itself knows, as for
     /// [`of_with`](Self::of_with).
     #[cfg(windows)]
-    pub(crate) fn order_key(&self) -> (Resolved<OrderKey>, UnknownCause) {
-        backend::order_key(self.pid, self.key)
+    pub(crate) fn order_key(&self, kernel: &dyn Kernel) -> (Resolved<OrderKey>, UnknownCause) {
+        backend::order_key(kernel, self.pid, self.key)
     }
 
     /// The proof that this process still holds its pid, for the anchor of a walk: [`Resolved::Found`]
@@ -510,8 +508,7 @@ impl ProcessId {
     pub(crate) fn anchor_bound_with(&self, kernel: &dyn Kernel) -> (Resolved<Option<OrderKey>>, UnknownCause) {
         #[cfg(windows)]
         {
-            let _ = kernel;
-            let (read, cause) = self.order_key();
+            let (read, cause) = self.order_key(kernel);
             (read.map(Some), cause)
         }
         #[cfg(not(windows))]
@@ -610,7 +607,7 @@ impl ProcessId {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let (read, cause) = start_token_explained(kernel, self.pid);
+            let (read, cause) = backend::start_token(kernel, self.pid);
             (self.existence_from(read), cause)
         }
     }
@@ -640,9 +637,9 @@ impl ProcessId {
     /// released its memory and files, before its exit is reported to its pidfd. So `Alive` is
     /// briefly reachable for a process that has already exited. cosca's own waits
     /// ([`Process::wait`](crate::Process::wait), `kill_tree`, and `wait_tree` for the root) return
-    /// only once the process is a zombie or gone, so this never reads `Alive` after one. Confirm a
-    /// process is finished after any other exit event by reaping it, or by
-    /// `waitid(WEXITED | WNOWAIT)` — never by asking this.
+    /// only once the process is a zombie or gone, so this never reads `Alive` after one
+    /// ([`Child::kill_tree`](crate::Child::kill_tree) states its exceptions). Confirm a process is finished after any
+    /// other exit event by reaping it, or by `waitid(WEXITED | WNOWAIT)` — never by asking this.
     pub fn is_alive(&self) -> Liveness {
         self.is_alive_with(&HostKernel)
     }
@@ -715,8 +712,8 @@ pub(crate) use backend::peb::{read_peb as windows_read_peb, PebField, StartupRea
 #[cfg(windows)]
 pub(crate) use backend::{
     exit_look as windows_exit_look, handle_rights as windows_handle_rights,
-    open_dropping_refused as windows_open_dropping_refused, terminate_held as windows_terminate_held, Look, Opened,
-    Termination,
+    is_access_denied as windows_is_access_denied, open_dropping_refused as windows_open_dropping_refused,
+    terminate_held as windows_terminate_held, Look, Opened, Termination,
 };
 
 #[cfg(all(windows, test))]
@@ -871,6 +868,10 @@ pub(crate) struct UnknownCause {
     /// The `stat` read that failed, beyond absence and refusal, and left the read `Unknown`.
     #[cfg(target_os = "linux")]
     unreadable: Option<Box<backend::pid_file::Unreadable>>,
+    /// The `stat` read found the pid's record hidden (`hidepid`), or absent while the pid was held, and that left the
+    /// read `Unknown`.
+    #[cfg(target_os = "linux")]
+    record_hidden: bool,
     /// The failed `proc_pidinfo` read that left the read `Unknown`.
     #[cfg(target_os = "macos")]
     pidinfo: Option<PidinfoFailure>,
@@ -883,7 +884,7 @@ pub(crate) struct UnknownCause {
     /// The `NTSTATUS` of the refused creator-pid query that left the read `Unknown`.
     #[cfg(windows)]
     creator_status: Option<windows::Win32::Foundation::NTSTATUS>,
-    /// The failed `GetProcessTimes` of a held handle that left the read `Unknown`.
+    /// The failed `GetProcessTimes` of a process handle that left the read `Unknown`.
     #[cfg(windows)]
     creation_token: Option<windows::core::Error>,
     /// The candidate's own failed read, when the proof of its parent failed too and decided the
@@ -932,7 +933,7 @@ impl UnknownCause {
         }
     }
 
-    /// The cause of a read of a held handle whose `GetProcessTimes` failed with `error` and left it
+    /// The cause of a read of a process handle whose `GetProcessTimes` failed with `error` and left it
     /// `Unknown`.
     #[cfg(windows)]
     pub(crate) fn of_creation_token_error(error: windows::core::Error) -> UnknownCause {
@@ -975,6 +976,22 @@ impl UnknownCause {
         }
     }
 
+    /// The cause of a read that a hidden or absent `stat` of a held pid left `Unknown`: no error of its own
+    /// ([`into_error`](Self::into_error)).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn of_hidden_record() -> UnknownCause {
+        UnknownCause {
+            record_hidden: true,
+            ..UnknownCause::default()
+        }
+    }
+
+    /// Whether the read is `Unknown` because the pid's record is hidden ([`of_hidden_record`](Self::of_hidden_record)).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_hidden_record(&self) -> bool {
+        self.record_hidden
+    }
+
     /// The cause of a read whose `stat` was refused (`openat2`) and left it `Unknown`.
     #[cfg(target_os = "linux")]
     pub(crate) fn of_refusal(refusal: Refusal) -> UnknownCause {
@@ -1009,7 +1026,7 @@ impl UnknownCause {
     /// The error for `subject`'s `Unknown` read when the read knows why: [`Error::Unsupported`] for
     /// a refusal ([`into_refusal`](Self::into_refusal)), else [`Error::Unassessable`] with the view's
     /// reason or the errno that failed; on Windows, `Error::Unassessable` naming the failed creation-time
-    /// read of a held handle, with its Win32 error as the source, else the refused sequence-number
+    /// read of a process handle, with its Win32 error as the source, else the refused sequence-number
     /// query, else the refused creator-pid query, with the query's `NTSTATUS` as its source as a Win32
     /// error ([`nt_io_error`](crate::error::nt_io_error)); on macOS, `Error::Unassessable` with the
     /// failed `proc_pidinfo` read as its source. `None` when nothing is known: `hidepid`, a
@@ -1059,19 +1076,6 @@ impl UnknownCause {
             let _ = (self, subject);
             None
         }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn start_token_explained(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<Key>, UnknownCause) {
-    #[cfg(target_os = "macos")]
-    {
-        backend::start_token(kernel, pid)
-    }
-    #[cfg(windows)]
-    {
-        let _ = kernel;
-        (backend::start_token(pid), UnknownCause::default())
     }
 }
 
@@ -1277,9 +1281,7 @@ pub(crate) fn unreadable_opened(pid: RawPid) -> FakeKernel<'static> {
 
 /// The assert-free identity reads every `exit_only` check uses.
 #[cfg(target_os = "macos")]
-pub(crate) use backend::{
-    held_by, link, origin, own_unique_id, ExitState, Held, Link, Origin, PidinfoFailure, UniqInfo, LAUNCHD,
-};
+pub(crate) use backend::{held_by, link, own_unique_id, ExitState, Held, Link, PidinfoFailure, UniqInfo, LAUNCHD};
 
 /// What a unique-id read answers, for the rows a test states.
 #[cfg(all(test, target_os = "macos"))]

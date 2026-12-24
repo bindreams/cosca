@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use rustix::io::Errno;
 
-use crate::signal::NOT_TERMINATING;
+use crate::signal::{NOT_TERMINATING, STOPS};
 
 /// The synchronous fault signals. A no-op handler on one returns to the faulting instruction for
 /// ever, so they stay at `SIG_DFL`.
@@ -36,8 +36,6 @@ pub(super) const FAULTS: [libc::c_int; 7] = [
 /// The signals a terminal or a supervisor sends to end a process politely. The child records one that
 /// arrives before its `exec` and reports it.
 pub(super) const TERMINATIONS: [libc::c_int; 4] = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
-
-const STOPS: [libc::c_int; 3] = [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU];
 
 /// Which signals the shim started with ignored, which of them `sigaction` accepts, and the highest
 /// signal number.

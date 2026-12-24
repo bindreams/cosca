@@ -1,14 +1,15 @@
-//! The ordinary Linux spawn's status channel, through the public `Command`: a child fd on the channel's
-//! number, two of fds 0-2 closed, and what a spawn says of each way the child ends.
+//! The ordinary Linux spawn's status channel, through the public `Command`: two of fds 0-2 closed, and what a
+//! spawn says of each way the child ends.
 //!
-//! Each row runs in a process of its own: it fills the descriptor table and closes std fds.
+//! Each row that closes std fds runs in a process of its own.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::File;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 
+use super::channel_number_tests::{assert_not_found, MISSING};
 use super::platform::conclude;
 use super::{prepare_hold, start, start_held_via, start_via, OnFailure, Started};
 use crate::child::spawn::child_env::child_env_over;
@@ -33,97 +34,6 @@ pub(super) fn program_of(path: &str, argv: &[&str]) -> Program {
     crate::test_support::program(&cmd, Vec::new())
 }
 
-/// A program that does not exist: the spawn's `execve` fails with `ENOENT`.
-const MISSING: &str = "/nonexistent/cosca-fork-spawn-tests";
-
-fn assert_not_found(spawned: Result<crate::Child, Error>, what: &str) {
-    match spawned {
-        Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{what}: {e:?}"),
-        Err(other) => panic!("{what}: expected the exec's ENOENT, got {other:?}"),
-        Ok(child) => panic!(
-            "{what}: the spawn of a program that does not exist succeeded (child {:?})",
-            child.pid()
-        ),
-    }
-}
-
-/// Fills every free descriptor number below the soft `RLIMIT_NOFILE` with a duplicate of fd 0, and
-/// returns them: the table is then full.
-fn fill_to_the_limit() -> Vec<OwnedFd> {
-    let stdin = rustix::stdio::stdin();
-    let mut filled = Vec::new();
-    loop {
-        match rustix::io::fcntl_dupfd_cloexec(stdin, 3) {
-            Ok(fd) => filled.push(fd),
-            Err(rustix::io::Errno::MFILE) => return filled,
-            Err(e) => panic!("dup fd 0 above stdio: {e}"),
-        }
-    }
-}
-
-/// A `child_fd` on the number the status channel took must not hide a failed exec.
-///
-/// The descriptor limit is lowered to 256 and every free number below it is filled, then a block of
-/// `BLOCK_LEN` is released: the spawn's descriptors can only take the block's numbers. The command maps a
-/// child fd onto each of a run of numbers that covers every one the spawn's channel can take after its stdio
-/// ends and its mapping sources. A channel that took one of them would be replaced by the mapping in the
-/// child, and the failed exec's record would go to the mapped file: the spawn would answer `Ok`.
-///
-/// The block is the first run of free numbers the process has, so the test needs no number to be free that
-/// the host's own descriptors might hold. A status channel made with the same descriptors open before it
-/// takes a number in the mapped run (the premise the mutant depends on).
-///
-/// Mutant: the channel's write end is not kept off the fd map's numbers.
-#[skuld::test]
-fn a_child_fd_on_the_status_channels_number_does_not_hide_a_failed_exec() {
-    const BLOCK_LEN: RawFd = 80;
-    const SOURCES: RawFd = 24;
-    const LIMIT: libc::rlim_t = 256;
-    let Some(done) = own_process(
-        test_path!(a_child_fd_on_the_status_channels_number_does_not_hide_a_failed_exec),
-        crate::test_spawn::spawn,
-    ) else {
-        return;
-    };
-    let _limit = crate::test_child::lower_fd_limit(&done, LIMIT);
-    let filled = fill_to_the_limit();
-    let free: std::collections::BTreeSet<RawFd> = filled.iter().map(AsRawFd::as_raw_fd).collect();
-    let start = free
-        .iter()
-        .copied()
-        .find(|&n| (n..n + BLOCK_LEN).all(|m| free.contains(&m)))
-        .expect("a run of free numbers below the limit for the block");
-    let block = start..start + BLOCK_LEN;
-    // The three std ends of the spawn and the mappings' sources take the first of the block; whatever the spawn
-    // opens next starts after them.
-    let first_free = block.start + 3 + SOURCES;
-    let targets = first_free..first_free + SOURCES;
-    let (_kept, holes): (Vec<_>, Vec<_>) = filled.into_iter().partition(|fd| !block.contains(&fd.as_raw_fd()));
-    assert_eq!(holes.len(), block.len(), "the block is made of free numbers");
-    drop(holes);
-
-    // The premise: with that many descriptors open, the channel's write end takes a number the command maps.
-    {
-        let stand_ins: Vec<OwnedFd> = (0..first_free - block.start)
-            .map(|_| rustix::io::fcntl_dupfd_cloexec(rustix::stdio::stdin(), 3).expect("a stand-in for a source"))
-            .collect();
-        assert_eq!(stand_ins.last().map(AsRawFd::as_raw_fd), Some(first_free - 1));
-        let (_status, write) = super::fork_exec::channel(CloneKind::Vfork, &[]).expect("a status channel");
-        assert!(
-            targets.contains(&write.as_raw_fd()),
-            "the channel's write end {} is not among the mapped numbers {targets:?}",
-            write.as_raw_fd()
-        );
-    }
-
-    let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
-    cmd.args([MISSING]);
-    for target in targets {
-        cmd.fd(target, Stdio::null()).expect("map a child fd");
-    }
-    assert_not_found(cmd.spawn(), "a child fd on every number the channels can take");
-}
-
 /// What a case of [`a_failed_exec_is_an_error_with_two_of_fds_0_to_2_closed`] closes: the slots, then how
 /// the command's stdio is given.
 const SLOTS_ENV: &str = "COSCA_TESTCFG_CLOSED_SLOTS";
@@ -131,8 +41,10 @@ const STDIO_ENV: &str = "COSCA_TESTCFG_STDIO";
 
 /// With two of fds 0-2 closed the spawn is still an error for a failed exec, nothing
 /// reaches the child's redirected stdout or stderr, and a spawn that works still runs its program with the
-/// right stdio. `files`: the command's ends are files opened before the close (numbered above 2);
-/// `null`: they are `/dev/null` opened by the spawn itself, which takes the closed numbers.
+/// right stdio. A failed exec is tried with a program named with a `/` and with an exactly named one: a
+/// spawn looks neither up, so each reaches the exec. `files`: the command's ends are files opened before the
+/// close (numbered above 2); `null`: they are `/dev/null` opened by the spawn itself, which takes the closed
+/// numbers.
 ///
 /// Mutant: the channel's ends are not moved above stdio.
 #[skuld::test]
@@ -143,10 +55,16 @@ fn a_failed_exec_is_an_error_with_two_of_fds_0_to_2_closed() {
         let null = std::env::var(STDIO_ENV).expect(STDIO_ENV) == "null";
         let slots: Vec<RawFd> = slots.split(',').map(|s| s.parse().expect("a slot")).collect();
         let dir = tempfile::tempdir().expect("tempdir");
-        for (program, what) in [(MISSING, "a failed exec"), ("/bin/sh", "a program that runs")] {
+        for (program, exact, what) in [
+            (MISSING, false, "a failed exec of a program named with a `/`"),
+            (MISSING, true, "a failed exec of an exactly named program"),
+            ("/bin/sh", false, "a program that runs"),
+        ] {
             let (out, err) = (dir.path().join("out"), dir.path().join("err"));
             let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
-            if program == MISSING {
+            if exact {
+                cmd.raw_executable(program).arg("missing");
+            } else if program == MISSING {
                 cmd.args([program]);
             } else {
                 cmd.args([program, "-c", "echo out; echo err >&2"]);
@@ -242,11 +160,20 @@ fn start_over(fork: ForkFn, placement: Option<(&mut CgroupLeaf, bool)>) -> Resul
         Some((channel, refusing)) => (Some(channel), refusing),
         None => (None, false),
     };
-    let program = program_of("/bin/true", &["true"]);
+    start_of(fork, &program_of("/bin/true", &["true"]), placement, refusing_placement)
+}
+
+/// [`start_via`] over `fork` of `program`, with no steps.
+pub(super) fn start_of(
+    fork: ForkFn,
+    program: &Program,
+    placement: Option<&mut CgroupLeaf>,
+    refusing_placement: bool,
+) -> Result<Started, SpawnFailure> {
     let lock = crate::child::spawn::spawn_lock();
     start_via(
         fork,
-        &program,
+        program,
         InChild::default(),
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         OnFailure {
@@ -1276,13 +1203,50 @@ fn a_failed_walk_of_close_fds_names_the_step_and_the_call() {
     }
 }
 
+/// A failed signal reset in the child, and a signal mask this process could not block, are `Error::Io` that
+/// says which of the two failed, with its errno. The errno of a failed `execve` is the error itself, as std's
+/// is.
+///
+/// Mutants: the reset's, or the mask's, error is the bare errno, which reads as the `execve`'s; the
+/// `execve`'s errno is wrapped.
+#[skuld::test]
+fn a_failed_signal_reset_or_mask_block_is_named_and_an_exec_errno_stays_raw() {
+    use super::fork_exec::{Failure, SpawnError};
+    use crate::error::{first_os_code, Report};
+
+    let of = |failure| super::failed(4_000_001, failure, None);
+    let rows = [
+        (
+            of(Failure::Reset(libc::EPERM)),
+            "resetting the child's signal actions and mask",
+        ),
+        (
+            super::platform::not_spawned(SpawnError::Mask(libc::EPERM)),
+            "blocking the calling thread's signals",
+        ),
+    ];
+    for (err, said) in rows {
+        assert!(matches!(err, Error::Io(_)), "{err:?}");
+        let text = Report(&err).to_string();
+        assert!(text.contains(said), "{text}");
+        assert_eq!(first_os_code(&err), Some(libc::EPERM), "{err:?}");
+    }
+    match of(Failure::Exec(libc::EPERM)) {
+        Error::Io(e) => assert_eq!(e.raw_os_error(), Some(libc::EPERM), "{e:?}"),
+        other => panic!("expected Io, got {other:?}"),
+    }
+}
+
 /// The held spawn of `/bin/true` through `fork`, as `spawn` makes it, with no containment.
 fn start_held_over(fork: ForkFn) -> Result<(Started, crate::child::spawn::hold::Hold), SpawnFailure> {
     start_held_of(fork, &program_of("/bin/true", &["true"]))
 }
 
 /// [`start_held_over`] of `program`.
-fn start_held_of(fork: ForkFn, program: &Program) -> Result<(Started, crate::child::spawn::hold::Hold), SpawnFailure> {
+pub(super) fn start_held_of(
+    fork: ForkFn,
+    program: &Program,
+) -> Result<(Started, crate::child::spawn::hold::Hold), SpawnFailure> {
     let mut steps = InChild::default();
     let gate = prepare_hold(&crate::identity::HostKernel, &mut steps, program).expect("ready the hold");
     GATE.set(gate.as_raw_fd());

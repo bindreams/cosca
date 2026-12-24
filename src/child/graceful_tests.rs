@@ -467,7 +467,7 @@ fn graceful_tree_terminate_refusal_still_sweeps_and_reaps() {
     crate::test_child::assert_killed("the root", status);
     let logged = crate::log_capture::records_since_on_current_thread(mark, "forced term_group refusal");
     let discarded = format!(
-        "graceful_shutdown_tree({pid}): tree confirmed clear; discarding the superseded terminate_tree refusal",
+        "graceful_shutdown_tree({pid}): tree confirmed clear; discarding the superseded stop action error",
         pid = id.pid()
     );
     assert!(
@@ -504,7 +504,7 @@ fn graceful_tree_unassessable_per_member_still_sweeps_and_reaps() {
         crate::log_capture::contains_since(
             mark,
             &format!(
-                "graceful_shutdown_tree({pid}): tree confirmed clear; discarding the superseded terminate_tree refusal",
+                "graceful_shutdown_tree({pid}): tree confirmed clear; discarding the superseded stop action error",
                 pid = id.pid()
             )
         ),
@@ -983,9 +983,8 @@ fn graceful_tree_with_only_unprovable_members_still_sweeps_in_a_cgroup(#[fixture
 
     let pid = child.pid();
     let logged = crate::log_capture::records_since_on_current_thread(mark, "members got no SIGTERM");
-    let discarded = format!(
-        "graceful_shutdown_tree({pid}): tree confirmed clear; discarding the superseded terminate_tree refusal"
-    );
+    let discarded =
+        format!("graceful_shutdown_tree({pid}): tree confirmed clear; discarding the superseded stop action error");
     assert!(
         matches!(
             &logged[..],

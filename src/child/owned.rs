@@ -346,12 +346,6 @@ impl OwnedChild {
         seen || self.os.exact_consume()
     }
 
-    /// See [`OsChild::number_holder`].
-    #[cfg(unix)]
-    pub(crate) fn number_holder(&self, pid: u32) -> crate::identity::NumberRead {
-        self.os.number_holder(pid)
-    }
-
     fn lock(&self) -> Guard<'_> {
         #[cfg(test)]
         {

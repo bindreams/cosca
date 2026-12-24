@@ -222,6 +222,11 @@ impl Contains for Walker {
         terminate_tree(&*self.kernel, self.root, root, how)
     }
 
+    /// On Windows the stop is sent before the tree is asked, and no walk is made.
+    fn stop_walks(&self) -> bool {
+        cfg!(unix)
+    }
+
     /// The descendants a walk from the root's identity finds: none for a root that is gone or whose pid
     /// names another process. A root that has exited but is held still anchors the walk. A candidate the
     /// walk could not assess is unnamed ([`listed_members`]).
@@ -748,6 +753,7 @@ fn member_error(pid: RawPid, failure: crate::os_process::OpenFailure) -> Error {
     match failure {
         #[cfg(target_os = "linux")]
         OpenFailure::Call(call) => crate::identity::call_error(&format!("pid {pid}"), call),
+        OpenFailure::HolderHidden(error) => error,
         #[cfg(target_os = "linux")]
         OpenFailure::Finished(error @ (Error::Unassessable { .. } | Error::Unsupported { .. })) => error,
         #[cfg(target_os = "linux")]
@@ -908,7 +914,7 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
         .collect();
     let mut root_left: Option<Error> = None;
     // Forced-incomplete seam: fabricates a refused member.
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, target_os = "linux"))]
     if let Some(forced) = fault::take_force_incomplete() {
         let forced_error = |pid| {
             not_killed(
@@ -1020,15 +1026,13 @@ pub(crate) enum Left {
     /// The walk read its identity and its kill was refused: a later kill kills it by identity again.
     Resolved(ProcessId),
     /// A `SIGTERM` walk reached it while the root ran, and nothing has refused it: a later kill, which
-    /// cannot walk to it once the root has exited, kills it by identity. `walk` names the call whose
-    /// walk listed the tree whole and reached it, if one did ([`WalkToken`]); a member of a walk that
-    /// could not read every candidate, or of a separate `terminate_tree`, has none.
-    Termed { id: ProcessId, walk: Option<WalkToken> },
+    /// cannot walk to it once the root has exited, kills it by identity.
+    Termed(ProcessId),
 }
 
-/// A call that walked a tree with `SIGTERM` and will sweep it: the tag of the members its complete
-/// walk reached ([`Left::Termed`]), which that call's own sweep asks the settlement about. One value
-/// per call, equal only to its own clones.
+/// A call that walks a tree with `SIGTERM` and will sweep it. The tree remembers what the complete walks of
+/// each such call listed, and the call's own sweep asks whether its list still stands. One value per call,
+/// equal only to its own clones.
 #[derive(Debug, Clone)]
 pub(crate) struct WalkToken(Arc<()>);
 
@@ -1048,7 +1052,7 @@ impl Left {
     /// Whether the member was refused by an earlier kill (so a later call owes it), rather than only
     /// reached by a `SIGTERM` walk.
     pub(crate) fn is_refused(&self) -> bool {
-        !matches!(self, Left::Termed { .. })
+        !matches!(self, Left::Termed(_))
     }
 
     /// Whether this member is the process `id`, by its identity.
@@ -1058,7 +1062,7 @@ impl Left {
 
     pub(crate) fn id(&self) -> ProcessId {
         match self {
-            Left::Resolved(id) | Left::Termed { id, .. } => *id,
+            Left::Resolved(id) | Left::Termed(id) => *id,
         }
     }
 }
@@ -1145,7 +1149,7 @@ pub(crate) fn refused_still(kernel: &dyn Kernel, held: &[Left]) -> Vec<Error> {
                     },
                 )
             }),
-            Left::Termed { .. } => None,
+            Left::Termed(_) => None,
         })
         .collect()
 }
@@ -1215,12 +1219,12 @@ impl Root for ByIdentity<'_> {
 /// Test-only faults of the walk, each armed on one thread and taken by the next walk there.
 #[cfg(test)]
 pub(crate) mod fault {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     use std::cell::Cell;
     use std::cell::RefCell;
     thread_local! {
         static WALKS: RefCell<Option<Vec<u32>>> = const { RefCell::new(None) };
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         static FORCE_INCOMPLETE: Cell<Option<LeftBehind>> = const { Cell::new(None) };
         #[cfg(windows)]
         static BEFORE_TERMINATE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
@@ -1241,7 +1245,7 @@ pub(crate) mod fault {
     }
 
     /// Which member a forced-incomplete walk leaves behind.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum LeftBehind {
         /// The root only.
@@ -1249,17 +1253,15 @@ pub(crate) mod fault {
         /// A non-root member.
         Descendant,
         /// The root and a non-root member.
-        #[cfg(not(target_os = "macos"))]
         RootAndDescendant,
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     impl LeftBehind {
         pub(super) fn leaves_root(self) -> bool {
             match self {
                 LeftBehind::Root => true,
                 LeftBehind::Descendant => false,
-                #[cfg(not(target_os = "macos"))]
                 LeftBehind::RootAndDescendant => true,
             }
         }
@@ -1268,7 +1270,6 @@ pub(crate) mod fault {
             match self {
                 LeftBehind::Root => false,
                 LeftBehind::Descendant => true,
-                #[cfg(not(target_os = "macos"))]
                 LeftBehind::RootAndDescendant => true,
             }
         }
@@ -1276,12 +1277,12 @@ pub(crate) mod fault {
 
     /// Make the next `hard_kill` on this thread leave `left` behind, as a refused kill would. Consumed
     /// by that call.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn force_incomplete_once(left: LeftBehind) {
         FORCE_INCOMPLETE.with(|f| f.set(Some(left)));
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(super) fn take_force_incomplete() -> Option<LeftBehind> {
         FORCE_INCOMPLETE.with(|f| f.take())
     }

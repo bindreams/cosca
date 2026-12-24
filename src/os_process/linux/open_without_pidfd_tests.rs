@@ -5,10 +5,11 @@
 use rustix::io::Errno;
 use rustix::process::Pid;
 
-use super::open_verified_error_with;
+use super::{open_verified_error_with, open_verified_with};
 use crate::error::Error;
 use crate::identity::stat_parse::{stat_fixture, stat_fixture_with_threads};
 use crate::identity::{FakeKernel, HostKernel, Key, ProcessId, UNREADABLE_STATUS_REASON};
+use crate::os_process::OpenFailure;
 
 const PID: u32 = 4242;
 const TICKS: u64 = 777;
@@ -176,5 +177,34 @@ fn a_view_that_cannot_be_read_through_is_unassessable_otherwise_from_one_probe()
         let asked = open(&kernel);
         assert_unassessable(&asked.answer, needle);
         assert_eq!((asked.stat_reads, asked.probes), (0, 1), "{view}");
+    }
+}
+
+/// A hidden `stat` of a pid that something holds: the failure says that the holder is hidden, as it does where the
+/// pidfd opened. A `stat` that failed otherwise says only that it was not read.
+///
+/// Mutants: a hidden `stat` is a failure like any other; any unread `stat` is a hidden holder.
+#[skuld::test]
+fn a_hidden_stat_is_a_hidden_holder_and_no_other_unread_one_is() {
+    for errno in [Errno::INVAL, Errno::NOENT] {
+        for (stat, hidden) in [
+            (Err(libc::EACCES), true),
+            (Err(libc::ENOENT), true),
+            (Err(libc::EIO), false),
+            (Ok(&b"garbled"[..]), false),
+        ] {
+            let kernel = kernel(errno, Ok(())).on_read(&stat_path(), stat);
+
+            let opened = open_verified_with(&kernel, id());
+
+            assert!(
+                match &opened {
+                    Err(OpenFailure::HolderHidden(Error::Unassessable { .. })) => hidden,
+                    Err(OpenFailure::Finished(Error::Unassessable { .. })) => !hidden,
+                    _ => false,
+                },
+                "{errno}, stat {stat:?}: {opened:?}"
+            );
+        }
     }
 }

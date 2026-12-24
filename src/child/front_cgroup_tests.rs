@@ -2018,8 +2018,8 @@ fn cgroup_a_front_on_a_host_that_places_no_task_is_refused_before_its_fork(#[fix
     assert_refused_unforked_naming(result, forked, "an outer pid namespace's");
 }
 
-/// The refusal is decided before the fork with fds 0 and 1 closed too, where std's spawn returns
-/// before the child's `exec`. Runs in a process of its own: closing 0 and 1 is process-wide.
+/// The refusal is decided before the fork with fds 0 and 1 closed too. Runs in a process of its own:
+/// closing 0 and 1 is process-wide.
 #[skuld::test]
 fn cgroup_an_unplaceable_front_is_refused_before_its_fork_with_fds_0_and_1_closed(#[fixture(cgroup)] _group: &Group) {
     use crate::test_own_process::{own_process, test_path};

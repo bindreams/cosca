@@ -126,7 +126,7 @@ fn a_poll_that_reports_pollerr_is_io_naming_poll() {
 }
 
 /// A refusal is `Unsupported`; anything else the open fails with stays `Io`. The group's resend
-/// reaches neither (it is `Reached::Unknown` for both) and does not fall back to a send by number.
+/// reaches neither (it is `MemberOutcome::NotAssessed` for both) and does not fall back to a send by number.
 #[skuld::test]
 fn a_refused_open_is_unsupported_and_a_transient_one_is_io() {
     for errno in [Errno::PERM, Errno::NOSYS, Errno::ACCESS, Errno::NODEV] {

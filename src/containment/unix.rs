@@ -58,10 +58,11 @@ use crate::containment::mechanism::{Contains, Release};
 use crate::containment::root::{NotItsGroup, NumberLook, Refusal};
 use crate::containment::treewalk::Sighting;
 use crate::containment::{
-    check_number, Containment, Root, RootReach, SendAnswer, Skip, TerminateOutcome, TreeKill, TreeStop, UnsentKind, Why,
+    check_number, Containment, MemberName, Root, RootReach, SendAnswer, Skip, TerminateOutcome, TreeKill, TreeStop,
+    UnsentKind, Why,
 };
 use crate::error::{Error, Failures};
-use crate::identity::{Kernel, SpawnKernel};
+use crate::identity::{Kernel, RawPid, SpawnKernel};
 use std::sync::Arc;
 
 /// A process group or a session, named by the root's pid (`pgid == sid == pid` for a session's
@@ -153,7 +154,7 @@ impl Contains for Group {
     }
 }
 
-/// Apply pre-spawn session setup: a `setsid` step in the spawn's in-child hook (root spawns
+/// Apply pre-spawn session setup: a `setsid` step in the spawn's in-child steps (root spawns
 /// only, `ContainMode::Session`).
 ///
 /// `setsid` makes the child a session leader *and* process-group leader (pgid
@@ -171,37 +172,64 @@ pub(crate) fn set_session(steps: &mut crate::child::spawn::in_child::InChild) {
 /// the root.
 #[derive(Debug, Default)]
 pub(crate) struct KillReach {
-    /// The listed members, the root left out, whose `SIGKILL` resend was delivered or found their
-    /// exit begun: the kill's wait waits for them. Not a member that was already gone. One with no
-    /// identity (Linux) is named by its number in the group.
-    pub(crate) members: Vec<crate::containment::MemberName>,
-    /// Whether the kill reached the root, as what it sent shows: [`Reached`](RootReach::Reached) when a
-    /// `SIGKILL` to the root alone was delivered, or it had exited; [`Unknown`](RootReach::Unknown) when its
-    /// state or its group could not be read, or its resend failed with an error that is no refusal. The root's
-    /// owner waits for it only when reached ([`TreeKill::root_reach`]); a root that moved to another group is
-    /// neither killed nor waited for.
-    pub(crate) root: RootReach,
-    /// What each look at the root, or send to it, left of it: empty once a later one reached it.
-    root_left: Vec<Error>,
+    /// What was found of each member, the root left out, in the order they were first reached: one entry per name,
+    /// whatever number of passes looked at it ([`MemberOutcome::update`]). A member listed with no identity (Linux)
+    /// has one only where its resend was delivered ([`group`]'s `Handle::name`).
+    outcomes: Vec<(MemberName, MemberOutcome)>,
+    /// Where in `outcomes` each name is.
+    places: std::collections::HashMap<MemberName, usize>,
+    /// The root's pid, and what was found of it: one entry too, whatever number of passes looked at it. Apart
+    /// from `outcomes`: its owner waits for it, not the kill's wait. `None`: outside the group, or not looked at.
+    pub(crate) root: Option<(RawPid, MemberOutcome)>,
 }
 
 impl KillReach {
-    /// Folds in what one look at the root, or one send to it, found, and the error it `left`.
-    pub(crate) fn found_root(&mut self, reach: RootReach, left: Option<Error>) {
-        self.root = self.root.and(reach);
-        self.root_left.extend(left);
-        if self.root == RootReach::Reached {
-            self.root_left.clear();
+    /// Takes in what one pass, or one send, found of the member `name`.
+    pub(crate) fn record(&mut self, name: MemberName, outcome: MemberOutcome) {
+        let place = *self.places.entry(name).or_insert(self.outcomes.len());
+        match self.outcomes.get_mut(place) {
+            Some((_, found)) => found.update(name.pid(), outcome),
+            None => self.outcomes.push((name, outcome)),
+        }
+    }
+
+    /// The members whose `SIGKILL` was delivered or found their exit begun: the kill's wait waits for them. Not a member
+    /// that was already gone.
+    pub(crate) fn members(&self) -> Vec<MemberName> {
+        let delivered = |(name, outcome): &(MemberName, MemberOutcome)| {
+            matches!(outcome, MemberOutcome::Delivered).then_some(*name)
+        };
+        self.outcomes.iter().filter_map(delivered).collect()
+    }
+
+    /// Takes in what one look at the root `pid`, or one send to it, found.
+    pub(crate) fn record_root(&mut self, pid: RawPid, outcome: MemberOutcome) {
+        match &mut self.root {
+            Some((_, found)) => found.update(pid, outcome),
+            None => self.root = Some((pid, outcome)),
         }
     }
 
     /// The [`TreeKill`] of the mechanism's `outcome`, which says nothing of the root: what the kill left of the
     /// root joins the call's error here alone. A refusal goes before any other failure.
     pub(crate) fn tree_kill(self, outcome: TreeKillOutcome, kernel: &dyn Kernel) -> TreeKill<'_> {
+        let members = self.members();
+        let (reach, root_left) = match self.root {
+            None => (RootReach::NotReached, None),
+            Some((_, MemberOutcome::Delivered | MemberOutcome::Ended)) => (RootReach::Reached, None),
+            Some((pid, MemberOutcome::Refused(cause))) => (
+                RootReach::NotReached,
+                Some(Error::of_member(pid, "refused the signal", cause, false)),
+            ),
+            Some((pid, MemberOutcome::NotAssessed(cause))) => (
+                RootReach::Unknown,
+                Some(Error::of_member(pid, "could not be assessed", cause, true)),
+            ),
+        };
         let outcome = match outcome {
             TreeKillOutcome::Ran(ran) => {
                 let unkilled = ran.err().into_iter().flat_map(|unkilled| unkilled.members);
-                let mut left: Vec<Error> = unkilled.map(|member| member.error).chain(self.root_left).collect();
+                let mut left: Vec<Error> = unkilled.map(|member| member.error).chain(root_left).collect();
                 left.sort_by_key(|error| !matches!(error, Error::Containment { .. }));
                 let mut left = left.into_iter();
                 TreeKillOutcome::Ran(left.next().map_or(Ok(()), |first| {
@@ -209,13 +237,11 @@ impl KillReach {
                 }))
             }
             unsent => {
-                debug_assert!(self.root_left.is_empty(), "a kill not made left an error of its root");
+                debug_assert!(root_left.is_none(), "a kill not made left an error of its root");
                 unsent
             }
         };
-        TreeKill::of(outcome, kernel)
-            .reaching(self.members)
-            .root_reach(self.root)
+        TreeKill::of(outcome, kernel).reaching(members).root_reach(reach)
     }
 }
 
@@ -674,7 +700,7 @@ pub(crate) enum Target {
     Group,
     /// A group's leader alone, after the group's send was refused.
     Leader,
-    /// A listed member of a group, by its pid: probed here. A member's `SIGKILL` resend goes
+    /// A member of a group, named by its pid: probed here. A member's `SIGKILL` resend goes
     /// through the handle opened for its identity, and a test build notes it itself.
     Member(u32),
     /// A member of a cgroup leaf, by its pid, that `CgroupLeaf::terminate` signals. A test build
@@ -794,7 +820,7 @@ pub(crate) fn group_send(
 /// member's check and resend, and the wait for them) was not done. What a `SIGKILL` left
 /// of the root is not in it ([`KillReach::tree_kill`]).
 fn answer_of(state: group::GroupState, pgid: i32, signal: Signal, reach: Reach) -> Result<(), Error> {
-    let member = |pid: u32, words: &str, cause: Error, unassessed: bool| {
+    let member = |pid: u32, words: &str, cause: Arc<Error>, unassessed: bool| {
         Arc::new(Error::of_member(pid, words, cause, unassessed))
     };
     match state {
@@ -931,6 +957,8 @@ fn signal_direct(pid: i32, signal: Signal, root: Option<&dyn Root>) -> io::Resul
 
 #[path = "unix/group.rs"]
 mod group;
+
+pub(crate) use group::MemberOutcome;
 
 #[cfg(test)]
 #[path = "unix_tests.rs"]

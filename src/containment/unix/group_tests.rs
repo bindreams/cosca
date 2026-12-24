@@ -1,6 +1,8 @@
 // Unit tests for process-group membership listing and the identity it carries.
 
 use super::{members, state, GroupState, ListingFailure, Member};
+#[cfg(target_os = "linux")]
+use crate::containment::cgroup::test_support::pidfd_of;
 use crate::error::first_os_code;
 #[cfg(target_os = "linux")]
 use crate::identity::{FakeKernel, UNREADABLE_STATUS_REASON};
@@ -196,7 +198,7 @@ fn a_group_kill_names_no_root_among_the_members_it_reached() {
     assert!(matches!(verdict, GroupState::Cleared), "got {verdict:?}");
     crate::test_child::assert_killed("the root", child.wait().expect("reap"));
     assert!(
-        killed.members.is_empty(),
+        killed.members().is_empty(),
         "the root is waited for through its owner: {killed:?}"
     );
 }
@@ -229,32 +231,36 @@ fn state_of_an_all_zombie_group_is_cleared() {
 }
 
 /// `classify_member`'s pure decision. Only `Liveness::Dead` skips the attempt (a panicking
-/// closure proves it); `Alive` AND `Unknown` both proceed to `reached()` and are classified
-/// identically from its answer — the fix for a guard-then-do inversion review caught
-/// (`classify_member`'s own doc comment has the full account). `Reached::Unknown` still needs
-/// a real permission-denying host (`hidepid`) to construct for real; exercised here directly.
+/// closure proves it); `Alive` AND `Unknown` both proceed to `attempt()` and take its
+/// answer. An `Unknown` liveness needs a permission-denying host (`hidepid`) to occur live, so it is
+/// passed in directly.
 #[skuld::test]
-fn classify_member_is_total_over_liveness_and_reached() {
-    use super::{classify_member, MemberOutcome, Reached};
+fn classify_member_is_total_over_liveness_and_the_attempts_answer() {
+    use super::{classify_member, MemberOutcome};
     use crate::identity::Liveness;
 
     assert!(matches!(
-        classify_member(1, Liveness::Dead, || panic!("must not reach for Dead")),
-        MemberOutcome::NotASurvivor
+        classify_member(Liveness::Dead, || panic!("must not reach for Dead")),
+        Some(MemberOutcome::Ended)
     ));
     for liveness in [Liveness::Alive, Liveness::Unknown] {
+        assert!(classify_member(liveness, || None).is_none());
         assert!(matches!(
-            classify_member(1, liveness, || Reached::Yes),
-            MemberOutcome::NotASurvivor
+            classify_member(liveness, || Some(MemberOutcome::Delivered)),
+            Some(MemberOutcome::Delivered)
+        ));
+        assert!(matches!(
+            classify_member(liveness, || Some(MemberOutcome::Ended)),
+            Some(MemberOutcome::Ended)
         ));
         // The cause the answer carried is the member's.
         assert!(matches!(
-            classify_member(1, liveness, || Reached::No(cause(libc::EPERM))),
-            MemberOutcome::Survivor(1, ref why) if first_os_code(why) == Some(libc::EPERM)
+            classify_member(liveness, || Some(MemberOutcome::refused(cause(libc::EPERM)))),
+            Some(MemberOutcome::Refused(ref why)) if first_os_code(why) == Some(libc::EPERM)
         ));
         assert!(matches!(
-            classify_member(1, liveness, || Reached::Unknown(cause(libc::EIO))),
-            MemberOutcome::Unassessable(1, ref why) if first_os_code(why) == Some(libc::EIO)
+            classify_member(liveness, || Some(MemberOutcome::not_assessed(cause(libc::EIO)))),
+            Some(MemberOutcome::NotAssessed(ref why)) if first_os_code(why) == Some(libc::EIO)
         ));
     }
 }
@@ -264,14 +270,14 @@ fn cause(code: i32) -> crate::error::Error {
     crate::error::Error::Io(std::io::Error::from_raw_os_error(code))
 }
 
-/// `reconfirm_survivor`'s pure re-check, isolated from any real signal delivery: a `Survivor` is
-/// downgraded only by a second look that finds the member dead or outside the group.
+/// `reconfirm_refusal`'s pure re-check, isolated from any real signal delivery: a refusal is
+/// downgraded only by a second look that finds the member dead (it has ended) or outside the group (it has no outcome).
 #[skuld::test]
-fn reconfirm_survivor_downgrades_only_on_dead_or_outside() {
-    use super::{reconfirm_survivor, MemberOutcome, SecondLook};
+fn reconfirm_refusal_downgrades_only_on_dead_or_outside() {
+    use super::{reconfirm_refusal, MemberOutcome, SecondLook};
     use crate::identity::Liveness;
 
-    let survivor = || MemberOutcome::Survivor(1, cause(libc::EPERM));
+    let refusal = || Some(MemberOutcome::refused(cause(libc::EPERM)));
     for look in [
         SecondLook::Member(Liveness::Alive),
         SecondLook::Member(Liveness::Unknown),
@@ -279,30 +285,33 @@ fn reconfirm_survivor_downgrades_only_on_dead_or_outside() {
         SecondLook::Unread(Liveness::Unknown),
     ] {
         let said = format!("{look:?}");
-        let outcome = reconfirm_survivor(survivor(), || look);
+        let outcome = reconfirm_refusal(1, refusal(), || look);
         assert!(
-            matches!(&outcome, MemberOutcome::Survivor(1, why) if first_os_code(why) == Some(libc::EPERM)),
+            matches!(&outcome, Some(MemberOutcome::Refused(why)) if first_os_code(why) == Some(libc::EPERM)),
             "{said}: {outcome:?}"
         );
     }
-    for look in [
-        SecondLook::Member(Liveness::Dead),
-        SecondLook::Unread(Liveness::Dead),
-        SecondLook::Outside,
-    ] {
+    for look in [SecondLook::Member(Liveness::Dead), SecondLook::Unread(Liveness::Dead)] {
         let said = format!("{look:?}");
-        let outcome = reconfirm_survivor(survivor(), || look);
-        assert!(matches!(outcome, MemberOutcome::NotASurvivor), "{said}: {outcome:?}");
+        let outcome = reconfirm_refusal(1, refusal(), || look);
+        assert!(matches!(outcome, Some(MemberOutcome::Ended)), "{said}: {outcome:?}");
     }
+    let outcome = reconfirm_refusal(1, refusal(), || SecondLook::Outside);
+    assert!(outcome.is_none(), "{outcome:?}");
+
+    let no_recheck = || -> SecondLook { panic!("only a refusal is looked at again") };
+    assert!(reconfirm_refusal(1, None, no_recheck).is_none());
     assert!(matches!(
-        reconfirm_survivor(MemberOutcome::NotASurvivor, || panic!("must not recheck NotASurvivor")),
-        MemberOutcome::NotASurvivor
+        reconfirm_refusal(1, Some(MemberOutcome::Delivered), no_recheck),
+        Some(MemberOutcome::Delivered)
     ));
     assert!(matches!(
-        reconfirm_survivor(MemberOutcome::Unassessable(1, cause(libc::EIO)), || panic!(
-            "must not recheck Unassessable"
-        )),
-        MemberOutcome::Unassessable(1, _)
+        reconfirm_refusal(1, Some(MemberOutcome::Ended), no_recheck),
+        Some(MemberOutcome::Ended)
+    ));
+    assert!(matches!(
+        reconfirm_refusal(1, Some(MemberOutcome::not_assessed(cause(libc::EIO))), no_recheck),
+        Some(MemberOutcome::NotAssessed(_))
     ));
 }
 
@@ -314,7 +323,7 @@ fn decide_prioritizes_refused_over_unassessable_over_cleared() {
     use super::{decide, GroupState};
 
     assert!(matches!(decide(vec![], vec![]), GroupState::Cleared));
-    match decide(vec![], vec![(5, cause(libc::EIO))]) {
+    match decide(vec![], vec![(5, cause(libc::EIO).into())]) {
         GroupState::Unassessed { members } => {
             let pids: Vec<_> = members.iter().map(|(pid, _)| *pid).collect();
             assert_eq!(pids, [5]);
@@ -326,9 +335,11 @@ fn decide_prioritizes_refused_over_unassessable_over_cleared() {
         }
         other => panic!("expected Unassessed, got {other:?}"),
     }
-    match decide(vec![(7, cause(libc::EPERM))], vec![(5, cause(libc::EIO))]) {
+    match decide(vec![(7, cause(libc::EPERM).into())], vec![(5, cause(libc::EIO).into())]) {
         GroupState::Refused { refused, unassessable } => {
-            let pids = |members: &[(u32, crate::error::Error)]| members.iter().map(|(pid, _)| *pid).collect::<Vec<_>>();
+            let pids = |members: &[(u32, std::sync::Arc<crate::error::Error>)]| {
+                members.iter().map(|(pid, _)| *pid).collect::<Vec<_>>()
+            };
             assert_eq!(
                 pids(&refused),
                 [7],
@@ -437,14 +448,12 @@ fn pid1_uid() -> u32 {
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_member_whose_pidfd_cannot_be_opened_is_unassessable_and_nothing_is_sent() {
-    use crate::containment::cgroup::test_support::{block_on, fork_running};
     use crate::send_log::Capture;
 
     crate::log_capture::install();
-    let (gate_r, gate_w) = std::io::pipe().expect("pipe");
-    let gate_r_fd = std::os::fd::AsRawFd::as_raw_fd(&gate_r);
-    let child = fork_running(&[gate_r_fd], || block_on(gate_r_fd));
-    let id = ProcessId::of(child.pid()).found().expect("the live child resolves");
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let id = ProcessId::of(child.id()).found().expect("the live child resolves");
 
     for (errno, text) in [
         (
@@ -455,7 +464,7 @@ fn a_member_whose_pidfd_cannot_be_opened_is_unassessable_and_nothing_is_sent() {
         (rustix::io::Errno::MFILE, "pidfd_open: Too many open files"),
     ] {
         let mark = crate::log_capture::mark();
-        let kernel = FakeKernel::over(&HostKernel).on_pidfd_open(child.pid(), Err(errno));
+        let kernel = FakeKernel::over(&HostKernel).on_pidfd_open(child.id(), Err(errno));
         let capture = Capture::start();
         let reached = super::resend_sigkill(
             &kernel,
@@ -465,7 +474,7 @@ fn a_member_whose_pidfd_cannot_be_opened_is_unassessable_and_nothing_is_sent() {
 
         // The member's cause is the open's error, with its errno.
         assert!(
-            matches!(&reached, super::Reached::Unknown(why) if first_os_code(why) == Some(errno.raw_os_error())),
+            matches!(&reached, Some(super::MemberOutcome::NotAssessed(why)) if first_os_code(why) == Some(errno.raw_os_error())),
             "{errno}: got {reached:?}"
         );
         assert_eq!(capture.entries(), [], "{errno}: nothing was sent");
@@ -475,15 +484,14 @@ fn a_member_whose_pidfd_cannot_be_opened_is_unassessable_and_nothing_is_sent() {
         assert_eq!(lines[0].0, log::Level::Warn);
         assert!(lines[0].1.contains(text), "{errno}: {lines:?}");
     }
-    drop(gate_w);
 }
 
 /// A pass reads each member through the kernel it is given. On the `/proc` path (below Linux 6.9)
 /// the leader's `stat` is read by the listing, then by the member's identity, then by the look at
 /// its liveness, then by the re-verify before the probe.
 ///
-/// A re-verify the kernel refuses leaves the member unassessable. Mutant: "`probe_member`
-/// re-verifies through `HostKernel`": the probe reaches it and the group is `Cleared`.
+/// A re-verify that fails leaves the member unassessable, with the read's errno. Mutant: "the member
+/// is re-verified through `HostKernel`": the probe reaches it and the group is `Cleared`.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn converge_re_verifies_a_member_through_its_kernel() {
@@ -491,7 +499,9 @@ fn converge_re_verifies_a_member_through_its_kernel() {
     await_member_ready(&mut child);
     let pid = child.id();
 
-    let kernel = crate::identity::ticks_host(pid).on_read_after(&format!("{pid}/stat"), 3, Err(libc::EACCES));
+    let kernel = FakeKernel::over(&HostKernel)
+        .live_without_pidfs(pid, pidfd_of(pid))
+        .on_read_after(&format!("{pid}/stat"), 3, Err(libc::EMFILE));
     let state = super::converge(
         &kernel,
         pid as i32,
@@ -504,9 +514,144 @@ fn converge_re_verifies_a_member_through_its_kernel() {
     assert!(
         matches!(&state, Ok(GroupState::Unassessed { members }) if members.len() == 1
             && members[0].0 == pid
-            && first_os_code(&members[0].1).is_none()),
+            && first_os_code(&members[0].1) == Some(libc::EMFILE)),
         "got {state:?}"
     );
+}
+
+/// What a `SIGTERM` pass over the group a live child leads says of it, and whether it was probed, where each probe is
+/// refused and `re_verify` states, for the child's pid, what the re-verify meets: its read of the `stat` is the fourth,
+/// and its open of the pidfd the first after the third. `root` has the group.
+#[cfg(target_os = "linux")]
+fn pass_re_verifying(
+    re_verify: impl FnOnce(u32, FakeKernel<'static>) -> FakeKernel<'static>,
+    root: crate::signal::RootState,
+) -> (u32, Result<GroupState, ListingFailure>, bool) {
+    use crate::send_log::{Capture, GroupStep};
+
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let pid = child.id();
+    let kernel = re_verify(
+        pid,
+        FakeKernel::over(&HostKernel).live_without_pidfs(pid, pidfd_of(pid)),
+    );
+    let root = std::cell::Cell::new(Some(root));
+    let root = crate::test_support::stated_root::StatedRoot::with_state(std::process::id(), || {
+        root.take().expect("the root is checked once")
+    });
+    let _refusing = crate::containment::unix::fault::refuse_probes();
+    let sends = Capture::start();
+    let state = super::converge(
+        &kernel,
+        pid as i32,
+        Signal::SIGTERM,
+        TO_THE_GROUP,
+        Some(&root),
+        &mut crate::containment::unix::KillReach::default(),
+    );
+    let probed = sends
+        .group_steps_with_probes()
+        .iter()
+        .any(|step| matches!(step, GroupStep::Member(..)));
+    (pid, state, probed)
+}
+
+/// The error of the one member `state` could not assess, `pid`.
+#[track_caller]
+fn one_unassessed(state: &Result<GroupState, ListingFailure>, pid: u32) -> &crate::error::Error {
+    let Ok(GroupState::Unassessed { members }) = state else {
+        panic!("got {state:?}");
+    };
+    assert_eq!(members.iter().map(|(pid, _)| *pid).collect::<Vec<_>>(), [pid]);
+    &members[0].1
+}
+
+/// A member that cannot be opened at its re-verify is not probed, and its error is the open's own, with the errno of
+/// the call that failed: the `pidfd_open` itself (no descriptor free, or refused), or the `stat` read after it. A
+/// `stat` that `hidepid` hides has no errno to give. The error is the answer, so nothing is logged as a warning.
+///
+/// Mutants: a failed open is an exit (`Cleared`); the member's error has no cause; the member's error says that no
+/// signal was sent, though the group's went out; a warn says it too.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_member_that_cannot_be_opened_is_not_probed_and_its_error_is_the_opens() {
+    use rustix::io::Errno;
+
+    type ReVerify = fn(u32, FakeKernel<'static>) -> FakeKernel<'static>;
+    let rows: [(&str, ReVerify, &str, Option<i32>); 4] = [
+        (
+            "no descriptor for the pidfd",
+            |pid, host| host.on_pidfd_open_after_reads(pid, &format!("{pid}/stat"), 3, Err(Errno::MFILE)),
+            "pidfd_open",
+            Some(libc::EMFILE),
+        ),
+        (
+            "a refused pidfd_open",
+            |pid, host| host.on_pidfd_open_after_reads(pid, &format!("{pid}/stat"), 3, Err(Errno::PERM)),
+            "requires pidfd_open",
+            Some(libc::EPERM),
+        ),
+        (
+            "no descriptor for the stat",
+            |pid, host| host.on_read_after(&format!("{pid}/stat"), 3, Err(libc::EMFILE)),
+            "existence query could not be read; it was not opened",
+            Some(libc::EMFILE),
+        ),
+        (
+            "a hidden stat",
+            |pid, host| host.on_read_after(&format!("{pid}/stat"), 3, Err(libc::EACCES)),
+            "existence query could not be read; it was not opened",
+            None,
+        ),
+    ];
+    let _no_warnings = crate::log_capture::warn_watch();
+    for (row, re_verify, words, errno) in rows {
+        let (pid, state, probed) = pass_re_verifying(re_verify, crate::signal::RootState::Unreaped);
+
+        let why = one_unassessed(&state, pid);
+        assert_eq!(first_os_code(why), errno, "{row}: {why:?}");
+        assert!(crate::error::said(why).contains(words), "{row}: {why:?}");
+        assert!(!probed, "{row}: {state:?}");
+    }
+}
+
+/// The root's check comes before a member's re-verify: where both fail, the member's error is the check's.
+///
+/// Mutant: the member is re-verified first.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_probe_that_the_roots_check_stops_says_so_whatever_the_re_verify_would_say() {
+    let (pid, state, probed) = pass_re_verifying(
+        |pid, host| host.on_read_after(&format!("{pid}/stat"), 3, Err(libc::EMFILE)),
+        crate::signal::RootState::Reaped,
+    );
+
+    let why = one_unassessed(&state, pid);
+    assert!(why.to_string().contains("so it is not probed"), "{why:?}");
+    assert_eq!(first_os_code(why), None, "{why:?}");
+    assert!(!probed, "{state:?}");
+}
+
+/// A member whose pid holds another process at the re-verify is gone: it is not probed, and is no survivor.
+///
+/// Mutant: whatever holds the pid is probed.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_member_whose_pid_has_a_new_owner_at_the_re_verify_is_not_probed() {
+    let (_, state, probed) = pass_re_verifying(
+        |pid, host| {
+            host.on_read_after(
+                &format!("{pid}/stat"),
+                3,
+                Ok(&crate::test_child::stat_of_a_new_owner(pid)),
+            )
+        },
+        crate::signal::RootState::Unreaped,
+    );
+
+    assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
+    assert!(!probed, "the pid's new owner was probed");
 }
 
 /// A member the kernel shows as another process (its pid's new owner) is not alive, so the pass
@@ -520,11 +665,13 @@ fn converge_looks_at_a_members_liveness_through_its_kernel() {
     await_member_ready(&mut child);
     let pid = child.id();
 
-    let kernel = crate::identity::ticks_host(pid).on_read_after(
-        &format!("{pid}/stat"),
-        2,
-        Ok(&crate::test_child::stat_of_a_new_owner(pid)),
-    );
+    let kernel = FakeKernel::over(&HostKernel)
+        .live_without_pidfs(pid, pidfd_of(pid))
+        .on_read_after(
+            &format!("{pid}/stat"),
+            2,
+            Ok(&crate::test_child::stat_of_a_new_owner(pid)),
+        );
     let checks = std::cell::Cell::new(0);
     let root = crate::test_support::stated_root::StatedRoot::with_state(pid, || {
         checks.set(checks.get() + 1);
@@ -546,7 +693,7 @@ fn converge_looks_at_a_members_liveness_through_its_kernel() {
 /// A member that refused the probe (`EPERM`) is looked at once more before it counts as a survivor,
 /// through the kernel the pass reads through. Its `stat` is read by the listing, the member's
 /// identity, the first look, the re-verify before the probe and then the second look, which finds
-/// its pid's new owner: the member is gone. Mutant: "`reconfirm_survivor`'s look reads through
+/// its pid's new owner: the member is gone. Mutant: "`reconfirm_refusal`'s look reads through
 /// `HostKernel`": the member is still alive and the group is `Refused`.
 #[cfg(target_os = "linux")]
 #[skuld::test]
@@ -555,11 +702,13 @@ fn converge_looks_again_at_a_refusing_member_through_its_kernel() {
     await_member_ready(&mut child);
     let pid = child.id();
 
-    let kernel = crate::identity::ticks_host(pid).on_read_after(
-        &format!("{pid}/stat"),
-        4,
-        Ok(&crate::test_child::stat_of_a_new_owner(pid)),
-    );
+    let kernel = FakeKernel::over(&HostKernel)
+        .live_without_pidfs(pid, pidfd_of(pid))
+        .on_read_after(
+            &format!("{pid}/stat"),
+            4,
+            Ok(&crate::test_child::stat_of_a_new_owner(pid)),
+        );
     let refusing = crate::containment::unix::fault::refuse_probes();
     let state = super::converge(
         &kernel,
@@ -585,7 +734,9 @@ fn converge_keeps_a_refusing_member_whose_group_the_second_look_cannot_read() {
     let no_group = own_stat_with(pid, GROUP, "?");
 
     for answer in [Err(libc::EMFILE), Ok(&no_group[..])] {
-        let kernel = crate::identity::ticks_host(pid).on_read_after(&format!("{pid}/stat"), 4, answer);
+        let kernel = FakeKernel::over(&HostKernel)
+            .live_without_pidfs(pid, pidfd_of(pid))
+            .on_read_after(&format!("{pid}/stat"), 4, answer);
         let state = refused_sigterm_pass(&kernel, pid);
 
         assert!(
@@ -635,7 +786,9 @@ fn converge_clears_a_refusing_member_the_second_look_finds_dead() {
     await_member_ready(&mut child);
     let pid = child.id();
     let zombie = own_stat_with(pid, STATE, "Z");
-    let kernel = crate::identity::ticks_host(pid).on_read_after(&format!("{pid}/stat"), 4, Ok(&zombie));
+    let kernel = FakeKernel::over(&HostKernel)
+        .live_without_pidfs(pid, pidfd_of(pid))
+        .on_read_after(&format!("{pid}/stat"), 4, Ok(&zombie));
 
     let state = refused_sigterm_pass(&kernel, pid);
 
@@ -652,7 +805,8 @@ fn converge_clears_a_refusing_zombie_whose_group_the_second_look_cannot_read() {
     let pid = child.id();
     let zombie = own_stat_with(pid, STATE, "Z");
     let path = format!("{pid}/stat");
-    let kernel = crate::identity::ticks_host(pid)
+    let kernel = FakeKernel::over(&HostKernel)
+        .live_without_pidfs(pid, pidfd_of(pid))
         .on_read_after(&path, 4, Err(libc::EMFILE))
         .on_read_after(&path, 5, Ok(&zombie));
 
@@ -670,7 +824,9 @@ fn converge_clears_a_refusing_member_the_second_look_finds_in_another_group() {
     await_member_ready(&mut child);
     let pid = child.id();
     let elsewhere = own_stat_with(pid, GROUP, &(pid + 1).to_string());
-    let kernel = crate::identity::ticks_host(pid).on_read_after(&format!("{pid}/stat"), 4, Ok(&elsewhere));
+    let kernel = FakeKernel::over(&HostKernel)
+        .live_without_pidfs(pid, pidfd_of(pid))
+        .on_read_after(&format!("{pid}/stat"), 4, Ok(&elsewhere));
 
     let state = refused_sigterm_pass(&kernel, pid);
 
@@ -706,13 +862,14 @@ fn second_look_tells_a_new_owner_of_the_pid_from_a_dead_member() {
 }
 
 /// A member whose pid another process takes while the second look reads its `stat` is no survivor, on that read
-/// alone: every later open of the pid fails here (`EMFILE`), which would keep the refusal.
+/// alone: every later open of the pid fails here (`EMFILE`) and its number stays in the group, which would keep the
+/// refusal.
 ///
 /// Mutant: `second_look` asks `group_member` about whoever holds the number.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_member_whose_pid_is_taken_during_the_second_looks_stat_read_is_no_survivor() {
-    use super::{reconfirm_survivor, second_look, MemberOutcome};
+    use super::{reconfirm_refusal, second_look, MemberOutcome};
     use rustix::io::Errno;
     use rustix::process::{Pid, PidfdFlags};
 
@@ -737,13 +894,13 @@ fn a_member_whose_pid_is_taken_during_the_second_looks_stat_read_is_no_survivor(
             .on_pidfs_ino(PID, Ok(Some(100)))
             .on_pidfs_ino_after_read(PID, STAT, Ok(Some(101)))
             .on_signal_probe(Pid::from_raw(PID as i32).expect("not zero"), Ok(()))
-            .on_pidfd_open_flags_after_opens(PID, PidfdFlags::empty(), opens, Err(Errno::MFILE));
+            .on_pidfd_open_flags_after_opens(PID, PidfdFlags::empty(), opens, Err(Errno::MFILE))
+            .on_process_group(PID, Ok(PID as i32));
 
-        let outcome = reconfirm_survivor(MemberOutcome::Survivor(PID, cause(libc::EPERM)), || {
-            second_look(&kernel, id, PID as i32)
-        });
+        let refusal = MemberOutcome::Refused(cause(libc::EPERM).into());
+        let outcome = reconfirm_refusal(PID, Some(refusal), || second_look(&kernel, id, PID as i32));
 
-        assert!(matches!(outcome, MemberOutcome::NotASurvivor), "{read:?}: {outcome:?}");
+        assert!(outcome.is_none(), "{read:?}: {outcome:?}");
     }
 }
 
@@ -810,7 +967,7 @@ fn converge_clears_a_member_whose_exit_began_when_the_resend_was_refused() {
     drop(refused);
 
     assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
-    assert_eq!(killed.members.iter().map(|id| id.pid()).collect::<Vec<_>>(), [pid]);
+    assert_eq!(killed.members().iter().map(|id| id.pid()).collect::<Vec<_>>(), [pid]);
 }
 
 /// The same refusal from a member whose exit has not begun is a live refuser: the group is `Refused`,
@@ -842,7 +999,7 @@ fn converge_refuses_a_member_whose_resend_was_refused_with_no_exit_begun() {
         matches!(&state, Ok(GroupState::Refused { refused, .. }) if refused.len() == 1 && refused[0].0 == pid),
         "got {state:?}"
     );
-    assert!(killed.members.is_empty(), "nothing was delivered: {killed:?}");
+    assert!(killed.members().is_empty(), "nothing was delivered: {killed:?}");
     // The listing's read, the liveness read, the read after the refused resend, and the survivor's recheck: its
     // group read and its liveness read.
     assert_eq!(
@@ -884,10 +1041,8 @@ fn a_live_non_leader_thread_member_is_unknown_and_never_falls_back_to_kill() {
     );
 
     assert!(
-        matches!(
-            &reached,
-            super::Reached::Unknown(crate::error::Error::NotThreadGroupLeader { .. })
-        ),
+        matches!(&reached, Some(super::MemberOutcome::NotAssessed(why))
+            if matches!(**why, crate::error::Error::NotThreadGroupLeader { .. })),
         "got {reached:?}"
     );
     assert_eq!(
@@ -900,7 +1055,7 @@ fn a_live_non_leader_thread_member_is_unknown_and_never_falls_back_to_kill() {
 
 /// What `resend_sigkill` answers for a live member whose send the kernel answers as `errno` (`None`:
 /// a real send, which ends the member).
-fn resend_answer(errno: Option<i32>) -> super::Reached {
+fn resend_answer(errno: Option<i32>) -> Option<super::MemberOutcome> {
     let mut child = StdChild::spawn(&mut member_command(0));
     await_member_ready(&mut child);
     let id = ProcessId::of(child.id()).found().expect("the live member resolves");
@@ -917,38 +1072,131 @@ fn resend_answer(errno: Option<i32>) -> super::Reached {
 /// The send's answer is the member's: delivered, or already gone, reached it; `EPERM` is a confirmed
 /// refusal; any other errno says nothing about the member. `ESRCH` through a Linux pidfd is a gone
 /// member; through a macOS token, from a member that still holds its pid, it is an exit that has begun,
-/// which the kill waits for. Mutants: "`EPERM` is `Unknown`", "another errno is `No`", "`Gone` is
-/// `Unknown`", "a begun exit is `Yes`".
+/// which the kill waits for. Mutants: "`EPERM` is `NotAssessed`", "another errno is `Refused`", "`Gone` is
+/// `NotAssessed`", "a begun exit is `Ended`".
 #[skuld::test]
-fn a_resends_answer_is_the_members_reached() {
-    assert!(matches!(resend_answer(None), super::Reached::Killed), "delivered");
+fn a_resends_answer_is_the_members_outcome() {
+    use super::MemberOutcome;
+
+    assert!(
+        matches!(resend_answer(None), Some(MemberOutcome::Delivered)),
+        "delivered"
+    );
     #[cfg(target_os = "linux")]
-    assert!(matches!(resend_answer(Some(libc::ESRCH)), super::Reached::Yes), "gone");
+    assert!(
+        matches!(resend_answer(Some(libc::ESRCH)), Some(MemberOutcome::Ended)),
+        "gone"
+    );
     #[cfg(target_os = "macos")]
     assert!(
-        matches!(resend_answer(Some(libc::ESRCH)), super::Reached::Killed),
+        matches!(resend_answer(Some(libc::ESRCH)), Some(MemberOutcome::Delivered)),
         "exit begun"
     );
     assert!(
-        matches!(super::resent(1, Ok(crate::signal::Sent::Gone)), super::Reached::Yes),
+        matches!(super::resent(1, Ok(crate::signal::Sent::Gone)), MemberOutcome::Ended),
         "gone"
     );
     assert!(
         matches!(
             super::resent(1, Ok(crate::signal::Sent::Exited)),
-            super::Reached::Killed
+            MemberOutcome::Delivered
         ),
         "exited, not reaped"
     );
     // A refusal and an anomalous answer keep the error the send answered.
     assert!(
-        matches!(resend_answer(Some(libc::EPERM)), super::Reached::No(ref why) if first_os_code(why) == Some(libc::EPERM)),
+        matches!(resend_answer(Some(libc::EPERM)), Some(MemberOutcome::Refused(ref why)) if first_os_code(why) == Some(libc::EPERM)),
         "EPERM"
     );
     assert!(
-        matches!(resend_answer(Some(libc::EIO)), super::Reached::Unknown(ref why) if first_os_code(why) == Some(libc::EIO)),
+        matches!(resend_answer(Some(libc::EIO)), Some(MemberOutcome::NotAssessed(ref why)) if first_os_code(why) == Some(libc::EIO)),
         "EIO"
     );
+}
+
+/// A probe's answer is the member's: one that takes signal 0 is delivered, and one that has gone (`ESRCH`) has ended.
+/// The second look would find a gone member ended too, so only the probe's own answer tells the two apart. Mutant:
+/// "`ESRCH` is `Refused`".
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_probes_answer_is_the_members_outcome() {
+    use super::MemberOutcome;
+    use crate::containment::unix::Sys;
+    use std::os::fd::AsFd as _;
+
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let pid = child.id();
+    let pidfd = pidfd_of(pid);
+    let pass = super::Pass {
+        kernel: &HostKernel,
+        pgid: pid as i32,
+        signal: Signal::SIGTERM,
+        delivery: TO_THE_GROUP,
+        root: None,
+    };
+    let probe = || super::probed(&pass, pid, Sys::Pidfd(pidfd.as_fd(), 0));
+
+    let running = probe();
+    child.kill().expect("end the member");
+    child.wait().expect("reap the member");
+    let reaped = probe();
+    assert!(matches!(running, MemberOutcome::Delivered), "running: {running:?}");
+    assert!(matches!(reaped, MemberOutcome::Ended), "reaped: {reaped:?}");
+}
+
+/// Passes of one kill over a live member: the kill's record holds one outcome of it. A
+/// refusal stands over a later pass that cannot assess the member, and gives way to a later delivery; the wait is then
+/// for that member, once. Each pass's own verdict is of that pass alone.
+///
+/// Mutants: a later pass overwrites a refusal with "not assessed"; each pass adds an entry of its own; an earlier
+/// refusal outlives the delivery; the verdict is read from the record.
+#[skuld::test]
+fn a_later_pass_updates_the_one_outcome_the_kill_holds_of_a_member() {
+    use super::MemberOutcome;
+
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let pid = child.id();
+    let id = ProcessId::of(pid).found().expect("the live member resolves");
+    let mut killed = crate::containment::unix::KillReach::default();
+    let pass = |errno: Option<i32>, killed: &mut _| {
+        let _answering = errno.map(crate::signal::seams::fail_kills_with);
+        super::converge(
+            &HostKernel,
+            pid as i32,
+            Signal::SIGKILL,
+            TO_THE_GROUP,
+            Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
+            killed,
+        )
+    };
+
+    let state = pass(Some(libc::EIO), &mut killed);
+    assert!(matches!(state, Ok(GroupState::Unassessed { .. })), "got {state:?}");
+    assert!(
+        matches!(killed.outcomes.as_slice(), [(name, MemberOutcome::NotAssessed(_))] if *name == id.into()),
+        "{killed:?}"
+    );
+
+    let state = pass(Some(libc::EPERM), &mut killed);
+    assert!(matches!(state, Ok(GroupState::Refused { .. })), "got {state:?}");
+    let state = pass(Some(libc::EIO), &mut killed);
+    assert!(matches!(state, Ok(GroupState::Unassessed { .. })), "got {state:?}");
+    assert!(
+        matches!(killed.outcomes.as_slice(), [(name, MemberOutcome::Refused(why))]
+            if *name == id.into() && first_os_code(why) == Some(libc::EPERM)),
+        "{killed:?}"
+    );
+    assert_eq!(killed.members(), [], "no kill was delivered");
+
+    let state = pass(None, &mut killed);
+    assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
+    assert!(
+        matches!(killed.outcomes.as_slice(), [(_, MemberOutcome::Delivered)]),
+        "{killed:?}"
+    );
+    assert_eq!(killed.members(), [id.into()]);
 }
 
 // Checked /proc view (Linux) =====
@@ -1031,11 +1279,11 @@ fn numbered(listed: Result<super::Listing, ListingFailure>, why: &str) -> crate:
         listed.members.is_empty() && listed.unreadable.is_empty(),
         "{why}: {listed:?}"
     );
-    let [(PID, _)] = &listed.numbered[..] else {
+    let [super::NumberedMember { pid: PID, .. }] = &listed.numbered[..] else {
         panic!("{why}: expected pid {PID} alone by its number, got {listed:?}");
     };
     let mut numbered = listed.numbered;
-    numbered.remove(0).1
+    numbered.remove(0).why
 }
 
 /// A listing that names nothing; `why` says what the row expected.
@@ -1619,7 +1867,7 @@ fn a_member_with_no_identity_is_sent_the_kill_through_its_pidfd_and_named_for_th
     assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
     assert_eq!(sends.entries(), [(pid, crate::signal::Sig::Kill, Via::Pidfd)]);
     assert_eq!(
-        killed.members,
+        killed.members(),
         [crate::containment::MemberName::InGroup { pid, pgid: pid as i32 }]
     );
 }
@@ -1637,7 +1885,7 @@ fn a_member_with_no_identity_that_refuses_the_kill_is_a_refuser() {
     let (state, killed) = sigkill_pass(&hidden_child(&child, None), pid);
 
     assert_refused_by(&state, pid, "a refused kill");
-    assert!(killed.members.is_empty(), "nothing was delivered: {killed:?}");
+    assert!(killed.members().is_empty(), "nothing was delivered: {killed:?}");
 }
 
 /// A member with no identity that has exited and is not reaped is no survivor, and is sent nothing. Its kill would be
@@ -1657,7 +1905,7 @@ fn a_member_with_no_identity_that_has_exited_is_no_survivor() {
 
     assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
     assert_eq!(sends.entries(), []);
-    assert!(killed.members.is_empty(), "nothing was sent: {killed:?}");
+    assert!(killed.members().is_empty(), "nothing was sent: {killed:?}");
 }
 
 /// A cooperative signal's probe of a member with no identity goes through its pidfd, and one that takes it is no
@@ -1732,7 +1980,7 @@ fn a_number_that_left_the_group_before_the_open_is_sent_nothing() {
 
         assert_eq!(sends.entries(), [], "{later:?}");
         assert!(matches!(state, Ok(GroupState::Cleared)), "{later:?}: got {state:?}");
-        assert!(killed.members.is_empty(), "{later:?}: {killed:?}");
+        assert!(killed.members().is_empty(), "{later:?}: {killed:?}");
     }
 }
 
@@ -1782,7 +2030,7 @@ fn a_hidden_root_is_sent_nothing_by_the_members_loop() {
 
     assert_eq!(sends.entries(), []);
     assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
-    assert!(killed.members.is_empty(), "{killed:?}");
+    assert!(killed.members().is_empty(), "{killed:?}");
 }
 
 /// A member the listing cannot read keeps no other from its resend: the kill reaches every member that was read,
@@ -1823,7 +2071,7 @@ fn a_group_with_an_unreadable_pid_is_unassessed_after_the_kill_reaches_the_rest(
     assert_eq!(*unassessed, UNREADABLE);
     assert_eq!(first_os_code(why), Some(libc::EMFILE), "{why:?}");
     assert_eq!(
-        killed.members.iter().map(|id| id.pid()).collect::<Vec<_>>(),
+        killed.members().iter().map(|id| id.pid()).collect::<Vec<_>>(),
         [pid],
         "the readable member was resent the kill"
     );
@@ -1914,6 +2162,112 @@ fn a_refused_member_read_is_unreadable_and_a_refused_group_listing_fails_with_it
     assert_eq!(first_os_code(&err), Some(libc::EPERM), "{err:?}");
 }
 
+/// What a `SIGTERM` pass over group `GROUP` says where its one listed member, `MEMBER`, runs at the listing and at the
+/// look at its liveness, and `re_verify` states what the read of its pid right before its probe answers. No probe is
+/// made in any row; `root` has the group.
+#[cfg(target_os = "macos")]
+fn pass_re_verifying(
+    row: &str,
+    re_verify: impl FnOnce(crate::identity::FakeKernel<'static>) -> crate::identity::FakeKernel<'static>,
+    root: fn() -> crate::signal::RootState,
+) -> Result<GroupState, ListingFailure> {
+    use crate::send_log::{Capture, GroupStep};
+
+    let runs = in_group(GROUP as u32, 0);
+    let kernel = re_verify(
+        crate::identity::FakeKernel::new()
+            .on_group_pids(GROUP, Ok(&[MEMBER as i32]))
+            .on_record(MEMBER, MEMBER_ID, runs)
+            .on_record(MEMBER, MEMBER_ID, runs),
+    );
+    let sends = Capture::start();
+    let state = super::converge(
+        &kernel,
+        GROUP,
+        Signal::SIGTERM,
+        TO_THE_GROUP,
+        Some(&crate::test_support::stated_root::StatedRoot::with_state(
+            std::process::id(),
+            root,
+        )),
+        &mut crate::containment::unix::KillReach::default(),
+    );
+    let steps = sends.group_steps_with_probes();
+    assert!(
+        !steps.iter().any(|step| matches!(step, GroupStep::Member(..))),
+        "{row}: the pid was probed: {steps:?}"
+    );
+    assert!(kernel.all_rows_taken(), "{row}: the member is read as often as stated");
+    state
+}
+
+/// The group of [`pass_re_verifying`].
+#[cfg(target_os = "macos")]
+const GROUP: i32 = 4400;
+/// Its member: a pid no process holds here.
+#[cfg(target_os = "macos")]
+const MEMBER: u32 = 2_000_000_000;
+/// The unique id of its member.
+#[cfg(target_os = "macos")]
+const MEMBER_ID: u64 = 9401;
+
+/// A listed member whose pid another process holds, or none, right before its probe is no survivor, and the pid is not
+/// probed.
+///
+/// Mutants: a pid with a new owner is probed; a free pid is probed.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_member_whose_pid_changed_hands_before_its_probe_is_not_probed() {
+    let unreaped = || crate::signal::RootState::Unreaped;
+    let new_owner = pass_re_verifying(
+        "a new owner",
+        |kernel| kernel.on_record(MEMBER, MEMBER_ID + 1, in_group(GROUP as u32, 0)),
+        unreaped,
+    );
+    assert!(matches!(new_owner, Ok(GroupState::Cleared)), "got {new_owner:?}");
+    let free = pass_re_verifying(
+        "a free pid",
+        |kernel| kernel.on_unique_info(MEMBER, crate::identity::UniqRead::Gone),
+        unreaped,
+    );
+    assert!(matches!(free, Ok(GroupState::Cleared)), "got {free:?}");
+}
+
+/// A listed member whose identity cannot be read right before its probe is not probed, and its error carries the read's
+/// errno.
+///
+/// Mutants: an unread identity is an exit (`Cleared`); the errno is dropped.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_member_whose_identity_cannot_be_read_before_its_probe_is_not_probed_and_keeps_the_errno() {
+    let state = pass_re_verifying(
+        "a refused read",
+        |kernel| kernel.on_unique_info(MEMBER, crate::identity::UniqRead::Refused(libc::EPERM)),
+        || crate::signal::RootState::Unreaped,
+    );
+
+    let why = one_unassessed(&state, MEMBER);
+    assert_eq!(first_os_code(why), Some(libc::EPERM), "{why:?}");
+}
+
+/// The root's check comes before a member's re-verify: where it fails, the member's error is the check's, and its pid
+/// is not read again.
+///
+/// Mutant: the member is re-verified first.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_probe_that_the_roots_check_stops_reads_the_member_no_more() {
+    // A read made all the same finds the pid free: an exit, and a cleared group.
+    let state = pass_re_verifying(
+        "a reaped root",
+        |kernel| kernel.on_every_unique_info(MEMBER, || crate::identity::UniqRead::Gone),
+        || crate::signal::RootState::Reaped,
+    );
+
+    let why = one_unassessed(&state, MEMBER);
+    assert!(why.to_string().contains("so it is not probed"), "{why:?}");
+}
+
 /// A group with a pid whose read is refused is never cleared: the kill still reaches every member that
 /// was read, and the group is `Unassessed`, naming the unreadable pid with its errno.
 ///
@@ -1952,7 +2306,7 @@ fn a_group_with_an_unreadable_pid_is_unassessed_after_the_kill_reaches_the_rest(
     assert_eq!(*unassessed, UNREADABLE as u32);
     assert_eq!(first_os_code(why), Some(libc::EPERM), "{why:?}");
     assert_eq!(
-        killed.members.iter().map(|id| id.pid()).collect::<Vec<_>>(),
+        killed.members().iter().map(|id| id.pid()).collect::<Vec<_>>(),
         [pid],
         "the readable member was resent the kill"
     );

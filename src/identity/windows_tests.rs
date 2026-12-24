@@ -17,22 +17,26 @@ fn exited_now(id: crate::identity::ProcessId) -> Result<bool, crate::error::Erro
 #[skuld::test]
 fn start_token_of_current_process_is_stable() {
     let pid = std::process::id();
-    let a = start_token(pid);
+    let a = start_token(&HostKernel, pid).0;
     assert!(matches!(a, Resolved::Found(_)), "our own token must resolve: {a:?}");
-    assert_eq!(a, start_token(pid), "the same pid must yield the same token");
+    assert_eq!(
+        a,
+        start_token(&HostKernel, pid).0,
+        "the same pid must yield the same token"
+    );
 }
 
 /// `current_token` reads the pseudo-handle, so it must agree with the by-pid read on a
 /// process that permits both — and, unlike it, can never be denied.
 #[skuld::test]
 fn current_token_agrees_with_the_by_pid_read() {
-    assert_eq!(current_token(), start_token(std::process::id()));
+    assert_eq!(current_token(), start_token(&HostKernel, std::process::id()).0);
 }
 
 #[skuld::test]
 fn is_running_alive_for_self_dead_for_wrong_token() {
     let pid = std::process::id();
-    let Resolved::Found(tok) = start_token(pid) else {
+    let Resolved::Found(tok) = start_token(&HostKernel, pid).0 else {
         panic!("our own token must resolve");
     };
     assert_eq!(
@@ -70,12 +74,102 @@ fn is_running_reads_the_creation_time_through_its_kernel() {
         ),
     ];
     for (name, row, expected) in rows {
-        let kernel = FakeKernel::new().on_creation_token(row);
+        let kernel = FakeKernel::new().on_creation_token(pid, row);
 
         assert_eq!(is_running(&kernel, pid, stated), expected, "{name}");
 
         assert!(kernel.all_rows_taken(), "{name}: the row was not read");
     }
+}
+
+/// The by-pid read takes the creation time of the process it opened from the kernel it is given.
+///
+/// Mutant: the by-pid read takes the creation time through the host.
+#[skuld::test]
+fn of_with_reads_the_creation_time_through_its_kernel() {
+    use windows::core::HRESULT;
+
+    use crate::identity::{FakeKernel, ProcessId};
+
+    let pid = std::process::id();
+    let stated = Key::from_raw(1);
+    let rows: [(&str, Result<Key, HRESULT>, Resolved<ProcessId>); 2] = [
+        (
+            "the stated key",
+            Ok(stated),
+            Resolved::Found(ProcessId::from_parts_for_test(pid, stated)),
+        ),
+        (
+            "a refused read",
+            Err(HRESULT::from_win32(ERROR_ACCESS_DENIED.0)),
+            Resolved::Unknown,
+        ),
+    ];
+    for (name, row, expected) in rows {
+        let kernel = FakeKernel::new().on_creation_token(pid, row);
+
+        assert_eq!(ProcessId::of_with(&kernel, pid).0, expected, "{name}");
+
+        assert!(kernel.all_rows_taken(), "{name}: the row was not read");
+    }
+}
+
+/// A by-pid read whose creation time is refused is `Unknown`, with the OS error of the refusal as its cause.
+///
+/// Mutant: the by-pid read drops the failed read's error from the cause.
+#[skuld::test]
+fn a_by_pid_read_whose_creation_time_is_refused_keeps_the_os_error() {
+    use windows::core::HRESULT;
+
+    use crate::identity::{FakeKernel, ProcessId};
+
+    let pid = std::process::id();
+    let kernel = FakeKernel::new().on_creation_token(pid, Err(HRESULT::from_win32(ERROR_ACCESS_DENIED.0)));
+
+    let (read, cause) = ProcessId::of_with(&kernel, pid);
+
+    assert_eq!(read, Resolved::Unknown);
+    assert_eq!(cause_code(cause), Some(ERROR_ACCESS_DENIED.0 as i32));
+    assert!(kernel.all_rows_taken());
+}
+
+/// A walk's anchor is proved by the creation time its kernel states: the id's own proves it, and
+/// another is another process at the pid.
+///
+/// Mutant: the anchor's read takes the creation time through the host.
+#[skuld::test]
+fn an_anchor_reads_the_creation_time_through_its_kernel() {
+    use crate::identity::{FakeKernel, ProcessId};
+
+    let me = ProcessId::current();
+    // An id the host does not confirm.
+    let stale = me.with_other_value();
+
+    let kernel = FakeKernel::new().on_creation_token(stale.pid(), Ok(stale.key()));
+    let (read, _) = stale.anchor_bound_with(&kernel);
+    assert!(matches!(read, Resolved::Found(Some(_))), "the stated key: {read:?}");
+    assert!(kernel.all_rows_taken(), "the stated key: the row was not read");
+
+    let kernel = FakeKernel::new().on_creation_token(me.pid(), Ok(stale.key()));
+    let (read, _) = me.anchor_bound_with(&kernel);
+    assert_eq!(read, Resolved::Gone, "another key");
+    assert!(kernel.all_rows_taken(), "another key: the row was not read");
+}
+
+/// The read of a tree walk's candidate takes the creation time from the kernel it is given.
+///
+/// Mutant: the ordered read takes the creation time through the host.
+#[skuld::test]
+fn an_ordered_read_reads_the_creation_time_through_its_kernel() {
+    use crate::identity::{FakeKernel, ProcessId};
+
+    let me = ProcessId::current();
+    let kernel = FakeKernel::new().on_creation_token(me.pid(), Ok(me.with_other_value().key()));
+
+    let (read, _) = ProcessId::of_ordered_with(&kernel, me.pid(), None, Some(me.key()), None);
+
+    assert_eq!(read, Resolved::Gone, "the stated key is not the expected one");
+    assert!(kernel.all_rows_taken(), "the row was not read");
 }
 
 /// A LIVE process we may not open at all: ERROR_ACCESS_DENIED must NOT read as absence.
@@ -91,7 +185,7 @@ fn denied_query_limited_reads_unknown_not_gone() {
     let token = creation_token(child.handle()).expect("the owned handle can always read the token");
     assert!(child.is_running(), "precondition: the subject must be live");
     assert_eq!(
-        start_token(child.pid()),
+        start_token(&HostKernel, child.pid()).0,
         Resolved::Unknown,
         "an access-denied live process must not resolve as Gone"
     );
@@ -117,7 +211,7 @@ fn denied_synchronize_resolves_identity_but_liveness_is_unknown_while_running() 
     let child = spawn_restricted(&done, PROCESS_QUERY_LIMITED_INFORMATION.0);
     let token = creation_token(child.handle()).expect("owned handle reads the token");
     assert!(child.is_running(), "precondition: the subject must be live");
-    assert_eq!(start_token(child.pid()), Resolved::Found(token));
+    assert_eq!(start_token(&HostKernel, child.pid()).0, Resolved::Found(token));
     assert_eq!(
         is_running(&HostKernel, child.pid(), token),
         Liveness::Unknown,
@@ -154,7 +248,7 @@ fn nonexistent_pid_is_gone_not_unknown() {
     // merely unlikely — the "gone" precondition holds by construction, the way the denied
     // tests assert theirs by fixture.
     let ghost = 0xFFFF_FFF0u32;
-    assert_eq!(start_token(ghost), Resolved::Gone);
+    assert_eq!(start_token(&HostKernel, ghost).0, Resolved::Gone);
     assert_eq!(is_running(&HostKernel, ghost, Key::from_raw(1)), Liveness::Dead);
 }
 
@@ -393,7 +487,7 @@ fn exit_look_agrees_with_is_running() {
         super::close(handle);
         look
     };
-    let token_of = |pid: u32| match start_token(pid) {
+    let token_of = |pid: u32| match start_token(&HostKernel, pid).0 {
         Resolved::Found(t) => t,
         other => panic!("pid {pid} resolves: {other:?}"),
     };
@@ -645,10 +739,30 @@ fn a_refusal_on_a_handle_without_terminate_or_synchronize_is_the_exit_once_the_c
     );
 }
 
+// in_job =====
+
+/// [`HostKernel`] answers membership of the job it is asked about: `true` for a live member, `false`
+/// for a live process outside it.
+#[skuld::test]
+fn the_host_tells_a_member_of_a_job_from_a_process_outside_it() {
+    use crate::identity::Kernel as _;
+    use std::os::windows::io::AsRawHandle as _;
+
+    let member = spawn_blocked_child();
+    let outsider = spawn_blocked_child();
+    let job = crate::containment::windows::JobHandle::create_empty_for_test();
+    job.assign_for_test(member.as_raw_handle())
+        .expect("assign the member to the job");
+    let raw_job = windows::Win32::Foundation::HANDLE(job.handle().as_raw_handle());
+
+    assert_eq!(HostKernel.in_job(handle_of(&member), raw_job), Ok(true));
+    assert_eq!(HostKernel.in_job(handle_of(&outsider), raw_job), Ok(false));
+}
+
 // order key =====
 
 fn order_key_of(id: crate::identity::ProcessId) -> crate::identity::OrderKey {
-    match id.order_key().0 {
+    match id.order_key(&HostKernel).0 {
         Resolved::Found(key) => key,
         other => panic!("the order key of {id:?} should read, got {other:?}"),
     }
@@ -701,7 +815,7 @@ fn a_child_orders_after_its_creator_and_a_grandchild_after_the_child() {
 #[skuld::test]
 fn the_order_key_of_a_stale_id_is_gone() {
     let stale = crate::identity::ProcessId::current().with_other_value();
-    assert_eq!(stale.order_key().0, Resolved::Gone);
+    assert_eq!(stale.order_key(&HostKernel).0, Resolved::Gone);
 }
 
 /// Mutant: the walk drops a genuine descendant under the sequence-number order.
@@ -988,7 +1102,8 @@ fn a_held_handle_whose_creation_time_is_refused_reads_unknown_with_the_os_error(
 
     use crate::identity::{FakeKernel, ProcessId};
 
-    let kernel = FakeKernel::new().on_creation_token(Err(HRESULT::from_win32(ERROR_ACCESS_DENIED.0)));
+    let kernel =
+        FakeKernel::new().on_creation_token(std::process::id(), Err(HRESULT::from_win32(ERROR_ACCESS_DENIED.0)));
     // SAFETY: the pseudo-handle is valid for the life of the process and is never closed.
     let own = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess().0 as RawHandle) };
 

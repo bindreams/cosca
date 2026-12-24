@@ -660,6 +660,27 @@ fn cgroup_the_walk_cannot_tell_behind_a_mount(#[fixture(cgroup)] _group: &Group)
     assert!(matches!(find_descendant(root.as_fd(), hidden), Walked::Found));
 }
 
+/// A member listing that meets a cgroup behind a mount fails with `EXDEV`.
+///
+/// Mutant: the mount is dropped, and the listing passes for a whole one.
+#[skuld::test]
+fn cgroup_a_listing_that_meets_a_mount_fails_with_exdev(#[fixture(cgroup)] _group: &Group) {
+    let scratch = Scratch::new("procs-mount");
+    let sub = scratch.make("sub");
+    let failure = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                enter_private_mount_ns();
+                let root = scratch.fd();
+                let _mounted = TmpfsOver::new(&sub);
+                procs_under(root.as_fd(), &Swept::default()).1
+            })
+            .join()
+            .expect("the listing thread")
+    });
+    assert_eq!(failure.and_then(|e| e.raw_os_error()), Some(libc::EXDEV));
+}
+
 /// Give this thread its own private mount namespace: a mount made in it stays in it, and goes with
 /// the thread.
 pub(crate) fn enter_private_mount_ns() {

@@ -13,15 +13,12 @@ use crate::lookup::posix_name;
 /// child against the working directory it inherits at `fork` — **without reading this process's
 /// cwd, searching, appending anything, or touching the filesystem**.
 ///
-/// An absolute program is left as is, and `child_cwd` goes to std as given. A relative one is
-/// prefixed with `./` unless it already contains a `/` (`execvp` searches only a name without
-/// one), and [`Anchored::enter`] is set: the sink must `chdir` to `child_cwd` in the child
-/// itself, just before the exec, rather than hand it to std, whose handling of a relative program
-/// with a `current_dir` its docs call "platform specific and unstable". The child then reads the
-/// name against the directory it is about to run in, both relative to the cwd it inherited, so
-/// the file loaded and the directory run in cannot come from two readings — and a cwd with no
-/// usable path (an unsearchable ancestor, an unlinked directory, one outside a chroot) works,
-/// as it does for `./tool` under std.
+/// An absolute program is left as is. A relative one is prefixed with `./` unless it already
+/// contains a `/` (`execvp` searches only a name without one). The child enters `child_cwd`
+/// before the exec, so it reads the name against the directory it is about to run in, both relative
+/// to the cwd it inherited: the file loaded and the directory run in cannot come from two readings,
+/// and a cwd with no usable path (an unsearchable ancestor, an unlinked directory, one outside a
+/// chroot) works.
 ///
 /// Refused with `InvalidInput` before anything else: an interior NUL, which no exec argument can
 /// carry, and a name that names no file — empty, `/`-terminated, or a
@@ -41,7 +38,6 @@ pub(crate) fn anchor_posix(program: &OsStr, child_cwd: Option<&Path>) -> Result<
         return Ok(Anchored {
             program: PathBuf::from(program),
             cwd,
-            enter: false,
         });
     }
     let program = if !name.is_bare_name() {
@@ -52,11 +48,7 @@ pub(crate) fn anchor_posix(program: &OsStr, child_cwd: Option<&Path>) -> Result<
         anchored.push(program);
         PathBuf::from(anchored)
     };
-    Ok(Anchored {
-        program,
-        cwd,
-        enter: true,
-    })
+    Ok(Anchored { program, cwd })
 }
 
 /// [`anchor_posix`]'s answer.
@@ -72,8 +64,6 @@ pub(crate) struct Anchored {
     pub(crate) program: PathBuf,
     /// `current_dir()` as given.
     pub(crate) cwd: Option<PathBuf>,
-    /// Whether the child must `chdir` to `cwd` itself, right before the exec, instead of std.
-    pub(crate) enter: bool,
 }
 
 #[cfg(test)]

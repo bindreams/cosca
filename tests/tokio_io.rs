@@ -796,9 +796,8 @@ async fn async_a_mapped_fd_does_not_leak_into_a_stderr_pipe_when_fd2_is_closed()
 /// followed by an always-invalid `fd(i32::MAX, null)` mapping (`i32::MAX` exceeds Linux's
 /// `nr_open` ceiling, so it fails `dup2` regardless of the runner's own `ulimit -n`; the exact
 /// numeric value isn't otherwise significant here — only that it reliably fails). Relocating a
-/// low mapping source out of `install()` must not free that exact number back to the OS before
-/// `std_cmd.spawn()`'s own internal fd allocation (its child-to-parent error-reporting pipe) is
-/// done with it — see `fd_map::install`'s module docs. The spawn must fail cleanly (`Err`), and
+/// low mapping source out of `install()` must not free that exact number back to the OS while
+/// the spawn opens descriptors of its own — see `fd_map::install`'s docs. The spawn must fail cleanly (`Err`), and
 /// the stderr file must receive nothing (no leaked exec-error-pipe bytes).
 #[cfg(unix)]
 #[skuld::test]

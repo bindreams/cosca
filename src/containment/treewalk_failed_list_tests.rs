@@ -87,7 +87,7 @@ fn a_drop_over_a_failed_list_warns_once_with_the_lists_failure() {
     let said = refused.to_string();
     let kernel = Arc::new(
         FakeKernel::new()
-            .on_creation_token(Ok(Key::from_raw(1)))
+            .on_any_creation_token(Ok(Key::from_raw(1)))
             .on_processes(Err(refused))
             .on_terminate(Ok(())),
     );

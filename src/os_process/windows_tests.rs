@@ -1,7 +1,9 @@
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, HANDLE};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_MEMORY, ERROR_NO_SYSTEM_RESOURCES, HANDLE,
+};
 use windows::Win32::System::Threading::CreateEventW;
 
 use crate::error::Error;
@@ -44,7 +46,7 @@ fn open_with_wrong_start_token_is_none_and_sends_nothing() {
 fn open_pid_opens_the_holder_its_one_handle_names() {
     let (child, _stdin, id) = blocker();
     let holder = id.with_other_value();
-    let kernel = FakeKernel::new().on_creation_token(Ok(holder.key()));
+    let kernel = FakeKernel::new().on_creation_token(id.pid(), Ok(holder.key()));
     let (opened, process) = open_pid_with(&kernel, id.pid())
         .map_err(OpenFailure::into_open_error)
         .expect("the open is not an error")
@@ -69,7 +71,7 @@ fn open_pid_of_a_pid_whose_creation_time_is_refused_is_unassessable() {
     use windows::core::HRESULT;
 
     let (child, _stdin, id) = blocker();
-    let kernel = FakeKernel::new().on_creation_token(Err(HRESULT::from_win32(ERROR_ACCESS_DENIED.0)));
+    let kernel = FakeKernel::new().on_creation_token(id.pid(), Err(HRESULT::from_win32(ERROR_ACCESS_DENIED.0)));
     let result = open_pid_with(&kernel, id.pid())
         .map_err(OpenFailure::into_open_error)
         .map(|opened| opened.map(|(id, _)| id));
@@ -241,7 +243,7 @@ fn a_uac_handle_granted_no_synchronize_breaks_the_contract() {
 fn kill_of_a_process_that_is_exiting_but_not_signalled_is_ok() {
     let (child, _stdin, id) = blocker();
     // The open reads the handle's token through the kernel.
-    let kernel = std::sync::Arc::new(refusing_the_next_terminate().on_creation_token(Ok(id.key())));
+    let kernel = std::sync::Arc::new(refusing_the_next_terminate().on_creation_token(id.pid(), Ok(id.key())));
     let p = open_with(std::sync::Arc::clone(&kernel), id)
         .map_err(OpenFailure::into_open_error)
         .unwrap()
@@ -376,7 +378,9 @@ fn open_verified_of_an_access_denied_live_process_answers_its_own_refusal() {
     let mut opens = Vec::new();
     let io = denied_open_source(&done, |id| {
         let mark = crate::log_capture::mark();
-        let result = super::open_verified(&crate::identity::HostKernel, id).map(|_| ());
+        let result = super::open_verified(&crate::identity::HostKernel, id)
+            .map(|_| ())
+            .map_err(crate::os_process::OpenFailure::into_open_error);
         opens = crate::log_capture::records_since_on_current_thread(mark, &format!("OpenProcess({}, ", id.pid()));
         result
     });
@@ -393,6 +397,26 @@ fn open_verified_of_an_access_denied_live_process_answers_its_own_refusal() {
         masks.len(),
         "a refused mask is asked for again: {masks:#?}"
     );
+}
+
+/// Only an access denial says that something holds the pid and hides who.
+///
+/// Mutants: every refused open is a hidden holder; none is.
+#[skuld::test]
+fn only_an_access_denied_open_says_that_the_holder_is_hidden() {
+    for (code, hidden) in [
+        (ERROR_ACCESS_DENIED, true),
+        (ERROR_NOT_ENOUGH_MEMORY, false),
+        (ERROR_NO_SYSTEM_RESOURCES, false),
+    ] {
+        let failure = super::denied_open(4, windows::core::Error::from_hresult(code.to_hresult()));
+
+        assert_eq!(
+            matches!(failure, OpenFailure::HolderHidden(_)),
+            hidden,
+            "{code:?}: {failure:?}"
+        );
+    }
 }
 
 /// The `Unassessable` source of a refused open of the unkillable fixture, which `call` runs `id`

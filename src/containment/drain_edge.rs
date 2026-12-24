@@ -74,9 +74,10 @@ impl DrainEdge<'_> {
         );
     }
 
-    /// Whether this edge's drain proves every member exited, as its verdict says
-    /// ([`TreeDrain::permits_skipping_sweep`]).
-    pub(crate) fn proves_exit(&self) -> bool {
+    /// Whether this edge's drain is the kernel's own count saying that no process is left in the tree, as its verdict
+    /// says ([`TreeDrain::permits_skipping_sweep`]). It does not say that a member's own exit shows yet: a cgroup leaf
+    /// can read empty before it does.
+    pub(crate) fn proves_empty(&self) -> bool {
         self.drained_verdict().permits_skipping_sweep()
     }
 
