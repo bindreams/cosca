@@ -9,7 +9,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use super::{GroupRead, Key, Liveness, OrderedRead, ParentRead, RawPid, Resolved, UnknownCause};
+use super::{Candidate, GroupRead, Key, Liveness, OrderedRead, ParentRead, RawPid, Resolved, UnknownCause};
 use kernel::Kernel;
 
 #[path = "macos/descriptors.rs"]
@@ -76,17 +76,73 @@ pub(crate) enum UniqRead {
     Gone,
     /// Any other errno (`EPERM` from a MACF denial, ...): the read failed.
     Refused(i32),
+    /// The call wrote `wrote` of `expected` bytes: a partial record, never trusted.
+    Partial {
+        wrote: i32,
+        expected: i32,
+    },
 }
 
-/// Runs `proc_pidinfo(pid, flavor, arg = 1, ...)` into `buf`. `arg = 1` sees zombies. It never
-/// waits on `P_LINTRANSIT` (`proc_info.c` has no `proc_transwait` at xnu-12377.121.6 or at
-/// xnu-10063.101.15, macOS 14.4, the floor; `proc_find` waits only for the brief
-/// `P_REF_WILL_EXEC | P_REF_IN_EXEC` switch after exec's point of no return, as `kill(2)` does).
-/// `n <= 0` is classified by errno.
-fn pidinfo<T>(pid: RawPid, flavor: libc::c_int, buf: &mut T) -> Result<(), ReadErr> {
+impl UniqRead {
+    /// The process read, `None` for one that is gone, or why the read failed.
+    pub(crate) fn read(self) -> Result<Option<UniqInfo>, PidinfoFailure> {
+        match self {
+            UniqRead::Found(info) => Ok(Some(info)),
+            UniqRead::Gone => Ok(None),
+            UniqRead::Refused(errno) => Err(PidinfoFailure::Errno(errno)),
+            UniqRead::Partial { wrote, expected } => Err(PidinfoFailure::Partial { wrote, expected }),
+        }
+    }
+}
+
+/// Why a `proc_pidinfo` read of a process that is not known to be gone failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PidinfoFailure {
+    /// The errno of the refused call.
+    Errno(i32),
+    /// The call wrote `wrote` of `expected` bytes.
+    Partial { wrote: i32, expected: i32 },
+}
+
+impl PidinfoFailure {
+    /// Logs this failed read of `pid`'s identity, for an answer that does not carry it. At `debug`: a
+    /// sandbox can refuse the read of every process a caller asks about.
+    pub(crate) fn log_unread(self, pid: RawPid) {
+        log::debug!(
+            "pid {pid}: its identity could not be read: {report}",
+            report = crate::error::Report(&std::io::Error::from(self))
+        );
+    }
+}
+
+impl From<PidinfoFailure> for std::io::Error {
+    fn from(failure: PidinfoFailure) -> std::io::Error {
+        match failure {
+            PidinfoFailure::Errno(errno) => std::io::Error::from_raw_os_error(errno),
+            PidinfoFailure::Partial { wrote, expected } => std::io::Error::other(format!(
+                "proc_pidinfo wrote a partial record: {wrote} of {expected} bytes"
+            )),
+        }
+    }
+}
+
+/// Runs `proc_pidinfo(pid, flavor, arg, ...)` into `buf`. For the flavors cosca reads, `arg = 1` sees
+/// zombies and `arg = 0` does not: a process past `P_REF_DEAD` is then `ESRCH`. It never waits on
+/// `P_LINTRANSIT` (`proc_info.c` has no `proc_transwait` at xnu-12377.121.6 or at xnu-10063.101.15,
+/// macOS 14.4, the floor; `proc_find` waits only for the brief `P_REF_WILL_EXEC | P_REF_IN_EXEC` switch
+/// after exec's point of no return, as `kill(2)` does). `n <= 0` is classified by errno.
+fn pidinfo<T>(pid: RawPid, flavor: libc::c_int, arg: u64, buf: &mut T) -> Result<(), ReadErr> {
     let size = std::mem::size_of::<T>() as libc::c_int;
     // SAFETY: proc_pidinfo writes up to `size` bytes into `buf`; pointer and size match.
-    let n = unsafe { libc::proc_pidinfo(pid as libc::c_int, flavor, 1, buf as *mut T as *mut libc::c_void, size) };
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            flavor,
+            arg,
+            buf as *mut T as *mut libc::c_void,
+            size,
+        )
+    };
     if n == size {
         return Ok(());
     }
@@ -103,13 +159,6 @@ fn pidinfo<T>(pid: RawPid, flavor: libc::c_int, buf: &mut T) -> Result<(), ReadE
         wrote: n,
         expected: size,
     })
-}
-
-/// The warn a `proc_pidinfo` read gives a partial record ([`ReadErr::Partial`]).
-fn warn_partial(pid: RawPid, flavor: libc::c_int, err: &ReadErr) {
-    if let ReadErr::Partial { wrote, expected } = err {
-        log::warn!("proc_pidinfo({pid}, {flavor}) wrote {wrote} bytes, expected {expected}");
-    }
 }
 
 /// The calling process's own unique id, for a child to report before `exec`. **Async-signal-safe**:
@@ -160,8 +209,8 @@ pub(crate) enum Held {
     Other,
     /// Reaped.
     Gone,
-    /// A read failed with this errno.
-    Refused(i32),
+    /// A read failed.
+    Refused(PidinfoFailure),
 }
 
 /// How a read of a pid between two unique-id reads ([`bracketed`]) ended.
@@ -175,8 +224,8 @@ enum Bracketed<T> {
     Other,
     /// No process had the pid.
     Gone,
-    /// A read failed with this errno (`EIO` for a partial record).
-    Refused(i32),
+    /// A read failed.
+    Refused(PidinfoFailure),
 }
 
 impl<T> Bracketed<T> {
@@ -188,7 +237,7 @@ impl<T> Bracketed<T> {
             },
             Bracketed::Other => Bracketed::Other,
             Bracketed::Gone => Bracketed::Gone,
-            Bracketed::Refused(errno) => Bracketed::Refused(errno),
+            Bracketed::Refused(failure) => Bracketed::Refused(failure),
         }
     }
 }
@@ -201,18 +250,18 @@ fn bracketed<T>(
     expected: Option<u64>,
     read: impl FnOnce() -> Result<T, ReadErr>,
 ) -> Bracketed<T> {
-    let unique_id = match kernel.unique_info(pid) {
-        UniqRead::Found(info) if expected.is_none_or(|expected| expected == info.unique_id) => info.unique_id,
-        UniqRead::Found(_) => return Bracketed::Other,
-        UniqRead::Gone => return Bracketed::Gone,
-        UniqRead::Refused(errno) => return Bracketed::Refused(errno),
+    let unique_id = match kernel.unique_info(pid).read() {
+        Ok(Some(info)) if expected.is_none_or(|expected| expected == info.unique_id) => info.unique_id,
+        Ok(Some(_)) => return Bracketed::Other,
+        Ok(None) => return Bracketed::Gone,
+        Err(failure) => return Bracketed::Refused(failure),
     };
     let read = read();
-    match kernel.unique_info(pid) {
-        UniqRead::Found(again) if again.unique_id == unique_id => {}
-        UniqRead::Found(_) => return Bracketed::Other,
-        UniqRead::Gone => return Bracketed::Gone,
-        UniqRead::Refused(errno) => return Bracketed::Refused(errno),
+    match kernel.unique_info(pid).read() {
+        Ok(Some(again)) if again.unique_id == unique_id => {}
+        Ok(Some(_)) => return Bracketed::Other,
+        Ok(None) => return Bracketed::Gone,
+        Err(failure) => return Bracketed::Refused(failure),
     }
     match read {
         Ok(read) => Bracketed::Held { unique_id, read },
@@ -222,8 +271,8 @@ fn bracketed<T>(
             debug_assert!(false, "pid {pid}: a read said ESRCH between two matching id reads");
             Bracketed::Gone
         }
-        Err(ReadErr::Refused(errno)) => Bracketed::Refused(errno),
-        Err(ReadErr::Partial { .. }) => Bracketed::Refused(libc::EIO),
+        Err(ReadErr::Refused(errno)) => Bracketed::Refused(PidinfoFailure::Errno(errno)),
+        Err(ReadErr::Partial { wrote, expected }) => Bracketed::Refused(PidinfoFailure::Partial { wrote, expected }),
     }
 }
 
@@ -271,8 +320,8 @@ fn read_short_with<E>(
     })
 }
 
-/// [`read_short`] as an identity read: the key and the record, and `Unknown` with the refused errno
-/// as its cause.
+/// [`read_short`] as an identity read: the key and the record, and `Unknown` with the failed read as
+/// its cause.
 ///
 /// With an `expected` key, a pid that names another process is `Gone` (the process asked for is
 /// gone). With none, the read is of whoever holds the pid: a holder that changed between the two
@@ -286,9 +335,11 @@ fn read_identity(kernel: &dyn Kernel, pid: RawPid, expected: Option<Key>) -> (Re
                     UnknownCause::default(),
                 );
             }
-            Bracketed::Other if expected.is_none() => {}
+            Bracketed::Other if expected.is_none() => {
+                super::log_read_again(pid, "its two unique-id reads name two processes");
+            }
             Bracketed::Other | Bracketed::Gone => return (Resolved::Gone, UnknownCause::default()),
-            Bracketed::Refused(errno) => return (Resolved::Unknown, UnknownCause::of_pidinfo(errno)),
+            Bracketed::Refused(failure) => return (Resolved::Unknown, UnknownCause::of_pidinfo(failure)),
         }
     }
 }
@@ -303,14 +354,16 @@ pub(crate) fn held_by(kernel: &dyn Kernel, pid: RawPid, expected: u64) -> Held {
         },
         Bracketed::Other => Held::Other,
         Bracketed::Gone => Held::Gone,
-        Bracketed::Refused(errno) => Held::Refused(errno),
+        Bracketed::Refused(failure) => Held::Refused(failure),
     }
 }
 
-/// The process `pid` names, if it is in process group `pgid`: its key, group and `PROC_FLAG_SYSTEM`
-/// from one [`read_identity`], so the membership and the key are of the same process.
-pub(crate) fn group_member(kernel: &dyn Kernel, pid: RawPid, pgid: RawPid) -> GroupRead {
-    match read_identity(kernel, pid, None) {
+/// `candidate`, if it is in process group `pgid`: its key, group and `PROC_FLAG_SYSTEM` from one
+/// [`read_identity`], so the membership and the key are of the same process. A [`Candidate::Process`]
+/// whose pid another process holds is [`GroupRead::Gone`].
+pub(crate) fn group_member(kernel: &dyn Kernel, candidate: Candidate, pgid: RawPid) -> GroupRead {
+    let pid = candidate.pid();
+    match read_identity(kernel, pid, candidate.key()) {
         (Resolved::Found((key, short)), _) if short.pgid == pgid => GroupRead::Member {
             id: super::ProcessId { pid, key },
             system: short.system,
@@ -357,8 +410,8 @@ enum Parents {
     Other,
     /// No process has the pid.
     Gone,
-    /// A unique-id or flavor-13 read failed with this errno.
-    Refused(i32),
+    /// A unique-id or flavor-13 read failed.
+    Refused(PidinfoFailure),
     /// The `kinfo_proc` read failed with this error.
     Unreadable(std::io::Error),
 }
@@ -388,7 +441,7 @@ fn parents(kernel: &dyn Kernel, pid: RawPid) -> Parents {
             std::io::Error::other("the kinfo_proc read failed")
         })),
         Bracketed::Other => Parents::Other,
-        Bracketed::Refused(errno) => Parents::Refused(errno),
+        Bracketed::Refused(failure) => Parents::Refused(failure),
     }
 }
 
@@ -403,8 +456,8 @@ pub(crate) enum Origin {
     NotOurs,
     /// No process has the pid.
     Gone,
-    /// A unique-id or flavor-13 read failed with this errno.
-    Refused(i32),
+    /// A unique-id or flavor-13 read failed.
+    Refused(PidinfoFailure),
     /// The `kinfo_proc` read failed with this error.
     Unreadable(std::io::Error),
 }
@@ -419,7 +472,7 @@ pub(crate) enum Origin {
 pub(crate) fn origin(kernel: &dyn Kernel, pid: RawPid) -> Origin {
     let own = match own_unique_id() {
         Ok(own) => own,
-        Err(errno) => return Origin::Refused(errno),
+        Err(errno) => return Origin::Refused(PidinfoFailure::Errno(errno)),
     };
     match parents(kernel, pid) {
         Parents::Held { unique, now, at_attach } => {
@@ -432,7 +485,7 @@ pub(crate) fn origin(kernel: &dyn Kernel, pid: RawPid) -> Origin {
         }
         Parents::Other => Origin::NotOurs,
         Parents::Gone => Origin::Gone,
-        Parents::Refused(errno) => Origin::Refused(errno),
+        Parents::Refused(failure) => Origin::Refused(failure),
         Parents::Unreadable(failure) => Origin::Unreadable(failure),
     }
 }
@@ -449,8 +502,8 @@ pub(crate) enum Link {
     },
     /// No process has the pid, or another took it between the reads.
     Gone,
-    /// A unique-id or flavor-13 read failed with this errno.
-    Refused(i32),
+    /// A unique-id or flavor-13 read failed.
+    Refused(PidinfoFailure),
     /// The `kinfo_proc` read failed with this error.
     Unreadable(std::io::Error),
 }
@@ -465,7 +518,7 @@ pub(crate) fn link(kernel: &dyn Kernel, pid: RawPid) -> Link {
             at_attach,
         },
         Parents::Other | Parents::Gone => Link::Gone,
-        Parents::Refused(errno) => Link::Refused(errno),
+        Parents::Refused(failure) => Link::Refused(failure),
         Parents::Unreadable(failure) => Link::Unreadable(failure),
     }
 }
@@ -482,9 +535,13 @@ pub(crate) enum ReadErr {
     },
 }
 
-/// `pid`'s key ([`read_identity`]).
+/// `pid`'s key ([`read_identity`]). A failed read is logged, as a caller of
+/// [`ProcessId::of`](super::ProcessId::of) gets `Unknown` without the cause.
 pub(super) fn start_token(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<Key>, UnknownCause) {
     let (read, cause) = read_identity(kernel, pid, None);
+    if let Some(failure) = cause.pidinfo {
+        failure.log_unread(pid);
+    }
     (read.map(|(key, _)| key), cause)
 }
 
@@ -511,8 +568,9 @@ pub(super) fn ordered_read(kernel: &dyn Kernel, pid: RawPid, expected: Option<Ke
 ///
 /// The kernel's `p_ppid`, never a placeholder for a fork in progress (a flavor-13 lookup does not see
 /// a proc before `pinsertchild` sets it); `0` means the parent is the kernel.
-pub(crate) fn ppid_of(kernel: &dyn Kernel, pid: RawPid) -> Resolved<RawPid> {
-    read_identity(kernel, pid, None).0.map(|(_, short)| short.ppid)
+pub(crate) fn ppid_of(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<RawPid>, UnknownCause) {
+    let (read, cause) = read_identity(kernel, pid, None);
+    (read.map(|(_, short)| short.ppid), cause)
 }
 
 /// This process's own key.
@@ -520,9 +578,14 @@ pub(super) fn current_token() -> Resolved<Key> {
     start_token(&kernel::HostKernel, std::process::id()).0
 }
 
-/// Whether the process `key` names is running: not a zombie, and still holding `pid`.
+/// Whether the process `key` names is running: not a zombie, and still holding `pid`. A failed read is
+/// logged, as `Unknown` does not say why.
 pub(super) fn is_running(kernel: &dyn Kernel, pid: RawPid, key: Key) -> Liveness {
-    match read_identity(kernel, pid, Some(key)).0 {
+    let (read, cause) = read_identity(kernel, pid, Some(key));
+    if let Some(failure) = cause.pidinfo {
+        failure.log_unread(pid);
+    }
+    match read {
         Resolved::Found((_, short)) if short.exit == ExitState::Zombie => Liveness::Dead,
         Resolved::Found(_) => Liveness::Alive,
         Resolved::Gone => Liveness::Dead,
@@ -549,10 +612,10 @@ pub(super) fn created_at(kernel: &dyn Kernel, pid: RawPid, key: Key) -> Option<S
                 + Duration::from_secs(read.pbi_start_tvsec)
                 + Duration::from_micros(read.pbi_start_tvusec),
         ),
-        Bracketed::Refused(errno) if errno != libc::EPERM => {
+        Bracketed::Refused(failure) if failure != PidinfoFailure::Errno(libc::EPERM) => {
             log::debug!(
-                "pid {pid}: its start time could not be read: {}",
-                std::io::Error::from_raw_os_error(errno)
+                "pid {pid}: its start time could not be read: {report}",
+                report = crate::error::Report(&std::io::Error::from(failure))
             );
             None
         }

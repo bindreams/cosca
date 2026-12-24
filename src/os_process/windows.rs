@@ -17,7 +17,7 @@ use super::child::{KillRefusal, OsChild, OsHandle, PeekOutcome, TryObserveOutcom
 use super::{Exit, OsProcess, WaitFor};
 use crate::error::{win32_io_error, Error};
 use crate::identity::{
-    resolution_of, windows_exit_look, windows_granted_access, windows_open_dropping_refused, windows_terminate_held,
+    resolution_of, windows_exit_look, windows_handle_rights, windows_open_dropping_refused, windows_terminate_held,
     HandleIdentity, Kernel, Look, Opened, ProcessId, Termination,
 };
 use crate::signal::{Sent, Sig};
@@ -28,8 +28,8 @@ pub(crate) mod registered_wait;
 #[cfg(test)]
 pub(crate) mod test_event;
 
-/// What a handle `CreateProcess` returned holds: every right, `SYNCHRONIZE` and `PROCESS_TERMINATE`
-/// among them.
+/// What Microsoft documents a handle `CreateProcess` returned to hold: every right, `SYNCHRONIZE` and
+/// `PROCESS_TERMINATE` among them.
 pub(crate) const CREATE_PROCESS_ACCESS: PROCESS_ACCESS_RIGHTS = PROCESS_ALL_ACCESS;
 
 /// A process named by a handle. It owns the [`Kernel`] it was built with, which a read of the process by
@@ -89,14 +89,15 @@ impl<K: Kernel + Send> WindowsProcess<K> {
         }))
     }
 
-    /// The child `pid` that `CreateProcess` created, by the handle it returned, which holds
-    /// [`CREATE_PROCESS_ACCESS`]: its kill is never refused.
+    /// The child `pid` that `CreateProcess` created, by the handle it returned, with the access that
+    /// handle was granted, read from it here and expected to be [`CREATE_PROCESS_ACCESS`].
     pub(crate) fn for_child(kernel: K, handle: OwnedHandle, pid: u32) -> Self {
+        let granted = windows_handle_rights(HANDLE(handle.as_raw_handle()), CREATE_PROCESS_ACCESS);
         Self {
             kernel,
             pid: Some(pid),
             handle,
-            granted: CREATE_PROCESS_ACCESS,
+            granted,
         }
     }
 
@@ -123,26 +124,11 @@ impl<K: Kernel + Send> WindowsProcess<K> {
 }
 
 /// The access the process handle `ShellExecuteEx` returned was granted, read from the handle once,
-/// where it is handed over: the kill, the wait and the spawn all take it from there.
+/// where it is handed over: the kill, the wait and the spawn all take it from there. The handle holds
+/// `SYNCHRONIZE`: a look and a wait on it depend on that, so one that does not breaks the contract. No
+/// other right is promised, so none is expected.
 fn uac_access(handle: HANDLE) -> PROCESS_ACCESS_RIGHTS {
-    access_of_uac_read(windows_granted_access(handle))
-}
-
-/// What a UAC handle is taken to be granted, from the result of reading its access. A handle holds
-/// `SYNCHRONIZE`: a look and a wait on it depend on that, so one that does not breaks the contract.
-/// One whose access cannot be read is taken to hold `SYNCHRONIZE` and no more, so a refused kill of
-/// it is a refusal of permission ([`KillRefusal::Permission`]).
-pub(crate) fn access_of_uac_read(read: Result<u32, impl std::error::Error + 'static>) -> PROCESS_ACCESS_RIGHTS {
-    let granted = match read {
-        Ok(access) => PROCESS_ACCESS_RIGHTS(access),
-        Err(e) => {
-            log::debug!(
-                "uac_access: the access granted to an elevated child's handle could not be read ({report})",
-                report = crate::error::Report(&e)
-            );
-            PROCESS_SYNCHRONIZE
-        }
-    };
+    let granted = windows_handle_rights(handle, PROCESS_SYNCHRONIZE);
     if granted.0 & PROCESS_SYNCHRONIZE.0 == 0 {
         log::warn!("uac_access: an elevated child's handle was not granted SYNCHRONIZE; it cannot be waited on");
         debug_assert!(false, "an elevated child's handle holds SYNCHRONIZE");
@@ -201,7 +187,7 @@ impl<K: Kernel + Send> OsProcess for WindowsProcess<K> {
         match sig {
             Sig::Kill => match windows_terminate_held(&self.kernel, self.raw(), self.granted) {
                 Termination::Terminated => Ok(Sent::Delivered),
-                Termination::Exited => Ok(Sent::Gone),
+                Termination::Exited => Ok(Sent::Exited),
                 // The caller that goes on to report the refusal warns of it: a refusal warns once.
                 Termination::Failed(e) => {
                     log::debug!(

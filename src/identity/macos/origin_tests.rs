@@ -103,15 +103,19 @@ fn a_pid_with_no_process_is_gone() {
 /// Mutant: a refusal is `Gone`.
 #[skuld::test]
 fn a_refused_unique_id_read_is_refused() {
-    use super::{link, Link, UniqRead};
+    use super::{link, Link, PidinfoFailure, UniqRead};
     let child = blocker();
     let pid = child.id();
     let kernel = FakeKernel::over(&HostKernel)
         .on_unique_info(pid, UniqRead::Refused(libc::EPERM))
         .on_unique_info(pid, UniqRead::Refused(libc::EPERM));
     let (origin, link) = (origin(&kernel, pid), link(&kernel, pid));
-    assert!(matches!(origin, Origin::Refused(libc::EPERM)), "{origin:?}");
-    assert!(matches!(link, Link::Refused(libc::EPERM)), "{link:?}");
+    let refused = PidinfoFailure::Errno(libc::EPERM);
+    assert!(
+        matches!(origin, Origin::Refused(failure) if failure == refused),
+        "{origin:?}"
+    );
+    assert!(matches!(link, Link::Refused(failure) if failure == refused), "{link:?}");
 }
 
 /// A refused `kinfo_proc` read is `Unreadable`, with the read's error, for `origin` and for `link`.

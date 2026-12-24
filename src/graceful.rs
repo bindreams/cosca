@@ -101,25 +101,39 @@ pub(crate) async fn watch_tree<F: std::future::Future<Output = Result<bool, Erro
 }
 
 /// The tree twin of [`after_grace`]: `sweep` always runs, because a grace that every process it waited for
-/// exited in says nothing of the others. A sweep error is the answer, with the watch failure (`watch`) below
-/// it as its peer; a watch failure alone surfaces after the sweep succeeded.
+/// exited in says nothing of the others. A sweep error is the answer, with the refusal of the cooperative
+/// signal (`refusal`) and then the watch failure (`watch`) below it as its peers. A sweep that succeeded
+/// proved the tree clear, which supersedes the refusal: it is logged at debug, and a watch failure surfaces.
 ///
 /// The async twin runs the two halves itself, with its sweep awaited between them, and calls
 /// [`after_sweep`] with its answer.
 pub(crate) fn after_tree_grace(
     call: &str,
+    refusal: Option<Error>,
     watch: Option<Error>,
     sweep: impl FnOnce() -> Result<(), Error>,
 ) -> Result<(), Error> {
-    after_sweep(call, sweep(), watch)
+    after_sweep(call, sweep(), refusal, watch)
 }
 
-/// What [`after_tree_grace`] does with the sweep's answer: a failed sweep is the answer, with a
-/// failed watch below it; with the sweep done, the watch failure is.
-pub(crate) fn after_sweep(call: &str, sweep: Result<(), Error>, watch: Option<Error>) -> Result<(), Error> {
+/// What [`after_tree_grace`] does with the sweep's answer.
+pub(crate) fn after_sweep(
+    call: &str,
+    sweep: Result<(), Error>,
+    refusal: Option<Error>,
+    watch: Option<Error>,
+) -> Result<(), Error> {
     match sweep {
-        Ok(()) => watch.map_or(Ok(()), Err),
-        Err(e) => Err(joined(call, e, watch)),
+        Ok(()) => {
+            if let Some(refusal) = refusal {
+                log::debug!(
+                    "{call}: tree confirmed clear; discarding the superseded terminate_tree refusal: {report}",
+                    report = crate::error::Report(&refusal)
+                );
+            }
+            watch.map_or(Ok(()), Err)
+        }
+        Err(e) => Err(joined(call, e, refusal.into_iter().chain(watch))),
     }
 }
 

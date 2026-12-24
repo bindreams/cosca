@@ -111,13 +111,13 @@ fn foreign_terminate_tree_sigterms_the_root_and_its_descendant() {
     tree.assert_died_of_sigterm();
 }
 
-// A walk that finds a live root and a live member, and whose every send fails, is `Ok`: a failed send is
-// only warned of, and a send that reached no process is no error. Both sends are attempted (recorded),
-// and the kernel refuses each.
+// A walk that finds a live root and a live member, and whose every send is refused, is an error naming
+// both, and says nothing was sent. Both sends are attempted (recorded): the root's refusal does not stop
+// the walk.
 //
-// Mutant: `terminate_tree_with` answers a `StopError` whenever the walk's outcome is `NotSent`.
+// Mutants: the walk's refusals are dropped; the root's refusal ends the walk.
 #[skuld::test]
-fn foreign_terminate_tree_whose_every_send_fails_is_ok() {
+fn foreign_terminate_tree_whose_every_send_is_refused_names_every_member() {
     let tree = foreign::blocked_tree();
     let p = crate::Process::open_pid(tree.root.id())
         .expect("open")
@@ -128,8 +128,47 @@ fn foreign_terminate_tree_whose_every_send_fails_is_ok() {
     let answer = p.terminate_tree();
     drop(refused);
 
-    answer.expect("a walk whose every send failed is Ok");
     foreign::assert_tree_sigtermed(&sends, tree.root.id(), tree.grandchild);
+    foreign::assert_refused_by_all(answer, &[tree.root.id(), tree.grandchild]);
+}
+
+// The refusal of the `SIGTERM` walk does not end the call: the grace and the sweep follow, and a sweep
+// that clears the tree drops the refusal, with a debug line.
+//
+// Mutants: `begin_graceful` answers the refusal and nothing is swept; the refusal is the call's answer
+// after a sweep that cleared the tree.
+#[skuld::test]
+fn foreign_graceful_shutdown_tree_whose_sigterms_are_refused_sweeps_and_is_ok() {
+    crate::log_capture::install();
+    let mut tree = foreign::blocked_tree();
+    let pid = tree.root.id();
+    let p = crate::Process::open_pid(pid).expect("open").expect("running");
+    let _armed = release_at(HookPoint::AfterTerminate, crate::signal::seams::refuse_kills());
+    let mark = crate::log_capture::mark();
+
+    let answer = p.graceful_shutdown_tree(Duration::ZERO);
+
+    answer.expect("the sweep cleared the tree");
+    let status = tree.root.wait().expect("reap the root");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "got {status:?}");
+    foreign::assert_superseded_refusal_logged(mark, pid);
+}
+
+// A sweep that is refused too is the answer, with the `SIGTERM` walk's refusal below it.
+//
+// Mutant: the refusal is dropped whatever the sweep answered.
+#[skuld::test]
+fn foreign_graceful_shutdown_tree_whose_every_send_is_refused_joins_the_sigterm_refusal_to_the_sweeps() {
+    let tree = foreign::blocked_tree();
+    let p = crate::Process::open_pid(tree.root.id())
+        .expect("open")
+        .expect("running");
+    let refused = crate::signal::seams::refuse_kills();
+
+    let answer = p.graceful_shutdown_tree(Duration::ZERO);
+    drop(refused);
+
+    foreign::assert_left_beside_a_refused_sigterm(answer, tree.root.id());
 }
 
 // The graceful path of the tree shutdown: the walk's `SIGTERM`s are asserted at `AfterTerminate`,
@@ -418,11 +457,242 @@ fn a_foreign_graceful_sweep_kills_a_held_member_its_walk_cannot_find_once_and_wa
         "the reparented member is sent one SIGKILL: {killed:?}"
     );
     assert!(
-        wait.members().contains(&reparented),
+        wait.members().contains(&reparented.into()),
         "the reparented member is waited for: {:?}",
         wait.members()
     );
     wait.wait(None).expect("every member exits");
+}
+
+// The kernel answers a send `ESRCH` shortly before the process is a zombie, while it still holds its pid. The
+// kill waits for a member that answered so: a timeout that runs out names it. The seam states the answer for
+// every send, so nothing ends the members, and each is running at the one look.
+//
+// Mutant: `ESRCH` from a member that still holds its pid is `Gone`, so the call does not wait for it.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_foreign_kill_tree_waits_for_the_members_whose_exit_had_begun() {
+    let tree = survivor_tree();
+    let exiting = crate::signal::seams::fail_kills_with(libc::ESRCH);
+
+    let answer = tree.process.kill_tree_timeout(Duration::ZERO);
+
+    drop(exiting);
+    let Err(crate::error::Error::TimedOut { members, .. }) = &answer else {
+        panic!("the tree was running when the timeout ran out: {answer:?}");
+    };
+    for member in &tree.members {
+        assert!(members.contains(member), "{member:?} is waited for: {members:?}");
+    }
+}
+
+/// The two descendants of `tree`'s root, a chain: the root's child, held open, and the process below it.
+#[cfg(target_os = "linux")]
+fn middle_and_lowest(tree: &foreign::SurvivorTree) -> (crate::Process, crate::identity::ProcessId) {
+    let [middle] = tree
+        .process
+        .id()
+        .children(crate::Recursive::No)
+        .expect("the root's children")[..]
+    else {
+        panic!("the root has one child");
+    };
+    let [lowest] = middle.children(crate::Recursive::No).expect("the child's children")[..] else {
+        panic!("the root's child has one child");
+    };
+    let middle = crate::Process::open(middle)
+        .expect("open the root's child")
+        .expect("the root's child runs");
+    (middle, lowest)
+}
+
+/// What `graceful_shutdown_tree` answers after the grace, from what its `SIGTERM` walk left in `settling`.
+#[cfg(target_os = "linux")]
+fn after_the_grace(process: &crate::Process, mut settling: super::Settling) -> Result<(), crate::error::Error> {
+    let refusal = settling.refusal.take();
+    crate::graceful::after_tree_grace("graceful_shutdown_tree", refusal, None, || {
+        process.kill_tree_settling("graceful_shutdown_tree", &settling, None)
+    })
+}
+
+/// `answer` says that whether the tree is gone is unknown, and below it the `SIGTERM` walk's error names
+/// `unread` and why it could not be read.
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn assert_unassessable_over(answer: Result<(), crate::error::Error>, unread: crate::identity::ProcessId) {
+    let err = answer.expect_err("a process the call could not read may run");
+    assert!(matches!(&err, crate::error::Error::Unassessable { .. }), "{err:?}");
+    let said = crate::error::Report(&err).to_string();
+    assert!(said.contains(&format!("pid {}", unread.pid())), "{said}");
+    assert_eq!(crate::error::first_os_code(&err), Some(libc::EMFILE), "{err:?}");
+}
+
+// A process the `SIGTERM` walk could not read, reparented by its parent's exit while the root outlives the
+// grace, is out of the sweep's walk: the call kills what it finds, and is `Unassessable`.
+//
+// Mutant: what the `SIGTERM` walk could not read is not recorded.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_foreign_graceful_sweep_over_a_running_root_is_unassessable_for_a_process_its_sigterm_walk_could_not_read() {
+    use crate::identity::{FakeKernel, HostKernel, Liveness};
+    let mut tree = tree_of(crate::test_child::ROOT_OUTLIVING_THE_GRACE_ARGV);
+    let (middle, lowest) = middle_and_lowest(&tree);
+    let kernel = FakeKernel::over(&HostKernel).on_pidfd_open(lowest.pid(), Err(rustix::io::Errno::MFILE));
+    let settling = tree
+        .process
+        .begin_graceful(&crate::identity::spawn_kernel(kernel))
+        .expect("the SIGTERM walk");
+    middle.wait().expect("the root's child exits on the SIGTERM");
+
+    let answer = after_the_grace(&tree.process, settling);
+
+    assert_unassessable_over(answer, lowest);
+    assert_eq!(lowest.is_alive(), Liveness::Alive, "it was sent nothing");
+    // Its stdin ends with this wait, which ends the process left.
+    let status = tree.child.wait().expect("reap the root");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "the root is killed: {status:?}");
+}
+
+// The answer does not depend on whether the root outlived the grace: over a root that exited in it, the
+// call kills the process its `SIGTERM` walk read, and is `Unassessable` for the other.
+//
+// Mutant: what the `SIGTERM` walk could not read is not recorded beside the members it holds.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_foreign_graceful_sweep_over_an_exited_root_is_unassessable_for_a_process_its_sigterm_walk_could_not_read() {
+    use crate::identity::{FakeKernel, HostKernel, Liveness};
+    let mut tree = survivor_tree();
+    let (middle, lowest) = middle_and_lowest(&tree);
+    let kernel = FakeKernel::over(&HostKernel).on_pidfd_open(lowest.pid(), Err(rustix::io::Errno::MFILE));
+    let settling = tree
+        .process
+        .begin_graceful(&crate::identity::spawn_kernel(kernel))
+        .expect("the SIGTERM walk");
+    crate::test_child::wait_until_zombie(tree.child.id());
+
+    let answer = after_the_grace(&tree.process, settling);
+
+    let said = answer.as_ref().err().map(ToString::to_string).unwrap_or_default();
+    assert!(said.contains("met a process that it could not read"), "{answer:?}");
+    assert_unassessable_over(answer, lowest);
+    assert_eq!(lowest.is_alive(), Liveness::Alive, "it was sent nothing");
+    assert_eq!(
+        middle.id().is_alive(),
+        Liveness::Dead,
+        "the process it read is killed by identity"
+    );
+    tree.child.wait().expect("reap the root");
+}
+
+// A root whose exit has begun, over a process the `SIGTERM` walk could not read, is sent nothing, and the call
+// goes on. Its sweep reads the process and kills the tree, so only the `SIGTERM` walk's error can name it. Its
+// pidfd is refused until the sweep's snapshot reads its `stat`, the second read of it.
+//
+// Mutants: the walk's error drops what it could not read; that error is taken for one of a root that merely
+// exited, which is no refusal.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_foreign_graceful_call_that_sent_nothing_over_a_process_unread_names_it_below_its_error() {
+    use crate::identity::{FakeKernel, HostKernel, Liveness};
+    let mut tree = tree_of(crate::test_child::TERM_IGNORING_TREE_ARGV);
+    let (middle, lowest) = middle_and_lowest(&tree);
+    let pid = middle.id().pid();
+    let kernel = FakeKernel::over(&HostKernel)
+        .on_pidfd_open(pid, Err(rustix::io::Errno::MFILE))
+        .on_pidfd_open_after_reads(
+            pid,
+            &format!("{pid}/stat"),
+            2,
+            Ok(crate::child::front_cgroup_tests::pidfd_of(pid)),
+        );
+    let kernel = crate::containment::treewalk::treewalk_exiting_tests::with_exiting_root(kernel, tree.process.id());
+    let settling = tree
+        .process
+        .begin_graceful(&crate::identity::spawn_kernel(kernel))
+        .expect("the SIGTERM walk");
+
+    let answer = after_the_grace(&tree.process, settling);
+
+    assert_unassessable_over(answer, middle.id());
+    for member in [middle.id(), lowest] {
+        assert_eq!(member.is_alive(), Liveness::Dead, "the sweep killed {member:?}");
+    }
+    tree.child.wait().expect("reap the root");
+}
+
+// A process the `SIGTERM` walk could not read, and the sweep's walk reads and kills, still leaves the answer
+// `Unassessable`: what it started before may have been reparented since. Its pidfd is refused until the
+// sweep's snapshot reads its `stat`, the second read of it.
+//
+// Mutant: a sweep that read and killed the process clears the record.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_foreign_graceful_sweep_that_kills_a_process_its_sigterm_walk_could_not_read_is_unassessable() {
+    use crate::identity::{FakeKernel, HostKernel, Liveness};
+    let mut tree = tree_of(crate::test_child::TERM_IGNORING_TREE_ARGV);
+    let (_middle, lowest) = middle_and_lowest(&tree);
+    let pid = lowest.pid();
+    let kernel = FakeKernel::over(&HostKernel)
+        .on_pidfd_open(pid, Err(rustix::io::Errno::MFILE))
+        .on_pidfd_open_after_reads(
+            pid,
+            &format!("{pid}/stat"),
+            2,
+            Ok(crate::child::front_cgroup_tests::pidfd_of(pid)),
+        );
+    let settling = tree
+        .process
+        .begin_graceful(&crate::identity::spawn_kernel(kernel))
+        .expect("the SIGTERM walk");
+
+    let answer = after_the_grace(&tree.process, settling);
+
+    assert_unassessable_over(answer, lowest);
+    assert_eq!(lowest.is_alive(), Liveness::Dead, "the sweep killed it");
+    tree.child.wait().expect("reap the root");
+}
+
+// A member the `SIGTERM` walk read and could not open for its send is held by its identity: reparented out
+// of the sweep's walk, it is killed all the same, and the call is `Ok`. On the `/proc` path the
+// walk's resolve opens it twice, the send's open is refused, and every open is answered again once the sweep's
+// snapshot has read its `stat`, the third read of it.
+//
+// Mutant: whether the walk met a process unread is taken after the sends.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_foreign_graceful_sweep_kills_a_reparented_member_whose_sigterm_could_not_be_opened() {
+    use crate::child::front_cgroup_tests::pidfd_of;
+    use crate::identity::{ticks_id, FakeKernel, HostKernel, Liveness};
+    let mut tree = tree_of(crate::test_child::ROOT_OUTLIVING_THE_GRACE_ARGV);
+    let (middle, lowest) = middle_and_lowest(&tree);
+    let process = crate::test_child::open_live(ticks_id(tree.process.id().pid()));
+    let (pid, stat) = (lowest.pid(), format!("{}/stat", lowest.pid()));
+    let kernel = FakeKernel::over(&HostKernel)
+        .live_without_pidfs(process.id().pid(), pidfd_of(process.id().pid()))
+        .live_without_pidfs(middle.id().pid(), pidfd_of(middle.id().pid()))
+        .live_without_pidfs(pid, pidfd_of(pid))
+        .on_pidfd_open_flags_after_opens(
+            pid,
+            rustix::process::PidfdFlags::empty(),
+            2,
+            Err(rustix::io::Errno::MFILE),
+        )
+        .on_pidfd_open_after_reads(pid, &stat, 3, Ok(pidfd_of(pid)));
+    let settling = process
+        .begin_graceful(&crate::identity::spawn_kernel(kernel))
+        .expect("the SIGTERM walk");
+    let unopened = settling.refusal.as_ref().expect("premise: its send was not made");
+    assert_eq!(
+        crate::error::first_os_code(unopened),
+        Some(libc::EMFILE),
+        "{unopened:?}"
+    );
+    middle.wait().expect("the root's child exits on the SIGTERM");
+
+    after_the_grace(&process, settling).expect("the member it read is killed by identity");
+
+    assert_eq!(lowest.is_alive(), Liveness::Dead);
+    tree.child.wait().expect("reap the root");
 }
 
 // The `SIGTERM` walk of `begin_graceful` reads the process table through the kernel it is given, and a

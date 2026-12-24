@@ -100,16 +100,9 @@ pub(crate) fn proc_names(
 ) -> Result<ProcPlace, Error> {
     use crate::identity::pid_file::ReadOutcome;
 
-    let proc_dir = match crate::identity::proc_view_with(kernel) {
-        crate::identity::ProcView::Same(dir) => dir,
-        crate::identity::ProcView::Diverged => {
-            return Err(Error::Io(io::Error::other(format!(
-                "{}, so pid {pid}'s cgroup cannot be read",
-                crate::identity::DIVERGED_REASON
-            ))));
-        }
-        crate::identity::ProcView::Unassessable(why) => return Err(view_unreadable(pid, why)),
-    };
+    let proc_dir = crate::identity::proc_view_with(kernel)
+        .into_dir()
+        .map_err(|why| view_unreadable(pid, why))?;
     let text = match crate::identity::pid_file::read(kernel, &proc_dir, pid, "cgroup") {
         Ok(ReadOutcome::Read(bytes)) => crate::identity::utf8(bytes)?,
         Ok(ReadOutcome::Exited(e)) => return Err(Error::Io(e)),
@@ -1117,12 +1110,7 @@ fn kill_and_reap(
 /// ends the child even if a process forked meanwhile holds a copy of `channel`. `MSG_NOSIGNAL`: a
 /// child already gone answers `EPIPE`, not `SIGPIPE`.
 fn release_probe(pid: libc::pid_t, channel: &std::os::unix::net::UnixStream) {
-    let sent = loop {
-        match rustix::net::send(channel, &[0], rustix::net::SendFlags::NOSIGNAL) {
-            Err(rustix::io::Errno::INTR) => continue,
-            other => break other,
-        }
-    };
+    let sent = rustix::io::retry_on_intr(|| rustix::net::send(channel, &[0], rustix::net::SendFlags::NOSIGNAL));
     match sent {
         Ok(_) | Err(rustix::io::Errno::PIPE | rustix::io::Errno::CONNRESET) => {}
         Err(e) => log::warn!(
@@ -1201,11 +1189,14 @@ fn describe_end(read: &ProbeRead, end: ProbeEnd) -> String {
 }
 
 /// Logs how the probe's child `pid` ended: `debug` for the ends the probe makes (the kill, the
-/// release) and for any end of a child that reported a failed [`SetupStep`], whose cause is the
-/// returned error; `warn` for any other, which is the child's own doing.
+/// release), for the end of a child that was gone, which the returned error holds ([`concluded`]), and for
+/// that of a child that reported a failed [`SetupStep`], whose failure is the returned error; `warn` for a
+/// child that ended on its own after its answer stood, which no error holds.
 fn log_probe_end(pid: libc::pid_t, read: &ProbeRead, end: ProbeEnd) {
     match (read, end) {
-        (ProbeRead::SetupFailed(..), _) | (_, ProbeEnd::Signal(libc::SIGKILL) | ProbeEnd::Exit(RELEASED)) => {
+        (ProbeRead::SetupFailed(..), _)
+        | (_, ProbeEnd::Signal(libc::SIGKILL) | ProbeEnd::Exit(RELEASED))
+        | (ProbeRead::Gone(_), ProbeEnd::Signal(_) | ProbeEnd::Exit(_)) => {
             log::debug!(
                 "containment::cgroup: the placement probe's child {pid} ended: {}",
                 describe_end(read, end)
@@ -1213,7 +1204,7 @@ fn log_probe_end(pid: libc::pid_t, read: &ProbeRead, end: ProbeEnd) {
         }
         // `reaped_elsewhere` logged it.
         (_, ProbeEnd::Elsewhere) => {}
-        (_, other) => log::warn!(
+        (ProbeRead::Answer(_), other) => log::warn!(
             "containment::cgroup: the placement probe's child {pid} ended on its own: {}",
             describe_end(read, other)
         ),

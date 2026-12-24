@@ -2,6 +2,7 @@
 name = "cosca-path"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 description = "Per-OS paths for cosca (faithful components, exact equality, no implicit normalisation) and a filesystem to ask about them."
 license.workspace = true

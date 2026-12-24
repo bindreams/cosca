@@ -669,11 +669,11 @@ fn hard_kill_reaches_a_setsid_double_forked_orphan_the_ppid_walk_cannot() {
         )
         .expect("hard_kill");
     assert!(
-        killed.members.contains(&orphan_id),
+        killed.members.contains(&orphan_id.into()),
         "the orphan is among the members the sweep reached, for the wait: {killed:?}"
     );
     assert!(
-        !killed.members.contains(&inert_root()),
+        !killed.members.contains(&inert_root().into()),
         "the root is not: its owner waits for it: {killed:?}"
     );
 
@@ -1024,7 +1024,7 @@ fn a_cooperative_signal_reaches_a_group_member_only_the_group_send_names() {
 /// pass's only send.
 ///
 /// Mutant: the exit is read for a `SIGKILL`'s `EPERM` only (`signal_by_token`'s old `Sig::Kill` guard):
-/// the holder reads `NotAttempted`, and the sweep is `incomplete`; or the exiting holder counts as delivered.
+/// the holder reads `Refused`, and the sweep is `incomplete`; or the exiting holder counts as delivered.
 #[skuld::test]
 fn a_cooperative_pass_over_a_holder_whose_exit_began_is_a_complete_sweep() {
     use crate::identity::{FakeKernel, HostKernel};
@@ -1084,10 +1084,7 @@ fn kill_holder_leaves_a_denied_pid_unsignalled_and_reports_incomplete() {
     let mark = crate::log_capture::mark();
     let outcome = marker.kill_holder(id, crate::signal::Sig::Kill);
     assert!(
-        matches!(
-            outcome,
-            Some(crate::containment::treewalk::KillOutcome::NotAttempted(_))
-        ),
+        matches!(outcome, Some(crate::containment::treewalk::KillOutcome::NotOpened(_))),
         "a Denied re-check on a supposedly-known holder must be a kill not attempted (which the sweep \
          folds into `incomplete`), not silently succeed: {outcome:?}"
     );
@@ -1241,7 +1238,7 @@ fn a_pass_counts_only_the_identities_no_earlier_pass_had_seen() {
     assert_eq!(found, 1, "cat is the only identity no earlier pass had seen");
     assert!(state.seen.contains(&cat));
     drop(state);
-    assert_eq!(reached.members, [cat], "the pass signals cat alone");
+    assert_eq!(reached.members, [cat.into()], "the pass signals cat alone");
 
     _ = sh.kill();
     _ = sh.wait();
@@ -1559,6 +1556,39 @@ fn a_sweeps_kill_of_a_walked_member_reads_its_identity_through_the_markers_kerne
     crate::child::spawn::identity_macos_tests::end_unsignalled_and_reap(pid);
 }
 
+/// A root whose exit the call already saw is sent no kill by identity: the sweep is complete and reached the root,
+/// though a send here would be refused.
+///
+/// Mutant: the root is killed by its identity though its exit was seen (the refusal makes the sweep `incomplete`).
+#[skuld::test]
+fn a_sweep_sends_nothing_to_a_root_whose_exit_was_seen() {
+    let _serialize = crate::spawn_lock();
+    let (member, prepared) = held_child();
+    let pid = member.id();
+    let root = crate::identity::ProcessId::of(pid)
+        .found()
+        .expect("the live member resolves");
+    let marker = super::Marker::new(prepared, root, None);
+    let stated = crate::test_support::stated_root::StatedRoot::unreaped();
+    let seen = crate::containment::Seen::new(&stated, crate::signal::RootState::Reaped);
+
+    let mut reached = crate::containment::unix::KillReach::default();
+    let mut state = super::SweepState::new(&mut reached);
+    let refused = crate::signal::seams::refuse_kills();
+    marker.sweep_pass(
+        crate::signal::Sig::Kill,
+        &mut state,
+        true,
+        super::Scope::Full(Some(&seen)),
+    );
+    drop(refused);
+
+    assert!(!state.incomplete, "a root that has exited is no gap in the sweep");
+    drop(state);
+    assert_eq!(reached.root, crate::containment::RootReach::Reached);
+    crate::child::spawn::identity_macos_tests::end_unsignalled_and_reap(pid);
+}
+
 /// A holder's kill reads its identity through the marker's kernel: a kernel that refuses that read
 /// leaves the holder running, and the kill is not attempted. The row is asserted taken.
 ///
@@ -1586,10 +1616,7 @@ fn a_holders_kill_reads_its_identity_through_the_markers_kernel() {
     let outcome = marker.kill_holder(id, crate::signal::Sig::Kill);
 
     assert!(
-        matches!(
-            outcome,
-            Some(crate::containment::treewalk::KillOutcome::NotAttempted(_))
-        ),
+        matches!(outcome, Some(crate::containment::treewalk::KillOutcome::NotOpened(_))),
         "{outcome:?}"
     );
     assert!(
@@ -1868,7 +1895,7 @@ fn the_roots_own_kill_reports_the_root_reached_and_names_no_member() {
     use crate::signal::Sig;
 
     let id = crate::identity::ProcessId::from_parts_for_test(4242, crate::identity::Key::for_test(1));
-    let refused = || KillOutcome::NotAttempted(crate::error::Error::Io(std::io::Error::from_raw_os_error(libc::EPERM)));
+    let refused = || KillOutcome::Refused(crate::error::Error::Io(std::io::Error::from_raw_os_error(libc::EPERM)));
     for (outcome, reached_root) in [
         (KillOutcome::Terminated, true),
         (KillOutcome::Exited, true),

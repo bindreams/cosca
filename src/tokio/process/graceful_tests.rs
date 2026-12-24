@@ -133,6 +133,64 @@ async fn async_foreign_terminate_tree_over_an_exited_root_with_an_empty_walk_say
     assert_eq!(sends.entries(), vec![], "nothing was sent");
 }
 
+/// Async twin of `foreign_terminate_tree_whose_every_send_is_refused_names_every_member`.
+///
+/// Mutant: the walk's refusals are dropped.
+#[skuld::test]
+async fn async_foreign_terminate_tree_whose_every_send_is_refused_names_every_member() {
+    crate::tokio::test_runtime::assert_current_thread();
+    let tree = foreign::blocked_tree();
+    let p = crate::tokio::Process::open_pid(tree.root.id())
+        .expect("open")
+        .expect("running");
+    let refused = crate::signal::seams::refuse_kills();
+
+    let answer = p.terminate_tree();
+    drop(refused);
+
+    foreign::assert_refused_by_all(answer, &[tree.root.id(), tree.grandchild]);
+}
+
+/// Async twin of `foreign_graceful_shutdown_tree_whose_sigterms_are_refused_sweeps_and_is_ok`.
+///
+/// Mutant: the refusal is the call's answer after a sweep that cleared the tree.
+#[skuld::test]
+async fn async_foreign_graceful_shutdown_tree_whose_sigterms_are_refused_sweeps_and_is_ok() {
+    crate::tokio::test_runtime::assert_current_thread();
+    crate::log_capture::install();
+    let mut tree = foreign::blocked_tree();
+    let pid = tree.root.id();
+    let p = crate::tokio::Process::open_pid(pid).expect("open").expect("running");
+    let _armed = release_at(HookPoint::AfterTerminate, crate::signal::seams::refuse_kills());
+    let mark = crate::log_capture::mark();
+
+    let answer = p.graceful_shutdown_tree(Duration::ZERO).await;
+
+    answer.expect("the sweep cleared the tree");
+    let status = tree.root.wait().expect("reap the root");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "got {status:?}");
+    foreign::assert_superseded_refusal_logged(mark, pid);
+}
+
+/// Async twin of
+/// `foreign_graceful_shutdown_tree_whose_every_send_is_refused_joins_the_sigterm_refusal_to_the_sweeps`.
+///
+/// Mutant: the async call hands `after_sweep` no refusal.
+#[skuld::test]
+async fn async_foreign_graceful_shutdown_tree_whose_every_send_is_refused_joins_the_sigterm_refusal_to_the_sweeps() {
+    crate::tokio::test_runtime::assert_current_thread();
+    let tree = foreign::blocked_tree();
+    let p = crate::tokio::Process::open_pid(tree.root.id())
+        .expect("open")
+        .expect("running");
+    let refused = crate::signal::seams::refuse_kills();
+
+    let answer = p.graceful_shutdown_tree(Duration::ZERO).await;
+    drop(refused);
+
+    foreign::assert_left_beside_a_refused_sigterm(answer, tree.root.id());
+}
+
 #[skuld::test]
 async fn async_foreign_graceful_shutdown_tree_graceful_path() {
     crate::tokio::test_runtime::assert_current_thread();

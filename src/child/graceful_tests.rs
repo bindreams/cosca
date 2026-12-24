@@ -465,15 +465,14 @@ fn graceful_tree_terminate_refusal_still_sweeps_and_reaps() {
         .graceful_shutdown_tree(std::time::Duration::ZERO)
         .expect("a successful sweep must supersede the forced terminate refusal");
     crate::test_child::assert_killed("the root", status);
+    let logged = crate::log_capture::records_since_on_current_thread(mark, "forced term_group refusal");
+    let discarded = format!(
+        "graceful_shutdown_tree({pid}): tree confirmed clear; discarding the superseded terminate_tree refusal",
+        pid = id.pid()
+    );
     assert!(
-        crate::log_capture::contains_since(
-            mark,
-            &format!(
-                "graceful_shutdown_tree({pid}): tree confirmed clear; discarding the superseded terminate_tree refusal",
-                pid = id.pid()
-            )
-        ),
-        "the refusal must be logged as discarded, not silently dropped"
+        matches!(&logged[..], [(log::Level::Debug, line)] if line.starts_with(&discarded)),
+        "{logged:?}"
     );
     assert!(
         child.proc.exit_seen(),
@@ -955,24 +954,45 @@ fn graceful_tree_members_remain_still_reaps_an_already_exited_root_in_a_cgroup(#
 }
 
 /// A cgroup leaf whose only listed member could not be shown to be in it got no `SIGTERM`, and the
-/// call's answer is an `Unassessable` with a `source`. Nothing proves the send did not go out for the
-/// others, so it holds like any failed check: the grace is waited and the sweep's `cgroup.kill` ends
-/// the tree.
+/// leaf's answer is an `Unassessable` with a `source`. The call still goes on as after a send: the grace
+/// is waited and the sweep's `cgroup.kill` ends the tree. The cleared tree supersedes the refusal, so the
+/// call is `Ok`, and the refusal is logged once, at `debug`, where the call drops it.
 ///
-/// Mutant: a failed `terminate` whose `Unassessable` has one cause returns at once.
+/// The send takes a non-zero grace: a zero one freezes nothing and sends nothing. Another party's freeze
+/// is on the leaf, so the wait for the freeze is over at its first look, and the tree cannot exit in the
+/// grace: the grace's length decides nothing.
+///
+/// Mutants: a failed `terminate` whose `Unassessable` has one cause returns at once; the leaf warns the
+/// error it returns.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn graceful_tree_with_only_unprovable_members_still_sweeps_in_a_cgroup(#[fixture(cgroup)] _group: &Group) {
     use crate::containment::cgroup::fault::{fail_terminate_once, TerminateStep};
+    use crate::containment::cgroup::test_support::freeze_as_another_party;
     let (child, stdin) = kill_only_blocker();
     assert_eq!(child.containment(), crate::containment::Containment::CgroupV2);
+    freeze_as_another_party(child.tree.cgroup_leaf_for_test().expect("a cgroup leaf"));
     let _pin = fail_terminate_once(TerminateStep::Pin, libc::EMFILE);
     let _release = term_fault::release_at(term_fault::HookPoint::BeforeReap, stdin);
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
 
     let status = child
-        .graceful_shutdown_tree(Duration::ZERO)
+        .graceful_shutdown_tree(Duration::from_millis(1))
         .expect("the sweep ends the tree the unprovable member left");
 
+    let pid = child.pid();
+    let logged = crate::log_capture::records_since_on_current_thread(mark, "members got no SIGTERM");
+    let discarded = format!(
+        "graceful_shutdown_tree({pid}): tree confirmed clear; discarding the superseded terminate_tree refusal"
+    );
+    assert!(
+        matches!(
+            &logged[..],
+            [(log::Level::Debug, line)] if line.starts_with(&discarded) && line.contains("could not be shown to be members")
+        ),
+        "{logged:?}"
+    );
     crate::test_child::assert_killed("the root", status);
     assert!(child.proc.exit_seen(), "the root's exit is seen");
 }

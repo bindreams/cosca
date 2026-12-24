@@ -6,7 +6,7 @@ use std::fmt;
 
 use crate::containment::dispatch::Unkilled;
 use crate::containment::drain_edge::DrainEdge;
-use crate::containment::treewalk::{Left, Listing};
+use crate::containment::treewalk::{Left, Sighting};
 #[cfg(target_os = "linux")]
 use crate::containment::TreeFreezer;
 use crate::containment::{Containment, Root, TerminateOutcome, TreeKill, TreeStop};
@@ -46,6 +46,10 @@ pub(crate) struct Members {
     pub(crate) named: Vec<ProcessId>,
     /// Each member, or pid that may be a member, it could not name, as the mechanism words it for a send.
     pub(crate) unnamed: Vec<Error>,
+    /// Whether a tree walk made the listing and met a process it could not read
+    /// ([`ProcessUnread`](crate::containment::UnvouchedKind::ProcessUnread)). A member a job could not name
+    /// does not count: it is still in the job.
+    pub(crate) unread: bool,
 }
 
 /// One way the OS names a process tree. Implemented by the mechanism types (`CgroupLeaf`, `JobHandle`,
@@ -68,7 +72,7 @@ pub(crate) trait Contains: fmt::Debug {
     ///   that fails names nothing: a member it did not kill is not waited for.
     /// - A process group or session, and an fd marker, name it by a number or a pipe: `Ok` says every
     ///   member they list or find holding it was reached. A member outside it (one that left the
-    ///   group, or on Linux one `hidepid` hides) is not.
+    ///   group), or on Linux one the host tells nothing of (`hidepid=2` or `4`, or a security policy), is not.
     /// - A tree walk names it by parentage: `Ok` says every descendant of the root at the walk's
     ///   snapshot was killed. A process already reparented away from the root (an orphan), or one the
     ///   snapshot did not list, is not a descendant to it and is not killed. A descendant it left
@@ -111,10 +115,10 @@ pub(crate) trait Contains: fmt::Debug {
     /// caller's stop function already made its send (the `CTRL_BREAK` to the root's group `pid`, a
     /// console event through the proxy, `WM_CLOSE` to the members' windows) and `how` carries the
     /// answer of that send, which the mechanism takes with the rest of its bookkeeping. Signal-only.
-    /// Beside the outcome, the listing of the walk that made it, which the settlement holds
-    /// ([`Tree::terminate`](crate::containment::Tree::terminate)); `None` for a mechanism whose terminate
-    /// holds no listing: one with no walk, and the macOS fd marker, which walks but keeps nothing.
-    fn send_terminate(&self, pid: u32, root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Option<Listing>);
+    /// Beside the outcome, what the walk that made it saw, which the tree keeps
+    /// ([`Tree::terminate`](crate::containment::Tree::terminate)): [`Sighting::Nothing`] for a mechanism with
+    /// no walk, and for the macOS fd marker, which walks but keeps nothing.
+    fn send_terminate(&self, pid: u32, root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Sighting);
 
     /// Windows: the members of the tree other than the root `root`, as the mechanism names them, for a
     /// send that must reach each member by itself (`WM_CLOSE` to its windows), and each member it could not
@@ -308,7 +312,7 @@ impl Contains for Mechanism {
         }
     }
 
-    fn send_terminate(&self, pid: u32, root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Option<Listing>) {
+    fn send_terminate(&self, pid: u32, root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Sighting) {
         match self {
             #[cfg(target_os = "linux")]
             Mechanism::Cgroup(m) => m.send_terminate(pid, root, how),

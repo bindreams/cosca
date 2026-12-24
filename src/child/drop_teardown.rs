@@ -12,6 +12,8 @@ use crate::child::owned::teardown::{
 use crate::child::owned::teardown::{FrontLook, FrontWait};
 use crate::child::owned::unreaped::Unreaped;
 use crate::child::Child;
+#[cfg(unix)]
+use crate::child::RootSeen;
 use crate::containment::dispatch::TeardownCaller;
 #[cfg(unix)]
 use crate::containment::mechanism::{FrontReach, Release};
@@ -220,16 +222,8 @@ impl Child {
                 });
             }
             let torn = if self.tree.close_ends_members() {
-                // The tree's kill failed, and its close (a job's) ends the child. The tree drops with the handle,
-                // before the caller has this answer. Nothing is left to look at, wait for or hand back.
-                let said = format!(
-                    "the job's close ends {}",
-                    crate::os_process::child_named(Some(self.pid()))
-                );
-                TeardownOutcome::new(
-                    crate::error::ChildFate::Killed,
-                    crate::child::lifecycle::Wording::Collected(log::Level::Warn, said),
-                )
+                // The tree drops with the handle, before the caller has this answer.
+                TeardownOutcome::ended_by_job_close(Some(self.pid()))
             } else {
                 let look = self.proc.look_at_front(self.id, Ok(None), None);
                 NotKilled::in_words("the tree's kill did not end it".to_owned()).word(
@@ -278,16 +272,16 @@ impl Child {
         // The rule reads first, so the look at the root is right before the kill it decides; the kill
         // decides on the view's look, the one its report is worded from.
         let mut read = None;
-        let gated = self.proc.kill_contained(Some(&self.tree), |need| {
-            let view = crate::containment::DropView::read(caller, self.pid(), self.id, &self.proc, &self.tree);
+        let gated = self.proc.kill_contained(Some(&self.tree), RootSeen::MayRun, |need| {
+            let view = crate::containment::DropView::read(caller, self.pid(), self.id, &self.proc);
             let root = self.proc.hold_for_kill(self.pid(), need);
             let seen = crate::containment::Seen::new(&root, view.look());
             read = Some(view);
             self.tree.kill(Some(&seen), DROP_CALL, KillTree::SendOnly)
         });
         // Refused: read after the rule, which sent nothing.
-        let mut view = read
-            .unwrap_or_else(|| crate::containment::DropView::read(caller, self.pid(), self.id, &self.proc, &self.tree));
+        let mut view =
+            read.unwrap_or_else(|| crate::containment::DropView::read(caller, self.pid(), self.id, &self.proc));
         let untold = |view| DropParts {
             view,
             skipped: None,
@@ -332,7 +326,7 @@ impl Child {
                 };
                 return self.begin_leaf_and_front(why, parts);
             }
-            Gated::Killed(killed) => killed,
+            Gated::Killed(_, killed) => killed,
         };
         let (skipped, root_failure) = skipped.map_or((None, None), |skipped| {
             view.take_skip(skipped.skip());
@@ -388,7 +382,7 @@ impl Child {
             },
             RootStep::Answered,
         );
-        let view = crate::containment::DropView::read(caller, self.pid(), self.id, &self.proc, &self.tree);
+        let view = crate::containment::DropView::read(caller, self.pid(), self.id, &self.proc);
         let parts = DropParts {
             view,
             skipped: None,
@@ -512,7 +506,6 @@ struct DropParts {
     /// The look at the root.
     #[cfg(unix)]
     view: crate::containment::DropView,
-    /// What the tree kill skipped, unless this handle had already killed the tree.
     #[cfg(unix)]
     skipped: Option<TreeSkipped>,
     /// Who tore the child down: it names itself in the report. On Unix the root view holds it.

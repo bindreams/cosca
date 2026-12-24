@@ -51,19 +51,34 @@ pub(crate) trait Root {
 }
 
 /// Sends the root of a tree's kill its own `SIGKILL` through its handle, and settles the answer: the one way such a
-/// kill sends it. An exiting root of another user keeps its credentials until it is reaped, so its refusal is no
-/// failed kill: it is [`Sent::Exited`]. `exit_seen`: the caller saw the exit begin, so a refusal needs no look. A look
-/// that fails leaves the refusal as the answer, and is logged at debug.
+/// kill sends it. `exit_seen`: the caller saw the exit begin, so a refusal needs no look.
 pub(crate) fn kill_root(root: &dyn Root, exit_seen: bool) -> Result<Sent, Error> {
-    let refused = match root.signal(Sig::Kill) {
+    settle_refusal(root.pid(), root.signal(Sig::Kill), || {
+        if exit_seen {
+            Ok(true)
+        } else {
+            root.exited()
+        }
+    })
+}
+
+/// `sent`, the answer of the one send to process `pid` through its handle, with a refusal settled by `exited`, one
+/// look at the process. An exiting process of another user keeps its credentials until it is reaped, so its refusal
+/// is no failed send: it is [`Sent::Exited`]. A look that fails leaves the refusal as the answer, and is logged at
+/// debug.
+pub(crate) fn settle_refusal(
+    pid: RawPid,
+    sent: Result<Sent, Error>,
+    exited: impl FnOnce() -> Result<bool, Error>,
+) -> Result<Sent, Error> {
+    let refused = match sent {
         Err(refused) if is_refusal(&refused) => refused,
         answer => return answer,
     };
-    match if exit_seen { Ok(true) } else { root.exited() } {
+    match exited() {
         Ok(true) => {
             log::debug!(
-                "the root (pid {pid}) refused its kill and is exiting or has exited ({report})",
-                pid = root.pid(),
+                "pid {pid} refused its signal and is exiting or has exited ({report})",
                 report = crate::error::Report(&refused)
             );
             Ok(Sent::Exited)
@@ -71,8 +86,7 @@ pub(crate) fn kill_root(root: &dyn Root, exit_seen: bool) -> Result<Sent, Error>
         Ok(false) => Err(refused),
         Err(look) => {
             log::debug!(
-                "the root (pid {pid}) refused its kill ({refusal}) and could not be looked at after it: {look}",
-                pid = root.pid(),
+                "pid {pid} refused its signal ({refusal}) and could not be looked at after it: {look}",
                 refusal = crate::error::Report(&refused),
                 look = crate::error::Report(&look)
             );
@@ -154,9 +168,9 @@ impl Root for Seen<'_> {
     }
 }
 
-/// Whether the root's pid still names its process group, read now. Called right before each send by
-/// that number, and its answer serves that send alone: where a pid check cannot be made atomic with
-/// its send, the two are back to back.
+/// Whether the root's pid still names its process group, read now. Called right before each signal
+/// sent by that number, and its answer serves that send alone: where a pid check cannot be made atomic
+/// with its send, the two are back to back.
 ///
 /// The root's pidfd decides where it can ([`through_the_pidfd`]); a group it shows empty is
 /// [`NotItsGroup::Empty`]. Elsewhere the root's [`state`](Root::state) answers ([`number_holds`]), as
@@ -198,7 +212,7 @@ fn probe_group(root: &dyn Root) -> Result<Option<bool>, std::sync::Arc<Error>> {
     let Some(pidfd) = root.pidfd() else {
         return Ok(None);
     };
-    match crate::containment::unix::group_send(pidfd, 0) {
+    match crate::containment::unix::group_send(pidfd, None) {
         None => Ok(None),
         Some(Ok(())) => Ok(Some(true)),
         Some(Err(nix::errno::Errno::ESRCH)) => Ok(Some(false)),

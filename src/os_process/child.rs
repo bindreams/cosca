@@ -74,7 +74,7 @@ pub(crate) trait OsChild: OsProcess {
 }
 
 /// What a kill through a handle may be refused for. The handle's constructor decides: it knows the
-/// rights it asked for or was granted.
+/// rights the handle holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KillRefusal {
     /// Never: the handle can kill its process (a Windows handle holding `PROCESS_TERMINATE`), so a
@@ -244,7 +244,7 @@ fn adopt_macos<K: crate::identity::Kernel + Send + 'static>(
             unique,
         )?)),
         Ok(None) => Err(Error::Io(std::io::Error::from_raw_os_error(libc::ECHILD))),
-        Err(errno) => Err(crate::signal::identity_unreadable(pid, errno)),
+        Err(failure) => Err(crate::signal::identity_unreadable(pid, failure)),
     }
 }
 

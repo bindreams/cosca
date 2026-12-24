@@ -44,8 +44,9 @@ impl Process {
     ///
     /// A grace-watch failure does not strand the tree: the hard sweep still runs, and the
     /// watch error is surfaced afterward; a sweep failure is the call's error, and the watch
-    /// failure joins it as a peer, as for the sync call. Dropping this
-    /// future mid-grace cancels the watch and performs no further signalling.
+    /// failure joins it as a peer, as for the sync call. So does a process that refused the `SIGTERM`,
+    /// which a sweep that cleared the tree supersedes. Dropping this future mid-grace cancels the watch and
+    /// performs no further signalling.
     ///
     /// A caller that cannot wait without a bound uses
     /// [`graceful_shutdown_tree_timeout`](Process::graceful_shutdown_tree_timeout).
@@ -79,7 +80,8 @@ impl Process {
         grace: Duration,
         deadline: Option<Deadline>,
     ) -> Result<(), Error> {
-        let settling = self.inner.begin_graceful(kernel)?;
+        let mut settling = self.inner.begin_graceful(kernel)?;
+        let refusal = settling.refusal.take();
         #[cfg(test)]
         crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::AfterTerminate);
         let by = Deadline::grace_by(deadline, grace, ClockKind::ASYNC_PROCESS_WAIT);
@@ -97,7 +99,7 @@ impl Process {
             .kill_tree_settling_async("graceful_shutdown_tree", &settling, deadline)
             .await;
         let call = format!("graceful_shutdown_tree({})", self.id().pid());
-        crate::graceful::after_sweep(&call, swept, watch.into_failure())
+        crate::graceful::after_sweep(&call, swept, refusal, watch.into_failure())
     }
 }
 

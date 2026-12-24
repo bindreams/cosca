@@ -61,17 +61,17 @@ pub(crate) fn bind_over(source: &Path, target: &Path) {
     mount_bind(source, target).unwrap_or_else(|e| panic!("bind {} over {}: {e}", source.display(), target.display()));
 }
 
-/// Mount a procfs of this process's own pid namespace on `target`.
-pub(crate) fn mount_proc(target: &Path) {
+/// Mount a procfs of this process's own pid namespace on `target`, with the mount `options` (`c""`: none).
+pub(crate) fn mount_proc(target: &Path, options: &std::ffi::CStr) {
     use rustix::mount::MountFlags;
     mount(
         "proc",
         target,
         "proc",
         MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
-        None::<&std::ffi::CStr>,
+        Some(options),
     )
-    .unwrap_or_else(|e| panic!("mount proc on {}: {e}", target.display()));
+    .unwrap_or_else(|e| panic!("mount proc on {} with {options:?}: {e}", target.display()));
 }
 
 /// Make `last` the last pid allocated in this process's pid namespace, so the next task created

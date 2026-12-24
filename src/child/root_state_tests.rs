@@ -311,7 +311,6 @@ mod linux {
             child.pid(),
             child.id,
             &child.proc,
-            &child.tree,
         );
         fake.assert_peeks_exhausted();
         assert!(matches!(view.root, RootState::Unknown(_)), "{:?}", view.root);
@@ -346,7 +345,7 @@ mod linux {
             .script_over(|f| f.peeks([Err(std::io::Error::other("forced peek failure"))]));
 
         let failure = child
-            .kill_tree_after("kill_tree", None, None)
+            .kill_tree_after("kill_tree", None, None, crate::child::RootSeen::MayRun)
             .wait(None)
             .expect_err("the number may name another process");
 

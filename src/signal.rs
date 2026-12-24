@@ -65,11 +65,14 @@ pub(crate) enum Sent {
     /// The signal was handed to the OS for the child.
     Delivered,
     /// Nothing was delivered: the process's exit has begun or finished and it is not reaped, so its pid still
-    /// names it (macOS: a signal answered `ESRCH` by a zombie, or `EPERM` with `P_WEXIT` set; every platform: the
-    /// refused kill of an elevation front found exited).
+    /// names it (macOS: a signal answered `ESRCH`, which begins before the process is a zombie, or `EPERM` with
+    /// `P_WEXIT` set; Windows: a `TerminateProcess` refused because the process is exiting or has exited, whose
+    /// handle still names it; every platform: the refused kill of an elevation front found exited). A kill waits for its
+    /// exit as after a delivered one.
     Exited,
-    /// Nothing was delivered because the child is gone: reaped, or its pid no longer names it. Not
-    /// an error; logged at `debug`.
+    /// Nothing was delivered because the child is gone: reaped, or its pid no longer names it; logged at
+    /// `debug`. Also the answer for a child whose exit its own handle has already recorded, reaped or not,
+    /// which is sent nothing. Not an error.
     Gone,
 }
 
@@ -199,25 +202,23 @@ pub(crate) fn send_pidfd(
 
 /// A process's unique id by pid: the 64-bit id that is never reused and survives `exec`, which is
 /// the only identity macOS checks a by-pid action against. `Ok(None)` is a pid with no process
-/// (`ESRCH`); `Err(errno)` is a refused read. Tests only: production spawns take the child's own
+/// (`ESRCH`); `Err` is a failed read. Tests only: production spawns take the child's own
 /// report (`child::spawn::unique_report`).
 #[cfg(all(target_os = "macos", test))]
-pub(crate) fn read_identity(kernel: &dyn crate::identity::Kernel, pid: u32) -> Result<Option<u64>, i32> {
-    use crate::identity::UniqRead;
-    match kernel.unique_info(pid) {
-        UniqRead::Found(info) => Ok(Some(info.unique_id)),
-        UniqRead::Gone => Ok(None),
-        UniqRead::Refused(errno) => Err(errno),
-    }
+pub(crate) fn read_identity(
+    kernel: &dyn crate::identity::Kernel,
+    pid: u32,
+) -> Result<Option<u64>, crate::identity::PidinfoFailure> {
+    Ok(kernel.unique_info(pid).read()?.map(|info| info.unique_id))
 }
 
-/// The error for adopting a child whose by-pid identity read was refused with `errno`. Tests
+/// The error for adopting a child whose by-pid identity read failed as `failure`. Tests
 /// only: a spawn takes the child's own report.
 #[cfg(all(target_os = "macos", test))]
-pub(crate) fn identity_unreadable(pid: u32, errno: i32) -> crate::error::Error {
+pub(crate) fn identity_unreadable(pid: u32, failure: crate::identity::PidinfoFailure) -> crate::error::Error {
     crate::error::Error::Unassessable {
         detail: format!("pid {pid}: its identity could not be read; the child was not adopted"),
-        source: Some(crate::error::Error::io_cause(io::Error::from_raw_os_error(errno))),
+        source: Some(crate::error::Error::io_cause(failure.into())),
     }
 }
 
@@ -235,13 +236,13 @@ pub(crate) fn via_audit_token(
     unique: u64,
     sig: Sig,
 ) -> io::Result<Sent> {
-    use crate::os_process::macos::{read_version, signal_by_token, SignalByTokenOutcome};
+    use crate::os_process::macos::{read_version, signal_by_token};
 
     let Some(mut idversion) = read_version(kernel, pid, unique, sig)? else {
         log::debug!("child {pid} is gone or its pid names another process; {sig} not sent");
         return Ok(Sent::Gone);
     };
-    let sent = signal_by_token(
+    signal_by_token(
         kernel,
         pid,
         unique,
@@ -249,12 +250,7 @@ pub(crate) fn via_audit_token(
         sig,
         #[cfg(test)]
         crate::send_log::Via::Handle,
-    )?;
-    Ok(match sent {
-        SignalByTokenOutcome::Delivered => Sent::Delivered,
-        SignalByTokenOutcome::ExitedUnreaped | SignalByTokenOutcome::Exiting => Sent::Exited,
-        SignalByTokenOutcome::Gone => Sent::Gone,
-    })
+    )
 }
 
 /// Test seam: while the guard lives, every kill sent on this thread is refused with `EPERM` and

@@ -9,7 +9,7 @@
 use std::io;
 
 use super::kinfo::{self, kinfo_proc};
-use super::{pidinfo, warn_partial, ProcUniqIdentifierInfo, ReadErr, UniqInfo, UniqRead, PROC_PIDUNIQIDENTIFIERINFO};
+use super::{pidinfo, ProcUniqIdentifierInfo, ReadErr, UniqInfo, UniqRead, PROC_PIDUNIQIDENTIFIERINFO};
 use crate::identity::{RawPid, Record, Resolved};
 use crate::os_process::macos::kqueue::{Kqueue, Subscription};
 
@@ -23,6 +23,13 @@ pub(crate) trait Kernel: Sync {
     /// `proc_pidinfo(PROC_PIDUNIQIDENTIFIERINFO, 1)`: a process's unique id, unprivileged for any
     /// user's process, and it sees zombies.
     fn unique_info(&self, pid: RawPid) -> UniqRead;
+
+    /// `proc_pidinfo(PROC_PIDUNIQIDENTIFIERINFO, 0)`: the unique id of the process that forked the live process
+    /// `pid` (`p_puniqueid`). A tracer's attach or detach and a reparenting leave it; an exec takes it again, from
+    /// the parent at that moment, a tracer included (`pinsertchild` in `kern_proc.c`). [`ReadErr::Gone`]: the
+    /// process is past `P_REF_DEAD` in its exit, a zombie, or gone, whoever holds it. Any other error is of a live
+    /// process: the kernel looks the pid up before it asks its security policy (`proc_pidinfo` in `proc_info.c`).
+    fn live_parent_id(&self, pid: RawPid) -> Result<u64, ReadErr>;
 
     /// `proc_pidinfo(PROC_PIDT_SHORTBSDINFO, 1)`.
     fn short_bsd(&self, pid: RawPid) -> Result<libc::proc_bsdshortinfo, ReadErr>;
@@ -69,34 +76,33 @@ impl Kernel for HostKernel {
     fn unique_info(&self, pid: RawPid) -> UniqRead {
         // SAFETY: all-zero is a valid `ProcUniqIdentifierInfo`.
         let mut info: ProcUniqIdentifierInfo = unsafe { std::mem::zeroed() };
-        match pidinfo(pid, PROC_PIDUNIQIDENTIFIERINFO, &mut info) {
+        match pidinfo(pid, PROC_PIDUNIQIDENTIFIERINFO, 1, &mut info) {
             Ok(()) => UniqRead::Found(UniqInfo {
                 unique_id: info.p_uniqueid,
                 id_version: info.p_idversion,
             }),
             Err(ReadErr::Gone) => UniqRead::Gone,
             Err(ReadErr::Refused(errno)) => UniqRead::Refused(errno),
-            Err(partial @ ReadErr::Partial { .. }) => {
-                warn_partial(pid, PROC_PIDUNIQIDENTIFIERINFO, &partial);
-                UniqRead::Refused(libc::EIO)
-            }
+            Err(ReadErr::Partial { wrote, expected }) => UniqRead::Partial { wrote, expected },
         }
+    }
+
+    fn live_parent_id(&self, pid: RawPid) -> Result<u64, ReadErr> {
+        // SAFETY: all-zero is a valid `ProcUniqIdentifierInfo`.
+        let mut info: ProcUniqIdentifierInfo = unsafe { std::mem::zeroed() };
+        pidinfo(pid, PROC_PIDUNIQIDENTIFIERINFO, 0, &mut info).map(|()| info.p_puniqueid)
     }
 
     fn short_bsd(&self, pid: RawPid) -> Result<libc::proc_bsdshortinfo, ReadErr> {
         // SAFETY: all-zero is a valid `proc_bsdshortinfo`.
         let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
-        pidinfo(pid, libc::PROC_PIDT_SHORTBSDINFO, &mut info)
-            .inspect_err(|e| warn_partial(pid, libc::PROC_PIDT_SHORTBSDINFO, e))
-            .map(|()| info)
+        pidinfo(pid, libc::PROC_PIDT_SHORTBSDINFO, 1, &mut info).map(|()| info)
     }
 
     fn bsd_info(&self, pid: RawPid) -> Result<libc::proc_bsdinfo, ReadErr> {
         // SAFETY: all-zero is a valid `proc_bsdinfo`.
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        pidinfo(pid, libc::PROC_PIDTBSDINFO, &mut info)
-            .inspect_err(|e| warn_partial(pid, libc::PROC_PIDTBSDINFO, e))
-            .map(|()| info)
+        pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, &mut info).map(|()| info)
     }
 
     fn kinfo(&self, pid: RawPid) -> (Resolved<kinfo_proc>, Option<io::Error>) {
@@ -154,6 +160,7 @@ forward_kernel! {
     fn peek(&self, pid: u32) -> io::Result<Option<Record>>;
     fn consume(&self, pid: u32) -> io::Result<Option<Record>>;
     fn unique_info(&self, pid: RawPid) -> UniqRead;
+    fn live_parent_id(&self, pid: RawPid) -> Result<u64, ReadErr>;
     fn short_bsd(&self, pid: RawPid) -> Result<libc::proc_bsdshortinfo, ReadErr>;
     fn bsd_info(&self, pid: RawPid) -> Result<libc::proc_bsdinfo, ReadErr>;
     fn kinfo(&self, pid: RawPid) -> (Resolved<kinfo_proc>, Option<io::Error>);

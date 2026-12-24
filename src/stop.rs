@@ -312,6 +312,9 @@ pub(crate) async fn default_with<D: StopWaits>(driver: &D, target: &StopTarget<'
 /// ended, and that a third party holds frozen until the sweep, is killed by the sweep and never acts on the
 /// signal.
 ///
+/// On Linux a send to a process group or session can answer `Ok` with a member that refused the signal, where the
+/// host tells this process nothing of that member: [`Child::kill_tree`](crate::Child::kill_tree) says which hosts do.
+///
 /// On a macOS [`FdMarker`](crate::Containment::FdMarker) tree that has a process group, a member can be sent
 /// the signal twice (see there). A handler that must run once per request tolerates a repeat, or the caller
 /// sends to the root target.
@@ -349,7 +352,8 @@ pub(crate) async fn default_with<D: StopWaits>(driver: &D, target: &StopTarget<'
 ///   leaf's `cgroup.freeze` and `cgroup.kill`. A caller that can no longer write them (its credentials
 ///   changed after the spawn) gets the kernel's refusal, and nothing is sent.
 /// - **A thaw the kernel refuses** leaves the tree frozen until `kill_tree` ends it or something writes `0`
-///   to the leaf's `cgroup.freeze`. It is the call's error.
+///   to the leaf's `cgroup.freeze`. It is the error of `terminate_tree`. In `graceful_shutdown_tree`
+///   it is logged at `warn` instead, and `send_signal` returns the send's own result.
 ///
 /// # Elevation fronts
 ///
@@ -373,8 +377,10 @@ pub(crate) async fn default_with<D: StopWaits>(driver: &D, target: &StopTarget<'
 ///
 /// A refused send, or one the OS refused, as [`Child::terminate`](crate::Child::terminate) answers it. On
 /// a cgroup tree, with nothing sent: a refused or failed freeze, a timeout that passed before the tree froze
-/// ([`Error::TimedOut`]), and a shutdown's grace that did ([`Error::Containment`]). After the send, a failed
-/// thaw, below the send's own error when that failed too.
+/// ([`Error::TimedOut`]), and a shutdown's grace that did ([`Error::Containment`]). In `terminate_tree`, after
+/// the send, a failed thaw, below the send's own error when that failed too. A stop action that answers
+/// something else in place of this error is the only one that knew it: see
+/// [`Command::graceful_stop`](crate::Command::graceful_stop).
 #[cfg(unix)]
 pub fn send_signal(target: &StopTarget<'_>, signal: crate::Signal) -> Result<(), Error> {
     crate::child::graceful::shutdown::run_ready(send_signal_with(
@@ -415,8 +421,8 @@ pub(crate) async fn send_signal_with<D: StopWaits>(
 /// member forks between the listing and its signal. The wait for the freeze ends by
 /// [`StopTarget::freeze_bound`]. Where the freeze falls short, nothing is sent, with no fallback to an
 /// unfrozen send, and the shortfall is the call's error, which [`StopTarget::note_unfrozen`] records. A
-/// thaw that fails after the send is its error, below the send's when that failed too; a graceful shutdown,
-/// which can go on to succeed, also logs it at `warn`.
+/// thaw that fails after the send is `terminate_tree`'s error, below the send's when that failed too; in a
+/// graceful shutdown it is logged here, at `warn`, and the answer is the send's.
 #[cfg(target_os = "linux")]
 async fn send_frozen<D: StopWaits>(
     driver: &D,
@@ -448,7 +454,10 @@ async fn send_frozen<D: StopWaits>(
     };
     let call = format!("send_signal({})", target.pid());
     if matches!(target.scope(), Scope::Tree(TreeCall::Shutdown { .. })) {
+        // Here, since no later point sees every end of the call: the action may not return the error, a later
+        // refused send may end the call, and an async call may be dropped in its grace.
         log::warn!("{call}: {}", crate::error::Report(&thaw));
+        return sent;
     }
     Err(match sent {
         Ok(()) => thaw,
@@ -647,7 +656,10 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 /// signalled and never succeeded after. The cases were the child's own exit after start-up;
 /// `TerminateProcess` of a child that had not run, one just resumed, one held inside its start-up and one
 /// that had finished it; a start-up that failed in the loader; and `TerminateJobObject` during and after
-/// start-up. A child under a debugger and an ARM64 host were not measured. The call answers:
+/// start-up. The same held for a 32-bit child (`SysWOW64\cmd.exe`) on that build, over 2,500 exits per case: its
+/// own exit; `TerminateProcess` of one that had not run, one just resumed and one that had finished its start-up;
+/// and `TerminateJobObject` of one just resumed. A child under a debugger and an ARM64 host were not measured. The
+/// call answers:
 ///
 /// - a child that finished starting without a console (`detached`, a GUI-subsystem program given
 ///   `no_window`, a program that freed its console): [`NotSent`](SendOutcome::NotSent). For an attach that
@@ -673,13 +685,12 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 ///
 /// # A limit: a child whose layout was not measured
 ///
-/// The read is of a child native to the host, by a build of cosca for the host's architecture (x64 or
-/// ARM64): the only layouts measured. For any other child (a 32-bit program, or an x64 program emulated on
-/// ARM64), and when the read fails (on an ARM64 build it needs Windows 11, so on Windows 10 it always
-/// fails; no version is checked and nothing falls back), cosca cannot tell whether the child had
-/// finished starting, and guesses neither way. When the child has not exited, the answer for an attach that
-/// found no console is [`Error::Unsupported`], outcome [`NotSent`](SendOutcome::NotSent), whose text says so
-/// and whose `source()` is the failed read. The caller asks again, or ends the child with
+/// The layouts measured are those of a native, a 32-bit x86 and, on ARM64, an x64 or ARM64EC child, read by a
+/// build of cosca for the host's architecture. They were measured on Windows builds 20348 and 26100 (x64) and
+/// 26200 (ARM64); cosca reads any other Windows version by the same layouts. For any other child or build of
+/// cosca, and when the read fails, cosca cannot tell whether the child had finished starting, and guesses neither
+/// way. When the child has not exited, the answer for an attach that found no console is [`Error::Unsupported`],
+/// outcome [`NotSent`](SendOutcome::NotSent), whose text says so and whose `source()` is the failed read. The caller asks again, or ends the child with
 /// [`Child::kill`](crate::Child::kill). When the look at the child's exit that follows a failed
 /// read itself fails, the answer is that look's error, not this one, as it is for a failed first look.
 ///
@@ -813,7 +824,9 @@ pub fn send_console_event_via_proxy(target: &StopTarget<'_>, event: CtrlEvent) -
 ///
 /// On a root target the windows are the child's. On a tree target they are the child's and those of every
 /// other member of the contained tree, as its mechanism lists them, so a descendant's window may be asked to
-/// close though its parent would also have sent it a close.
+/// close though its parent would also have sent it a close. Where the mechanism is a tree walk and it met a
+/// process whose identity could not be read, every later [`Child::kill_tree`](crate::Child::kill_tree), and
+/// the sweep of a `graceful_shutdown_tree` this is the stop of, is an error.
 ///
 /// This is not what [`default`] does for a child with no console: pick it with
 /// `Command::graceful_stop(|target| stop::send_wm_close(target))`.

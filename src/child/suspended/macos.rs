@@ -1,6 +1,6 @@
-//! The macOS frozen spawn: the ordinary spawn, whose last step in the child execs the program
-//! stopped before its first instruction (`SuspendedExec`), and a wait for that stop before the spawn
-//! returns. `resume` sends `SIGCONT`.
+//! The macOS frozen spawn: the spawn on the fork-exec core (`child::spawn::fork_spawn`), whose child
+//! execs the program stopped before its first instruction (`Program::start_suspended`), and a wait
+//! for that stop before the spawn returns. `resume` sends `SIGCONT`.
 
 use std::io;
 
@@ -13,7 +13,7 @@ use crate::child::Child;
 use crate::command::Command;
 use crate::containment::dispatch::TeardownCaller;
 use crate::error::Error;
-use crate::identity::{Kernel, RawPid, ReadErr};
+use crate::identity::{Kernel, PidinfoFailure, RawPid, ReadErr};
 use crate::os_process::child::{ExitRecord, PeekOutcome};
 use crate::os_process::drive::{self, Step, Waitable};
 use crate::signal::{Sent, Sig, Signal};
@@ -71,9 +71,10 @@ pub(crate) fn spawn_held<K: Kernel + Send + 'static>(
 /// `<sys/proc_info.h>` `pbsi_flags` bit: the process has called exec. Not in `libc`.
 pub(crate) const PROC_FLAG_EXEC: u32 = 0x4000;
 
-/// Wait until `child` is stopped at the start of its program. std's spawn returns once the exec has
-/// closed the close-on-exec descriptors, which the kernel does before it stops the child, so a
-/// `SIGCONT` sent before this wait could arrive before the stop and be lost.
+/// Wait until `child` is stopped at the start of its program. The spawn on the core returns once the
+/// child's moved status channel ends, which happens as the exec closes the close-on-exec
+/// descriptors, before the kernel stops the child. So a `SIGCONT` sent before this wait could arrive
+/// before the stop and be lost.
 ///
 /// Re-reads the child's state by its pid, through its kernel, with [`drive`]'s backoff, with no cap.
 /// The stop is set inside the exec, not through the signal-stop path a `waitid(WSTOPPED)` sees. The
@@ -140,9 +141,10 @@ impl Waitable for Frozen<'_> {
         let info = match self.child.kernel().short_bsd(self.pid) {
             Ok(info) => info,
             Err(ReadErr::Gone) => return Err(gone()),
-            Err(ReadErr::Refused(errno)) => return Err(read_refused(errno)),
-            // The host kernel has warned of it.
-            Err(ReadErr::Partial { .. }) => return Err(read_refused(libc::EIO)),
+            Err(ReadErr::Refused(errno)) => return Err(read_refused(PidinfoFailure::Errno(errno))),
+            Err(ReadErr::Partial { wrote, expected }) => {
+                return Err(read_refused(PidinfoFailure::Partial { wrote, expected }))
+            }
         };
         // `Running`: the pid still has the child's unique id, so the read was the child's.
         match self.child.peek()? {
@@ -193,11 +195,11 @@ fn gone() -> Error {
     ))
 }
 
-/// A state read of the child that failed with `errno`.
-fn read_refused(errno: i32) -> Error {
+/// A state read of the child that failed as `failure` says.
+fn read_refused(failure: PidinfoFailure) -> Error {
     Error::Io(crate::error::io_context(
         "reading whether the child has stopped at the start of its program",
-        io::Error::from_raw_os_error(errno),
+        failure.into(),
     ))
 }
 

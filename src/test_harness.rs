@@ -92,6 +92,10 @@ pub const PIDFD_GROUP_SIGNAL: skuld::Label;
 #[skuld::label]
 pub const PIDFD_GET_INFO: skuld::Label;
 
+/// Selects the `X64_EMULATION` group's tests: those that run an x64 program on ARM64 Windows.
+#[skuld::label]
+pub const X64_EMULATION: skuld::Label;
+
 /// Selects the `STRAY_SIGNAL` group's tests: those whose failure may signal an unrelated process.
 #[skuld::label]
 pub const STRAY_SIGNAL: skuld::Label;

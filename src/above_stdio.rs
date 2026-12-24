@@ -20,10 +20,6 @@ pub(crate) fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
 }
 
 /// [`above_stdio`], handing `fd` back if it could not be moved.
-#[cfg_attr(
-    not(target_os = "linux"),
-    allow(dead_code, reason = "only the Linux spawn keeps a pidfd it could not move")
-)]
 pub(crate) fn above_stdio_keeping(fd: OwnedFd) -> Result<OwnedFd, (io::Error, OwnedFd)> {
     if fd.as_raw_fd() >= FIRST_ABOVE_STDIO {
         return Ok(fd);
@@ -34,10 +30,6 @@ pub(crate) fn above_stdio_keeping(fd: OwnedFd) -> Result<OwnedFd, (io::Error, Ow
 /// `fd`, moved to 3 or above and off every number in `avoid` (sorted ascending), close-on-exec:
 /// [`above_stdio`]'s, then a [`dup_avoiding`] dup when its number is one to avoid. A dup shares the
 /// open file description. `Err` is the move's, after which `fd` is closed.
-#[cfg_attr(
-    not(target_os = "linux"),
-    allow(dead_code, reason = "only Linux code keeps a descriptor off given numbers")
-)]
 pub(crate) fn above_stdio_avoiding(fd: OwnedFd, avoid: &[RawFd]) -> io::Result<OwnedFd> {
     debug_assert!(avoid.is_sorted(), "the numbers to avoid are sorted: {avoid:?}");
     let fd = above_stdio(fd)?;

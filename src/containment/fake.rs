@@ -14,8 +14,8 @@ use crate::containment::mechanism::Release;
 use crate::containment::mechanism::{Contains, KillLeftOutcome};
 #[cfg(unix)]
 use crate::containment::tree_kill::refused_unobserved;
-use crate::containment::treewalk::{Left, Listing};
-use crate::containment::{Containment, Root, TerminateOutcome, TreeKill, TreeStop};
+use crate::containment::treewalk::{Left, Sighting};
+use crate::containment::{Containment, MemberName, Root, TerminateOutcome, TreeKill, TreeStop};
 use crate::identity::{spawn_kernel, HostKernel, ProcessId, SpawnKernel};
 
 /// The sends a [`FakeContains`] was asked for, in order: `"kill"`, `"terminate"`, `"disarm"` and
@@ -29,7 +29,7 @@ pub(crate) struct FakeContains {
     #[cfg_attr(windows, allow(dead_code, reason = "only Unix asks whether a kill reaches"))]
     reaches: bool,
     /// The members its kill states it reached, for the wait over them.
-    killed: Vec<ProcessId>,
+    killed: Vec<MemberName>,
     /// The members its settlement states it killed again, for the wait over them.
     killed_again: Vec<ProcessId>,
     /// The pids its kill states it reached but whose exit cannot be observed, which fail the wait.
@@ -49,7 +49,7 @@ pub(crate) struct FakeContains {
     close_ends_members: bool,
     /// What each [`send_kill`](Contains::send_kill) answers, in order, once, and the members it reached where
     /// the answer states them (else `killed`); a send past them is the kill that leaves nothing running.
-    kill_answers: Mutex<VecDeque<(TreeKillOutcome, Option<Vec<ProcessId>>)>>,
+    kill_answers: Mutex<VecDeque<(TreeKillOutcome, Option<Vec<MemberName>>)>>,
     /// What each [`send_terminate`](Contains::send_terminate) answers, in order, once; a send past them
     /// is, on Windows, the answer of the stop it is given, as a job states it, and on Unix the signal that
     /// went out and found nothing wrong.
@@ -128,6 +128,8 @@ struct StatedMembers {
     named: Vec<ProcessId>,
     /// The detail of each member it could not name.
     unnamed: Vec<String>,
+    /// Whether it states that its walk met a process it could not read.
+    unread: bool,
     /// The detail of a listing it cannot make.
     unlistable: Option<String>,
 }
@@ -198,14 +200,14 @@ impl FakeContains {
     /// [`answering_kills`](Self::answering_kills), each kill stating the members it reached.
     pub(crate) fn answering_kills_reaching(
         self,
-        answers: impl IntoIterator<Item = (TreeKillOutcome, Vec<ProcessId>)>,
+        answers: impl IntoIterator<Item = (TreeKillOutcome, Vec<impl Into<MemberName>>)>,
     ) -> FakeContains {
         *self
             .kill_answers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = answers
             .into_iter()
-            .map(|(outcome, reached)| (outcome, Some(reached)))
+            .map(|(outcome, reached)| (outcome, Some(reached.into_iter().map(Into::into).collect())))
             .collect();
         self
     }
@@ -233,8 +235,8 @@ impl FakeContains {
 
     /// A mechanism whose kill states that it reached `members`: it kills none of them, so a wait over
     /// them ends when the test ends them.
-    pub(crate) fn reaching(mut self, members: impl IntoIterator<Item = ProcessId>) -> FakeContains {
-        self.killed = members.into_iter().collect();
+    pub(crate) fn reaching(mut self, members: impl IntoIterator<Item = impl Into<MemberName>>) -> FakeContains {
+        self.killed = members.into_iter().map(Into::into).collect();
         self
     }
 
@@ -247,7 +249,6 @@ impl FakeContains {
     }
 
     /// A mechanism whose kill states that its walk was not made ([`TreeKillOutcome::Unwalked`]).
-    #[cfg_attr(windows, allow(dead_code, reason = "only a Unix row states an unwalked walk"))]
     pub(crate) fn unwalked(mut self) -> FakeContains {
         self.unwalked = true;
         self
@@ -287,6 +288,13 @@ impl FakeContains {
     #[cfg(windows)]
     pub(crate) fn unable_to_name(mut self, detail: &str) -> FakeContains {
         self.members.unnamed.push(detail.to_owned());
+        self
+    }
+
+    /// Windows: a mechanism that states its walk met a process it could not read.
+    #[cfg(windows)]
+    pub(crate) fn with_a_process_unread(mut self) -> FakeContains {
+        self.members.unread = true;
         self
     }
 
@@ -357,12 +365,7 @@ impl Contains for FakeContains {
         }
     }
 
-    fn send_terminate(
-        &self,
-        _pid: u32,
-        _root: Option<&dyn Root>,
-        how: TreeStop,
-    ) -> (TerminateOutcome, Option<Listing>) {
+    fn send_terminate(&self, _pid: u32, _root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Sighting) {
         self.record("terminate");
         let stated = self
             .terminate_answers
@@ -380,7 +383,7 @@ impl Contains for FakeContains {
                 earlier,
             }
         });
-        (sent, None)
+        (sent, Sighting::Nothing)
     }
 
     /// What it states it names ([`naming`](FakeContains::naming), [`unable_to_name`](FakeContains::unable_to_name),
@@ -396,6 +399,7 @@ impl Contains for FakeContains {
             None => Ok(Members {
                 named: self.members.named.clone(),
                 unnamed: self.members.unnamed.iter().map(unassessable).collect(),
+                unread: self.members.unread,
             }),
         }
     }

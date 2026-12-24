@@ -269,7 +269,7 @@ impl OrderedRead {
 
     /// The read, as the answer about the process `expected` names (`None`: any): a key that is
     /// another's is `Gone`, with the parent number it found left for [`judged`](Self::judged).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     fn against(self, expected: Option<Key>) -> OrderedRead {
         match (&self.read, expected) {
             (Resolved::Found((key, _)), Some(expected)) if *key != expected => OrderedRead {
@@ -401,6 +401,9 @@ impl ProcessId {
     /// handle. An open by pid reads through the handle it keeps instead: `of_opened_with` on Linux, and
     /// `of_held_with` from `WindowsProcess::open_pid` on Windows. macOS has no handle to keep, and its
     /// `MacosProcess::open_pid` reads here.
+    ///
+    /// It answers who has the number. A caller that holds a `ProcessId` and asks whether that process still has
+    /// it calls [`exists_with`](Self::exists_with).
     pub(crate) fn of_with(kernel: &dyn Kernel, pid: RawPid) -> NumberRead {
         #[cfg(target_os = "linux")]
         {
@@ -429,8 +432,9 @@ impl ProcessId {
     /// [`parent`](Self::parent)'s second read of its own process.
     ///
     /// `expected`: the key of the process the caller means, when it has one. A pid whose key is read
-    /// and is another's is [`Resolved::Gone`], whatever else its read says; one whose key cannot be
-    /// read is [`Resolved::Unknown`], as its holder may be the process meant.
+    /// and is another's is [`Resolved::Gone`], whatever else its read says, and so, on Linux, is one that
+    /// changed holder during the read. One whose key cannot be read is [`Resolved::Unknown`], as its
+    /// holder may be the process meant.
     ///
     /// `parent`: the process the caller was told is this one's parent. Each backend's read carries
     /// the process's parent number from the record or handle that gives the id, and a process with
@@ -710,7 +714,7 @@ impl ProcessId {
 pub(crate) use backend::peb::{read_peb as windows_read_peb, PebField, StartupRead};
 #[cfg(windows)]
 pub(crate) use backend::{
-    exit_look as windows_exit_look, granted_access as windows_granted_access,
+    exit_look as windows_exit_look, handle_rights as windows_handle_rights,
     open_dropping_refused as windows_open_dropping_refused, terminate_held as windows_terminate_held, Look, Opened,
     Termination,
 };
@@ -734,7 +738,42 @@ pub(crate) use backend::descriptors::{descriptors, DescriptorsOutcome};
 #[cfg(unix)]
 pub(crate) use backend::group_member;
 
-/// What [`group_member`] found of a pid its process group's listing named.
+/// Every read of a pid that is made again logs through this. `change`: what showed that the pid changed holder.
+#[cfg(unix)]
+pub(crate) fn log_read_again(pid: RawPid, change: impl std::fmt::Display) {
+    log::debug!("identity: pid {pid} changed holder during a read ({change}), so it is read again");
+}
+
+/// Whom [`group_member`] is asked about.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Candidate {
+    /// Whichever process holds this number.
+    HolderOf(RawPid),
+    /// This process, and no other that holds its number now.
+    Process(ProcessId),
+}
+
+#[cfg(unix)]
+impl Candidate {
+    /// The number to read.
+    fn pid(self) -> RawPid {
+        match self {
+            Candidate::HolderOf(pid) => pid,
+            Candidate::Process(id) => id.pid,
+        }
+    }
+
+    /// The key the number's holder must have; `None`: any.
+    fn key(self) -> Option<Key> {
+        match self {
+            Candidate::HolderOf(_) => None,
+            Candidate::Process(id) => Some(id.key),
+        }
+    }
+}
+
+/// What [`group_member`] found of a [`Candidate`].
 #[cfg(unix)]
 #[derive(Debug)]
 pub(crate) enum GroupRead {
@@ -743,7 +782,7 @@ pub(crate) enum GroupRead {
     Member { id: ProcessId, system: bool },
     /// The process that holds the pid is in another group now.
     Elsewhere,
-    /// No process holds the pid.
+    /// No process holds the pid, or, for a [`Candidate::Process`], that process does not.
     Gone,
     /// The read failed, as the cause says.
     Unknown(UnknownCause),
@@ -765,7 +804,7 @@ pub(crate) use backend::call_error;
 pub(crate) use backend::prove::{prove, Opened, Proof};
 
 #[cfg(target_os = "linux")]
-pub(crate) use backend::OfOpenedOutcome;
+pub(crate) use backend::{HolderChange, OfOpenedOutcome};
 
 #[cfg(target_os = "linux")]
 pub(crate) use backend::refusal::{FailedCall, Refusal};
@@ -832,10 +871,9 @@ pub(crate) struct UnknownCause {
     /// The `stat` read that failed, beyond absence and refusal, and left the read `Unknown`.
     #[cfg(target_os = "linux")]
     unreadable: Option<Box<backend::pid_file::Unreadable>>,
-    /// The errno of the failed `proc_pidinfo` read that left the read `Unknown` (`EIO` for a partial
-    /// record).
+    /// The failed `proc_pidinfo` read that left the read `Unknown`.
     #[cfg(target_os = "macos")]
-    pidinfo: Option<i32>,
+    pidinfo: Option<PidinfoFailure>,
     /// The parent whose proof left an ordered read `Unknown`, when that and not the read's own pid
     /// is why.
     parent: Option<RawPid>,
@@ -919,11 +957,11 @@ impl UnknownCause {
         }
     }
 
-    /// The cause of a read that a `proc_pidinfo` read failing with `errno` left `Unknown`.
+    /// The cause of a read that a `proc_pidinfo` read failing as `failure` left `Unknown`.
     #[cfg(target_os = "macos")]
-    pub(crate) fn of_pidinfo(errno: i32) -> UnknownCause {
+    pub(crate) fn of_pidinfo(failure: PidinfoFailure) -> UnknownCause {
         UnknownCause {
-            pidinfo: Some(errno),
+            pidinfo: Some(failure),
             ..UnknownCause::default()
         }
     }
@@ -974,7 +1012,7 @@ impl UnknownCause {
     /// read of a held handle, with its Win32 error as the source, else the refused sequence-number
     /// query, else the refused creator-pid query, with the query's `NTSTATUS` as its source as a Win32
     /// error ([`nt_io_error`](crate::error::nt_io_error)); on macOS, `Error::Unassessable` with the
-    /// failed `proc_pidinfo` read's errno as its source. `None` when nothing is known: `hidepid`, a
+    /// failed `proc_pidinfo` read as its source. `None` when nothing is known: `hidepid`, a
     /// racing exit, an access denial.
     pub(crate) fn into_error(self, subject: &str) -> Option<crate::error::Error> {
         #[cfg(target_os = "linux")]
@@ -1011,9 +1049,9 @@ impl UnknownCause {
         {
             // `proc_pidinfo` finds the process before it applies its policy, so a refusal is of a
             // process that exists (`proc_pidinfo` in `proc_info.c`).
-            self.pidinfo.map(|errno| crate::error::Error::Unassessable {
+            self.pidinfo.map(|failure| crate::error::Error::Unassessable {
                 detail: format!("{subject} exists but could not be queried"),
-                source: Some(crate::error::Error::io_cause(std::io::Error::from_raw_os_error(errno))),
+                source: Some(crate::error::Error::io_cause(failure.into())),
             })
         }
         #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
@@ -1074,6 +1112,20 @@ impl ProcessId {
         }
     }
 
+    /// The id that `pidfd`, a pidfd of the process `pid`, tells by itself: its inode (Linux 6.9 and later). `None`
+    /// where pidfds have none; the id is then in `/proc`. Asks nothing by the number.
+    pub(crate) fn of_pidfd(
+        kernel: &dyn Kernel,
+        pid: RawPid,
+        pidfd: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<Option<ProcessId>, FailedCall> {
+        let ino = kernel.pidfs_ino(pidfd).map_err(FailedCall::pidfs_ino)?;
+        Ok(ino.map(|ino| ProcessId {
+            pid,
+            key: Key::Pidfs(ino),
+        }))
+    }
+
     /// [`of_with`](Self::of_with) for the child `pid` that the caller holds the pidfd `held` of: the
     /// key is read from `held` and the pid is not opened again. Before Linux 6.9, where `held` has
     /// no inode of its own, it is the `/proc` read by `pid`. The caller checks through `held` that
@@ -1100,15 +1152,19 @@ impl ProcessId {
             OfOpenedOutcome::Unopened { liveness } => OfOpenedOutcome::Unopened { liveness },
             OfOpenedOutcome::Gone => OfOpenedOutcome::Gone,
             OfOpenedOutcome::Unknown(cause) => OfOpenedOutcome::Unknown(cause),
-            OfOpenedOutcome::Overtaken => OfOpenedOutcome::Overtaken,
+            OfOpenedOutcome::Overtaken(change) => OfOpenedOutcome::Overtaken(change),
         }
     }
 
     /// [`of_with`](Self::of_with), and the process's own `stat` record (its `ppid`, `pgrp`, ...),
     /// read so that it belongs to the identity returned: a `stat` of a later holder of the pid is
-    /// never paired with this id.
-    pub(crate) fn of_stat_with(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<(ProcessId, Vec<u8>)>, UnknownCause) {
-        let (read, cause) = backend::of_stat(kernel, pid, None);
+    /// never paired with this id. `expected`: see [`of_ordered_with`](Self::of_ordered_with).
+    pub(crate) fn of_stat_with(
+        kernel: &dyn Kernel,
+        pid: RawPid,
+        expected: Option<Key>,
+    ) -> (Resolved<(ProcessId, Vec<u8>)>, UnknownCause) {
+        let (read, cause) = backend::of_stat(kernel, pid, expected);
         (read.map(|(key, stat)| (ProcessId { pid, key }, stat)), cause)
     }
 
@@ -1222,8 +1278,12 @@ pub(crate) fn unreadable_opened(pid: RawPid) -> FakeKernel<'static> {
 /// The assert-free identity reads every `exit_only` check uses.
 #[cfg(target_os = "macos")]
 pub(crate) use backend::{
-    held_by, link, origin, own_unique_id, ExitState, Held, Link, Origin, UniqInfo, UniqRead, LAUNCHD,
+    held_by, link, origin, own_unique_id, ExitState, Held, Link, Origin, PidinfoFailure, UniqInfo, LAUNCHD,
 };
+
+/// What a unique-id read answers, for the rows a test states.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use backend::UniqRead;
 
 /// What a `proc_pidinfo` read by pid answers when it fails, the error of a [`Kernel`]'s short and BSD
 /// info reads.

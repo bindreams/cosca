@@ -13,6 +13,7 @@ use std::time::Duration;
 use super::fault;
 use super::{take_forced_sweep, take_forced_watch_error, Child, SignalTreeCooperativelyOutcome};
 use crate::child::owned::ChildWaitOutcome;
+use crate::child::RootSeen;
 use crate::containment::dispatch::Swept;
 use crate::containment::TreeDrain;
 use crate::error::Error;
@@ -46,7 +47,7 @@ pub(crate) trait Waits: StopWaits {
     async fn sweep(&self, swept: Swept<'_>, deadline: Option<Deadline>) -> Result<(), Error>;
 
     /// The root's reap, as the wait ended, until `deadline`: the exit record, the foreign verdict, or a
-    /// deadline that passed with the root running, unfolded and with no warn ([`graceful_status_of_reap`]
+    /// deadline that passed with no status to collect, unfolded and with no warn ([`graceful_status_of_reap`]
     /// answers for it). The async driver closes an untaken stdin first, as its `wait` does.
     async fn reap(&mut self, deadline: Option<Deadline>) -> Result<ChildWaitOutcome, Error>;
 
@@ -168,22 +169,36 @@ pub(crate) fn run_ready<F: Future>(f: F) -> F::Output {
 /// zombie launchd holds is the macOS refusal ([`unpinned_status`](crate::signal::unpinned_status));
 /// a root reaped elsewhere (or whose pid names another process now) is the same, with the `ECHILD`
 /// every wait answers for it as its `source()`. Neither warns: the caller's answer is the report. A reap
-/// that ran into the call's deadline with the root, `id`, running is [`Error::TimedOut`] naming it: the root
-/// stays with the handle, so a later `wait` or the drop collects it.
+/// that ran into the call's deadline is [`Error::TimedOut`]. It names the root, `id`, unless the call saw it
+/// exit (`seen`): then only its status was not collected in time. The root stays with the handle either way, so
+/// a later `wait` or the drop collects it.
 fn graceful_status_of_reap(
     pid: u32,
     id: Option<ProcessId>,
     op: &str,
+    seen: RootSeen,
     outcome: Result<ChildWaitOutcome, Error>,
 ) -> Result<ExitStatus, Error> {
-    use crate::child::lifecycle::{echild, unbounded_status, Orphaned};
+    use crate::child::lifecycle::{echild, unbounded_status};
 
     match outcome? {
-        ChildWaitOutcome::DeadlinePassed => Err(Error::TimedOut {
-            detail: format!("pid {pid}: {op}: the call was waiting for the root to exit, and it had not"),
-            members: id.into_iter().collect(),
-            source: None,
-        }),
+        ChildWaitOutcome::DeadlinePassed => {
+            let (what, members) = match seen {
+                RootSeen::Exited => (
+                    "the root exited, and its exit status could not be collected in time",
+                    Vec::new(),
+                ),
+                RootSeen::MayRun => (
+                    "the call was waiting for the root to exit, and it had not",
+                    id.into_iter().collect(),
+                ),
+            };
+            Err(Error::TimedOut {
+                detail: format!("pid {pid}: {op}: {what}"),
+                members,
+                source: None,
+            })
+        }
         ChildWaitOutcome::Foreign(foreign) => {
             #[cfg(target_os = "macos")]
             if foreign == Foreign::Orphaned {
@@ -198,7 +213,7 @@ fn graceful_status_of_reap(
                 source: Some(std::sync::Arc::new(Error::Io(echild()))),
             })
         }
-        reaped => unbounded_status(Some(pid), reaped, Orphaned::Quiet),
+        reaped => unbounded_status(Some(pid), reaped),
     }
 }
 
@@ -269,6 +284,10 @@ pub(crate) async fn shutdown_lone<W: Waits>(
     // A watch failure must not strand the child between the soft signal and the escalation: the
     // kill and the reap still run, then the failure surfaces.
     let watch = root_exited_within(&*w, deadline, grace).await.map(|(exited, _)| exited);
+    let seen = match watch {
+        Ok(true) => RootSeen::Exited,
+        Ok(false) | Err(_) => RootSeen::MayRun,
+    };
     let watch = crate::graceful::after_grace(call, watch, || {
         #[cfg(test)]
         fault::run_hook(fault::HookPoint::BeforeEscalation);
@@ -277,7 +296,7 @@ pub(crate) async fn shutdown_lone<W: Waits>(
     .map_err(|killed| crate::graceful::joined(&call(), killed, stop_timeout.take()))?;
     #[cfg(test)]
     fault::run_hook(fault::HookPoint::BeforeReap);
-    let waited = graceful_status_of_reap(pid, id, "graceful_shutdown", w.reap(deadline).await);
+    let waited = graceful_status_of_reap(pid, id, "graceful_shutdown", seen, w.reap(deadline).await);
     if let (Ok(_), Some(e)) = (&waited, &stop_timeout) {
         log::debug!(
             "graceful_shutdown({pid}): the root was reaped; discarding the superseded stop action timeout: {report}",
@@ -299,10 +318,16 @@ pub(crate) async fn shutdown_tree<W: Waits>(
     // The mechanism's look at the root decides the cooperative signal (see `terminate_tree`), and
     // what the sweep may say was sent before it.
     // `graced`: the signal went out (or may have), so the grace is waited; a freeze that fell short sent
-    // nothing, and the sweep follows at once.
-    let (term, earlier, walk, graced) = match signal_tree_cooperatively(&*w, grace, deadline).await {
-        SignalTreeCooperativelyOutcome::Sent { result, earlier, walk } => (result, earlier, walk, true),
-        SignalTreeCooperativelyOutcome::Unfrozen(e) => (Err(e), None, None, false),
+    // nothing, and the sweep follows at once. `unsignalled` (`StopTarget::unsignalled`) sets the level the
+    // action's error is logged at.
+    let (term, earlier, walk, graced, unsignalled) = match signal_tree_cooperatively(&*w, grace, deadline).await {
+        SignalTreeCooperativelyOutcome::Sent {
+            result,
+            earlier,
+            walk,
+            unsignalled,
+        } => (result, earlier, walk, true, unsignalled),
+        SignalTreeCooperativelyOutcome::Unfrozen { error, unsignalled } => (Err(error), None, None, false, unsignalled),
         SignalTreeCooperativelyOutcome::End(e) => return Err(e),
         #[cfg(target_os = "linux")]
         SignalTreeCooperativelyOutcome::RootThroughPidfd(skip, started, sig, acted) => {
@@ -326,17 +351,19 @@ pub(crate) async fn shutdown_tree<W: Waits>(
     let call = || format!("graceful_shutdown_tree({pid})");
     // Watch-Err ordering: sweep + reap first, then surface (see `Child::graceful_shutdown`).
     //
+    // A root the grace saw exit (`seen`) is not looked at or waited for again, by the sweep or before the reap.
+    //
     // `drained`: the tree's drain edge proved every member exited (`permits_skipping_sweep`), so the
     // sweep is skipped. `AllMarkersClosed` is advisory (a live process can close its marker fd) and
     // does not count.
-    let (drained, watch_err) = if !graced {
-        (false, None)
+    let (drained, seen, watch_err) = if !graced {
+        (false, RootSeen::MayRun, None)
     } else if let Some(e) = take_forced_watch_error() {
-        (false, Some(e))
+        (false, RootSeen::MayRun, Some(e))
     } else if w.child().tree.drain_edge().is_some() {
         match w.tree_drained(grace, deadline).await {
-            Ok(verdict) => (verdict.permits_skipping_sweep(), None),
-            Err(e) => (false, Some(e)),
+            Ok(verdict) => (verdict.permits_skipping_sweep(), RootSeen::MayRun, None),
+            Err(e) => (false, RootSeen::MayRun, Some(e)),
         }
     } else {
         // One instant for the root and every member, so the waits together take no more than the grace.
@@ -347,7 +374,11 @@ pub(crate) async fn shutdown_tree<W: Waits>(
         let members = driver.child().tree.held_members();
         let over = || by.is_some_and(|by| by.passed());
         let watch = crate::graceful::watch_tree(root, members, over, |id| driver.member_exited(id, by)).await;
-        (false, watch.into_failure())
+        let seen = match &watch.root {
+            Ok(true) => RootSeen::Exited,
+            Ok(false) | Err(_) => RootSeen::MayRun,
+        };
+        (false, seen, watch.into_failure())
     };
     if drained {
         // The handle keeps the root, as after a failed sweep.
@@ -363,9 +394,9 @@ pub(crate) async fn shutdown_tree<W: Waits>(
         let sweep_result = match take_forced_sweep() {
             Some(failure) => Err(failure),
             None => {
-                let swept = w
-                    .child()
-                    .kill_tree_after("graceful_shutdown_tree", earlier.as_deref(), walk.as_ref());
+                let swept =
+                    w.child()
+                        .kill_tree_after("graceful_shutdown_tree", earlier.as_deref(), walk.as_ref(), seen);
                 w.sweep(swept, deadline).await
             }
         };
@@ -373,7 +404,7 @@ pub(crate) async fn shutdown_tree<W: Waits>(
             // A failed sweep is the answer. The call then looks at the root once, without waiting: an unswept root may
             // never exit. See `look_after_failed_sweep`. The look's own failure is below the answer, before the
             // cooperative signal's and the grace wait's.
-            let (error, look) = look_after_failed_sweep(w.child(), sweep);
+            let (error, look) = look_after_failed_sweep(w.child(), sweep, seen);
             return Err(crate::graceful::joined(
                 &call(),
                 error,
@@ -383,35 +414,47 @@ pub(crate) async fn shutdown_tree<W: Waits>(
     }
     #[cfg(test)]
     fault::run_hook(fault::HookPoint::BeforeReap);
-    // The reap waits for the root only where the tree's record says it ended: the drain showed it in the tree,
-    // or a kill reached it.
-    let reapable = if w.child().tree.root_ended() {
+    // The reap waits for the root only where the grace saw it exit, or the tree's record says it ended: the drain
+    // showed it in the tree, or a kill reached it.
+    let reapable = if seen == RootSeen::Exited || w.child().tree.root_ended() {
         Ok(())
     } else {
         look_at_unreached_root(w.child())
     };
     let waited = match reapable {
-        Ok(()) => graceful_status_of_reap(pid, w.child().id(), "graceful_shutdown_tree", w.reap(deadline).await),
+        Ok(()) => {
+            let reaped = w.reap(deadline).await;
+            graceful_status_of_reap(pid, w.child().id(), "graceful_shutdown_tree", seen, reaped)
+        }
         Err(left) => Err(left),
     };
-    // The tree is confirmed clear (drained, or the sweep returned Ok), which disproves a `term`
-    // refusal: a successful reap discards it; a failed reap keeps it as a peer.
+    // The tree is confirmed clear (drained, or the sweep returned Ok), which disproves a member's refusal of the
+    // signal, but not that the freeze fell short and no signal went out. A successful reap drops the `term`
+    // error, so it is logged here; a failed reap keeps it as a peer.
     if let (Ok(_), Err(e)) = (&waited, &term) {
-        log::debug!(
-            "graceful_shutdown_tree({pid}): tree confirmed clear; discarding the superseded terminate_tree refusal: {report}",
-            report = crate::error::Report(e)
-        );
+        let report = crate::error::Report(e);
+        if unsignalled {
+            log::warn!(
+                "graceful_shutdown_tree({pid}): the tree has ended, and cosca sent it no stop signal, because it \
+                 could not be frozen for one; the stop action answered: {report}"
+            );
+        } else {
+            log::debug!(
+                "graceful_shutdown_tree({pid}): tree confirmed clear; discarding the superseded terminate_tree refusal: {report}"
+            );
+        }
     }
     crate::graceful::after_reap(call, waited, term.err(), watch_err)
 }
 
 /// The call's one look at the root, `child`'s, after `sweep` failed. It does not wait. An exit it sees is kept by the
 /// handle, for its `wait` and its drop. A root it finds running joins a [`Error::TimedOut`]'s `members`, and `detail`
-/// says so, when the tree's record does not say the root ended ([`Tree::root_ended`](crate::containment::Tree::root_ended)).
+/// says so, when the tree's record does not say the root ended ([`Tree::root_ended`](crate::containment::Tree::root_ended))
+/// and the grace did not see it exit (`seen`): one it saw exit is a zombie whose status cannot be collected yet.
 /// A root the sweep's wait waited for is named by that wait, or was seen to exit. Any other error of the sweep stays
 /// as it is: the untimed call does not name a root it did not wait for. Returns the answer, and the look's own
 /// failure (a root this process cannot collect, or an `Io`), which goes below it.
-fn look_after_failed_sweep(child: &Child, sweep: Error) -> (Error, Option<Error>) {
+fn look_after_failed_sweep(child: &Child, sweep: Error, seen: RootSeen) -> (Error, Option<Error>) {
     let pid = child.pid();
     match child.proc.wait(Some(crate::wait::now())) {
         Ok(ChildWaitOutcome::Exited(_)) => (sweep, None),
@@ -420,7 +463,7 @@ fn look_after_failed_sweep(child: &Child, sweep: Error) -> (Error, Option<Error>
                 detail,
                 mut members,
                 source,
-            } if !child.tree.root_ended() => {
+            } if seen != RootSeen::Exited && !child.tree.root_ended() => {
                 let id = child.id();
                 debug_assert!(
                     !id.is_some_and(|id| members.contains(&id)),
@@ -442,16 +485,16 @@ fn look_after_failed_sweep(child: &Child, sweep: Error) -> (Error, Option<Error>
         },
         look => (
             sweep,
-            graceful_status_of_reap(pid, child.id(), "graceful_shutdown_tree", look).err(),
+            graceful_status_of_reap(pid, child.id(), "graceful_shutdown_tree", seen, look).err(),
         ),
     }
 }
 
-/// The call's one look at the root, `child`'s, when no kill found it in the tree: a sweep that succeeded
-/// without reaching it, or a drained tree that did not show it. It does not wait. `Ok` for a root that is not running
-/// (it exited, as the grace's signal may have made it, or was reaped elsewhere): the reap collects it without
-/// waiting. Otherwise [`Error::Containment`], since no kill bounds its exit, which says only that the kill did not
-/// find the root; the root stays with the handle. A look that fails is that failure.
+/// The call's one look at the root, `child`'s, when the grace did not see it exit and no kill found it in the tree: a
+/// sweep that succeeded without reaching it, or a drained tree that did not show it. It does not wait. `Ok` for a root
+/// that is not running (it exited, as the grace's signal may have made it, or was reaped elsewhere): the reap collects
+/// it without waiting. Otherwise [`Error::Containment`], since no kill bounds its exit, which says only that the kill
+/// did not find the root; the root stays with the handle. A look that fails is that failure.
 fn look_at_unreached_root(child: &Child) -> Result<(), Error> {
     let pid = child.pid();
     match child.proc.wait(Some(crate::wait::now())) {

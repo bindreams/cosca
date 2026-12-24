@@ -214,8 +214,8 @@ fn teardown_after_a_delivered_kill_waits_through_try_reap() {
     assert_eq!(crate::wait::block_probe::take(), [None], "one unbounded block");
 }
 
-/// A kill that found nothing to signal (the child is exiting or reaped) is followed by the same
-/// blocking wait.
+/// A kill that found nothing to signal (the child is gone) is followed by the same blocking
+/// wait.
 ///
 /// Mutant: the wait follows `Delivered` only.
 #[skuld::test]

@@ -129,6 +129,24 @@ fn a_stat_that_cannot_be_read_is_gone_only_when_kill_says_esrch() {
     }
 }
 
+/// A process whose pid another process took while its `stat` was read (`ESRCH` while `kill(pid, 0)`
+/// finds a task) is gone: it held the pid before the read, and the read found it had lost it.
+///
+/// Mutant: a replaced holder is `Unknown` to a reader that knows the process.
+#[skuld::test]
+fn a_process_whose_pid_was_taken_during_the_read_is_gone_and_dead() {
+    const PID: u32 = 4242;
+    let kernel = ticks_host(PID)
+        .same_view()
+        .on_read(&format!("{PID}/stat"), Err(libc::ESRCH))
+        .on_signal_probe(Pid::from_raw(PID as i32).unwrap(), Ok(()));
+    for key in [Key::Ticks(777), Key::ThreadTicks(777)] {
+        let id = ProcessId::from_parts_for_test(PID, key);
+        assert_eq!(id.exists_with(&kernel).0, Existence::Gone, "{key:?}");
+        assert_eq!(id.is_alive_with(&kernel), Liveness::Dead, "{key:?}");
+    }
+}
+
 /// The caller decides what is a kill target: a number that is none is `NotAPid` without the kernel
 /// being asked (a `FakeKernel` with no row panics on any `signal_probe`). Mutant: "the check moves
 /// into the kernel, and the caller passes anything on".

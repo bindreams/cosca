@@ -887,8 +887,8 @@ impl CgroupLeaf {
     /// makes the call an error (see [`terminate_tree`](crate::Child::terminate_tree)); `cgroup.kill`
     /// still reaches it.
     ///
-    /// A listed member that got no signal for any reason but its exit is logged at `warn`, naming
-    /// the leaf and the pid, and makes the call an error once every member was tried:
+    /// A listed member that got no signal for any reason but its exit makes the call an error, which names
+    /// the leaf and the pid, once every member was tried:
     /// [`Error::Containment`](crate::error::Error::Containment) if a send failed, otherwise
     /// [`Error::Unassessable`](crate::error::Error::Unassessable) for members that could not be
     /// pinned or placed, a listed pid `0` (a member in a pid namespace this process cannot see), or
@@ -1034,7 +1034,6 @@ impl CgroupLeaf {
         } else {
             Error::Unassessable { detail, source }
         };
-        log::warn!("cgroup terminate: {}", crate::error::Report(&error));
         answer(Err(error))
     }
 
@@ -1172,8 +1171,9 @@ impl CgroupLeaf {
     /// freed, so a root exiting by itself in that window is placed in the leaf, and its exit, already
     /// begun, is waited for through its handle. A root placed outside was moved out before the kill; one
     /// `/proc` hides was reached ([`ProcPlace::root_inside`](super::ProcPlace::root_inside)), and so was
-    /// one whose place cannot be read because it was reaped. `Err` is the error of a place that cannot
-    /// otherwise be read.
+    /// one whose place cannot be read because it was reaped. A root whose exit the call already saw
+    /// ([`Root::exit_seen`](crate::containment::Root::exit_seen)) counts as reached, and its place is not read.
+    /// `Err` is the error of a place that cannot otherwise be read.
     pub(crate) fn root_reached_by_kill(
         &self,
         sent: &crate::containment::dispatch::TreeKillOutcome,
@@ -1182,6 +1182,9 @@ impl CgroupLeaf {
         let crate::containment::dispatch::TreeKillOutcome::Ran(Ok(())) = sent else {
             return Ok(false);
         };
+        if root.exit_seen() {
+            return Ok(true);
+        }
         let pidfd = root.pidfd().map(|pidfd| pidfd.fd);
         let placed = self
             .listing_subtree()
@@ -1193,8 +1196,10 @@ impl CgroupLeaf {
     }
 
     /// [`terminate`](Self::terminate)'s `signal` to the listed `pid`, if it is still a running
-    /// member of the leaf. `Ok(Delivered)` once sent, `Ok(Gone)` for a pid that is gone or not a running
-    /// member, which it logs at `debug`; `Err` says why a pid that may be a member got none.
+    /// member of the leaf. `Ok(Delivered)` once sent. `Ok(Exited)` for a member whose pidfd shows its
+    /// exit. `Ok(Gone)` for a pid that is reaped, before or after its pin (an exited process whose place
+    /// cannot be read counts as reaped), and, unlike any other send's `Gone`, for a process that is no
+    /// member of the leaf. Both are logged at `debug`. `Err` says why a pid that may be a member got none.
     fn terminate_member(
         &self,
         pid: u32,
@@ -1251,7 +1256,7 @@ impl CgroupLeaf {
             Ok(false) => {}
             Ok(true) => {
                 log::debug!("cgroup terminate: pid {pid} has exited; not signalled");
-                return Ok(Sent::Gone);
+                return Ok(Sent::Exited);
             }
             Err(e) => {
                 return Err(Unsignalled::Unproven(crate::error::Error::of_member(
@@ -1513,9 +1518,6 @@ impl CgroupLeaf {
         warn: &mut dyn TeardownWarn,
         kill_owed: bool,
     ) -> Option<std::sync::Arc<crate::error::Error>> {
-        // The pump the leaf owns stops and is joined before anything else: the teardown below
-        // uses the watch itself.
-        self.watch.stop_pump();
         self.procs_fd = None;
         // Before the verdict — a spawn that failed, maybe after its clone — abandon it. A spawn that
         // gave the leaf its child took the verdict already, so this is a spawn with none, or one whose

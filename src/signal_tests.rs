@@ -110,7 +110,7 @@ mod macos {
     /// Mutant: the errno is dropped from the source, or the error is not `Unassessable`.
     #[skuld::test]
     fn identity_unreadable_names_the_pid_and_keeps_the_errno() {
-        let err = crate::signal::identity_unreadable(77, libc::EPERM);
+        let err = crate::signal::identity_unreadable(77, crate::identity::PidinfoFailure::Errno(libc::EPERM));
         match err {
             crate::error::Error::Unassessable { detail, source } => {
                 assert!(detail.contains("pid 77") && !detail.contains("errno"), "{detail}");

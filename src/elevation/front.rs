@@ -23,14 +23,15 @@
 //! direct exec the tracked process is the root program itself, which refuses a signal it may not be
 //! sent (`EPERM`).
 //!
-//! pkexec, a UAC child and an already-elevated child track the program itself and are signalled
-//! like any child.
+//! pkexec (measured on polkit 122 and 126), a UAC child and an already-elevated child track the
+//! program itself and are signalled like any child.
 
 use std::io;
 
 use crate::child::owned::teardown::Reach;
 use crate::child::owned::OwnedChild;
-use crate::containment::{KillWait, TreeKilledNow};
+use crate::child::RootSeen;
+use crate::containment::{TreeKilledNow, UnrootedWait};
 use crate::elevation::ElevationReport;
 use crate::error::{ElevationErrorKind, Error, Failures};
 use crate::os_process::child::PeekOutcome;
@@ -99,13 +100,13 @@ impl TrackedKind {
     }
 }
 
-/// What the root is when the rule lets its own kill follow the caller's step
-/// ([`OwnedChild::kill_root`]).
+/// What is known of the root when its kill is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KillNeed {
-    /// Not a front: its kill is sent as any child's.
+    /// Its exit was not seen: its kill is sent as any child's.
     ThenRoot,
-    /// A front that has exited: a refused kill of it is `Ok`.
+    /// Its exit was seen, by the rule (a front) or by the caller before it (any root): a refused kill of it is `Ok`,
+    /// and no wait looks for that exit again.
     Exited,
 }
 
@@ -155,10 +156,10 @@ pub(crate) enum Gated<'a> {
     FrontInCgroup {
         killed: Result<(), Error>,
         reached: Result<(), Unreached>,
-        wait: KillWait<'a>,
+        wait: UnrootedWait<'a>,
     },
-    /// The tree's kill, root included.
-    Killed(TreeKilledNow<'a>),
+    /// The tree's kill, root included, and what was known of the root when it was made.
+    Killed(KillNeed, TreeKilledNow<'a>),
 }
 
 impl OwnedChild {
@@ -196,13 +197,18 @@ impl OwnedChild {
 
     /// The forced kill of a contained tree, with the rule applied: `kill` is the tree's one kill
     /// ([`Tree::kill`](crate::containment::Tree::kill)), which ends the root with the rest, and nothing is
-    /// sent to the root after it. It is given what the rule saw of the root, for the root it kills through
+    /// sent to the root after it. It is given what is known of the root, for the root it kills through
     /// ([`hold_for_kill`](Self::hold_for_kill)). `reach` is read as for [`kill_root`](Self::kill_root).
+    /// An exit the caller saw (`seen`) lets any root's kill through, and the rule reads nothing.
     pub(crate) fn kill_contained<'a>(
         &self,
         reach: Option<&dyn Reach>,
+        seen: RootSeen,
         kill: impl FnOnce(KillNeed) -> TreeKilledNow<'a>,
     ) -> Gated<'a> {
+        if seen == RootSeen::Exited {
+            return Gated::Killed(KillNeed::Exited, kill(KillNeed::Exited));
+        }
         let placed = || reach.map_or(Ok(false), |reach| reach.would_reach(self));
         match kill_gate(self.tracked_kind().front(), self.pid(), || self.running(), placed) {
             Gate::Closed(refusal) => Gated::Refused(refusal),
@@ -215,8 +221,8 @@ impl OwnedChild {
                     wait,
                 }
             }
-            Gate::Open => Gated::Killed(kill(KillNeed::ThenRoot)),
-            Gate::Exited => Gated::Killed(kill(KillNeed::Exited)),
+            Gate::Open => Gated::Killed(KillNeed::ThenRoot, kill(KillNeed::ThenRoot)),
+            Gate::Exited => Gated::Killed(KillNeed::Exited, kill(KillNeed::Exited)),
         }
     }
 
@@ -290,8 +296,9 @@ impl OwnedChild {
         Ok(matches!(peeked, PeekOutcome::Running))
     }
 
-    /// The root's own kill through its handle: `Sent::Gone` once it has exited or been reaped, a
-    /// refusal mapped as the tracked kind says. An exited front's refusal is `Ok(Sent::Exited)`
+    /// The root's own kill through its handle. A root whose exit the handle has already recorded is sent
+    /// nothing and answered `Sent::Gone`, as one reaped elsewhere is; a refusal is mapped as the tracked
+    /// kind says. An exited front's refusal is `Ok(Sent::Exited)`
     /// ([`signal_to`](Self::signal_to)): an exit is permanent, so a refused signal to it changes nothing.
     pub(crate) fn send_kill(&self, exited_front: bool) -> Result<Sent, Error> {
         match self.signal_to(Sig::Kill, exited_front).map_err(Error::into_io) {

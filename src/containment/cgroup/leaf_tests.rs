@@ -21,6 +21,17 @@ fn sent(outcome: crate::containment::SendAnswer) -> Result<(), crate::error::Err
     }
 }
 
+/// Fails if this thread logged a record above `debug` naming `marker` since `mark`: the error
+/// `terminate` returns is the only report.
+#[track_caller]
+fn assert_nothing_above_debug(mark: usize, marker: &str) {
+    let above: Vec<_> = crate::log_capture::records_since_on_current_thread(mark, marker)
+        .into_iter()
+        .filter(|(level, _)| *level < log::Level::Debug)
+        .collect();
+    assert!(above.is_empty(), "{above:?}");
+}
+
 // removed_after_drain tests -----
 // Linux-only: the function itself is `#[cfg(target_os = "linux")]` (it interprets raw kernel
 // errno values that only mean anything against a real cgroupfs).
@@ -868,7 +879,11 @@ fn a_cgroup_lists_its_members_before_it_kills_them(#[fixture(cgroup)] _group: &G
     let (sent, wait) = leaf.kill(None).split();
 
     sent.outcome.into_result().expect("the leaf's kill");
-    assert_eq!(wait.members(), [id], "the member was named before the kill ended it");
+    assert_eq!(
+        wait.members(),
+        [id.into()],
+        "the member was named before the kill ended it"
+    );
 }
 
 /// A cgroup kill is waited for through the kernel the leaf holds: the member the test adds to the wait
@@ -890,7 +905,7 @@ fn a_cgroup_kill_waits_through_the_kernel_the_leaf_holds(#[fixture(cgroup)] _gro
 
     let (sent, mut wait) = leaf.kill(None).split();
     sent.outcome.into_result().expect("the leaf's kill");
-    assert_eq!(wait.members(), [id], "the leaf's own member was reached");
+    assert_eq!(wait.members(), [id.into()], "the leaf's own member was reached");
     wait.reaching([ProcessId::from_parts_for_test(STATED, Key::Pidfs(1))]);
     let err = wait.wait(None).expect_err("the stated member's open was refused");
 
@@ -2806,8 +2821,8 @@ fn a_siblings_removal_wakes_no_wait() {
 /// A batch of changes the pump takes in notifies every listener that was already there: the
 /// broadcast is the only wake a blocked wait has, and two waits can block on one leaf.
 ///
-/// The pump reports a batch before it broadcasts it, so the test joins the pump with `stop_pump`
-/// before polling.
+/// The pump reports a batch before it broadcasts it, so the test joins the pump, taking the watch
+/// (`get_mut`), before polling.
 ///
 /// Mutants: the pump takes a change in and does not notify; it notifies one listener
 /// (`notify(1)`).
@@ -2831,7 +2846,7 @@ fn a_changed_batch_notifies_a_listener_that_was_there_before_it() {
         batches_rx.recv().expect("a batch"),
         "a write to cgroup.events is a change"
     );
-    leaf.watch.stop_pump();
+    _ = leaf.watch.get_mut();
 
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     for (which, listener) in [("first", &mut first), ("second", &mut second)] {
@@ -3637,11 +3652,11 @@ enum Unsignalled {
     SendFailed,
 }
 
-/// A member `terminate` could not pin, place or signal got no `SIGTERM`: the call is an error, and
-/// one `warn` names the leaf and the pid. The member ends at its stdin's EOF, after the call, so a
-/// `SIGTERM` sent anyway shows as its death by that signal. Mutants: "a member left unsignalled is a
-/// `debug` line and `Ok`", "the member is signalled anyway, then reported", "a send the seam
-/// refused is noted as made".
+/// A member `terminate` could not pin, place or signal got no `SIGTERM`: the call is an error that
+/// names the leaf and the pid, and nothing is logged above `debug`. The member ends at its stdin's
+/// EOF, after the call, so a `SIGTERM` sent anyway shows as its death by that signal. Mutants: "a member
+/// left unsignalled is a `debug` line and `Ok`", "the member is signalled anyway, then reported", "a send
+/// the seam refused is noted as made", "the failure is warned beside the error".
 #[cfg(target_os = "linux")]
 fn terminate_reports_a_member_it_could_not_signal(how: Unsignalled) {
     use std::os::unix::process::ExitStatusExt as _;
@@ -3681,7 +3696,7 @@ fn terminate_reports_a_member_it_could_not_signal(how: Unsignalled) {
     drop(guard);
     // No send was made, so none is noted, a refused one included.
     assert_eq!(take_member_terms(), []);
-    let warns = crate::log_capture::warns_since(mark, &leaf_name);
+    assert_nothing_above_debug(mark, &leaf_name);
     let status = member.wait().expect("reap the member");
     drop(leaf);
     assert_eq!(status.signal(), None, "the member got no SIGTERM: {status:?}");
@@ -3705,8 +3720,6 @@ fn terminate_reports_a_member_it_could_not_signal(how: Unsignalled) {
     assert_eq!(crate::error::first_os_code(&err), Some(code), "{err:?}");
     let os_error = std::io::Error::from_raw_os_error(code).to_string();
     assert!(!detail.contains(&os_error), "{detail}");
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(warns[0].contains(&format!("pid {pid}")), "{warns:?}");
 }
 
 #[cfg(target_os = "linux")]
@@ -4002,11 +4015,11 @@ fn cgroup_terminate_signals_a_member_when_the_leafs_id_cannot_be_read(#[fixture(
     assert!(text.contains("/proc"), "{text}");
 }
 
-/// A leaf whose cgroup id cannot be read and a member that got no `SIGTERM` make one `warn` between
-/// them: the call's own, which names the leaf and the member. Mutant: "the fallback warns too".
+/// A leaf whose cgroup id cannot be read and a member that got no `SIGTERM` log nothing above
+/// `debug`: the call's error names the leaf and the member. Mutant: "the fallback warns".
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn cgroup_terminate_warns_once_when_the_id_cannot_be_read_and_a_member_is_unsignalled(
+fn cgroup_terminate_logs_nothing_above_debug_when_the_id_cannot_be_read_and_a_member_is_unsignalled(
     #[fixture(cgroup)] _group: &Group,
 ) {
     crate::log_capture::install();
@@ -4017,15 +4030,14 @@ fn cgroup_terminate_warns_once_when_the_id_cannot_be_read_and_a_member_is_unsign
     let _no_id = crate::containment::cgroup::fault::fail_cgroup_id(libc::EPERM);
     let mark = crate::log_capture::mark();
     let result = leaf.terminate_listed("0\n", crate::signal::Signal::Term);
-    let warns = crate::log_capture::warns_since(mark, &leaf_name);
+    assert_nothing_above_debug(mark, &leaf_name);
     drop(_no_id);
     drop(leaf);
-    assert!(
-        matches!(result, Err(crate::error::Error::Unassessable { .. })),
-        "got {result:?}"
-    );
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(warns[0].contains("pid 0"), "{warns:?}");
+    let said = match result {
+        Err(error @ crate::error::Error::Unassessable { .. }) => crate::error::said(&error),
+        other => panic!("expected Unassessable, got {other:?}"),
+    };
+    assert!(said.contains(&leaf_name) && said.contains("pid 0: "), "{said}");
 }
 
 /// The leaf's name, which its log records carry.
@@ -4064,9 +4076,8 @@ fn real_leaf_with_members(n: usize) -> (crate::containment::cgroup::CgroupLeaf, 
 
 /// A listed pid `0` is a live member in a pid namespace this process cannot see, which it can
 /// neither name nor signal: the members after it are still signalled, and the call is
-/// `Unassessable`, with one `warn` naming the leaf and `pid 0`, as for any member that got no
-/// `SIGTERM`. Mutants: "a listed `0` is skipped and the call is `Ok`", "a listed `0` is pinned like
-/// any pid" (it is then reported as a pin failure, not as a member in another namespace).
+/// `Unassessable`, naming the leaf and `pid 0`, as for any member that got no `SIGTERM`. Mutants: "a
+/// listed `0` is skipped and the call is `Ok`", "a listed `0` is pinned like any pid" (it is then reported as a pin failure, not as a member in another namespace).
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn cgroup_terminate_reports_a_listed_pid_zero_as_unassessable(#[fixture(cgroup)] _group: &Group) {
@@ -4090,7 +4101,7 @@ fn cgroup_terminate_reports_a_listed_pid_zero_as_unassessable(#[fixture(cgroup)]
         ),
         crate::signal::Signal::Term,
     );
-    let warns = crate::log_capture::warns_since(mark, &leaf_name);
+    assert_nothing_above_debug(mark, &leaf_name);
     let status = member.wait().expect("reap the member");
     drop(leaf);
     assert_eq!(
@@ -4102,6 +4113,7 @@ fn cgroup_terminate_reports_a_listed_pid_zero_as_unassessable(#[fixture(cgroup)]
         // The one member that got no SIGTERM is the call's `source`, with its pid in its own words.
         Err(error @ crate::error::Error::Unassessable { .. }) => {
             let said = crate::error::said(&error);
+            assert!(said.contains(&leaf_name), "{said}");
             assert!(said.contains("pid 0: "), "{said}");
             assert!(said.contains("pid namespace"), "{said}");
             assert!(
@@ -4111,8 +4123,6 @@ fn cgroup_terminate_reports_a_listed_pid_zero_as_unassessable(#[fixture(cgroup)]
         }
         other => panic!("a listed pid 0 was not signalled: expected Unassessable, got {other:?}"),
     }
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(warns[0].contains("pid 0"), "{warns:?}");
 }
 
 /// A leaf that lists only pid `0` has nothing signalled, and says so: `Unassessable`, not `Ok`.
@@ -4143,10 +4153,13 @@ fn terminate_of_several_members_it_could_not_signal_keeps_every_cause_below_the_
     use crate::containment::cgroup::fault::{fail_terminate, TerminateStep};
     use crate::error::Error;
     let _pin = fail_terminate(TerminateStep::Pin, libc::EMFILE);
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
 
     let answer = crate::containment::cgroup::CgroupLeaf::placeholder_for_test()
         .terminate_listed_sent("0\nnot-a-pid\n4000001\n4000002\n", crate::signal::Signal::Term);
 
+    assert_nothing_above_debug(mark, "cosca-cgroup-placeholder");
     assert_eq!(answer.outcome(), crate::stop::SendOutcome::NotSent, "{answer:?}");
     let err = answer.into_tree_result().expect_err("no member got a SIGTERM");
     let Error::Unassessable {
@@ -4156,6 +4169,7 @@ fn terminate_of_several_members_it_could_not_signal_keeps_every_cause_below_the_
     else {
         panic!("{err:?}");
     };
+    assert!(detail.contains("cosca-cgroup-placeholder"), "{detail}");
     assert!(detail.contains("4 could not be shown to be members"), "{detail}");
     assert!(
         !detail.contains("pid 4000001") && !detail.contains("os error"),
@@ -4194,7 +4208,7 @@ fn cgroup_terminate_reports_a_member_whose_exit_could_not_be_read(#[fixture(cgro
     let result = sent(leaf.terminate(crate::signal::Signal::Term));
     drop(guard);
     let noted = take_member_terms();
-    let warns = crate::log_capture::warns_since(mark, &leaf_name);
+    assert_nothing_above_debug(mark, &leaf_name);
     let status = member.wait().expect("reap the member");
     drop(leaf);
     assert_eq!(status.signal(), None, "the member got no SIGTERM: {status:?}");
@@ -4204,6 +4218,7 @@ fn cgroup_terminate_reports_a_member_whose_exit_could_not_be_read(#[fixture(cgro
         panic!("expected Unassessable, got {err:?}");
     };
     let reported = crate::error::said(&err);
+    assert!(reported.contains(&leaf_name), "{reported}");
     assert!(
         reported.contains(&format!("pid {pid}: its exit could not be read")),
         "{reported}"
@@ -4211,7 +4226,6 @@ fn cgroup_terminate_reports_a_member_whose_exit_could_not_be_read(#[fixture(cgro
     assert!(!reported.contains("could not be placed"), "{reported}");
     // The failed read is the source, with its code.
     assert_eq!(crate::error::first_os_code(&err), Some(libc::EIO), "{err:?}");
-    assert_eq!(warns.len(), 1, "{warns:?}");
 }
 
 /// A member whose place and whose exit both cannot be read got no `SIGTERM`, and the error says
@@ -4406,8 +4420,9 @@ fn a_member_whose_placement_fails_is_named_with_the_os_text_once() {
 }
 
 /// A listed member that has exited and is not yet reaped is not signalled, and is no failure: it
-/// still has the leaf's place, so only its pidfd says it is gone. Nothing warns. Mutant: "a pinned
-/// member shown to be in the leaf is signalled without asking whether it exited".
+/// still has the leaf's place, so only its pidfd says it exited. Its answer is `Exited`, since it still
+/// holds its pid. Nothing warns. Mutants: "a pinned member shown to be in the leaf is signalled without
+/// asking whether it exited", "its answer is `Gone`".
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn cgroup_terminate_does_not_signal_a_member_that_exited_unreaped(#[fixture(cgroup)] _group: &Group) {
@@ -4426,10 +4441,15 @@ fn cgroup_terminate_does_not_signal_a_member_that_exited_unreaped(#[fixture(cgro
     take_member_terms();
     let mark = crate::log_capture::mark();
     let answer = leaf.terminate_listed_sent(&format!("{pid}\n"), crate::signal::Signal::Term);
+    let member_answer = leaf.terminate_member(pid, &leaf.listing_subtree(), crate::signal::Signal::Term);
     let noted = take_member_terms();
     let warns = crate::log_capture::warns_since(mark, &leaf_name);
     member.wait().expect("reap the member");
     drop(leaf);
+    assert!(
+        matches!(member_answer, Ok(crate::signal::Sent::Exited)),
+        "an exited member that is not reaped still holds its pid"
+    );
     assert_eq!(
         answer.outcome(),
         crate::stop::SendOutcome::NotSent,
@@ -4583,14 +4603,14 @@ fn cgroup_terminate_tries_every_member_after_one_fails(#[fixture(cgroup)] _group
     assert!(!said.contains(&format!("pid {}:", pids[1])), "{said}");
 }
 
-/// Several members that got no `SIGTERM`, of both kinds, make one error and one `warn`, naming each
-/// pid; a failed send is what makes it `Containment`. Each member is an error of its own below the
-/// call, with its OS cause, the failed sends first, and none of them is in the call's detail.
-/// Mutants: "a mix of failed and unproven members is `Unassessable`", "one `warn` per member",
-/// "only the first member of a kind is named", "a member's cause is dropped".
+/// Several members that got no `SIGTERM`, of both kinds, make one error, naming the leaf and each pid,
+/// and nothing above `debug` is logged; a failed send is what makes it `Containment`. Each member is an
+/// error of its own below the call, with its OS cause, the failed sends first, and none of them is in the
+/// call's detail. Mutants: "a mix of failed and unproven members is `Unassessable`", "one `warn` per
+/// member", "only the first member of a kind is named", "a member's cause is dropped".
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn cgroup_terminate_reports_every_member_that_got_no_sigterm_in_one_error_and_warn(#[fixture(cgroup)] _group: &Group) {
+fn cgroup_terminate_reports_every_member_that_got_no_sigterm_in_one_error(#[fixture(cgroup)] _group: &Group) {
     use crate::containment::cgroup::fault::{fail_terminate, take_member_terms, TerminateStep};
     crate::log_capture::install();
     let (leaf, mut members) = real_leaf_with_members(2);
@@ -4609,7 +4629,7 @@ fn cgroup_terminate_reports_every_member_that_got_no_sigterm_in_one_error_and_wa
     );
     let result = answer.into_tree_result();
     let noted = take_member_terms();
-    let warns = crate::log_capture::warns_since(mark, &leaf_name);
+    assert_nothing_above_debug(mark, &leaf_name);
     for mut member in members.drain(..) {
         member.wait().expect("reap the member");
     }
@@ -4620,6 +4640,7 @@ fn cgroup_terminate_reports_every_member_that_got_no_sigterm_in_one_error_and_wa
         other => panic!("a failed send makes the call Containment, got {other:?}"),
     };
     // Three members: the two failed sends first, then the unproven pid 0, each below the call.
+    assert!(detail.contains(&leaf_name), "{detail}");
     assert!(
         !detail.contains("pid 0:") && !detail.contains("os error"),
         "no member's words are in the detail: {detail}"
@@ -4641,14 +4662,10 @@ fn cgroup_terminate_reports_every_member_that_got_no_sigterm_in_one_error_and_wa
     }
     let codes: Vec<_> = members.iter().map(|m| crate::error::first_os_code(&**m)).collect();
     assert_eq!(codes, [Some(libc::EIO), Some(libc::EIO), None]);
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    for needle in [format!("pid {}:", pids[0]), format!("pid {}:", pids[1])] {
-        assert!(warns[0].contains(&needle), "{needle} is not named: {warns:?}");
-    }
 }
 
 /// A `cgroup.procs` line that is no pid is a member the call could not show or signal, not a line
-/// to drop: `Unassessable`, with one `warn`, naming the line. Mutant: "a line that does not parse
+/// to drop: `Unassessable`, naming the leaf and the line. Mutant: "a line that does not parse
 /// is skipped".
 #[cfg(target_os = "linux")]
 #[skuld::test]
@@ -4660,12 +4677,11 @@ fn cgroup_terminate_reports_a_listed_line_that_is_no_pid(#[fixture(cgroup)] _gro
     let leaf_name = leaf_name_of(&leaf);
     let mark = crate::log_capture::mark();
     let result = leaf.terminate_listed("abc\n", crate::signal::Signal::Term);
-    let warns = crate::log_capture::warns_since(mark, &leaf_name);
+    assert_nothing_above_debug(mark, &leaf_name);
     drop(leaf);
     let said = match result {
         Err(error @ crate::error::Error::Unassessable { .. }) => crate::error::said(&error),
         other => panic!("expected Unassessable, got {other:?}"),
     };
-    assert!(said.contains("\"abc\""), "{said}");
-    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert!(said.contains(&leaf_name) && said.contains("\"abc\""), "{said}");
 }

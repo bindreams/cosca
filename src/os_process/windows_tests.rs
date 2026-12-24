@@ -114,13 +114,16 @@ fn kill_after_exit_is_ok() {
     kill(&*p).expect("killing an exited process is success");
 }
 
+/// The handle still names the exited process, so it is not gone.
+///
+/// Mutant: a refusal by an exited process is `Gone`, so a kill does not wait for one that is only exiting.
 #[skuld::test]
-fn signal_after_exit_is_gone() {
+fn signal_after_exit_is_exited() {
     let (child, _stdin, id) = blocker();
     let p = open(id).unwrap().expect("a live process opens");
     child.kill().unwrap();
     child.wait().unwrap();
-    assert_eq!(p.signal(Sig::Kill).unwrap(), Sent::Gone);
+    assert_eq!(p.signal(Sig::Kill).unwrap(), Sent::Exited);
 }
 
 #[skuld::test]
@@ -212,39 +215,22 @@ fn a_windows_child_owns_the_kernel_it_was_built_with() {
     assert_eq!(Arc::strong_count(&kernel), 1, "dropping the box releases the kernel");
 }
 
-/// A UAC handle whose access cannot be read is taken to hold `SYNCHRONIZE` and no more, so a
-/// refused kill of its live child is a refusal of permission ([`KillRefusal::Permission`], which
-/// `each_windows_handle_kind_states_what_its_kill_may_be_refused_for` states for a handle without
-/// `PROCESS_TERMINATE`): an error, never an exit.
+/// A UAC handle that was not granted `SYNCHRONIZE` cannot be waited on, which its owner's waits and looks
+/// depend on: a breach of the contract.
 ///
-/// Mutant: the unreadable access is taken for every right (`PROCESS_ALL_ACCESS`), so a refused kill
-/// breaks the contract instead of reporting it.
-#[skuld::test]
-fn a_uac_handle_whose_access_cannot_be_read_is_taken_to_hold_synchronize_only() {
-    use windows::Win32::System::Threading::PROCESS_SYNCHRONIZE;
-
-    let granted = super::access_of_uac_read(Err::<u32, _>(std::io::Error::other("unreadable")));
-    assert_eq!(granted, PROCESS_SYNCHRONIZE);
-}
-
-/// A UAC handle that was read as not granted `SYNCHRONIZE` cannot be waited on, which its owner's
-/// waits and looks depend on: a breach of the contract.
-///
-/// Mutant: the read access is passed on whatever it holds.
+/// Mutant: the granted access is passed on whatever it holds.
 #[cfg(debug_assertions)]
 #[skuld::test]
 #[should_panic(expected = "holds SYNCHRONIZE")]
-fn a_uac_handle_read_without_synchronize_breaks_the_contract() {
-    use windows::Win32::System::Threading::PROCESS_TERMINATE;
-    super::access_of_uac_read(Ok::<_, std::io::Error>(PROCESS_TERMINATE.0));
-}
+fn a_uac_handle_granted_no_synchronize_breaks_the_contract() {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
-/// A UAC handle read as holding `SYNCHRONIZE` keeps the access it was read as.
-#[skuld::test]
-fn a_uac_handle_keeps_the_access_it_was_read_as() {
-    use windows::Win32::System::Threading::{PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
-    let read = PROCESS_SYNCHRONIZE.0 | PROCESS_TERMINATE.0;
-    assert_eq!(super::access_of_uac_read(Ok::<_, std::io::Error>(read)).0, read);
+    let pid = std::process::id();
+    // SAFETY: a plain open of this process.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.expect("open this process");
+    // SAFETY: the open handed over a fresh handle that nothing else owns.
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+    super::WindowsProcess::for_uac(crate::identity::HostKernel, handle, Some(pid));
 }
 
 /// A kill of a process that is exiting but not yet signalled is `Ok`; the `FakeKernel`'s terminate

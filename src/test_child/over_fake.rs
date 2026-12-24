@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::containment::fake::FakeContains;
+use crate::containment::treewalk::{Listing, Walker};
 use crate::containment::{Attachment, Containment, Mechanism, Tree};
 use crate::identity::{Key, ProcessId};
 use crate::os_process::child::ExitRecord;
@@ -104,10 +105,7 @@ pub(crate) fn child_with(root: &FakeProcess, fake: FakeContains) -> Child {
 
 /// Has the tree of `child` hold `member`, as a separate `terminate_tree` whose walk reached it does.
 pub(crate) fn hold(child: &Child, member: ProcessId) {
-    let listing = crate::containment::treewalk::Listing {
-        members: vec![member],
-        complete: true,
-    };
+    let listing = crate::containment::treewalk::Sighting::Listing(whole_listing(vec![member]));
     child.tree.hold_walked(listing, None);
 }
 
@@ -184,6 +182,54 @@ pub(crate) fn left_by_a_drop(tree: &Tree) -> Option<crate::containment::dispatch
     };
     let killed = tree.kill(None, call, KillTree::SendOnly);
     tree.left_for_drop(killed.answer, killed.unwalked.as_ref())
+}
+
+/// The listing of a `SIGTERM` walk that found `members` and read every candidate, from a root that ran.
+pub(crate) fn whole_listing(members: Vec<ProcessId>) -> Listing {
+    Listing {
+        members,
+        unread: false,
+        root_ran: true,
+    }
+}
+
+/// The listing of a `SIGTERM` walk that met one process, which it could not read.
+pub(crate) fn unread_listing() -> Listing {
+    Listing {
+        unread: true,
+        ..whole_listing(Vec::new())
+    }
+}
+
+/// A tree walk's mechanism, and a member that no kill through it reaches: its kernel refuses the open of
+/// the member. `kills`: how many kills of the member the test makes, each a row on Windows, where the
+/// pid must open and is this process's, by an identity it does not have.
+pub(crate) fn walker_and_unreachable_member(kills: usize) -> (Mechanism, ProcessId) {
+    use crate::identity::FakeKernel;
+    #[cfg(windows)]
+    let (pid, kernel) = {
+        let refused = windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_ACCESS_DENIED.0);
+        let kernel = (0..kills).fold(FakeKernel::new(), |kernel, _| kernel.on_creation_token(Err(refused)));
+        (std::process::id(), kernel)
+    };
+    #[cfg(target_os = "linux")]
+    let (pid, kernel) = {
+        let _ = kills;
+        let kernel = FakeKernel::over(&crate::identity::HostKernel);
+        (
+            ABSENT_PID,
+            kernel.on_pidfd_open(ABSENT_PID, Err(rustix::io::Errno::MFILE)),
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let (pid, kernel) = {
+        let _ = kills;
+        let refused = || crate::identity::UniqRead::Refused(libc::EPERM);
+        let kernel = FakeKernel::over(&crate::identity::HostKernel);
+        (ABSENT_PID, kernel.on_every_unique_info(ABSENT_PID, refused))
+    };
+    let walker = Mechanism::Walk(Walker::over(ProcessId::current(), kernel));
+    (walker, ProcessId::from_parts_for_test(pid, Key::for_test(1)))
 }
 
 /// A live held member and the write end of its stdin, which ends it.

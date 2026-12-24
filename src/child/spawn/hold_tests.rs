@@ -8,21 +8,25 @@ use std::process::Stdio;
 
 use rustix::process::{pidfd_open, pidfd_send_signal, waitid, Pid, PidfdFlags, Signal, WaitId, WaitIdOptions};
 
-use super::{await_held, exec_through, hold, open, wake_set, Call, ExecWait, HeldOutcome, Hold, HoldStep};
+use super::{exec_through, hold, open, Call, Hold, HoldStep, PidfdEdge, HELD_LEN};
 use crate::child::spawn::fork_exec::fork_exec_tests::signals::{install, refusing};
-use crate::child::spawn::fork_exec::fork_exec_tests::{holder_then_fork, program, tool, Holder};
+use crate::child::spawn::fork_exec::fork_exec_tests::{program, tool};
 use crate::child::spawn::fork_exec::{
     spawn, CloneOptions, Failure, Handlers, Progress, Reporter, Spawned, StepFailure,
 };
 use crate::child::spawn::fork_spawn::{self, hold_kind, KIND_STEP, STEP_EXIT};
+use crate::child::spawn::moved_channel::{
+    await_move, gate_pair, wake_set, ExecWait, Execed, GateReader, MoveFailed, MoveOutcome,
+};
 use crate::child::spawn::program::Program;
 use crate::child::spawn::spawn_lock;
-use crate::child::suspended::{exec_outcome, ResumeFailure};
+use crate::child::suspended::{exec_outcome, platform, ResumeFailure};
 use crate::error::Error;
 use crate::identity::HostKernel;
 use crate::os_process::drive::{self, Step, Waitable};
 use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind, Fork, ForkFn, NewChild};
 use crate::test_child::held_parent;
+use crate::test_support::fork_holder::{holder_then_fork, Holder};
 use crate::test_support::{blocked_in, exit_status};
 
 /// The system calls a thread blocked in `poll(2)` shows: glibc's `poll` is `ppoll` where there is no
@@ -99,8 +103,12 @@ fn then_nothing() -> Result<(), StepFailure> {
     Ok(())
 }
 
-fn held(gate: &OwnedFd, spawned: &mut Spawned) -> HeldOutcome {
-    await_held(gate.as_fd(), &mut spawned.status, spawned.child.pidfd.as_fd())
+fn held(gate: &OwnedFd, spawned: &mut Spawned) -> MoveOutcome {
+    await_move(
+        &mut GateReader::new(gate.as_fd(), HELD_LEN),
+        &mut spawned.status,
+        &mut PidfdEdge(spawned.child.pidfd.as_fd()),
+    )
 }
 
 /// `touch <marker>`.
@@ -112,9 +120,9 @@ fn touch(marker: &Path) -> Program {
     )
 }
 
-/// What the program's start gives `resume`, as `resume` reads it.
-fn resumed(wait: &mut ExecWait) -> Result<(), ResumeFailure> {
-    exec_outcome(drive::run_until_done(wait))
+/// What the start of the child `pid`'s program gives `resume`, as `resume` reads it.
+fn resumed(wait: ExecWait, pid: u32) -> Result<(), ResumeFailure> {
+    exec_outcome(drive::run_until_done(&mut platform::ExecWait::new(wait, pid)))
 }
 
 /// A wait that looks with its closure until it answers, re-checking on the drive's backoff, with no cap.
@@ -176,7 +184,7 @@ fn a_held_child_runs_nothing_until_released_then_execs() {
     let marker = dir.path().join("ran");
     let (gate, mut spawned) = start_held(fork_with_pidfd, &touch(&marker), &nothing, &then_nothing);
     let outcome = held(&gate, &mut spawned);
-    assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
+    assert!(matches!(outcome, MoveOutcome::Moved), "{outcome:?}");
     assert_eq!(
         polling_or_ended(&spawned.child),
         Seen::Polling,
@@ -185,10 +193,10 @@ fn a_held_child_runs_nothing_until_released_then_execs() {
     assert!(!marker.exists(), "the program ran before the release");
 
     let Spawned { child, status } = spawned;
-    let mut wait = Hold::new(gate, status, child.pid as u32)
+    let wait = Hold::new(gate, status, child.pid as u32)
         .release()
         .expect("the release");
-    let started = resumed(&mut wait);
+    let started = resumed(wait, child.pid as u32);
     assert!(started.is_ok(), "{started:?}");
     assert_eq!(exit_status(&child), 0);
     assert!(marker.exists(), "the released program ran");
@@ -210,7 +218,7 @@ fn the_reports_written_before_the_hold_are_read_when_it_is_held() {
     };
     let (gate, mut spawned) = start_held(fork_with_pidfd, &tool("/bin/true"), &report, &then_nothing);
     let outcome = held(&gate, &mut spawned);
-    assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
+    assert!(matches!(outcome, MoveOutcome::Moved), "{outcome:?}");
     assert_eq!(spawned.status.reported(), Some(7));
     drop(gate);
     assert_eq!(exit_status(&spawned.child), STEP_EXIT);
@@ -218,13 +226,13 @@ fn the_reports_written_before_the_hold_are_read_when_it_is_held() {
 
 /// A child whose step fails before its hold is settled by its failure record, which the channel keeps.
 ///
-/// Mutant: the wait does not settle on a failure record (it answers `ExitedUnheld` once the child exits).
+/// Mutant: the wait does not settle on a failure record (it answers `ExitedUnmoved` once the child exits).
 #[skuld::test]
 fn a_step_that_fails_before_the_hold_is_settled_not_held() {
     let failing = |_: Reporter| Err(StepFailure { kind: 9, value: 3 });
     let (gate, mut spawned) = start_held(fork_with_pidfd, &tool("/bin/true"), &failing, &then_nothing);
     let outcome = held(&gate, &mut spawned);
-    assert!(matches!(outcome, HeldOutcome::Settled), "{outcome:?}");
+    assert!(matches!(outcome, MoveOutcome::Settled), "{outcome:?}");
     assert_eq!(
         spawned.status.progress().unwrap(),
         Progress::Failed(Failure::Step(StepFailure { kind: 9, value: 3 }))
@@ -238,7 +246,7 @@ fn a_step_that_fails_before_the_hold_is_settled_not_held() {
 /// Mutant: a readable pidfd is not the answer, so the wait polls again at once (the hook fails it).
 /// `the_wait_wakes_on_an_exited_childs_pidfd` pins the pidfd in the poll set.
 #[skuld::test]
-fn a_child_that_exits_before_its_hold_while_a_fork_holds_the_channel_is_exited_unheld() {
+fn a_child_that_exits_before_its_hold_while_a_fork_holds_the_channel_is_exited_unmoved() {
     let _holder = Holder;
     let exits = |_: Reporter| {
         // SAFETY: a plain system call in the child.
@@ -249,7 +257,7 @@ fn a_child_that_exits_before_its_hold_while_a_fork_holds_the_channel_is_exited_u
         assert!(block.n < Some(2), "waited again after the child exited");
     });
     let outcome = held(&gate, &mut spawned);
-    assert!(matches!(outcome, HeldOutcome::ExitedUnheld), "{outcome:?}");
+    assert!(matches!(outcome, MoveOutcome::ExitedUnmoved), "{outcome:?}");
     assert_eq!(exit_status(&spawned.child), 5);
 }
 
@@ -259,17 +267,11 @@ fn a_child_that_exits_before_its_hold_while_a_fork_holds_the_channel_is_exited_u
 #[skuld::test]
 fn the_wait_wakes_on_an_exited_childs_pidfd() {
     let (channel, _channel_write) = std::io::pipe().expect("a pipe");
-    let (gate, _child_end) = rustix::net::socketpair(
-        rustix::net::AddressFamily::UNIX,
-        rustix::net::SocketType::SEQPACKET,
-        rustix::net::SocketFlags::CLOEXEC,
-        None,
-    )
-    .expect("a socket pair");
+    let (gate, _child_end) = gate_pair().expect("a gate");
     let this_process = pidfd_open(rustix::process::getpid(), PidfdFlags::empty()).expect("a pidfd of this process");
     let exited = exited_child();
     let ready = |child| {
-        let mut set = wake_set(channel.as_fd(), child, Some(gate.as_fd()));
+        let mut set = wake_set(Some(child), channel.as_fd(), Some(gate.as_fd()));
         crate::wait::any_ready_now(&mut set).expect("a look")
     };
     assert!(!ready(this_process.as_fd()), "nothing has happened yet");
@@ -346,7 +348,7 @@ fn a_gate_that_ended_before_the_child_did_is_not_polled_again() {
         None => {}
     });
     let outcome = held(&gate, &mut spawned);
-    assert!(matches!(outcome, HeldOutcome::Settled), "{outcome:?}");
+    assert!(matches!(outcome, MoveOutcome::Settled), "{outcome:?}");
     // The hold's send fails on the closed gate.
     let progress = spawned.status.progress().unwrap();
     assert!(
@@ -370,14 +372,15 @@ fn a_held_child_whose_fork_holds_the_old_channel_still_shows_its_exec() {
     let _holder = Holder;
     let (gate, mut spawned) = start_held(holder_then_fork, &tool("/bin/true"), &nothing, &then_nothing);
     let outcome = held(&gate, &mut spawned);
-    assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
+    assert!(matches!(outcome, MoveOutcome::Moved), "{outcome:?}");
     let Spawned { child, status } = spawned;
     let mut wait = Hold::new(gate, status, child.pid as u32)
         .release()
         .expect("the release");
     assert_eq!(exit_status(&child), 0);
     match wait.look().expect("a look") {
-        Step::Done(Ok(())) => {}
+        Step::Done(Ok(Execed::Started)) => {}
+        Step::Done(Ok(Execed::Garbled(e))) => panic!("the channel is unreadable: {e}"),
         Step::Done(Err(e)) => panic!("the program started, and the look says it did not: {e}"),
         Step::Wait(_) | Step::Recheck => panic!("the program started, and the look waits"),
     }
@@ -395,13 +398,13 @@ fn a_failed_exec_after_release_is_the_error_spawn_gives() {
     let program = tool(path.to_str().expect("a UTF-8 path"));
     let (gate, mut spawned) = start_held(fork_with_pidfd, &program, &nothing, &then_nothing);
     let outcome = held(&gate, &mut spawned);
-    assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
+    assert!(matches!(outcome, MoveOutcome::Moved), "{outcome:?}");
     std::fs::remove_file(&path).expect("remove the program");
 
     let Spawned { child, status } = spawned;
     let pid = child.pid as u32;
-    let mut wait = Hold::new(gate, status, pid).release().expect("the release");
-    let cause = match resumed(&mut wait) {
+    let wait = Hold::new(gate, status, pid).release().expect("the release");
+    let cause = match resumed(wait, child.pid as u32) {
         Err(ResumeFailure::NotStarted(cause)) => cause,
         other => panic!("the program did not start: {other:?}"),
     };
@@ -451,11 +454,11 @@ fn a_held_child_killed_after_release_before_ready_did_not_start() {
     };
     let (gate, mut spawned) = start_held(fork_with_pidfd, &tool("/bin/true"), &keep, &stalls);
     let outcome = held(&gate, &mut spawned);
-    assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
+    assert!(matches!(outcome, MoveOutcome::Moved), "{outcome:?}");
 
     let Spawned { child, status } = spawned;
     let pid = child.pid as u32;
-    let mut wait = Hold::new(gate, status, pid).release().expect("the release");
+    let wait = Hold::new(gate, status, pid).release().expect("the release");
     witness_read.read_exact(&mut [0u8]).expect("the child's witness");
     pidfd_send_signal(&child.pidfd, Signal::KILL).expect("kill the child");
     let reaped = waitid(WaitId::PidFd(child.pidfd.as_fd()), WaitIdOptions::EXITED)
@@ -463,7 +466,7 @@ fn a_held_child_killed_after_release_before_ready_did_not_start() {
         .expect("a status");
     assert_eq!(reaped.terminating_signal(), Some(libc::SIGKILL));
 
-    let cause = match resumed(&mut wait) {
+    let cause = match resumed(wait, child.pid as u32) {
         Err(ResumeFailure::NotStarted(cause)) => cause,
         other => panic!("the program did not start: {other:?}"),
     };
@@ -495,7 +498,10 @@ fn a_full_descriptor_table_at_the_gate_message_is_truncated() {
     let restore = crate::test_child::exhaust_fds(&done);
     let outcome = held(&gate, &mut spawned);
     drop(restore);
-    assert!(matches!(outcome, HeldOutcome::Truncated), "{outcome:?}");
+    assert!(
+        matches!(outcome, MoveOutcome::Failed(MoveFailed::Truncated)),
+        "{outcome:?}"
+    );
     drop(gate);
     assert_eq!(exit_status(&spawned.child), STEP_EXIT);
     assert!(!marker.exists(), "the program ran");
@@ -628,12 +634,10 @@ fn a_release_sent_before_this_process_ended_is_read_first() {
     assert_eq!(sent, Ok(1), "the release");
     let (gate, mut spawned) = start_held_with(fork_with_pidfd, &program, (gate, step), &nothing, &then_nothing);
     let outcome = held(&gate, &mut spawned);
-    assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
+    assert!(matches!(outcome, MoveOutcome::Moved), "{outcome:?}");
     let Spawned { child, status } = spawned;
-    let started = resumed(&mut ExecWait {
-        status,
-        pid: child.pid as u32,
-    });
+    let pid = child.pid as u32;
+    let started = resumed(ExecWait::new(status, pid), pid);
     assert!(started.is_ok(), "the released child ended unrun: {started:?}");
     assert_eq!(exit_status(&child), 0);
     assert!(marker.exists(), "the released program ran");
@@ -663,14 +667,14 @@ fn held_refusing(calls: &[libc::c_long]) -> (OwnedFd, Spawned) {
     };
     let (gate, mut spawned) = start_held(fork_with_pidfd, &tool("/bin/true"), &refuse, &then_nothing);
     let outcome = held(&gate, &mut spawned);
-    assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
+    assert!(matches!(outcome, MoveOutcome::Moved), "{outcome:?}");
     (gate, spawned)
 }
 
 /// Checks that `wait` gives `resume` the error a spawn gives for the hold's `call` in the child `pid`
 /// refused with `EPERM`.
-fn assert_refused(wait: &mut ExecWait, pid: u32, call: Call) {
-    let cause = match resumed(wait) {
+fn assert_refused(wait: ExecWait, pid: u32, call: Call) {
+    let cause = match resumed(wait, pid) {
         Err(ResumeFailure::NotStarted(cause)) => cause,
         other => panic!("the program did not start: {other:?}"),
     };
@@ -696,8 +700,8 @@ fn a_failed_read_of_the_gate_after_the_move_is_the_holds_failure() {
     let (gate, Spawned { child, status }) = held_refusing(&[libc::SYS_recvfrom]);
     let pid = child.pid as u32;
     // The release wakes the child's `poll`, and its read of the gate is refused.
-    let mut wait = Hold::new(gate, status, pid).release().expect("the release");
-    assert_refused(&mut wait, pid, Call::Recv);
+    let wait = Hold::new(gate, status, pid).release().expect("the release");
+    assert_refused(wait, pid, Call::Recv);
     assert_eq!(exit_status(&child), STEP_EXIT);
 }
 
@@ -715,11 +719,11 @@ fn a_failed_poll_after_the_move_is_the_holds_failure_and_the_release_reads_it() 
         WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
     )
     .expect("waitid");
-    let mut wait = match Hold::new(gate, status, pid).release() {
+    let wait = match Hold::new(gate, status, pid).release() {
         Ok(wait) => wait,
         Err(e) => panic!("the release of an ended child is its wait, not an error: {e}"),
     };
-    assert_refused(&mut wait, pid, Call::Poll);
+    assert_refused(wait, pid, Call::Poll);
     assert_eq!(exit_status(&child), STEP_EXIT);
 }
 
@@ -734,7 +738,7 @@ fn a_held_child_has_closed_its_close_on_exec_descriptors() {
     let (gate, mut spawned) = start_held(fork_with_pidfd, &tool("/bin/true"), &nothing, &then_nothing);
     drop(write);
     let outcome = held(&gate, &mut spawned);
-    assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
+    assert!(matches!(outcome, MoveOutcome::Moved), "{outcome:?}");
     assert_eq!(
         rustix::io::read(&read, &mut [0u8; 1][..]),
         Ok(0),
@@ -765,12 +769,12 @@ fn runs_through(form: &str) {
     let program = tool(&format!("{form}{}", file.as_raw_fd()));
     let (gate, mut spawned) = start_held(fork_with_pidfd, &program, &nothing, &then_nothing);
     let outcome = held(&gate, &mut spawned);
-    assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
+    assert!(matches!(outcome, MoveOutcome::Moved), "{outcome:?}");
     let Spawned { child, status } = spawned;
-    let mut wait = Hold::new(gate, status, child.pid as u32)
+    let wait = Hold::new(gate, status, child.pid as u32)
         .release()
         .expect("the release");
-    let started = resumed(&mut wait);
+    let started = resumed(wait, child.pid as u32);
     assert!(started.is_ok(), "{started:?}");
     assert_eq!(exit_status(&child), 0);
 }
@@ -805,7 +809,7 @@ fn the_descriptor_a_programs_path_names() {
 /// A child that ends before its hold, with no record and no other copy of the channel, is settled by the
 /// channel's end.
 ///
-/// Mutant: the channel's end is not the answer (the wait answers `ExitedUnheld` once the exit shows).
+/// Mutant: the channel's end is not the answer (the wait answers `ExitedUnmoved` once the exit shows).
 #[skuld::test]
 fn a_child_that_ends_before_its_hold_is_settled_by_the_channels_end() {
     let exits = |_: Reporter| {
@@ -814,7 +818,7 @@ fn a_child_that_ends_before_its_hold_is_settled_by_the_channels_end() {
     };
     let (gate, mut spawned) = start_held(fork_with_pidfd, &tool("/bin/true"), &exits, &then_nothing);
     let outcome = held(&gate, &mut spawned);
-    assert!(matches!(outcome, HeldOutcome::Settled), "{outcome:?}");
+    assert!(matches!(outcome, MoveOutcome::Settled), "{outcome:?}");
     assert_eq!(spawned.status.progress().unwrap(), Progress::Ended { ready: false });
     assert_eq!(exit_status(&spawned.child), 5);
 }
@@ -829,7 +833,7 @@ fn a_child_held_before_the_wait_begins_is_held() {
     let (gate, mut spawned) = start_held(fork_with_pidfd, &tool("/bin/true"), &nothing, &then_nothing);
     assert_eq!(polling_or_ended(&spawned.child), Seen::Polling);
     let outcome = held(&gate, &mut spawned);
-    assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
+    assert!(matches!(outcome, MoveOutcome::Moved), "{outcome:?}");
     drop(gate);
     assert_eq!(exit_status(&spawned.child), STEP_EXIT);
 }
@@ -859,7 +863,10 @@ fn a_channel_with_no_number_above_stdio_is_unmovable() {
     let outcome = held(&gate, &mut spawned);
     drop(limit);
     drop(stdio);
-    assert!(matches!(outcome, HeldOutcome::Unmovable(_)), "{outcome:?}");
+    assert!(
+        matches!(outcome, MoveOutcome::Failed(MoveFailed::Unmovable(_))),
+        "{outcome:?}"
+    );
     drop(gate);
     assert_eq!(exit_status(&spawned.child), STEP_EXIT);
     assert!(!marker.exists(), "the program ran");

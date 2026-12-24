@@ -427,9 +427,10 @@ impl OwnedChild {
 // Signals and holds =====
 
 impl OwnedChild {
-    /// Send `sig` to the child: [`Sent::Gone`] once this handle has seen it exit (an exit is
-    /// permanent, and a zombie acts on no signal), and otherwise what the OS says, with a refused
-    /// send's bare errno. Under the lock, so the state read and the send are one step.
+    /// Send `sig` to the child. A child whose exit this handle has already recorded is sent nothing and
+    /// answered [`Sent::Gone`], reaped or not (an exit is permanent, and a zombie acts on no signal);
+    /// otherwise the answer is what the OS says, with a refused send's bare errno. Under the lock, so the
+    /// state read and the send are one step.
     ///
     /// The one send of the root's `SIGKILL`, and the one writer of the tree's record that the root ended
     /// for it ([`link_tree`](Self::link_tree)): a send that makes the root's exit certain, delivered or
@@ -442,7 +443,8 @@ impl OwnedChild {
 
     /// [`signal`](Self::signal), for a root that is `exited_front`: an elevation front the rule found
     /// exited. A refused `SIGKILL` to it is [`Sent::Exited`], and is recorded as any send that found the
-    /// exit begun: a root-owned zombie keeps its credentials, so the refusal changes nothing.
+    /// exit begun: a root-owned zombie keeps its credentials, so the refusal changes nothing. A front whose
+    /// exit this handle has already recorded is sent nothing and answered [`Sent::Gone`], as any child is.
     pub(crate) fn signal_to(&self, sig: Sig, exited_front: bool) -> Result<Sent, Error> {
         let lock = self.lock();
         if matches!(lock.state, State::Exited(_)) {
@@ -571,6 +573,7 @@ impl Drop for OwnedChild {
 /// pid is checked against the handle's own [`state`](crate::containment::Root::state) right before
 /// it; on Linux the root's pidfd names the group exactly, and on macOS there is none. On Windows
 /// nothing is sent by the root's pid: the call sends the root its own signal through the handle.
+#[derive(Clone, Copy)]
 pub(crate) struct RootHandle<'a> {
     child: &'a OwnedChild,
     pid: u32,
@@ -578,7 +581,7 @@ pub(crate) struct RootHandle<'a> {
 }
 
 impl RootHandle<'_> {
-    /// One the rule saw exited (`need`) has exited, with no further look.
+    /// One whose exit was seen (`need`) has exited, with no further look.
     pub(crate) fn gated(mut self, need: crate::elevation::front::KillNeed) -> Self {
         self.exit_seen = need == crate::elevation::front::KillNeed::Exited;
         self

@@ -208,11 +208,38 @@ test_group!(UID_SWITCH => uid_switch, env = "COSCA_TEST_UID_SWITCH", consent = "
 test_group!(ELEVATION => elevation, env = "COSCA_TEST_ELEVATION", consent = "runs commands with real administrator or root privileges");
 test_group!(PIDFD_GROUP_SIGNAL => pidfd_group_signal, env = "COSCA_TEST_PIDFD_GROUP_SIGNAL", precondition = kernel_signals_groups_through_pidfds);
 test_group!(PIDFD_GET_INFO => pidfd_get_info, env = "COSCA_TEST_PIDFD_GET_INFO", precondition = kernel_answers_pidfd_get_info);
+test_group!(X64_EMULATION => x64_emulation, env = "COSCA_TEST_X64_EMULATION", precondition = names_an_x64_held_start);
 test_group!(STRAY_SIGNAL => stray_signal, env = "COSCA_TEST_STRAY_SIGNAL", consent = "may signal an unrelated process (a number no live process of the test pins, or a walk from a reaped root's pid)");
 test_group!(UNPRIVILEGED => unprivileged, env = "COSCA_TEST_UNPRIVILEGED");
 test_group!(DEFAULT_TERMINAL => default_terminal, env = "COSCA_TEST_DEFAULT_TERMINAL", consent = "may open terminal windows on your screen");
 test_group!(CTRL_PROXY => ctrl_proxy, env = "COSCA_TEST_CTRL_PROXY", consent = "sends a console control event to a whole console");
 test_group!(WM_CLOSE => wm_close, env = "COSCA_TEST_WM_CLOSE", consent = "posts WM_CLOSE to top-level windows of the desktop, opens windows and a console, creates desktops and a window station, and starts a process on one of them");
+
+/// Names an x64 build of `cosca_testbin_held_start`, which an ARM64 build of the suite does not make.
+pub(crate) const X64_HELD_START: &str = "COSCA_TESTCFG_X64_HELD_START";
+
+/// The `X64_EMULATION` group's precondition: [`X64_HELD_START`] names an x64 image.
+#[allow(dead_code, reason = "a root that includes this file may have no test in the group")]
+fn names_an_x64_held_start(enabled_var: &str) -> Result<(), String> {
+    let lacks = |why: String| {
+        format!(
+            "the group needs an x64 build of cosca_testbin_held_start, named by {X64_HELD_START}, and {why}; build it \
+             with `cargo build --target x86_64-pc-windows-msvc --bin cosca_testbin_held_start`, or set \
+             {enabled_var}=0 to turn the group off"
+        )
+    };
+    let path = std::env::var_os(X64_HELD_START).ok_or_else(|| lacks("the variable is not set".into()))?;
+    let image = std::fs::read(&path).map_err(|e| lacks(format!("{path:?} cannot be read: {e}")))?;
+    // The PE header's offset is the u32 at 0x3c; the machine is the u16 after its 4-byte signature.
+    let machine = image
+        .get(0x3c..0x40)
+        .map(|at| u32::from_le_bytes([at[0], at[1], at[2], at[3]]) as usize)
+        .and_then(|header| image.get(header + 4..header + 6));
+    if machine != Some(&0x8664u16.to_le_bytes()[..]) {
+        return Err(lacks(format!("{path:?} is not an x64 image")));
+    }
+    Ok(())
+}
 
 /// A pidfd of this process, for the kernel preconditions to query.
 #[cfg(target_os = "linux")]

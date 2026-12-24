@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::child::front_cgroup_tests::WithoutCap;
 use crate::containment::cgroup::parse_frozen;
-use crate::containment::cgroup::test_support::FuseServer;
+use crate::containment::cgroup::test_support::{freeze_as_another_party, FuseServer};
 use crate::containment::TreeDrain;
 use crate::stop::SendOutcome;
 use crate::test_child::{command, Console};
@@ -43,21 +43,20 @@ fn leaf_of(child: &crate::Child) -> PathBuf {
     leaf.path().to_owned()
 }
 
-/// Writes another party's freeze to `child`'s leaf, and returns once every member is frozen.
-fn freeze_as_another_party(child: &crate::Child) {
-    std::fs::write(leaf_of(child).join("cgroup.freeze"), "1").expect("freeze the leaf as another party");
-    let cgroup = child.tree.cgroup_leaf_for_test().expect("a cgroup leaf");
-    let held = cgroup.freeze().expect("hold the other party's freeze");
-    assert_eq!(
-        held.wait(None).expect("wait for frozen 1"),
-        crate::containment::FreezeOutcome::Frozen
-    );
-}
-
 /// Sets the mode of `path`.
 fn chmod(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+/// This thread logged `marker` in exactly one record since `mark`, at `level`.
+#[track_caller]
+fn assert_logged_once(mark: usize, marker: &str, level: log::Level) {
+    let records = crate::log_capture::records_since_on_current_thread(mark, marker);
+    assert!(
+        matches!(records.as_slice(), [(logged, _)] if *logged == level),
+        "{marker:?} logged once, at {level}: {records:#?}"
+    );
 }
 
 /// Moves `pid` into the leaf at `leaf`.
@@ -278,11 +277,12 @@ fn graceful_shutdown_tree_timeout_ends_a_tree_that_serves_fuse_to_itself(#[fixtu
 /// An untimed graceful shutdown of a tree that serves a FUSE file system to itself waits for the freeze
 /// at most its grace, then sends nothing and sweeps at once: the call returns `Ok`, and the root dies of
 /// the sweep's kill. Only the freeze's wait is bounded: the sweep's is untimed, and no grace is waited
-/// after the freeze fell short. The shortfall, which made the stop a kill, is logged at `warn`.
+/// after the freeze fell short. No signal went out, so the shortfall, which the stop action answered, is
+/// logged once, at `warn`.
 ///
 /// Mutants: "the untimed freeze wait is unbounded" (an unbounded `Freeze` block, which the probe fails);
 /// "a shortfall goes on to the grace wait" (a `Drain` block armed for the grace); "the shortfall is
-/// logged at `debug` alone".
+/// logged at `debug` alone"; "it is logged where the send met it too".
 #[skuld::test]
 fn graceful_shutdown_tree_ends_a_tree_that_serves_fuse_to_itself_by_the_grace(#[fixture(cgroup)] _group: &Group) {
     let grace = Duration::from_millis(100);
@@ -310,10 +310,26 @@ fn graceful_shutdown_tree_ends_a_tree_that_serves_fuse_to_itself_by_the_grace(#[
     drop(probe);
 
     crate::test_child::assert_killed("the root", status);
-    assert!(
-        crate::log_capture::levels_since(mark, "within the grace").contains(&log::Level::Warn),
-        "the shortfall that made the stop a kill was not logged at warn"
-    );
+    assert_logged_once(mark, "within the grace", log::Level::Warn);
+}
+
+/// A grace that was over before the freeze: nothing tried to freeze the tree, and the caller asked for the kill,
+/// so a call that succeeds logs the shortfall once, at `debug`.
+///
+/// Mutant: "every shortfall of a call that succeeds warns".
+#[skuld::test]
+fn graceful_shutdown_tree_with_a_zero_grace_does_not_warn_that_nothing_was_sent(#[fixture(cgroup)] _group: &Group) {
+    let (child, stdin) = term_blocking_child();
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
+
+    let status = child
+        .graceful_shutdown_tree(Duration::ZERO)
+        .expect("the sweep ends the tree");
+
+    crate::test_child::assert_killed("the root", status);
+    assert_logged_once(mark, "before the tree could be frozen", log::Level::Debug);
+    drop(stdin);
 }
 
 /// A graceful shutdown whose wait for the freeze fails (the leaf's watch stops: its pump fails, here at
@@ -379,7 +395,7 @@ fn terminate_tree_timeout_zero_on_a_tree_another_party_froze_writes_nothing_and_
 ) {
     let (child, stdin) = term_blocking_child();
     let leaf = leaf_of(&child);
-    freeze_as_another_party(&child);
+    freeze_as_another_party(child.tree.cgroup_leaf_for_test().expect("a cgroup leaf"));
 
     let refused = child
         .terminate_tree_timeout(Duration::ZERO)
@@ -407,7 +423,7 @@ fn graceful_shutdown_tree_leaves_another_partys_freeze_and_sweeps_the_tree(#[fix
     let (child, stdin, stdout) =
         crate::test_child::ready_tree(crate::test_child::signal_reporting_tree_argv(), |cmd| _ = cmd.contain());
     let leaf = leaf_of(&child);
-    freeze_as_another_party(&child);
+    freeze_as_another_party(child.tree.cgroup_leaf_for_test().expect("a cgroup leaf"));
     let pid = child.pid();
     let seen = std::rc::Rc::new(std::cell::Cell::new(None));
     let _after = at(HookPoint::AfterTerminate, {
@@ -541,9 +557,11 @@ fn send_with_a_refused_freeze(target: &crate::StopTarget<'_>) -> Result<(), crat
 /// An action that escalates (a signal that goes out, then a `SIGTERM` whose freeze the kernel refuses) and
 /// answers that refusal: the first send went out, so the graceful shutdown still waits its grace for it,
 /// and the sweep follows. The first signal is `SIGWINCH`, which no member dies of: a member that did could
-/// end the tree before the grace.
+/// end the tree before the grace. The tree got a signal and its grace, so the refusal is logged once, at
+/// `debug`.
 ///
-/// Mutant: "a freeze that falls short overwrites the call's earlier send" (no grace is waited).
+/// Mutants: "a freeze that falls short overwrites the call's earlier send" (no grace is waited); "a shortfall
+/// after a send that went out warns".
 #[skuld::test]
 fn graceful_shutdown_tree_waits_the_grace_for_a_send_made_before_a_freeze_fell_short(
     #[fixture(cgroup)] _group: &Group,
@@ -555,6 +573,8 @@ fn graceful_shutdown_tree_waits_the_grace_for_a_send_made_before_a_freeze_fell_s
         });
     });
     let (probe, at_grace) = kill_at_the_grace(&child);
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
 
     let status = child
         .graceful_shutdown_tree(Duration::from_secs(3600))
@@ -567,13 +587,15 @@ fn graceful_shutdown_tree_waits_the_grace_for_a_send_made_before_a_freeze_fell_s
         "the grace, waited for the first send, with no SIGTERM sent"
     );
     crate::test_child::assert_killed("the root", status);
+    assert_logged_once(mark, "cgroup.freeze", log::Level::Debug);
     drop(stdin);
 }
 
 /// An action that goes on past a refused freeze and answers `Ok` (it asks its program to stop its own way)
-/// is given the grace, as after any refused send it goes on from.
+/// is given the grace, as after any refused send it goes on from, and the refusal is logged once, at `debug`.
 ///
-/// Mutant: "a freeze that falls short skips the grace whatever the action answered".
+/// Mutants: "a freeze that falls short skips the grace whatever the action answered"; "a refusal the action
+/// did not return warns".
 #[skuld::test]
 fn graceful_shutdown_tree_waits_the_grace_for_an_action_that_goes_on_past_a_refused_freeze(
     #[fixture(cgroup)] _group: &Group,
@@ -585,6 +607,8 @@ fn graceful_shutdown_tree_waits_the_grace_for_an_action_that_goes_on_past_a_refu
         });
     });
     let (probe, at_grace) = kill_at_the_grace(&child);
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
 
     let status = child
         .graceful_shutdown_tree(Duration::from_secs(3600))
@@ -593,6 +617,103 @@ fn graceful_shutdown_tree_waits_the_grace_for_an_action_that_goes_on_past_a_refu
 
     assert_eq!(at_grace.get(), Some(false), "the grace, waited with no SIGTERM sent");
     crate::test_child::assert_killed("the root", status);
+    assert_logged_once(mark, "cgroup.freeze", log::Level::Debug);
+    drop(stdin);
+}
+
+/// A freeze the kernel refuses, then a sweep that fails too: the call's error holds both, so the freeze's
+/// refusal is not logged.
+///
+/// Mutants: "the refused freeze is logged where the send met it"; "the refused freeze is not in the error".
+#[skuld::test]
+fn graceful_shutdown_tree_that_fails_holds_the_refused_freeze_in_its_error_alone(#[fixture(cgroup)] _group: &Group) {
+    let (child, stdin) = term_blocking_child_with(|cmd| {
+        cmd.graceful_stop(send_with_a_refused_freeze);
+    });
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
+
+    let answer = {
+        let _failing = crate::containment::cgroup::fault::fail_kill_writes();
+        child.graceful_shutdown_tree(Duration::from_secs(3600))
+    };
+
+    let error = answer.expect_err("the sweep was refused");
+    let report = crate::error::Report(&error).to_string();
+    assert!(
+        report.contains("cgroup.kill") && report.contains("cgroup.freeze"),
+        "the sweep's refusal and the freeze's: {report}"
+    );
+    let records = crate::log_capture::records_since_on_current_thread(mark, "cgroup.freeze");
+    assert!(records.is_empty(), "the call returned it: {records:#?}");
+    child.kill_tree().expect("kill the tree");
+    drop(stdin);
+}
+
+/// A freeze the kernel refuses, then a sweep that ends the tree and a reap that fails (the root is reaped
+/// elsewhere before it): the call's error holds the refusal, so nothing logs it.
+///
+/// Mutant: "the log looks at the action's error alone, not at the reap".
+#[skuld::test]
+fn graceful_shutdown_tree_whose_reap_fails_holds_the_refused_freeze_in_its_error_alone(
+    #[fixture(cgroup)] _group: &Group,
+) {
+    use crate::child::graceful::fault::{at, HookPoint};
+
+    let (child, stdin) = term_blocking_child_with(|cmd| {
+        cmd.graceful_stop(send_with_a_refused_freeze);
+    });
+    let pid = child.pid();
+    let _reaped = at(HookPoint::BeforeReap, move || {
+        crate::test_child::reaped_elsewhere::reap_behind(pid);
+    });
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
+
+    let error = child
+        .graceful_shutdown_tree(Duration::from_secs(3600))
+        .expect_err("the root was reaped elsewhere");
+
+    let report = crate::error::Report(&error).to_string();
+    assert!(
+        report.contains("reaped elsewhere") && report.contains("cgroup.freeze"),
+        "the reap's failure and the freeze's refusal: {report}"
+    );
+    let records = crate::log_capture::records_since_on_current_thread(mark, "cgroup.freeze");
+    assert!(records.is_empty(), "the call returned it: {records:#?}");
+    drop(stdin);
+}
+
+/// An action that meets a refused freeze and answers an error of its own: the call sends no signal, and its one
+/// record of that error, at `warn`, says too that the tree could not be frozen.
+///
+/// Mutant: "the warn gives the action's error alone".
+#[skuld::test]
+fn graceful_shutdown_tree_says_a_freeze_fell_short_whatever_error_the_action_answers(
+    #[fixture(cgroup)] _group: &Group,
+) {
+    let (child, stdin) = term_blocking_child_with(|cmd| {
+        cmd.graceful_stop(|target| {
+            send_with_a_refused_freeze(target).expect_err("the freeze was refused");
+            Err(crate::error::Error::Unassessable {
+                detail: "the action's own failure".to_owned(),
+                source: None,
+            })
+        });
+    });
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
+
+    let status = child
+        .graceful_shutdown_tree(Duration::from_secs(3600))
+        .expect("the sweep ends the tree");
+
+    crate::test_child::assert_killed("the root", status);
+    let records = crate::log_capture::records_since_on_current_thread(mark, "the action's own failure");
+    assert!(
+        matches!(records.as_slice(), [(log::Level::Warn, line)] if line.contains("could not be frozen")),
+        "{records:#?}"
+    );
     drop(stdin);
 }
 
@@ -761,10 +882,11 @@ fn terminate_tree_answers_a_failed_send_with_the_refused_thaw_below_it(#[fixture
     drop(stdin);
 }
 
-/// In a graceful shutdown a thaw the kernel refuses after the send is logged at `warn`: the call goes on to
-/// the grace and the sweep, and answers `Ok`, though the tree stayed frozen through the grace.
+/// In a graceful shutdown a thaw the kernel refuses after the send is logged once, at `warn`: the call goes on
+/// to the grace and the sweep, and answers `Ok`, though the tree stayed frozen through the grace.
 ///
-/// Mutant: "the refused thaw is only the call's cooperative error" (which the sweep supersedes at `debug`).
+/// Mutants: "the refused thaw is only the call's cooperative error" (which the sweep supersedes at `debug`);
+/// "the send answers the refused thaw too" (a second record).
 #[skuld::test]
 fn graceful_shutdown_tree_warns_of_a_refused_thaw(#[fixture(cgroup)] _group: &Group) {
     let (child, stdin) = term_blocking_child();
@@ -783,10 +905,50 @@ fn graceful_shutdown_tree_warns_of_a_refused_thaw(#[fixture(cgroup)] _group: &Gr
     let status = answer.expect("the kill at the grace ends the tree");
     crate::test_child::assert_killed("the root", status);
     assert_eq!(at_grace.get(), Some(true), "the grace, waited with the SIGTERM pending");
+    assert_logged_once(mark, "stays frozen", log::Level::Warn);
+    drop(stdin);
+}
+
+/// In a graceful shutdown the send answers for the send alone: an action whose send meets a refused thaw goes
+/// on, and answers an error of its own. The grace's watch and the sweep fail too. The call's error holds the
+/// action's error, and the thaw is logged once, at `warn`.
+///
+/// Mutants: "the send answers the refused thaw" (the action's `?` ends it, and its own error is lost); "the
+/// thaw is logged only by a call that answers `Ok`".
+#[skuld::test]
+fn graceful_shutdown_tree_that_fails_warns_of_a_refused_thaw_and_holds_the_actions_error(
+    #[fixture(cgroup)] _group: &Group,
+) {
+    let (child, stdin) = term_blocking_child_with(|cmd| {
+        cmd.graceful_stop(|target| {
+            crate::stop::send_signal(target, crate::Signal::Term)?;
+            Err(crate::error::Error::Unassessable {
+                detail: "the action's own failure".to_owned(),
+                source: None,
+            })
+        });
+    });
+    let armed = refuse_the_thaw(&leaf_of(&child));
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
+
+    let answer = {
+        let _refusing = WithoutCap::dropping(rustix::thread::CapabilitySet::DAC_OVERRIDE);
+        let _failing = crate::containment::cgroup::fault::fail_kill_writes();
+        // In place of the grace's wait, which nothing here would end.
+        crate::wait::fault::set_force_watch_error(true);
+        child.graceful_shutdown_tree(Duration::from_secs(3600))
+    };
+    armed.assert_fired();
+
+    let error = answer.expect_err("the sweep was refused");
+    let report = crate::error::Report(&error).to_string();
     assert!(
-        crate::log_capture::levels_since(mark, "stays frozen").contains(&log::Level::Warn),
-        "the refused thaw was not logged at warn"
+        report.contains("cgroup.kill") && report.contains("the action's own failure"),
+        "the sweep's refusal and the action's error: {report}"
     );
+    assert_logged_once(mark, "stays frozen", log::Level::Warn);
+    child.kill_tree().expect("kill the tree");
     drop(stdin);
 }
 
@@ -1038,6 +1200,61 @@ fn a_dropped_async_terminate_tree_thaws_the_leaf(#[fixture(cgroup)] _group: &Gro
         assert!(!term_pending(stuck.child.inner.pid()), "the dropped call sent the SIGTERM");
         stuck.server.answer_writes();
         stuck.child.kill_tree().await.expect("kill the writer");
+    });
+}
+
+/// An async `graceful_shutdown_tree` dropped in its grace, after a thaw the kernel refused: the tree is left
+/// frozen, so it is logged once, at `warn`.
+///
+/// Mutant: "the thaw is logged only by a call that answers".
+#[cfg(feature = "tokio")]
+#[skuld::test]
+fn a_dropped_async_graceful_shutdown_tree_warns_of_a_refused_thaw(#[fixture(cgroup)] _group: &Group) {
+    runtime().block_on(async {
+        let mut cmd = crate::test_child::tokio_command(Console::Hidden);
+        // It ignores `SIGTERM`, whose default action ends even a frozen process, and the grace with it.
+        cmd.args(["sh", "-c", "trap '' TERM; echo ready; exec cat"]);
+        cmd.stdin(crate::Stdio::pipe()).expect("set stdin pipe");
+        cmd.stdout(crate::Stdio::pipe()).expect("set stdout pipe");
+        cmd.contain();
+        let mut child = cmd.spawn().await.expect("spawn the root");
+        let stdin = child.stdin().expect("piped stdin");
+        let mut stdout = child.stdout().expect("piped stdout");
+        let mut ready = [0; 6];
+        ::tokio::io::AsyncReadExt::read_exact(&mut stdout, &mut ready)
+            .await
+            .expect("the root ignores SIGTERM");
+        let leaf = leaf_of(&child.inner);
+        let armed = refuse_the_thaw(&leaf);
+        let in_the_grace = std::rc::Rc::new(::tokio::sync::Notify::new());
+        let probe = on_each_block({
+            let in_the_grace = std::rc::Rc::clone(&in_the_grace);
+            move |block| {
+                if matches!(block.on, WaitObject::DrainAwait) {
+                    in_the_grace.notify_one();
+                }
+            }
+        });
+        crate::log_capture::install();
+        let mark = crate::log_capture::mark();
+
+        {
+            let _refusing = WithoutCap::dropping(rustix::thread::CapabilitySet::DAC_OVERRIDE);
+            ::tokio::select! {
+                biased;
+                answer = child.graceful_shutdown_tree(Duration::from_secs(3600)) => {
+                    panic!("graceful_shutdown_tree returned without awaiting the grace: {answer:?}")
+                }
+                () = in_the_grace.notified() => {}
+            }
+        }
+        drop(probe);
+        armed.assert_fired();
+
+        assert_eq!(freeze_file(&leaf), "1", "the refused thaw left the leaf running");
+        assert_logged_once(mark, "stays frozen", log::Level::Warn);
+        child.kill_tree().await.expect("kill the tree");
+        drop(stdin);
     });
 }
 

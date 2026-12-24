@@ -193,6 +193,7 @@ fn an_unvouched_tree_is_in_the_cleanup() {
                     source: None,
                 }),
             })),
+            process_unread: false,
         };
         let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
         let fake = fake

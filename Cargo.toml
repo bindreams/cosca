@@ -2,6 +2,7 @@
 name = "cosca"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 description = "Unified cross-platform subprocess management: spawning, stdio, process trees, stable identity, and elevation."
 license.workspace = true
@@ -20,6 +21,8 @@ members = ["cosca-path"]
 [workspace.package]
 version = "0.11.0"
 edition = "2021"
+# The oldest Rust that builds both crates; ci.yaml's `msrv` job checks it.
+rust-version = "1.89"
 authors = ["Anna Zhukova"]
 license = "Apache-2.0"
 repository = "https://github.com/bindreams/cosca"
@@ -41,6 +44,7 @@ allow_attributes_without_reason = "deny"
 
 [package.metadata.docs.rs]
 all-features = true
+# One per OS. .github/scripts/msrv.py also checks the minimum Rust version for these.
 targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
 
 [features]

@@ -49,6 +49,36 @@ jobs:
         env:
           SKIP: cargo-doc
 
+  # Cargo.toml's `rust-version`, with `cargo check` alone: no build, no tests.
+  msrv:
+    name: Check (minimum Rust version)
+    runs-on: ubuntu-latest
+    # A failure bound for a hang.
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Read the minimum Rust version and its targets
+        id: msrv
+        run: |
+          version="$(python3 .github/scripts/msrv.py version)"
+          targets="$(python3 .github/scripts/msrv.py targets)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+          targets: ${{ steps.msrv.outputs.targets }}
+
+      - uses: j178/prek-action@1382ad72dea72f9d53832f2bcb65b3e87a947204 # v3.0.1
+        with:
+          prek-version: 0.5.10
+          install-only: true
+
+      - name: Check
+        run: prek run --hook-stage manual msrv-check --all-files
+
   # cosca-path's Win32 conversions must hold under Windows 10's device-name rules as well as
   # Windows 11's (`a\com1` is COM1 under the old rules). The test matrix's Windows runners all
   # have the new rules; Server 2022 (build 20348) still has the old ones.
@@ -180,6 +210,18 @@ jobs:
 
       - name: Build
         run: cargo build --locked --target ${{ matrix.target }}
+
+      # The `X64_EMULATION` group's child. Static CRT, so it needs no x64 runtime DLL on the runner.
+      - name: Build the x64 test child (Windows ARM64)
+        if: matrix.os == 'windows' && matrix.arch == 'arm64'
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo build --locked --target x86_64-pc-windows-msvc --bin cosca_testbin_held_start
+          child="$PWD/target/x86_64-pc-windows-msvc/debug/cosca_testbin_held_start.exe"
+          echo "COSCA_TESTCFG_X64_HELD_START=$(cygpath -w "$child")" >> "$GITHUB_ENV"
 
       # Each nextest step is a build step (unbounded: compile time varies with the cache) and a run
       # step bounded above the suite's per-test bound in `.config/nextest.toml` (5 x 60s + 1s grace)
@@ -332,25 +374,16 @@ jobs:
 
       # Release lane (debug_assertions off): exercises the calm-release arm of the
       # should_panic oracles in the macOS-gated kinfo_tests.rs, and the Linux cgroup tests of what
-      # release builds do where debug builds assert a broken precondition instead.
+      # release builds do where debug builds assert a broken precondition instead. The `tokio`
+      # feature only adds tests.
       - name: Build unit tests (release — debug_assertions off)
         if: matrix.os == 'darwin' || matrix.os == 'linux'
-        run: cargo nextest run --locked --no-run --release --lib --target ${{ matrix.target }} --profile ci
+        run: cargo nextest run --locked --no-run --release --lib --features tokio --target ${{ matrix.target }} --profile ci
 
       - name: Unit tests (release — debug_assertions off)
         if: matrix.os == 'darwin' || matrix.os == 'linux'
         timeout-minutes: 10
-        run: ${{ matrix.nextest }} release cargo nextest run --locked --release --lib --target ${{ matrix.target }}
-
-
-      - name: Build unit tests (release — debug_assertions off, tokio feature)
-        if: matrix.os == 'darwin' || matrix.os == 'linux'
-        run: cargo nextest run --locked --no-run --release --lib --features tokio --target ${{ matrix.target }} --profile ci
-
-      - name: Unit tests (release — debug_assertions off, tokio feature)
-        if: matrix.os == 'darwin' || matrix.os == 'linux'
-        timeout-minutes: 10
-        run: ${{ matrix.nextest }} release-tokio cargo nextest run --locked --release --lib --features tokio --target ${{ matrix.target }}
+        run: ${{ matrix.nextest }} release cargo nextest run --locked --release --lib --features tokio --target ${{ matrix.target }}
 
       # The tracer tests with `debug_assertions` off too.
       - name: Run the tracer tests (release — debug_assertions off)

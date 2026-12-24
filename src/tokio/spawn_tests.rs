@@ -200,6 +200,80 @@ fn a_spawn_dropped_after_its_task_finished_drops_the_child_off_the_runtime_threa
     assert_eq!(id.is_alive(), Liveness::Dead, "the dropped child is killed and reaped");
 }
 
+/// The failure of a spawn whose future was dropped is in no call's answer, so it is warned of, once, whether
+/// the drop came before the spawn ran or after it ended.
+///
+/// Mutants: a failure whose future was dropped first is not reported; one that had ended first is not; the
+/// one report is made twice.
+#[skuld::test]
+fn the_failure_of_a_spawn_whose_future_was_dropped_is_warned_of_once() {
+    use crate::tokio::test_runtime::{drop_unread, Unread};
+
+    crate::log_capture::install();
+    for when in [Unread::BeforeTheTask, Unread::AfterTheTask] {
+        let mark = crate::log_capture::mark();
+        let mut cmd = tokio_command(Console::Hidden);
+        cmd.executable("cosca-no-such-program-1092");
+        drop_unread(when, || cmd.spawn());
+
+        // By the warn's own words: a Unix error for a missing program does not name it.
+        let levels = crate::log_capture::levels_since(mark, "after its future was dropped");
+        assert_eq!(levels, [log::Level::Warn], "{when:?}");
+    }
+}
+
+/// The warn for a failed spawn whose future was dropped is the whole error the caller would have got: the
+/// teardown's failure beside the cause. The attach's resume and the job's kill after it are made to fail, on
+/// the pool thread that runs the spawn.
+///
+/// Mutant: only the cause is reported.
+#[cfg(windows)]
+#[skuld::test]
+fn the_warn_of_a_dropped_spawn_names_its_teardowns_failure_beside_its_cause() {
+    use crate::containment::windows::fault::{force_next, set_before_job_kill, Step};
+    use crate::tokio::test_runtime::{drop_unread, Unread};
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE};
+
+    crate::log_capture::install();
+    for when in [Unread::BeforeTheTask, Unread::AfterTheTask] {
+        let mark = crate::log_capture::mark();
+        let (stdin, _writer) = held_writer_stdin();
+        let mut cmd = tokio_command(Console::Hidden);
+        cmd.args(BLOCKER_ARGV.iter().copied());
+        cmd.stdin(stdin).expect("stdin");
+        cmd.contain();
+        drop_unread(when, || {
+            // Queued ahead of the spawn's task, on the pool's one thread. The faults are that thread's, so
+            // their guards are not dropped: each is spent by the spawn.
+            drop(::tokio::task::spawn_blocking(|| {
+                std::mem::forget(force_next(Step::Resume, ERROR_ACCESS_DENIED.0));
+                std::mem::forget(set_before_job_kill(|| {
+                    std::mem::forget(force_next(Step::JobKill, ERROR_INVALID_HANDLE.0));
+                }));
+            }));
+            cmd.spawn()
+        });
+
+        let marker = "after its future was dropped";
+        let warned = crate::log_capture::records_since(mark, marker);
+        assert_eq!(warned.len(), 1, "{when:?}: {warned:?}");
+        for part in [
+            "the program may have started",
+            "(os error 5)",
+            "; cleanup: [(1) ",
+            " by its job failed: ",
+            "(os error 6)",
+        ] {
+            assert!(warned[0].contains(part), "{when:?}: no {part:?} in {:?}", warned[0]);
+        }
+        assert_eq!(
+            crate::log_capture::levels_since(mark, marker),
+            [log::Level::Warn],
+            "{when:?}"
+        );
+    }
+}
+
 /// An awaited kill of a Windows raw tree-walk spawn settles the exited root, which a delivered kill
 /// recorded as ended, through the kernel the spawn was started with: the settlement reads the root's
 /// `creation_token` through the wait's kernel. The handle's kill is a stated `terminate` that ends
