@@ -1283,7 +1283,9 @@ impl Command {
     /// `-Zon-broken-pipe=error` or `=inherit` still gets that here, where std would pass the parent's
     /// disposition.
     ///
-    /// The call returns once the program has started or the child has ended.
+    /// The call returns once the program has started or the child has ended. If a signal ends the child before
+    /// the program starts, the spawn fails with an error that says the program never ran. In the last moment
+    /// before that start it can instead succeed, and the child's wait reports the signal.
     ///
     /// # Linux
     ///
@@ -1294,9 +1296,6 @@ impl Command {
     /// - `SIGTSTP`, `SIGTTIN` and `SIGTTOU` do nothing, because a stopped child would hold up this process.
     ///   After a Ctrl-Z in that moment this process stops as usual, and the program starts and runs on.
     /// - `SIGPIPE` may do nothing if this process ignores it, as a Rust program does by default.
-    ///
-    /// If a signal ends the child, the spawn fails with an error that says the program never ran. In the
-    /// last moment before the program starts it can instead succeed, and the child's wait reports the signal.
     ///
     /// A child held up before the program starts, by a `SIGSTOP` or by a directory on a network mount that
     /// does not answer, holds up this call and every other spawn of this process. The calling thread takes no

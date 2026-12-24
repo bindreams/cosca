@@ -927,8 +927,8 @@ fn holders_swept(failed: Option<&Error>) -> String {
 /// # Waiting
 ///
 /// This blocks while a spawn on another thread holds the lock. On Linux that can last until that spawn's
-/// child has reached its `exec`. While you hold the guard, every cosca spawn in the process may wait for you, so do
-/// not wait for anything under it, above all not for a thread that spawns through cosca.
+/// child has reached its `exec`. While you hold the guard, every cosca spawn in the process may wait for
+/// you, so do not wait for anything under it, above all not for a thread that spawns through cosca.
 ///
 /// In async code, take the guard and start the program in one `tokio::task::spawn_blocking` closure, and do
 /// not hold the guard across an `.await`.

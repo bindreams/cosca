@@ -57,7 +57,8 @@ fn a_failed_exec_is_an_error_with_two_of_fds_0_to_2_closed() {
             let (out, err) = (dir.path().join("out"), dir.path().join("err"));
             let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
             if program == MISSING {
-                cmd.args([program]);
+                // Exactly named, so that no search refuses it before the exec.
+                cmd.raw_executable(program).arg("missing");
             } else {
                 cmd.args([program, "-c", "echo out; echo err >&2"]);
             }
