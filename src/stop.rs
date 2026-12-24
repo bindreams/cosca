@@ -349,7 +349,8 @@ pub(crate) async fn default_with<D: StopWaits>(driver: &D, target: &StopTarget<'
 ///   leaf's `cgroup.freeze` and `cgroup.kill`. A caller that can no longer write them (its credentials
 ///   changed after the spawn) gets the kernel's refusal, and nothing is sent.
 /// - **A thaw the kernel refuses** leaves the tree frozen until `kill_tree` ends it or something writes `0`
-///   to the leaf's `cgroup.freeze`. It is the call's error.
+///   to the leaf's `cgroup.freeze`. It is the error of `terminate_tree`. In `graceful_shutdown_tree`
+///   it is logged at `warn` instead, and `send_signal` returns the send's own result.
 ///
 /// # Elevation fronts
 ///
@@ -373,8 +374,10 @@ pub(crate) async fn default_with<D: StopWaits>(driver: &D, target: &StopTarget<'
 ///
 /// A refused send, or one the OS refused, as [`Child::terminate`](crate::Child::terminate) answers it. On
 /// a cgroup tree, with nothing sent: a refused or failed freeze, a timeout that passed before the tree froze
-/// ([`Error::TimedOut`]), and a shutdown's grace that did ([`Error::Containment`]). After the send, a failed
-/// thaw, below the send's own error when that failed too.
+/// ([`Error::TimedOut`]), and a shutdown's grace that did ([`Error::Containment`]). In `terminate_tree`, after
+/// the send, a failed thaw, below the send's own error when that failed too. A stop action that answers
+/// something else in place of this error is the only one that knew it: see
+/// [`Command::graceful_stop`](crate::Command::graceful_stop).
 #[cfg(unix)]
 pub fn send_signal(target: &StopTarget<'_>, signal: crate::Signal) -> Result<(), Error> {
     crate::child::graceful::shutdown::run_ready(send_signal_with(
@@ -415,8 +418,8 @@ pub(crate) async fn send_signal_with<D: StopWaits>(
 /// member forks between the listing and its signal. The wait for the freeze ends by
 /// [`StopTarget::freeze_bound`]. Where the freeze falls short, nothing is sent, with no fallback to an
 /// unfrozen send, and the shortfall is the call's error, which [`StopTarget::note_unfrozen`] records. A
-/// thaw that fails after the send is its error, below the send's when that failed too; a graceful shutdown,
-/// which can go on to succeed, also logs it at `warn`.
+/// thaw that fails after the send is `terminate_tree`'s error, below the send's when that failed too; in a
+/// graceful shutdown it is logged here, at `warn`, and the answer is the send's.
 #[cfg(target_os = "linux")]
 async fn send_frozen<D: StopWaits>(
     driver: &D,
@@ -448,7 +451,10 @@ async fn send_frozen<D: StopWaits>(
     };
     let call = format!("send_signal({})", target.pid());
     if matches!(target.scope(), Scope::Tree(TreeCall::Shutdown { .. })) {
+        // Here, since no later point sees every end of the call: the action may not return the error, a later
+        // refused send may end the call, and an async call may be dropped in its grace.
         log::warn!("{call}: {}", crate::error::Report(&thaw));
+        return sent;
     }
     Err(match sent {
         Ok(()) => thaw,

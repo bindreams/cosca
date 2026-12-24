@@ -772,9 +772,14 @@ impl Command {
     /// ends `terminate` and `terminate_tree` with it, and ends the shutdown calls before their grace is
     /// waited, with the child left running for the caller to [`kill`](crate::Child::kill), unless the
     /// action's last prepared send went out, in which case a `graceful_shutdown_tree` goes on to its
-    /// grace and sweep and keeps the error as its cooperative error. A timed shutdown goes on to its kill after
-    /// the deadline's `TimedOut` too; see
+    /// grace and sweep and keeps the error as its cooperative error. When the last prepared send met a
+    /// cgroup tree's freeze that fell short, and none went out (see `stop::send_signal`), a
+    /// `graceful_shutdown_tree` goes straight to its sweep, which kills the tree. A timed shutdown goes on to
+    /// its kill after the deadline's `TimedOut` too; see
     /// [`graceful_shutdown_timeout`](crate::Child::graceful_shutdown_timeout).
+    ///
+    /// An action that answers `Ok`, or an error of its own, in place of a prepared function's error is the
+    /// only one that knew the cause: return that error, or make it the `source` of yours.
     ///
     /// ```no_run
     /// # #[cfg(unix)] fn demo() -> Result<(), cosca::error::Error> {
