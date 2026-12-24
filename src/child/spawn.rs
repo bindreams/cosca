@@ -85,9 +85,7 @@ fn spawn_over(
     let env = windows_raw::spawn_env(cmd).not_started()?;
     // A Unix spawn reads this process's environment once, here: the elevation backend's `PATH`, the
     // nesting marker, the `PATH` searched and the child's environment are all made from this reading,
-    // so another thread's `set_var` is either wholly in it or wholly absent. Of a name it carries twice,
-    // when nothing changes the environment a Linux child gets every entry and a macOS child the first;
-    // when an env op or the nesting marker changes it, each child gets one entry, the last.
+    // so another thread's `set_var` is either wholly in it or wholly absent.
     #[cfg(unix)]
     let inherited: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
     // Elevation runs BEFORE spawn_unelevated's std::mem::take(cmd.fds_mut()), so the
@@ -1026,19 +1024,15 @@ pub(crate) fn build_std_command(cmd: &Command, env: &windows_raw::SpawnEnv) -> R
     Ok(std_cmd)
 }
 
-/// macOS: the program of `exec` with the environment `env` names, one entry per name
-/// ([`child_env::one_per_name`]), stopped by its exec if `cmd` asks for a start-suspended child.
+/// macOS: the program of `exec` with the environment `env` names, stopped by its exec if `cmd` asks for a
+/// start-suspended child.
 #[cfg(target_os = "macos")]
 fn program_for(
     cmd: &Command,
     exec: &program::Exec,
     env: &[(std::ffi::OsString, std::ffi::OsString)],
 ) -> Result<program::Program, Error> {
-    let env = child_env::one_per_name(env);
-    let program = program::Program::of(
-        exec,
-        env.iter().map(|(&key, &value)| (key.to_owned(), value.to_owned())),
-    )?;
+    let program = program::Program::of(exec, env.iter().cloned())?;
     if cmd.flags_request().suspended == Some(crate::Suspension::StartSuspended) {
         program.start_suspended()
     } else {

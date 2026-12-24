@@ -2,6 +2,7 @@
 //! and the child only execs what was found. One test per lookup rule.
 
 use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -230,7 +231,8 @@ const TWICE_CASE_ENV: &str = "COSCA_TESTCFG_LOOKUP_PATH_TWICE_CASE";
 /// contained root's, which carries the nesting marker, gets the sorted map, whose one `PATH` is the
 /// last. Each case runs in a fresh re-exec: the environment is process-wide.
 ///
-/// Mutant: the program is searched over the environment as an unmarked spawn would have it.
+/// Mutants: the program is searched over the environment as an unmarked spawn would have it; a child
+/// gets one entry of a name.
 #[skuld::test]
 fn the_program_found_is_in_the_path_the_child_gets() {
     if !crate::test_child::is_marked_fixture_reexec(TWICE_MARKER) {
@@ -262,12 +264,29 @@ fn the_program_found_is_in_the_path_the_child_gets() {
         other => panic!("no case {other:?}"),
     };
     assert_eq!(exit_code(cmd), Some(want), "{case}");
+
+    if case == "plain" {
+        let mut env = command();
+        env.args(["/usr/bin/env"]);
+        let out = env.output().expect("run env");
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let paths: Vec<&[u8]> = out
+            .stdout
+            .split(|&b| b == b'\n')
+            .filter(|line| line.starts_with(b"PATH="))
+            .collect();
+        let entry = |dir: &Path| [b"PATH=", dir.as_os_str().as_bytes()].concat();
+        assert_eq!(
+            paths,
+            [entry(first.path()), entry(last.path())],
+            "the child's own entries"
+        );
+    }
 }
 
 /// Replaces this process's environment with its own, but `PATH` twice: `first`, then `last`. A
 /// throwaway re-exec: nothing else reads the environment meanwhile.
 fn install_environment_with_path_twice(first: &Path, last: &Path) {
-    use std::os::unix::ffi::OsStrExt;
     let entry = |key: &[u8], value: &[u8]| {
         std::ffi::CString::new([key, b"=", value].concat()).expect("no NUL in an environment entry")
     };
