@@ -1,5 +1,5 @@
-//! The stored form of a session. The literals are the format, written by hand: a file written by an earlier
-//! release holds them.
+//! The stored form of a session. The literals are the format, written by hand: stored files hold them, so a later
+//! release must still match.
 
 use super::session_tests::{linux_session, refused_kind};
 use super::{Boot, Session};

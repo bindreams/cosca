@@ -373,8 +373,7 @@ impl ProcessId {
         self.pid
     }
 
-    /// The key, for the arguments of the Windows console-event proxy and for tests that compare it with a
-    /// stated one. Nothing orders by it: that is [`OrderKey`]'s.
+    /// The key. Ordering is by [`OrderKey`], never by this.
     #[cfg(any(windows, test))]
     pub(crate) fn key(&self) -> Key {
         self.key

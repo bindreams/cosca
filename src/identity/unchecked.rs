@@ -9,9 +9,8 @@ use crate::error::Error;
 /// through [`check`](Self::check) or [`assume_current_session`](Self::assume_current_session), and in no other way.
 ///
 /// With the `serde` feature a `ProcessId` is `Serialize` and this type is `Deserialize`, in one form: the pid and
-/// its key. The key says what its number is; that is part of the key, not of the session. Decode the [`Session`]
-/// first, and [`check`](Session::check) it: a file of another version or platform may hold ids this build cannot
-/// decode.
+/// its key. Decode the [`Session`] first, and [`check`](Session::check) it: a file of another version or platform
+/// may hold ids this build cannot decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(try_from = "StoredId"))]
 pub struct UncheckedProcessId(ProcessId);
@@ -61,7 +60,7 @@ fn can_be_held(pid: RawPid) -> bool {
 }
 
 impl UncheckedProcessId {
-    /// The one way in, for a decoded id and for the console-event proxy's arguments.
+    /// The one way in.
     #[cfg(any(windows, feature = "serde", test))]
     pub(crate) fn new(pid: RawPid, key: Key) -> Result<UncheckedProcessId, InvalidPid> {
         if can_be_held(pid) {

@@ -5,7 +5,7 @@ use crate::error::{Error, SessionErrorKind};
 
 /// The format of a [`Session`] and of the ids stored with it. A new kind of key, a new meaning of one, and a new
 /// field that decides whether an id is admitted each need another version: a reader ignores a field it does not
-/// know. 1 to 3 were the formats of a record that held one id together with its session.
+/// know. 1 to 3 are taken by the older one-id records.
 pub(super) const SESSION_VERSION: u32 = 4;
 
 /// Which boot, and whose word that is.
@@ -37,8 +37,8 @@ impl Boot {
 }
 
 /// What ids written on this host are relative to: the format version, the platform, the boot, and on Linux the
-/// pid and time namespaces. Store one beside a batch of ids, read by the process that read the ids. The caller
-/// writes the file, atomically.
+/// pid and time namespaces. Store one beside each batch of ids, taken by the process that read those ids. The
+/// caller writes the file, atomically.
 ///
 /// Decode it before the ids and [`check`](Self::check) it: a file of another version or platform may hold ids
 /// this build cannot decode. Then [`check`](super::UncheckedProcessId::check) each id. If the stored session equals

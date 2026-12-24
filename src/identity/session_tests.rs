@@ -29,7 +29,12 @@ fn but(change: impl FnOnce(&mut Session)) -> Session {
 
 /// The kind `stored.check()` refuses with while `live` is current. Its error names both sessions.
 pub(in crate::identity) fn refused_kind(stored: &Session, live: &Session) -> SessionErrorKind {
-    let e = stored.check_against(Ok(live.clone())).expect_err("the sessions differ");
+    kind_of_refusal(stored.check_against(Ok(live.clone())), stored, live)
+}
+
+/// The kind in `answer`, a refusal of `stored` while `live` is current. Its error names both sessions.
+fn kind_of_refusal(answer: Result<(), Error>, stored: &Session, live: &Session) -> SessionErrorKind {
+    let e = answer.expect_err("the sessions differ");
     let Error::Session {
         kind,
         detail,
@@ -266,6 +271,23 @@ fn the_current_session_passes_its_own_check() {
     session.check().expect("it was just read here");
 }
 
+/// The public `check` compares with the session this process runs in.
+///
+/// Mutants: `check` always returns `Ok`; it compares the session with itself.
+#[skuld::test]
+fn check_refuses_a_session_that_is_not_the_current_one() {
+    let live = Session::current().expect("this session");
+    // Not the boot: a container's own boot id gives another kind.
+    let stored = Session {
+        platform: "another platform".into(),
+        ..live.clone()
+    };
+    assert_eq!(
+        kind_of_refusal(stored.check(), &stored, &live),
+        SessionErrorKind::ForeignPlatform
+    );
+}
+
 #[skuld::test]
 fn two_reads_of_the_current_session_are_equal() {
     assert_eq!(
@@ -274,8 +296,7 @@ fn two_reads_of_the_current_session_are_equal() {
     );
 }
 
-/// A session that could not be read says which file and why. A blank boot id is one too: a container runtime
-/// that binds `/dev/null` over the file makes the read succeed, and an empty id would equal that of the next boot.
+/// A session that could not be read says which file and why. A blank boot id is one too.
 ///
 /// Mutants: a blank boot id is kept; the cause is dropped.
 #[cfg(target_os = "linux")]

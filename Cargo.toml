@@ -60,7 +60,7 @@ thiserror = "2"
 log = "0.4"
 # Zeroize the password held for Auth::Stdin so it never lingers in freed memory.
 zeroize = "1"
-# Only the identity types use it: ProcessId, UncheckedProcessId and Session.
+# Only the identity types use it.
 serde = { version = "1", optional = true, features = ["derive"] }
 # `macros` is required by the library, not only tests: `communicate` uses `tokio::try_join!`,
 # which is gated behind tokio's `macros` feature. `net`: `AsyncFd` (the death-watch

@@ -97,9 +97,9 @@ pub enum ElevationErrorKind {
     CommandTooLong,
 }
 
-/// Why the current [`Session`](crate::identity::Session) could not be read, or what was stored with another one
-/// is refused: the session by [`Session::check`](crate::identity::Session::check), an id by
-/// [`UncheckedProcessId::check`](crate::identity::UncheckedProcessId::check).
+/// Why the current [`Session`](crate::identity::Session) could not be read, or why a stored session
+/// ([`Session::check`](crate::identity::Session::check)) or id
+/// ([`UncheckedProcessId::check`](crate::identity::UncheckedProcessId::check)) is refused.
 ///
 /// No variant says whether the process runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -112,8 +112,7 @@ pub enum SessionErrorKind {
     #[error("stored on another platform")]
     ForeignPlatform,
     /// The stored session has this version and platform but lacks its boot or has a blank one, or on Linux lacks its
-    /// pid namespace. cosca always writes both, so the file was damaged, edited or written by another program. The
-    /// error's `detail` shows the session.
+    /// pid namespace. cosca always writes both, so the file was damaged, edited or written by another program.
     #[error("the stored session is incomplete")]
     Incomplete,
     /// The ids were stored in another boot. A key of that boot can be another process's in this one.

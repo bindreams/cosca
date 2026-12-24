@@ -2,7 +2,6 @@
 
 use super::UncheckedProcessId;
 use crate::error::{Error, SessionErrorKind};
-use crate::identity::session::Boot;
 use crate::identity::{Existence, Key, Liveness, ProcessId, Session};
 #[cfg(target_os = "linux")]
 use crate::test_groups::{namespaces, Group};
@@ -43,14 +42,15 @@ fn check_says_nothing_about_whether_the_process_still_runs() {
 fn an_id_of_another_session_is_refused_with_both_sessions_in_the_error() {
     let live = Session::current().expect("this session");
     let mut other = live.clone();
-    other.boot = Some(Boot::Kernel("another boot".into()));
+    // Not the boot: a container's own boot id gives another kind.
+    other.platform = "another platform".into();
     let e = stored(ProcessId::current())
         .check(&other)
-        .expect_err("another boot's id");
+        .expect_err("another platform's id");
     let Error::Session { kind, detail, source } = &e else {
         panic!("got {e:?}");
     };
-    assert_eq!(*kind, SessionErrorKind::ForeignBootSession);
+    assert_eq!(*kind, SessionErrorKind::ForeignPlatform);
     assert!(source.is_none(), "{source:?}");
     assert!(detail.contains(&format!("{other:?}")), "the stored one: {detail}");
     assert!(detail.contains(&format!("{live:?}")), "the current one: {detail}");
