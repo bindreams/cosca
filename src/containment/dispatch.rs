@@ -73,7 +73,7 @@ pub(crate) fn kill_group_through_pidfd(
     use nix::errno::Errno;
     let root = crate::containment::root::RootPidfd { fd: pidfd, kernel };
     let named = crate::child::spawn::named(pid);
-    match crate::containment::unix::group_send(root, libc::SIGKILL) {
+    match crate::containment::unix::group_send(root, Some(nix::sys::signal::Signal::SIGKILL)) {
         None => return Err(GroupUnkilled::NoFlag),
         Some(Ok(())) => log::debug!("spawn teardown: sent SIGKILL to the process group of {named} through its pidfd"),
         Some(Err(Errno::ESRCH)) => log::debug!("spawn teardown: the process group of {named} has no member left"),
@@ -126,6 +126,21 @@ impl Prepared {
                 report = crate::error::Report(&e)
             );
         }
+    }
+
+    /// macOS: the marker, when the child is a contained root with one, as a tree that names its members
+    /// by the marker pipe alone: its holders, not its process group nor the processes its root's pid
+    /// parents. The tree of a root that is not shown ours, or has no box.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn marker_holders(self) -> Option<crate::containment::Tree> {
+        if self.mode.is_none() || !self.is_root {
+            return None;
+        }
+        self.marker.map(|marker| {
+            crate::containment::Tree::contained(crate::containment::Mechanism::Marker(
+                crate::containment::fdmarker::Marker::without_root(marker),
+            ))
+        })
     }
 
     /// Linux: the cgroup leaf this spawn made, if it made one, for the spawn to record the child's
@@ -450,7 +465,8 @@ impl DropView {
 /// Beside the state, the record that the root ended ([`root_ended`](Self::root_ended)), which holds
 /// whatever the state: a kill can end the root and leave a member running; and the members the kills
 /// reached on a tree whose drain edge does not prove them gone, or that has none
-/// ([`reached`](Self::reached)), which a later kill of a `Killed` tree waits for beside the edge.
+/// ([`reached`](Self::reached)), which a later kill of a `Killed` tree waits for beside the edge. A member with no
+/// identity is not among them; see [`Locked::unidentified`].
 #[derive(Debug, Default)]
 pub(crate) struct TreeKilled {
     state: std::sync::Mutex<Locked>,
@@ -458,7 +474,7 @@ pub(crate) struct TreeKilled {
     kill_ended: std::sync::Condvar,
     /// Set once the root is known not to run, and never cleared: an ended root does not run again.
     root_ended: RootEnded,
-    /// Every member a kill of this handle reached by identity, on a tree whose drain edge does not prove
+    /// Every member a kill of this handle reached and has an identity for, on a tree whose drain edge does not prove
     /// them gone ([`DrainEdge::proves_exit`](crate::containment::drain_edge::DrainEdge::proves_exit)). Written
     /// before the settlement that may make the tree `Killed` (a re-kill's under its lock), so a reader
     /// that sees `Killed` sees them. Never cleared: each was sent `SIGKILL`, so a wait for it waits for
@@ -555,12 +571,35 @@ impl CallList {
     }
 }
 
-/// What [`TreeKilled`]'s lock guards: the settlement, and whether a kill of the tree is under way.
+/// What [`TreeKilled`]'s lock guards: the settlement, whether a kill of the tree is under way, and whether the last
+/// one left a member that only another kill finds.
 #[derive(Debug, Default)]
 struct Locked {
     state: TreeState,
     /// A kill claimed the tree and has not ended ([`TreeKilled::claim`]).
     killing: bool,
+    /// The record of the last kill that ran, if it reached a member with no identity
+    /// ([`MemberName::InGroup`](crate::containment::MemberName)). The member's number is not kept, so while the
+    /// record is not [`seen`](UnidentifiedKill::seen) a kill that waits kills the tree again to find it, also over a
+    /// `Killed` tree.
+    unidentified: Option<UnidentifiedKill>,
+}
+
+/// The record that one kill reached a member with no identity. The kill makes it, and its wait
+/// ([`UnrootedWait::records_exits_in`](crate::containment::UnrootedWait::records_exits_in)) ends it. Each kill has its
+/// own, so a wait says nothing of a member that a later kill reached.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct UnidentifiedKill(std::sync::Arc<std::sync::OnceLock<()>>);
+
+impl UnidentifiedKill {
+    /// Every member with no identity that the kill reached has exited, so none is left to find.
+    pub(crate) fn record_seen(&self) {
+        _ = self.0.set(());
+    }
+
+    fn seen(&self) -> bool {
+        self.0.get().is_some()
+    }
 }
 
 /// A graceful shutdown of the tree while it walks and sweeps. However it ends, a dropped async call included,
@@ -578,7 +617,8 @@ impl Drop for ShutdownCall<'_> {
 
 /// How a kill of the tree may go ([`TreeKilled::claim`]).
 pub(crate) enum KillClaim<'a> {
-    /// The tree is killed: the kill sends nothing.
+    /// The tree is killed, and the kill sends nothing: it does not wait, or every member the last kill reached has
+    /// an identity to wait by or was seen to exit.
     Killed,
     /// The kill is this caller's to send and settle; it ends when the claim drops.
     Claimed(ClaimedKill<'a>),
@@ -745,10 +785,11 @@ impl TreeKilled {
     }
 
     /// Claims the tree's one kill: [`Killed`](KillClaim::Killed) for a tree already killed, else the
-    /// claim, which this caller settles before it drops. While another caller's claim is held, it waits
-    /// for that kill to end and decides from what it settled: a kill that failed leaves the tree to this
-    /// caller.
-    pub(crate) fn claim(&self) -> KillClaim<'_> {
+    /// claim, which this caller settles before it drops. A kill that waits (`kind`) claims a killed tree too where
+    /// the last kill reached a member with no identity that its wait has not seen exit ([`Locked::unidentified`]).
+    /// While another caller's claim is held, it waits for that kill to end and decides from what it settled: a kill
+    /// that failed leaves the tree to this caller.
+    pub(crate) fn claim(&self, kind: crate::containment::KillTree) -> KillClaim<'_> {
         let mut locked = self.lock();
         while locked.killing {
             #[cfg(test)]
@@ -758,11 +799,19 @@ impl TreeKilled {
                 .wait(locked)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        if locked.state.vouching == Vouching::Killed {
+        let unseen = locked.unidentified.as_ref().is_some_and(|kill| !kill.seen());
+        let kills_again = unseen && matches!(kind, crate::containment::KillTree::Waiting);
+        if locked.state.vouching == Vouching::Killed && !kills_again {
             return KillClaim::Killed;
         }
         locked.killing = true;
         KillClaim::Claimed(ClaimedKill(self))
+    }
+
+    /// Records whether the kill that ran under `_claim` reached a member with no identity
+    /// ([`Locked::unidentified`]): `unidentified` is then the record its wait ends. Called before the kill's settlement.
+    pub(crate) fn record_unidentified(&self, _claim: &ClaimedKill<'_>, unidentified: Option<UnidentifiedKill>) {
+        self.lock().unidentified = unidentified;
     }
 
     pub(crate) fn status(&self) -> TreeStatus {
@@ -835,14 +884,11 @@ impl TreeKilled {
     /// Records `members`, which a kill of this handle reached, for a later kill of the tree once it is
     /// `Killed` ([`reached`](Self::reached)). Called only for a tree whose drain edge does not prove its
     /// members gone, before the kill's settlement.
-    pub(crate) fn record_reached(&self, members: &[crate::identity::ProcessId]) {
-        if members.is_empty() {
-            return;
-        }
+    pub(crate) fn record_reached(&self, members: impl IntoIterator<Item = crate::identity::ProcessId>) {
         self.reached
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend_from_slice(members);
+            .extend(members);
     }
 
     /// The members the kills of this handle reached ([`record_reached`](Self::record_reached)): a kill
@@ -1636,7 +1682,7 @@ impl TreeKilled {
             killed_again.is_empty() || mechanism.is_none_or(|mechanism| mechanism.drain_edge().is_none()),
             "only a mechanism with no drain edge kills again"
         );
-        self.record_reached(&killed_again);
+        self.record_reached(killed_again.iter().copied());
         *state = after;
         Settled { answer, killed_again }
     }
@@ -1731,7 +1777,7 @@ pub(crate) enum UnixSetup {
     /// Add the `setsid` step to the spawn's in-child hook (ContainMode::Session). Must NOT be
     /// combined with ProcessGroup on the same Command (EPERM on a session leader).
     Session,
-    /// Apply `process_group(0)` (ContainMode::Strongest or default).
+    /// Add the process group step to the spawn's in-child steps (ContainMode::Strongest or default).
     ProcessGroup,
     /// Apply NO pre-spawn grouping (ContainMode::TreeWalk). TreeWalk's whole
     /// point is to catch children that `setsid`/`setpgid` out of a process group,
@@ -1844,7 +1890,7 @@ pub(crate) fn child_marker_op(req: &ContainRequest, marker_present: bool) -> Mar
     reason = "each Unix platform reads its own subset of the arguments"
 )]
 pub(crate) fn prepare(
-    #[cfg(not(target_os = "linux"))] std_cmd: &mut std::process::Command,
+    #[cfg(windows)] std_cmd: &mut std::process::Command,
     #[cfg(unix)] steps: &mut crate::child::spawn::in_child::InChild,
     req: &ContainRequest,
     marker_present: bool,
@@ -2002,12 +2048,12 @@ pub(crate) fn prepare(
 
     // Non-Linux Unix: process group or session (mutually exclusive).
     // Mechanism selection via `unix_setup_for`: Session → setsid only;
-    // Strongest (= ProcessGroup on macOS) → process_group(0).
+    // Strongest (= ProcessGroup on macOS) → the process group step.
     #[cfg(all(unix, not(target_os = "linux")))]
     if is_root && mode.is_some() {
         match unix_setup_for(mode) {
             UnixSetup::Session => crate::containment::unix::set_session(steps),
-            UnixSetup::ProcessGroup => crate::containment::unix::set_process_group(std_cmd),
+            UnixSetup::ProcessGroup => steps.process_group(),
             UnixSetup::None => {} // TreeWalk: no pre-spawn grouping (identity teardown)
         }
     }
@@ -2083,6 +2129,9 @@ pub(crate) struct AttachFailure {
     /// Boxed so that a `Result` of an `AttachFailure` stays small (`clippy::result_large_err`).
     #[cfg(windows)]
     pub(crate) proven: Option<Box<crate::containment::windows::ProvenRoot>>,
+    /// Windows: what the root's job did to it, which says what the caller still owes it.
+    #[cfg(windows)]
+    pub(crate) job_end: crate::containment::windows::JobEnd,
 }
 
 /// The not-started failure of a child that is not in its leaf (`reason`, in the leaf at `path`), or
@@ -2172,6 +2221,8 @@ impl From<Error> for AttachFailure {
             not_started: false,
             #[cfg(windows)]
             proven: None,
+            #[cfg(windows)]
+            job_end: crate::containment::windows::JobEnd::NoJob,
         }
     }
 }
@@ -2308,7 +2359,7 @@ fn attach_tree(
     // For Session: setsid was called pre-spawn (not process_group(0)); the child
     // is a session leader with pgid == pid. Teardown via killpg is identical —
     // the group mechanism is reused since the pgroup == session leader's pid.
-    // For Strongest (= ProcessGroup on macOS): process_group(0) was called pre-spawn.
+    // For Strongest (= ProcessGroup on macOS): the child's process group step ran before exec.
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         if prepared.mode.is_some() {

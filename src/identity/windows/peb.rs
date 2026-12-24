@@ -4,9 +4,11 @@
 //! the parameters block is documented, so the layout is taken from public listings and pinned by the
 //! tests that read real processes.
 //!
-//! [`read_peb`] is the one read of a word of another process's PEB. [`start_state`] takes the facts in an
-//! order, each in a read of its own, a later one only after an earlier one has made it stable; it is the
-//! read, of a child native to the host, the stop's proxy route decides whether the child had set its
+//! A 32-bit process on a 64-bit host has two PEBs. Its start-up state is in the 32-bit one ([`Layout::X86`]):
+//! the native one reads as finished while the 32-bit loader has not begun (measured).
+//!
+//! [`start_state`] takes the facts in an order, each in a read of its own, a later one only after an earlier
+//! one has made it stable; it is the read the stop's proxy route decides whether the child had set its
 //! console up by ([`Kernel::start_state`](super::kernel::Kernel::start_state)).
 //!
 //! The order is the child's own timeline, as measured (pinned by the tests): `Ldr` is null and the bit
@@ -21,16 +23,14 @@ use std::ffi::c_void;
 use std::io;
 use std::mem::{offset_of, size_of};
 
-use windows::Wdk::System::Threading::ProcessBasicInformation;
+use windows::Wdk::System::Threading::{ProcessBasicInformation, ProcessWow64Information};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::SystemInformation::{
-    IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_UNKNOWN,
+    IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386,
+    IMAGE_FILE_MACHINE_UNKNOWN,
 };
-use windows::Win32::System::Threading::{
-    GetProcessInformation, IsWow64Process2, ProcessMachineTypeInfo, PEB, PROCESS_BASIC_INFORMATION,
-    PROCESS_MACHINE_INFORMATION, RTL_USER_PROCESS_PARAMETERS,
-};
+use windows::Win32::System::Threading::{IsWow64Process2, PEB, PROCESS_BASIC_INFORMATION, RTL_USER_PROCESS_PARAMETERS};
 
 use crate::error::{io_context, nt_io_error, win32_io_error};
 
@@ -46,7 +46,47 @@ const PROCESS_INITIALIZING: u32 = 1 << 1;
 /// unnamed (`Reserved2`): 0x10 in the 64-bit block. Pinned by `peb_tests`.
 const CONSOLE_HANDLE: usize = offset_of!(RTL_USER_PROCESS_PARAMETERS, Reserved2);
 
-/// A word of the PEB that [`read_peb`] reads.
+/// Where a PEB and its process parameters hold the facts of a process's start-up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// The PEB of a process of the host's own word size: a native one (measured on x64 builds 20348 and 26100 and
+    /// ARM64 build 26200), and an x64 or ARM64EC one on an ARM64 host (build 26200; no test reads an ARM64EC child).
+    Native,
+    /// The 32-bit PEB of an x86 process on a 64-bit host (WOW64). The offsets were measured against such
+    /// processes' own reports, on x64 (build 26100) and ARM64 (build 26200); the tests also pass on x64 build 20348.
+    X86,
+}
+
+impl Layout {
+    fn offset(self, field: PebField) -> usize {
+        match (self, field) {
+            (Self::Native, PebField::Ldr) => offset_of!(PEB, Ldr),
+            (Self::Native, PebField::CrossProcessFlags) => CROSS_PROCESS_FLAGS,
+            (Self::Native, PebField::ProcessParameters) => offset_of!(PEB, ProcessParameters),
+            (Self::X86, PebField::Ldr) => 0x0c,
+            (Self::X86, PebField::CrossProcessFlags) => 0x28,
+            (Self::X86, PebField::ProcessParameters) => 0x10,
+        }
+    }
+
+    /// The offset of `ConsoleHandle` in the parameters block.
+    fn console_handle(self) -> usize {
+        match self {
+            Self::Native => CONSOLE_HANDLE,
+            Self::X86 => 0x10,
+        }
+    }
+
+    /// The size of a pointer or a handle.
+    fn word(self) -> usize {
+        match self {
+            Self::Native => size_of::<usize>(),
+            Self::X86 => size_of::<u32>(),
+        }
+    }
+}
+
+/// A word of the PEB that [`Peb::read`] reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PebField {
     /// `Ldr`: set once ntdll's loader has begun initialising the process, before any program code runs.
@@ -60,14 +100,6 @@ pub(crate) enum PebField {
 }
 
 impl PebField {
-    fn offset(self) -> usize {
-        match self {
-            Self::Ldr => offset_of!(PEB, Ldr),
-            Self::CrossProcessFlags => CROSS_PROCESS_FLAGS,
-            Self::ProcessParameters => offset_of!(PEB, ProcessParameters),
-        }
-    }
-
     fn what(self) -> &'static str {
         match self {
             Self::Ldr => "the PEB's loader pointer",
@@ -86,7 +118,8 @@ pub(crate) enum StartupRead {
     /// `Ldr` is set and `ProcessInitializing` is set: the loader is running the process's start-up.
     Initializing,
     /// `Ldr` is set and `ProcessInitializing` is clear. `console_handle` is
-    /// `RTL_USER_PROCESS_PARAMETERS.ConsoleHandle`: a value `0`, `-1`, `-3`, `4` or a console's handle.
+    /// `RTL_USER_PROCESS_PARAMETERS.ConsoleHandle`: a value `0`, `-1`, `-3`, `4` or a console's handle. A 32-bit
+    /// child's is its 32 bits, zero-extended.
     Finished { console_handle: isize },
 }
 
@@ -98,50 +131,95 @@ impl StartupRead {
     }
 }
 
-/// Reads `field` of the PEB of the process `process` names, in one `ReadProcessMemory`: the one read of a
-/// word of another process's PEB. A `CrossProcessFlags` is widened to a `usize`. The handle needs
-/// `PROCESS_QUERY_LIMITED_INFORMATION` and `PROCESS_VM_READ`. A 32-bit process on a 64-bit host is read
-/// through its native PEB, which the 64-bit loader sets first.
-pub(crate) fn read_peb(process: HANDLE, field: PebField) -> io::Result<usize> {
-    let mut info = PROCESS_BASIC_INFORMATION::default();
-    // SAFETY: class 0 writes a `PROCESS_BASIC_INFORMATION`.
-    unsafe { super::query(process, ProcessBasicInformation, &mut info) }.map_err(|status| {
-        io_context(
-            "NtQueryInformationProcess(ProcessBasicInformation) failed",
-            nt_io_error(status),
-        )
-    })?;
-    if info.PebBaseAddress.is_null() {
-        return Err(io::Error::other("the process has no PEB"));
-    }
-    let address = info.PebBaseAddress as usize + field.offset();
-    match field {
-        PebField::CrossProcessFlags => {
-            let mut flags = [0u8; size_of::<u32>()];
-            read_exact(process, address, &mut flags, field.what())?;
-            Ok(u32::from_ne_bytes(flags) as usize)
+/// One of the PEBs of the process a handle names. The handle needs `PROCESS_QUERY_LIMITED_INFORMATION`, and
+/// `PROCESS_VM_READ` for a read.
+struct Peb {
+    process: HANDLE,
+    address: usize,
+    layout: Layout,
+}
+
+impl Peb {
+    /// The PEB of `process` that `layout` describes.
+    fn of(process: HANDLE, layout: Layout) -> io::Result<Self> {
+        let address = match layout {
+            Layout::Native => {
+                let mut info = PROCESS_BASIC_INFORMATION::default();
+                // SAFETY: class 0 writes a `PROCESS_BASIC_INFORMATION`.
+                unsafe { super::query(process, ProcessBasicInformation, &mut info) }.map_err(|status| {
+                    io_context(
+                        "NtQueryInformationProcess(ProcessBasicInformation) failed",
+                        nt_io_error(status),
+                    )
+                })?;
+                info.PebBaseAddress as usize
+            }
+            Layout::X86 => {
+                let mut address = 0usize;
+                // SAFETY: class 26 writes a `ULONG_PTR`, the address of the 32-bit PEB.
+                unsafe { super::query(process, ProcessWow64Information, &mut address) }.map_err(|status| {
+                    io_context(
+                        "NtQueryInformationProcess(ProcessWow64Information) failed",
+                        nt_io_error(status),
+                    )
+                })?;
+                address
+            }
+        };
+        if address == 0 {
+            return Err(io::Error::other("the process has no PEB"));
         }
-        PebField::Ldr | PebField::ProcessParameters => read_word(process, address, field.what()),
+        Ok(Self {
+            process,
+            address,
+            layout,
+        })
+    }
+
+    /// Reads `field`, in one `ReadProcessMemory`. A `CrossProcessFlags` is widened to a `usize`.
+    fn read(&self, field: PebField) -> io::Result<usize> {
+        let size = match field {
+            PebField::CrossProcessFlags => size_of::<u32>(),
+            PebField::Ldr | PebField::ProcessParameters => self.layout.word(),
+        };
+        read_word(
+            self.process,
+            self.address + self.layout.offset(field),
+            size,
+            field.what(),
+        )
     }
 }
 
-/// Reads how far the process `process` names has got in starting ([`StartupRead`]). Only a child native
-/// to the host was measured (see [`require_native`]): any other is an `ErrorKind::Unsupported` error and
-/// nothing is read. A read that fails is the error, of the OS error's kind. The handle needs the rights
-/// [`read_peb`] does.
+/// Reads `field` of the native PEB of the process `process` names, which a 32-bit process on a 64-bit host
+/// has too: the 64-bit loader sets it first. The handle needs `PROCESS_QUERY_LIMITED_INFORMATION` and
+/// `PROCESS_VM_READ`.
+pub(crate) fn read_peb(process: HANDLE, field: PebField) -> io::Result<usize> {
+    Peb::of(process, Layout::Native)?.read(field)
+}
+
+/// Reads how far the process `process` names has got in starting ([`StartupRead`]). A child of a kind whose
+/// layout was not measured (see [`start_layout`]) is an `ErrorKind::Unsupported` error and nothing is read. A
+/// read that fails is the error, of the OS error's kind. The handle needs the rights [`read_peb`] does.
 pub(crate) fn start_state(process: HANDLE) -> io::Result<StartupRead> {
-    require_native(process)?;
-    if read_peb(process, PebField::Ldr)? == 0 {
+    let layout = start_layout(process)?;
+    let peb = Peb::of(process, layout)?;
+    if peb.read(PebField::Ldr)? == 0 {
         return Ok(StartupRead::NotBegun);
     }
-    if read_peb(process, PebField::CrossProcessFlags)? as u32 & PROCESS_INITIALIZING != 0 {
+    if peb.read(PebField::CrossProcessFlags)? as u32 & PROCESS_INITIALIZING != 0 {
         return Ok(StartupRead::Initializing);
     }
-    let parameters = read_peb(process, PebField::ProcessParameters)?;
+    let parameters = peb.read(PebField::ProcessParameters)?;
     if parameters == 0 {
         return Err(io::Error::other("the process has no parameters block"));
     }
-    let console_handle = read_word(process, parameters + CONSOLE_HANDLE, "the console handle")?;
+    let console_handle = read_word(
+        process,
+        parameters + layout.console_handle(),
+        layout.word(),
+        "the console handle",
+    )?;
     Ok(StartupRead::Finished {
         console_handle: console_handle as isize,
     })
@@ -157,88 +235,51 @@ const BUILD_MACHINE: IMAGE_FILE_MACHINE = if cfg!(target_arch = "x86_64") {
     IMAGE_FILE_MACHINE_UNKNOWN
 };
 
-/// Errors with `ErrorKind::Unsupported` unless `process` is native to the host (see [`check_native`], and
-/// [`check_machine`] on an ARM64 build, which asks `GetProcessInformation` and so needs Windows 11).
-fn require_native(process: HANDLE) -> io::Result<()> {
+/// The layout that holds the start-up state of `process`, or an `ErrorKind::Unsupported` error for a child whose
+/// layout was not measured (see [`layout_for`]).
+fn start_layout(process: HANDLE) -> io::Result<Layout> {
     let mut wow64 = IMAGE_FILE_MACHINE_UNKNOWN;
     let mut host = IMAGE_FILE_MACHINE_UNKNOWN;
     // SAFETY: both buffers are the ones the call writes.
     unsafe { IsWow64Process2(process, &mut wow64, Some(&mut host)) }
         .map_err(|e| io_context("IsWow64Process2 failed", win32_io_error(e)))?;
-    check_native(BUILD_MACHINE, host, wow64)?;
-    if BUILD_MACHINE == IMAGE_FILE_MACHINE_ARM64 {
-        check_machine(process_machine(process)?)?;
-    }
-    Ok(())
+    layout_for(BUILD_MACHINE, host, wow64)
 }
 
-/// The refusal of a child that is not native to the host; `why` goes in its text.
-fn refuse(why: String) -> io::Result<()> {
-    Err(io::Error::new(
+/// The refusal of a child whose layout was not measured; `why` goes in its text.
+fn not_measured(why: String) -> io::Error {
+    io::Error::new(
         io::ErrorKind::Unsupported,
-        format!("the process is not native to the host ({why}), and only the native x64 and ARM64 layouts of a process's start-up state were measured"),
-    ))
+        format!("the layout of the process's start-up state was not measured: {why}"),
+    )
 }
 
-/// Whether a child is native to the host, over the facts `IsWow64Process2` gives: the machine `build` of
+/// The layout of a child's start-up state, over the facts `IsWow64Process2` gives: the machine `build` of
 /// this build of cosca, the `host`'s native machine and the child's machine under WOW64 (`UNKNOWN` when it
-/// is not under WOW64). An x64 program emulated on an ARM64 host is not shown by them: that is
-/// [`check_machine`]'s.
-fn check_native(build: IMAGE_FILE_MACHINE, host: IMAGE_FILE_MACHINE, wow64: IMAGE_FILE_MACHINE) -> io::Result<()> {
+/// is not under WOW64). A child of an ARM64 host that is not under WOW64 is an ARM64, an x64 or an ARM64EC one, and
+/// all three have the native layout.
+fn layout_for(build: IMAGE_FILE_MACHINE, host: IMAGE_FILE_MACHINE, wow64: IMAGE_FILE_MACHINE) -> io::Result<Layout> {
     if build != IMAGE_FILE_MACHINE_AMD64 && build != IMAGE_FILE_MACHINE_ARM64 {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "this build of cosca is for neither x64 nor ARM64, and only those layouts of a process's start-up state were measured",
-        ));
-    }
-    if wow64 != IMAGE_FILE_MACHINE_UNKNOWN {
-        return refuse(format!("it runs under WOW64 as machine {:#x}", wow64.0));
+        return Err(not_measured("this build of cosca is for neither x64 nor ARM64".into()));
     }
     if host != build {
-        return refuse(format!(
+        return Err(not_measured(format!(
             "the host's native machine ({:#x}) is not this build's ({:#x})",
             host.0, build.0
-        ));
+        )));
     }
-    Ok(())
+    match wow64 {
+        IMAGE_FILE_MACHINE_UNKNOWN => Ok(Layout::Native),
+        IMAGE_FILE_MACHINE_I386 => Ok(Layout::X86),
+        other => Err(not_measured(format!("it runs under WOW64 as machine {:#x}", other.0))),
+    }
 }
 
-/// Whether a child of an ARM64 build on an ARM64 host runs as ARM64, from `machine`, the machine it runs
-/// as, and not as an emulated x64 program.
-fn check_machine(machine: IMAGE_FILE_MACHINE) -> io::Result<()> {
-    if machine != IMAGE_FILE_MACHINE_ARM64 {
-        return refuse(format!("it is an emulated process of machine {:#x}", machine.0));
-    }
-    Ok(())
-}
-
-/// The machine the process runs as, which tells an emulated x64 process on an ARM64 host from a native one
-/// (`GetProcessInformation(ProcessMachineTypeInfo)`, which needs `PROCESS_QUERY_LIMITED_INFORMATION` and
-/// Windows 11).
-fn process_machine(process: HANDLE) -> io::Result<IMAGE_FILE_MACHINE> {
-    let mut info = PROCESS_MACHINE_INFORMATION::default();
-    // SAFETY: class `ProcessMachineTypeInfo` writes a `PROCESS_MACHINE_INFORMATION`, whose size is passed.
-    unsafe {
-        GetProcessInformation(
-            process,
-            ProcessMachineTypeInfo,
-            (&mut info as *mut PROCESS_MACHINE_INFORMATION).cast(),
-            size_of::<PROCESS_MACHINE_INFORMATION>() as u32,
-        )
-    }
-    .map_err(|e| {
-        io_context(
-            "GetProcessInformation(ProcessMachineTypeInfo) failed",
-            win32_io_error(e),
-        )
-    })?;
-    Ok(info.ProcessMachine)
-}
-
-fn read_word(process: HANDLE, address: usize, what: &str) -> io::Result<usize> {
+/// The little-endian word of `size` bytes at `address`, zero-extended.
+fn read_word(process: HANDLE, address: usize, size: usize, what: &str) -> io::Result<usize> {
     let mut word = [0u8; size_of::<usize>()];
-    read_exact(process, address, &mut word, what)?;
-    Ok(usize::from_ne_bytes(word))
+    read_exact(process, address, &mut word[..size], what)?;
+    Ok(usize::from_le_bytes(word))
 }
 
 /// A short read is an error.

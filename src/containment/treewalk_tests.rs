@@ -1108,6 +1108,29 @@ fn an_unreadable_candidate_is_placed_by_the_live_creator_and_key_reads_on_window
     assert_eq!(nothing_after, reported, "no anchor follows the candidate");
 }
 
+/// A live `cmd /c more`, the write end of its stdin, and the shell's identity. `more` inherits the shell's
+/// pipes: closing either one ends it, so the caller holds both.
+#[cfg(windows)]
+fn shell_over_more() -> (crate::test_child::StdTree, std::process::ChildStdin, ProcessId) {
+    use std::process::Stdio;
+
+    let mut shell = crate::test_child::StdTree::spawn(
+        std::process::Command::new("cmd.exe")
+            .arg("/c")
+            .arg(crate::test_child::windows_more())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()),
+    );
+    let root = ProcessId::of(shell.id()).found().expect("the live root resolves");
+    // `more` echoes a line as it reads it, so the first byte read back says it exists.
+    let mut stdin = shell.stdin.take().expect("piped stdin");
+    std::io::Write::write_all(&mut stdin, b"x\r\n").expect("feed the child a line");
+    let mut first = [0u8; 1];
+    let read = std::io::Read::read(shell.stdout.as_mut().expect("piped stdout"), &mut first).expect("read the echo");
+    assert_eq!(read, 1, "the root closed its output before its child echoed");
+    (shell, stdin, root)
+}
+
 /// A root that exits while its handle is held is walked, and its running child is killed. Windows
 /// does not reparent: the child's creator pid is still the root's. Windows does not list an exited
 /// process whose handle is held (measured on Windows 11 26100.10251), so the snapshot has no row for
@@ -1123,8 +1146,6 @@ fn an_unreadable_candidate_is_placed_by_the_live_creator_and_key_reads_on_window
 #[cfg(windows)]
 #[skuld::test]
 fn a_root_that_exited_while_its_handle_is_held_is_walked_and_its_child_killed() {
-    use std::process::Stdio;
-
     use windows::Win32::Foundation::WAIT_OBJECT_0;
     use windows::Win32::System::Threading::{
         GetExitCodeProcess, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -1134,23 +1155,7 @@ fn a_root_that_exited_while_its_handle_is_held_is_walked_and_its_child_killed() 
     use crate::Recursive;
 
     // The std `Child` holds the root's process handle until it is dropped, at the end of the row.
-    let more = crate::test_child::windows_more();
-    let mut shell = crate::test_child::StdTree::spawn(
-        std::process::Command::new("cmd.exe")
-            .arg("/c")
-            .arg(&more)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped()),
-    );
-    let root = ProcessId::of(shell.id()).found().expect("the live root resolves");
-    // `more` inherits the root's pipes. It echoes a line as it reads it, so the first byte read
-    // back says it exists. Both pipes stay open: `std`'s `wait` would close the stdin, which ends
-    // `more`, and a closed stdout would end it too.
-    let mut stdin = shell.stdin.take().expect("piped stdin");
-    std::io::Write::write_all(&mut stdin, b"x\r\n").expect("feed the child a line");
-    let mut first = [0u8; 1];
-    let read = std::io::Read::read(shell.stdout.as_mut().expect("piped stdout"), &mut first).expect("read the echo");
-    assert_eq!(read, 1, "the root closed its output before its child echoed");
+    let (mut shell, stdin, root) = shell_over_more();
     // The root's children are its console host and its `more`.
     let children = root.children(Recursive::No).expect("the root's children");
     let held = children
@@ -1209,26 +1214,10 @@ fn a_root_that_exited_while_its_handle_is_held_is_walked_and_its_child_killed() 
 #[cfg(windows)]
 #[skuld::test]
 fn a_walk_kills_each_descendant_through_its_kernel_on_windows() {
-    use std::process::Stdio;
-
     use crate::identity::{FakeKernel, HostKernel, Kernel as _};
     use crate::Recursive;
 
-    let more = crate::test_child::windows_more();
-    let mut shell = crate::test_child::StdTree::spawn(
-        std::process::Command::new("cmd.exe")
-            .arg("/c")
-            .arg(&more)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped()),
-    );
-    let root = ProcessId::of(shell.id()).found().expect("the live root resolves");
-    // The first byte read back says `more` exists; both pipes stay open so it keeps running.
-    let mut stdin = shell.stdin.take().expect("piped stdin");
-    std::io::Write::write_all(&mut stdin, b"x\r\n").expect("feed the child a line");
-    let mut first = [0u8; 1];
-    let read = std::io::Read::read(shell.stdout.as_mut().expect("piped stdout"), &mut first).expect("read the echo");
-    assert_eq!(read, 1, "the root closed its output before its child echoed");
+    let (_shell, _stdin, root) = shell_over_more();
     let descendants = root.children(Recursive::Yes).expect("the root's descendants");
     assert!(!descendants.is_empty(), "precondition: the root has descendants");
     let listed = FakeKernel::new().on_processes(HostKernel.processes());
@@ -1245,6 +1234,56 @@ fn a_walk_kills_each_descendant_through_its_kernel_on_windows() {
         kernel.all_rows_taken(),
         "a descendant's kill did not ask the walk's kernel"
     );
+}
+
+/// `TerminateProcess` refuses a member whose exit has begun before the member is signalled. The kill waits for
+/// such a member: a timeout that runs out names it. The kernel states the refusal for every descendant, so
+/// nothing ends them, and each is running at the one look. The root's kill is the host's.
+///
+/// Mutant: a refusal by an exiting member is `Gone`, so the call does not wait for it.
+#[cfg(windows)]
+#[skuld::test]
+fn a_foreign_kill_tree_waits_for_the_members_whose_exit_had_begun() {
+    use windows::core::HRESULT;
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    use crate::identity::{FakeKernel, HostKernel, Kernel as _};
+    use crate::Recursive;
+
+    let (_shell, _stdin, root) = shell_over_more();
+    let descendants = root.children(Recursive::Yes).expect("the root's descendants");
+    assert!(!descendants.is_empty(), "precondition: the root has descendants");
+    let listed = FakeKernel::new().on_processes(HostKernel.processes());
+    let killed = descendants.iter().fold(listed, |kernel, descendant| {
+        kernel
+            .on_creation_token(Ok(descendant.key()))
+            .on_terminate(Err(HRESULT::from_win32(ERROR_ACCESS_DENIED.0)))
+    });
+    // The wait opens each member again, then reads the root's identity.
+    let kernel = descendants
+        .iter()
+        .chain([&root])
+        .fold(killed, |kernel, waited| kernel.on_creation_token(Ok(waited.key())));
+    let process = crate::Process::open(root)
+        .expect("open the root")
+        .expect("the root runs");
+
+    let answer = process.kill_tree_with(
+        "kill_tree_timeout",
+        &kernel,
+        crate::stop::Deadline::real(std::time::Duration::ZERO),
+    );
+
+    let Err(Error::TimedOut { members, .. }) = &answer else {
+        panic!("the members were running when the timeout ran out: {answer:?}");
+    };
+    for descendant in &descendants {
+        assert!(
+            members.contains(descendant),
+            "{descendant:?} is waited for: {members:?}"
+        );
+    }
+    assert!(kernel.all_rows_taken(), "each descendant's kill was refused");
 }
 
 /// The handle a walk sends a member's kill through is open for the member's exit: it can be waited
@@ -1754,13 +1793,15 @@ fn kill_by_identity_spares_a_stale_identity_and_kills_a_matching_one() {
 }
 
 /// A member that exits between `kill_by_identity`'s identity check and its `TerminateProcess`
-/// is gone, not a failed kill: Windows refuses `TerminateProcess` on an exited process with
+/// has exited, not a failed kill: Windows refuses `TerminateProcess` on an exited process with
 /// `ERROR_ACCESS_DENIED`. Mutant: the error arm warns and answers `Refused` unconditionally.
 #[cfg(windows)]
 #[skuld::test]
-fn kill_by_identity_reports_a_member_that_exits_before_the_terminate_as_gone() {
+fn kill_by_identity_reports_a_member_that_exits_before_the_terminate_as_exited() {
     let Some(done) = crate::test_own_process::own_process(
-        crate::test_own_process::test_path!(kill_by_identity_reports_a_member_that_exits_before_the_terminate_as_gone),
+        crate::test_own_process::test_path!(
+            kill_by_identity_reports_a_member_that_exits_before_the_terminate_as_exited
+        ),
         crate::test_spawn::spawn,
     ) else {
         return;
@@ -1778,20 +1819,19 @@ fn kill_by_identity_reports_a_member_that_exits_before_the_terminate_as_gone() {
 
     let outcome = super::kill_by_identity(&crate::identity::HostKernel, id);
     assert!(
-        matches!(outcome, super::KillOutcome::AlreadyGone),
+        matches!(outcome, super::KillOutcome::Exited),
         "a member that exited before the terminate has nothing left to kill: {outcome:?}"
     );
     assert!(!child.is_running(), "precondition: the hook ended the member");
 }
 
-/// A member whose exit is under way but not yet signalled is gone, not a failed kill, and
-/// `hard_kill` stays complete.
+/// A member whose exit is under way but not yet signalled is neither gone nor a failed kill: `hard_kill`
+/// stays complete, and waits for it.
 ///
-/// Mutant: a refusal is gone only once the process reads signalled, so this one warns and answers
-/// `Refused`.
+/// Mutants: `Refused`; a refusal by an exiting process is `AlreadyGone`.
 #[cfg(windows)]
 #[skuld::test]
-fn kill_by_identity_reports_a_member_that_is_exiting_but_not_signalled_as_gone() {
+fn kill_by_identity_reports_a_member_that_is_exiting_but_not_signalled_as_exited() {
     use std::os::windows::io::AsRawHandle;
     let child = crate::test_child::spawn_more_blocker();
     let id = crate::identity::windows_identity_from_handle_result(
@@ -1808,7 +1848,7 @@ fn kill_by_identity_reports_a_member_that_is_exiting_but_not_signalled_as_gone()
         kernel.all_rows_taken(),
         "the kill reached TerminateProcess to be refused"
     );
-    assert!(matches!(outcome, super::KillOutcome::AlreadyGone), "{outcome:?}");
+    assert!(matches!(outcome, super::KillOutcome::Exited), "{outcome:?}");
 }
 
 /// A walk guards itself by proving its root still holds its pid, so off macOS `kill_tree` and

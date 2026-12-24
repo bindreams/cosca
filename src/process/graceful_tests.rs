@@ -431,11 +431,33 @@ fn a_foreign_graceful_sweep_kills_a_held_member_its_walk_cannot_find_once_and_wa
         "the reparented member is sent one SIGKILL: {killed:?}"
     );
     assert!(
-        wait.members().contains(&reparented),
+        wait.members().contains(&reparented.into()),
         "the reparented member is waited for: {:?}",
         wait.members()
     );
     wait.wait(None).expect("every member exits");
+}
+
+// The kernel answers a send `ESRCH` shortly before the process is a zombie, while it still holds its pid. The
+// kill waits for a member that answered so: a timeout that runs out names it. The seam states the answer for
+// every send, so nothing ends the members, and each is running at the one look.
+//
+// Mutant: `ESRCH` from a member that still holds its pid is `Gone`, so the call does not wait for it.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_foreign_kill_tree_waits_for_the_members_whose_exit_had_begun() {
+    let tree = survivor_tree();
+    let exiting = crate::signal::seams::fail_kills_with(libc::ESRCH);
+
+    let answer = tree.process.kill_tree_timeout(Duration::ZERO);
+
+    drop(exiting);
+    let Err(crate::error::Error::TimedOut { members, .. }) = &answer else {
+        panic!("the tree was running when the timeout ran out: {answer:?}");
+    };
+    for member in &tree.members {
+        assert!(members.contains(member), "{member:?} is waited for: {members:?}");
+    }
 }
 
 /// The two descendants of `tree`'s root, a chain: the root's child, held open, and the process below it.

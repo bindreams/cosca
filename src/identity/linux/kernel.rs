@@ -79,6 +79,10 @@ pub(crate) trait Kernel: Sync {
     /// kernel is asked only about one.
     fn signal_probe(&self, target: Pid) -> Result<(), Errno>;
 
+    /// `getpgid(target)`: the process group of the task that holds the number, whether `/proc` shows it or
+    /// not; `0` for a group led from outside this pid namespace. `ESRCH`: no task holds it.
+    fn process_group(&self, target: Pid) -> Result<libc::pid_t, Errno>;
+
     /// `waitid(P_PIDFD, pidfd, WEXITED | WNOHANG | WNOWAIT)`: the record a peek of our own child
     /// sees, without consuming it. `Ok(None)`: no record (the child has not exited). Answers only
     /// `ECHILD` (a foreign reap), or `EBADF`/`EINVAL` for a non-pidfd; a sandbox policy may answer
@@ -274,6 +278,13 @@ impl Kernel for HostKernel {
         test_kill_process(target)
     }
 
+    fn process_group(&self, target: Pid) -> Result<libc::pid_t, Errno> {
+        // nix's: rustix returns a `Pid`, which cannot hold the `0`.
+        nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(target.as_raw_pid())))
+            .map(nix::unistd::Pid::as_raw)
+            .map_err(|e| Errno::from_raw_os_error(e as i32))
+    }
+
     fn peek(&self, pidfd: BorrowedFd<'_>) -> Result<Option<Record>, Errno> {
         waitid_record(
             pidfd,
@@ -314,18 +325,11 @@ fn waitid_record(fd: BorrowedFd<'_>, options: WaitIdOptions) -> Result<Option<Re
         options.contains(WaitIdOptions::NOHANG),
         "a blocking waitid on a zombie a tracer holds sleeps until the tracer lets go"
     );
-    loop {
-        match waitid(WaitId::PidFd(fd), options) {
-            Ok(status) => {
-                return Ok(status.map(|st| Record {
-                    si_code: st.raw_code(),
-                    si_status: st.exit_status().or_else(|| st.terminating_signal()).unwrap_or(0),
-                }))
-            }
-            Err(Errno::INTR) => continue,
-            Err(e) => return Err(e),
-        }
-    }
+    let status = rustix::io::retry_on_intr(|| waitid(WaitId::PidFd(fd), options))?;
+    Ok(status.map(|st| Record {
+        si_code: st.raw_code(),
+        si_status: st.exit_status().or_else(|| st.terminating_signal()).unwrap_or(0),
+    }))
 }
 
 forward_kernel! {
@@ -342,6 +346,7 @@ forward_kernel! {
     fn descriptor_file(&self, dir: &ProcDir, table: &str, fd: u32) -> Result<OpenFile, ReadFailure>;
     fn share_descriptors(&self, a: RawPid, b: RawPid) -> Result<bool, Errno>;
     fn signal_probe(&self, target: Pid) -> Result<(), Errno>;
+    fn process_group(&self, target: Pid) -> Result<libc::pid_t, Errno>;
     fn peek(&self, pidfd: BorrowedFd<'_>) -> Result<Option<Record>, Errno>;
     fn consume(&self, pidfd: BorrowedFd<'_>) -> Result<Option<Record>, Errno>;
     fn pidfd_info(&self, pidfd: BorrowedFd<'_>) -> Support;

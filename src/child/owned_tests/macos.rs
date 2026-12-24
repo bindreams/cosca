@@ -572,12 +572,12 @@ fn a_running_peek_of_a_pid_with_another_unique_id_is_foreign() {
     wait_status(&b.owned);
 }
 
-/// A `Child::wait` whose peek finds the zombie held by launchd (its tracer died) gives up on it with
-/// a `warn` that it is not ours to reap, not silently as for a reap.
+/// A `Child::wait` whose peek finds the zombie held by launchd (its tracer died) answers the bare `ECHILD` of
+/// a child reaped elsewhere, and says why at `debug` alone.
 ///
-/// Mutant: `Foreign::Orphaned` is folded into `Gone` without a log.
+/// Mutants: `Foreign::Orphaned` is folded into `Gone` without a log; the log is a `warn`.
 #[skuld::test]
-fn a_wait_on_a_zombie_launchd_holds_warns_it_is_not_ours_to_reap() {
+fn a_wait_on_a_zombie_launchd_holds_answers_echild_and_logs_why() {
     crate::log_capture::install();
     let (stdin, writer) = crate::test_child::held_writer_stdin();
     let mut cmd = crate::test_child::command(Console::Hidden);
@@ -592,12 +592,14 @@ fn a_wait_on_a_zombie_launchd_holds_warns_it_is_not_ours_to_reap() {
     child
         .proc
         .script_over(|f| f.reaps([crate::os_process::fake::ReapAnswer::Foreign(Foreign::Orphaned)]));
-    _ = child.wait();
-    let records = crate::log_capture::records_since_on_current_thread(mark, &format!("pid {pid}"));
+    let error = child.wait().expect_err("the zombie is not ours to reap");
     assert!(
-        records
-            .iter()
-            .any(|(level, text)| *level == log::Level::Warn && text.contains("not ours to reap")),
+        matches!(&error, crate::error::Error::Io(e) if e.raw_os_error() == Some(libc::ECHILD)),
+        "{error:?}"
+    );
+    let records = crate::log_capture::records_since_on_current_thread(mark, "not ours to reap");
+    assert!(
+        matches!(&records[..], [(log::Level::Debug, text)] if text.contains(&format!("pid {pid}"))),
         "{records:?}"
     );
     // The drop reaps what the scripted look left.

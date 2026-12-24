@@ -9,7 +9,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use super::{GroupRead, Key, Liveness, OrderedRead, ParentRead, RawPid, Resolved, UnknownCause};
+use super::{Candidate, GroupRead, Key, Liveness, OrderedRead, ParentRead, RawPid, Resolved, UnknownCause};
 use kernel::Kernel;
 
 #[path = "macos/descriptors.rs"]
@@ -126,15 +126,23 @@ impl From<PidinfoFailure> for std::io::Error {
     }
 }
 
-/// Runs `proc_pidinfo(pid, flavor, arg = 1, ...)` into `buf`. `arg = 1` sees zombies. It never
-/// waits on `P_LINTRANSIT` (`proc_info.c` has no `proc_transwait` at xnu-12377.121.6 or at
-/// xnu-10063.101.15, macOS 14.4, the floor; `proc_find` waits only for the brief
-/// `P_REF_WILL_EXEC | P_REF_IN_EXEC` switch after exec's point of no return, as `kill(2)` does).
-/// `n <= 0` is classified by errno.
-fn pidinfo<T>(pid: RawPid, flavor: libc::c_int, buf: &mut T) -> Result<(), ReadErr> {
+/// Runs `proc_pidinfo(pid, flavor, arg, ...)` into `buf`. For the flavors cosca reads, `arg = 1` sees
+/// zombies and `arg = 0` does not: a process past `P_REF_DEAD` is then `ESRCH`. It never waits on
+/// `P_LINTRANSIT` (`proc_info.c` has no `proc_transwait` at xnu-12377.121.6 or at xnu-10063.101.15,
+/// macOS 14.4, the floor; `proc_find` waits only for the brief `P_REF_WILL_EXEC | P_REF_IN_EXEC` switch
+/// after exec's point of no return, as `kill(2)` does). `n <= 0` is classified by errno.
+fn pidinfo<T>(pid: RawPid, flavor: libc::c_int, arg: u64, buf: &mut T) -> Result<(), ReadErr> {
     let size = std::mem::size_of::<T>() as libc::c_int;
     // SAFETY: proc_pidinfo writes up to `size` bytes into `buf`; pointer and size match.
-    let n = unsafe { libc::proc_pidinfo(pid as libc::c_int, flavor, 1, buf as *mut T as *mut libc::c_void, size) };
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            flavor,
+            arg,
+            buf as *mut T as *mut libc::c_void,
+            size,
+        )
+    };
     if n == size {
         return Ok(());
     }
@@ -327,7 +335,9 @@ fn read_identity(kernel: &dyn Kernel, pid: RawPid, expected: Option<Key>) -> (Re
                     UnknownCause::default(),
                 );
             }
-            Bracketed::Other if expected.is_none() => {}
+            Bracketed::Other if expected.is_none() => {
+                super::log_read_again(pid, "its two unique-id reads name two processes");
+            }
             Bracketed::Other | Bracketed::Gone => return (Resolved::Gone, UnknownCause::default()),
             Bracketed::Refused(failure) => return (Resolved::Unknown, UnknownCause::of_pidinfo(failure)),
         }
@@ -348,10 +358,12 @@ pub(crate) fn held_by(kernel: &dyn Kernel, pid: RawPid, expected: u64) -> Held {
     }
 }
 
-/// The process `pid` names, if it is in process group `pgid`: its key, group and `PROC_FLAG_SYSTEM`
-/// from one [`read_identity`], so the membership and the key are of the same process.
-pub(crate) fn group_member(kernel: &dyn Kernel, pid: RawPid, pgid: RawPid) -> GroupRead {
-    match read_identity(kernel, pid, None) {
+/// `candidate`, if it is in process group `pgid`: its key, group and `PROC_FLAG_SYSTEM` from one
+/// [`read_identity`], so the membership and the key are of the same process. A [`Candidate::Process`]
+/// whose pid another process holds is [`GroupRead::Gone`].
+pub(crate) fn group_member(kernel: &dyn Kernel, candidate: Candidate, pgid: RawPid) -> GroupRead {
+    let pid = candidate.pid();
+    match read_identity(kernel, pid, candidate.key()) {
         (Resolved::Found((key, short)), _) if short.pgid == pgid => GroupRead::Member {
             id: super::ProcessId { pid, key },
             system: short.system,

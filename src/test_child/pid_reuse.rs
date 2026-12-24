@@ -66,7 +66,7 @@ macro_rules! in_fresh_pid_ns {
                 return;
             }
             crate::test_child::namespaces::enter_private_mount_ns();
-            crate::test_child::namespaces::mount_proc(std::path::Path::new("/proc"));
+            crate::test_child::namespaces::mount_proc(std::path::Path::new("/proc"), c"");
             $body();
         }
     };

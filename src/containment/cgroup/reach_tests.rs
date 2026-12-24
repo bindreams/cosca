@@ -1119,6 +1119,27 @@ fn a_refused_view_is_a_refusal_where_it_is_read() {
     }
 }
 
+/// An outer namespace's `/proc` reads no cgroup: the task's read fails with an `Error::Io` that names that
+/// namespace and the pid.
+///
+/// Mutant: the view's reason is dropped from the error.
+#[skuld::test]
+fn a_diverged_view_reads_no_cgroup_and_names_the_namespace_and_the_pid() {
+    let kernel = FakeKernel::over(&HostKernel).diverged_view();
+
+    let err = proc_names(&kernel, "/leaf", 7, || None, false)
+        .and_then(ProcPlace::shown_inside)
+        .expect_err("an outer namespace's /proc reads no cgroup");
+
+    let crate::error::Error::Io(io) = &err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(io.kind(), std::io::ErrorKind::Other);
+    let said = crate::error::said(&err);
+    assert!(said.contains("outer pid namespace"), "{said}");
+    assert!(said.contains("pid 7's cgroup"), "{said}");
+}
+
 /// A forked probe, killed and reaped when dropped, so a probe a failing assertion would leave
 /// running does not outlive the test.
 struct ProbeGuard(OwnedFd);
@@ -1629,6 +1650,10 @@ impl<F: Fn(libc::pid_t) + Sync> Kernel for AfterCgroupRead<F> {
         HostKernel.signal_probe(target)
     }
 
+    fn process_group(&self, target: rustix::process::Pid) -> Result<libc::pid_t, rustix::io::Errno> {
+        HostKernel.process_group(target)
+    }
+
     fn peek(&self, pidfd: std::os::fd::BorrowedFd<'_>) -> Result<Option<crate::identity::Record>, rustix::io::Errno> {
         HostKernel.peek(pidfd)
     }
@@ -1654,8 +1679,9 @@ impl<F: Fn(libc::pid_t) + Sync> Kernel for AfterCgroupRead<F> {
 
 /// A probe's child that exits after its cgroup is read, before the probe confirms through its pidfd
 /// that the read named it, is reported as having exited by then, and gives no verdict from the
-/// read. Mutant: "the probe does not confirm" (the read stands, and the probe answers with its
-/// verdict).
+/// read. The error holds how the child ended, so that is logged at `debug` alone. Mutants: "the probe
+/// does not confirm" (the read stands, and the probe answers with its verdict); "the end the error holds
+/// is warned of too".
 #[skuld::test]
 fn a_probe_child_that_exits_before_the_read_is_confirmed_is_reported_gone() {
     let killed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1663,8 +1689,9 @@ fn a_probe_child_that_exits_before_the_read_is_confirmed_is_reported_gone() {
         after: {
             let killed = std::sync::Arc::clone(&killed);
             move |pid| {
+                // Not `SIGKILL`, the end the probe itself makes.
                 // SAFETY: `pid` is this test's own unreaped child.
-                assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0, "kill the probe's child");
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0, "end the probe's child");
                 // Waits for the exit itself, and leaves the zombie for the probe's reap.
                 rustix::process::waitid(
                     rustix::process::WaitId::Pid(rustix::process::Pid::from_raw(pid).expect("a positive pid")),
@@ -1675,17 +1702,55 @@ fn a_probe_child_that_exits_before_the_read_is_confirmed_is_reported_gone() {
             }
         },
     };
+    crate::log_capture::install();
     fault::take_probe_ends();
+    let mark = crate::log_capture::mark();
     let err = placement(&spawn_kernel(kernel), || Ok(HIGH), TaskKind::Front).expect_err("the probe's child is gone");
     assert!(
         killed.load(std::sync::atomic::Ordering::SeqCst),
         "the kernel read the child's cgroup and killed the child"
     );
+    let said = crate::error::said(&err);
     assert!(
-        crate::error::said(&err).contains("had exited by the time its cgroup read was confirmed"),
-        "the probe reports its child gone: {err:?}"
+        said.contains("had exited by the time its cgroup read was confirmed")
+            && said.contains("it was killed by signal 15"),
+        "the probe reports its child gone, and how it ended: {err:?}"
     );
-    assert_eq!(fault::take_probe_ends().last(), Some(&ProbeEnd::Signal(libc::SIGKILL)));
+    assert_eq!(fault::take_probe_ends().last(), Some(&ProbeEnd::Signal(libc::SIGTERM)));
+    let records = crate::log_capture::records_since_on_current_thread(mark, "placement probe's child");
+    assert!(
+        matches!(records.as_slice(), [(log::Level::Debug, text)] if text.contains("killed by signal 15")),
+        "the end is logged once, at debug: {records:?}"
+    );
+}
+
+/// How a probe's child ended on its own is warned of only where the probe's answer does not hold it: a child that
+/// had gone is the answer's cause, one that died after its answer stood is not.
+///
+/// Mutants: "every end of the child's own warns"; "no end warns".
+#[skuld::test]
+fn a_probe_childs_own_end_is_warned_of_only_where_the_answer_does_not_hold_it() {
+    use super::ProbeRead;
+
+    crate::log_capture::install();
+    let rows = [
+        (
+            ProbeRead::Gone("the probe's child died before it was ready"),
+            log::Level::Debug,
+        ),
+        (ProbeRead::Answer(Ok(())), log::Level::Warn),
+    ];
+    for (read, level) in rows {
+        for end in [ProbeEnd::Signal(libc::SIGTERM), ProbeEnd::Exit(super::ABANDONED)] {
+            let mark = crate::log_capture::mark();
+            super::log_probe_end(4242, &read, end);
+            let records = crate::log_capture::records_since_on_current_thread(mark, "child 4242 ended");
+            assert!(
+                matches!(records.as_slice(), [(logged, _)] if *logged == level),
+                "{end:?} logged once, at {level}: {records:?}"
+            );
+        }
+    }
 }
 
 /// A probe's child that another waiter in the process reaped before the probe's end is gone: the
@@ -1702,6 +1767,26 @@ fn a_probe_child_reaped_by_another_waiter_ends_as_elsewhere() {
     crate::test_child::reaped_elsewhere::reap_behind(pid as u32);
     assert!(matches!(probe.end(), Ok(ProbeEnd::Elsewhere)));
     assert_eq!(fault::take_probe_ends(), [ProbeEnd::Elsewhere]);
+}
+
+/// A probe's child that is stopped, and so can read neither a release byte nor its socket's close, is
+/// ended by the kill. Mutant: "the kill is not made".
+#[skuld::test]
+fn a_stopped_probe_child_is_ended_by_the_kill() {
+    use rustix::process::{kill_process, waitid, Pid, Signal, WaitId, WaitIdOptions};
+
+    let parent = rustix::process::getpid().as_raw_nonzero().get();
+    let probe = super::fork_probe(Some(&proc_dir()), parent, false, spawn_kernel(HostKernel)).expect("fork the probe");
+    let pid = Pid::from_raw(probe.pid).expect("a positive pid");
+    kill_process(pid, Signal::STOP).expect("stop the probe's child");
+    rustix::io::retry_on_intr(|| waitid(WaitId::Pid(pid), WaitIdOptions::STOPPED))
+        .expect("wait for the stop")
+        .expect("a blocking waitid answers with a status");
+    // So that a kill that is not made fails the assertion, and the reap does not wait for ever.
+    let _continue = crate::wait::block_probe::on_blocking(move || {
+        kill_process(pid, Signal::CONT).expect("continue the probe's child");
+    });
+    assert_eq!(probe.end().expect("end the probe"), ProbeEnd::Signal(libc::SIGKILL));
 }
 
 /// The soft `RLIMIT_NOFILE` lowered to leave exactly `spare` (at least 1) descriptor numbers free

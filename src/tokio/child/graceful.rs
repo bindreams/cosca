@@ -236,14 +236,18 @@ impl Child {
     /// **The grace starts when the stop action returns.** An action that does not return holds the call. On a
     /// cgroup leaf the `SIGTERM` waits for the tree's freeze at most the grace, cut to the timeout; a tree that
     /// has not frozen by then, or whose freeze fails, is sent nothing and swept at once (see
-    /// `stop::send_signal`).
+    /// `stop::send_signal`). If the call then succeeds, it logs the action's error once: at `warn` if a freeze was
+    /// tried and no signal of the call went out, else at `debug`. A thaw the kernel refuses after the `SIGTERM` is
+    /// logged at `warn` and is not in the call's error; the tree stays frozen until a sweep or `kill_tree` ends it,
+    /// also when the call returns early or its future is dropped.
     ///
     /// **An action's error ends the call before its grace unless its last prepared send was made.** When
     /// the last prepared send of the child's stop action was refused, or failed before it was made, or the
     /// action made none, the action's own `Err` is the call's answer, with nothing waited and nothing
     /// killed; this holds even when an earlier send of the same action went out and a later step failed.
     /// When its last prepared send was made, the call goes on to the grace and the sweep and keeps the
-    /// action's error as the refusal above. An action of the caller's own that makes no prepared send and
+    /// action's error as the refusal above. When that send was not made because the tree's freeze fell short,
+    /// the call goes on to the sweep with no grace, and keeps the action's error the same way. An action of the caller's own that makes no prepared send and
     /// returns `Ok` goes on to the grace and the sweep, with nothing assumed about what it sent. An action that
     /// returns `Ok` after its last prepared send was refused goes on the same way, and the refusal is logged at
     /// `debug`.

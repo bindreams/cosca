@@ -462,7 +462,7 @@ pub(crate) use tree_freeze::{FreezeOutcome, TreeFreeze, TreeFreezer};
     unused_imports,
     reason = "a wait is named outside containment/ only by the callers that wait; the rest send alone"
 )]
-pub(crate) use tree_kill::{KillWait, RootReach, TreeKill};
+pub(crate) use tree_kill::{KillWait, MemberName, RootReach, TreeKill, UnrootedWait};
 
 #[cfg(target_os = "macos")]
 #[path = "containment/marker_eof.rs"]

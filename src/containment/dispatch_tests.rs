@@ -1529,22 +1529,22 @@ fn a_held_member_that_exited_and_still_holds_its_pid_is_not_named_as_left() {
 }
 
 /// A held member that is gone says nothing of the process that has its pid now: the one the walk could not
-/// read is named.
+/// read is named. A live process holds the pid here, and the settlement leaves it alone.
 ///
 /// Mutant: the member and the walk's process are matched although the member is gone.
 #[skuld::test]
 fn a_process_the_walk_could_not_read_under_the_pid_of_a_member_that_is_gone_is_named() {
-    let (member, stdin, id) = crate::test_child::over_fake::live_member();
-    drop(stdin);
-    member.wait().expect("reap the member");
-    // On Windows an open handle keeps the pid.
-    drop(member);
+    let (now, stdin, id) = crate::test_child::over_fake::live_member();
+    let gone = stated_id(id.pid());
 
-    let (answer, killed_again, left) = kill_that_could_not_read_the_pid_of(id, &walker());
+    let (answer, killed_again, left) = kill_that_could_not_read_the_pid_of(gone, &walker());
 
     assert_eq!(members_of(&answer), [(id.pid(), Some(CODES[1]))]);
     assert_eq!(killed_again, []);
     assert_eq!(left, Standing::Unvouched(super::UnvouchedKind::ProcessUnread));
+    drop(stdin);
+    let status = now.wait().expect("reap the process");
+    assert!(status.success(), "it was sent nothing: {status:?}");
 }
 
 /// A complete walk over a tree whose earlier walk met a process it could not read says so, once the
@@ -2073,7 +2073,7 @@ fn a_child_kill_tree_over_an_unwalked_walk_keeps_the_held_member_unless_its_root
 
         let failure = swept.answer.as_ref().expect_err("the walk was not made");
         assert!(matches!(failure, Error::Unassessable { .. }), "{failure:?}");
-        let waited_for: &[crate::identity::ProcessId] = if killed_in_call { &[id] } else { &[] };
+        let waited_for: &[crate::containment::MemberName] = if killed_in_call { &[id.into()] } else { &[] };
         assert_eq!(
             swept.wait.members(),
             waited_for,
@@ -2370,10 +2370,10 @@ fn a_tree_kill_over_a_walk_not_made_kills_the_root_only_in_a_call_no_walk_follow
         );
 
         killed.answer.as_ref().expect_err("the walk was not made");
-        let (root_sends, members): (&[Sig], &[crate::identity::ProcessId]) = if walk_follows {
+        let (root_sends, members): (&[Sig], &[crate::containment::MemberName]) = if walk_follows {
             (&[], &[])
         } else {
-            (&[Sig::Kill], &[id])
+            (&[Sig::Kill], &[id.into()])
         };
         assert_eq!(root.signal_calls(), root_sends, "a walk follows: {walk_follows}");
         assert_eq!(killed.wait.members(), members, "a walk follows: {walk_follows}");
@@ -3841,9 +3841,7 @@ fn prepare_places_the_marker_above_the_callers_reserved_fds() {
     use crate::containment::{ContainMode, ContainRequest, Nesting};
     // `prepare` makes the marker pipe, which a spawn does under `spawn_lock`.
     let _lock = crate::child::spawn::spawn_lock();
-    let mut cmd = std::process::Command::new("/usr/bin/true");
     let prepared = super::prepare(
-        &mut cmd,
         &mut crate::child::spawn::in_child::InChild::default(),
         &ContainRequest {
             mode: Some(ContainMode::Strongest),
@@ -3872,10 +3870,8 @@ fn prepare_with_a_failing_marker_install(
 ) -> Result<super::Prepared, crate::error::Error> {
     use crate::containment::fdmarker::fault::{set_fault, Fault};
     use crate::containment::{ContainRequest, Nesting};
-    let mut cmd = std::process::Command::new("/usr/bin/true");
     set_fault(Some(Fault::Pipe));
     super::prepare(
-        &mut cmd,
         &mut crate::child::spawn::in_child::InChild::default(),
         &ContainRequest {
             mode: Some(mode),
@@ -3941,9 +3937,7 @@ fn a_failed_marker_install_fails_a_strongest_prepare() {
 #[skuld::test]
 fn prepare_installs_no_marker_for_an_elevation_derived_spawn() {
     use crate::containment::{ContainMode, ContainRequest, Nesting};
-    let mut cmd = std::process::Command::new("/usr/bin/true");
     let prepared = super::prepare(
-        &mut cmd,
         &mut crate::child::spawn::in_child::InChild::default(),
         &ContainRequest {
             mode: Some(ContainMode::Strongest),

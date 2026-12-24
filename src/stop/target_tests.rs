@@ -74,11 +74,14 @@ fn a_refused_send_replaces_the_record_of_an_earlier_one() {
 /// What a graceful shutdown goes on from, when its action answers a freeze's shortfall, is decided by every
 /// send of the call and not the last alone. A call with a send that went out, or may have, waits the grace.
 /// The record of the last send keeps its `earlier` when that send is the one; after sends that
-/// reached nobody it names none. A call with no such send sweeps at once.
+/// reached nobody it names none. A call with no such send sweeps at once. Each row's `bool` is
+/// `unsignalled`: a freeze was tried and fell short, and no send of the call went out or may have.
 ///
 /// Mutants: "only the last record is read" (no grace after a later send that reached nobody); "a send that
 /// reached nobody counts" (a grace for a signal nobody got); "a later refusal forgets the earlier send"; "only
-/// `Sent` counts, not `Unknown`"; "a shortfall replaces the record of a send that went out".
+/// `Sent` counts, not `Unknown`"; "a shortfall replaces the record of a send that went out"; "the
+/// level is read from the last record"; "a later, untried freeze forgets the one that fell short"; "an untried
+/// freeze counts as one that fell short".
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_freeze_that_falls_short_leaves_the_grace_to_any_send_of_the_call_that_went_out() {
@@ -95,6 +98,8 @@ fn a_freeze_that_falls_short_leaves_the_grace_to_any_send_of_the_call_that_went_
         RootExited,
         Refused,
         ShortFreeze,
+        /// A freeze whose bound had passed before it was tried.
+        UntriedFreeze,
     }
     #[derive(Clone, Copy, Debug)]
     enum Goes {
@@ -103,31 +108,45 @@ fn a_freeze_that_falls_short_leaves_the_grace_to_any_send_of_the_call_that_went_
         /// The grace, on a record that names no earlier send.
         Grace,
         SweepAtOnce,
+        /// Nothing more: the call ends with the action's error.
+        Ends,
     }
-    use Step::{Delivered, MayHaveGone, ReachedNobody, Refused, RootExited, ShortFreeze};
+    use Step::{Delivered, MayHaveGone, ReachedNobody, Refused, RootExited, ShortFreeze, UntriedFreeze};
 
     let error = || Error::Unassessable {
         detail: "stated by the test".to_owned(),
         source: None,
     };
-    let rows: [(&[Step], Goes); 12] = [
-        (&[ShortFreeze], Goes::SweepAtOnce),
-        (&[Refused, ShortFreeze], Goes::SweepAtOnce),
-        (&[ReachedNobody, ShortFreeze], Goes::SweepAtOnce),
-        (&[RootExited, ShortFreeze], Goes::SweepAtOnce),
-        (&[Delivered, ShortFreeze], Goes::GraceOnItsRecord),
-        (&[MayHaveGone, ShortFreeze], Goes::GraceOnItsRecord),
-        (&[Refused, Delivered, ShortFreeze], Goes::GraceOnItsRecord),
-        (&[Delivered, Refused, ShortFreeze], Goes::Grace),
-        (&[MayHaveGone, Refused, ShortFreeze], Goes::Grace),
-        (&[Delivered, ReachedNobody, ShortFreeze], Goes::Grace),
-        (&[Delivered, ShortFreeze, Refused, ShortFreeze], Goes::Grace),
-        (&[Delivered, ReachedNobody, ShortFreeze, ShortFreeze], Goes::Grace),
+    let rows: [(&[Step], bool, Goes); 20] = [
+        (&[ShortFreeze], true, Goes::SweepAtOnce),
+        (&[UntriedFreeze], false, Goes::SweepAtOnce),
+        (&[ShortFreeze, UntriedFreeze], true, Goes::SweepAtOnce),
+        (&[UntriedFreeze, ShortFreeze], true, Goes::SweepAtOnce),
+        (&[ShortFreeze, Refused, UntriedFreeze], true, Goes::SweepAtOnce),
+        (&[Refused, ShortFreeze], true, Goes::SweepAtOnce),
+        (&[ReachedNobody, ShortFreeze], true, Goes::SweepAtOnce),
+        (&[RootExited, ShortFreeze], true, Goes::SweepAtOnce),
+        (&[ShortFreeze, ReachedNobody], true, Goes::Grace),
+        (&[ShortFreeze, Refused], true, Goes::Ends),
+        (&[ShortFreeze, Delivered], false, Goes::GraceOnItsRecord),
+        (&[ShortFreeze, MayHaveGone], false, Goes::GraceOnItsRecord),
+        (&[Delivered, ShortFreeze], false, Goes::GraceOnItsRecord),
+        (&[MayHaveGone, ShortFreeze], false, Goes::GraceOnItsRecord),
+        (&[Refused, Delivered, ShortFreeze], false, Goes::GraceOnItsRecord),
+        (&[Delivered, Refused, ShortFreeze], false, Goes::Grace),
+        (&[MayHaveGone, Refused, ShortFreeze], false, Goes::Grace),
+        (&[Delivered, ReachedNobody, ShortFreeze], false, Goes::Grace),
+        (&[Delivered, ShortFreeze, Refused, ShortFreeze], false, Goes::Grace),
+        (
+            &[Delivered, ReachedNobody, ShortFreeze, ShortFreeze],
+            false,
+            Goes::Grace,
+        ),
     ];
 
     let child = child_over(&FakeProcess::new([]));
     let mut wrong = Vec::new();
-    for (steps, goes) in rows {
+    for (steps, unsignalled, goes) in rows {
         let call = WalkToken::new();
         let target = StopTarget::tree(
             &child,
@@ -154,18 +173,26 @@ fn a_freeze_that_falls_short_leaves_the_grace_to_any_send_of_the_call_that_went_
                 RootExited => route(TerminateOutcome::RootExited(error())),
                 Refused => route(TerminateOutcome::NotSent(error(), UnsentKind::NotSent)),
                 ShortFreeze => target.note_unfrozen(&error(), true),
+                UntriedFreeze => target.note_unfrozen(&error(), false),
             }
         }
 
+        let read = target.unsignalled();
         let next = child.after_tree_stop(target, Err(error()));
+        let carried = match &next {
+            Next::Sent { unsignalled, .. } | Next::Unfrozen { unsignalled, .. } => *unsignalled,
+            _ => read,
+        };
         let right = match (goes, &next) {
             (Goes::GraceOnItsRecord, Next::Sent { earlier: named, .. }) => *named == earlier,
             (Goes::Grace, Next::Sent { earlier, .. }) => earlier.is_none(),
-            (Goes::SweepAtOnce, Next::Unfrozen(_)) => true,
+            (Goes::SweepAtOnce, Next::Unfrozen { .. }) | (Goes::Ends, Next::End(_)) => true,
             _ => false,
         };
-        if !right {
-            wrong.push(format!("{steps:?}: expected {goes:?}, got {next:?}"));
+        if !right || read != unsignalled || carried != unsignalled {
+            wrong.push(format!(
+                "{steps:?}: expected {goes:?}, unsignalled {unsignalled}; got {next:?}, unsignalled {read}"
+            ));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

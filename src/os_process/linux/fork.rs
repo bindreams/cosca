@@ -19,21 +19,14 @@ compile_error!("os_process::linux::fork: the raw clone's return convention is ch
 
 use std::os::fd::{FromRawFd, OwnedFd};
 
+pub(crate) use crate::os_process::fork::{fails_with, Fork, ForkFn};
+
 /// The new child, as its parent sees it.
 #[derive(Debug)]
 pub(crate) struct NewChild {
     pub(crate) pid: libc::pid_t,
     /// Names the child for good, from its first instant. Close-on-exec.
     pub(crate) pidfd: OwnedFd,
-}
-
-/// Which side of the fork a caller is on.
-#[derive(Debug)]
-pub(crate) enum Fork {
-    /// In the child.
-    Child,
-    /// In the parent.
-    Parent(NewChild),
 }
 
 /// How the child is cloned.
@@ -54,15 +47,6 @@ impl CloneKind {
             CloneKind::Plain => 0,
         }
     }
-}
-
-/// A fork: [`fork_with_pidfd`], or a stand-in for it.
-pub(crate) type ForkFn = unsafe fn(CloneKind) -> Result<Fork, i32>;
-
-/// A fork the kernel refused with `errno`: no child was made. The stand-in a test or an injected fault
-/// puts in a [`ForkFn`]'s place, as `|_| fails_with(libc::EAGAIN)`.
-pub(crate) fn fails_with(errno: i32) -> Result<Fork, i32> {
-    Err(errno)
 }
 
 const CLONE_PIDFD: u64 = 0x1000;

@@ -16,6 +16,8 @@ pub(crate) mod child;
 pub(crate) mod drive;
 #[cfg(test)]
 pub(crate) mod fake;
+#[cfg(unix)]
+pub(crate) mod fork;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 #[cfg(target_os = "macos")]
@@ -195,6 +197,18 @@ pub(crate) fn open_with<'k, K: crate::identity::Kernel + Send + 'k>(
     }
 }
 
+/// [`open_with`] of a process whose identity the host does not tell, by its number and its group
+/// ([`linux::open::open_in_group`]).
+#[cfg(target_os = "linux")]
+pub(crate) fn open_in_group<'k, K: crate::identity::Kernel + Send + 'k>(
+    kernel: K,
+    pid: crate::identity::RawPid,
+    pgid: i32,
+) -> Result<Option<Box<dyn OsProcess + 'k>>, OpenFailure> {
+    Ok(linux::open::open_in_group(&kernel, pid, pgid)?
+        .map(|pidfd| Box::new(linux::LinuxProcess::new(kernel, Some(pid), pidfd)) as Box<dyn OsProcess + 'k>))
+}
+
 /// A process's id and the process opened from it.
 pub(crate) type IdAndProcess<'k> = (ProcessId, Box<dyn OsProcess + 'k>);
 
@@ -224,9 +238,8 @@ pub(crate) fn open_pid_with<'k, K: crate::identity::Kernel + Send + 'k>(
     }
 }
 
-/// Hard-kill the held process. Already gone: `Ok`.
+/// Hard-kill the held process. Already gone, or its exit begun: `Ok`.
 pub(crate) fn kill(p: &dyn OsProcess) -> Result<(), Error> {
-    // `Gone` and `Delivered` are both success: nothing is left for the caller to do.
     p.signal(Sig::Kill).map(|_: Sent| ())
 }
 

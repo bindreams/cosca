@@ -128,6 +128,8 @@
 //!
 //! # Platform requirements
 //!
+//! **Rust 1.89 or newer** to build.
+//!
 //! **Linux 5.6 or newer**, with the calls below not blocked by a seccomp profile (a systemd unit's
 //! `SystemCallFilter`, a container profile) or an LSM.
 //!

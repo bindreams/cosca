@@ -6,7 +6,7 @@
 use std::os::fd::{AsRawFd, OwnedFd};
 
 use rustix::io::Errno;
-use rustix::process::{getpid, pidfd_open, PidfdFlags};
+use rustix::process::{getpid, pidfd_open, Pid, PidfdFlags};
 
 use super::open_verified_error_with;
 use crate::error::Error;
@@ -493,6 +493,32 @@ fn open_verified_is_unassessable_when_the_success_paths_exists_is_unknown() {
     );
 }
 
+/// A process whose pid another process took while its `stat` was read (`ESRCH` while `kill(pid, 0)`
+/// finds a task) is gone, whether `pidfd_open` took the pid or refused it.
+///
+/// Mutant: a replaced holder is `Unknown` to a reader that knows the process (`Unassessable`).
+#[skuld::test]
+fn open_of_a_process_whose_pid_was_taken_during_the_read_is_none() {
+    let id = fabricated_id();
+    let pid = id.pid();
+    let pidfd = pidfd_open(getpid(), PidfdFlags::empty()).expect("pidfd_open of this process");
+    let fdinfo = format!("thread-self/fdinfo/{}", pidfd.as_raw_fd());
+    let replaced = || {
+        FakeKernel::over(&HostKernel)
+            .same_view()
+            .on_read(&format!("{pid}/stat"), Err(libc::ESRCH))
+            .on_signal_probe(Pid::from_raw(pid as i32).expect("a positive pid"), Ok(()))
+    };
+    let took = replaced()
+        .on_pidfd_open(pid, Ok(pidfd))
+        .on_read(&fdinfo, Ok(&fdinfo_naming(i64::from(pid))));
+    let refused = replaced().on_pidfd_open(pid, Err(Errno::INVAL));
+    for (name, kernel) in [("took", took), ("refused", refused)] {
+        let result = open_verified_error_with(&kernel, id);
+        assert!(matches!(result, Ok(None)), "pidfd_open {name}: got {result:?}");
+    }
+}
+
 /// The success path's existence read that fails with a cause (`EIO`) carries it: the error's chain
 /// holds the errno, as the `EINVAL` arm's does. Mutant: the cause dropped on the success path.
 #[skuld::test]
@@ -525,6 +551,46 @@ fn open_verified_is_gone_when_pidfd_open_says_esrch() {
     let kernel = FakeKernel::new().on_pidfd_open(id.pid(), Err(Errno::SRCH));
     let result = open_verified_error_with(&kernel, id);
     assert!(matches!(result, Ok(None)), "got {result:?}");
+}
+
+/// An open by number in a group answers the pidfd while the number is in the group, nothing where the number is free,
+/// held by a thread, or in another group, and an error where either call failed otherwise.
+///
+/// Mutants: the group is not asked; a failed ask is another group; an `EINVAL` or `ENOENT` open is an error.
+#[skuld::test]
+fn open_in_group_opens_a_number_only_while_it_is_in_the_group() {
+    use super::open_in_group;
+    use crate::os_process::OpenFailure;
+
+    const GROUP: i32 = 1234;
+    let open = |opened: Result<(), Errno>, group: Result<i32, Errno>| {
+        let (reader, _writer) = std::io::pipe().expect("a pipe");
+        let kernel = FakeKernel::new()
+            .on_pidfd_open(FABRICATED, opened.map(|()| reader.into()))
+            .on_process_group(FABRICATED, group);
+        open_in_group(&kernel, FABRICATED, GROUP).map_err(OpenFailure::into_open_error)
+    };
+
+    let held = open(Ok(()), Ok(GROUP));
+    assert!(matches!(held, Ok(Some(_))), "in the group: {held:?}");
+    for (opened, group) in [
+        (Err(Errno::SRCH), Ok(GROUP)),
+        (Err(Errno::INVAL), Ok(GROUP)),
+        (Err(Errno::NOENT), Ok(GROUP)),
+        (Ok(()), Ok(99)),
+        (Ok(()), Err(Errno::SRCH)),
+    ] {
+        let none = open(opened, group);
+        assert!(matches!(none, Ok(None)), "{opened:?}, {group:?}: {none:?}");
+    }
+    for (opened, group, call, code) in [
+        (Err(Errno::MFILE), Ok(GROUP), "pidfd_open", libc::EMFILE),
+        (Ok(()), Err(Errno::ACCESS), "getpgid", libc::EACCES),
+    ] {
+        let failed = open(opened, group).expect_err(call);
+        assert_eq!(crate::error::first_os_code(&failed), Some(code), "{failed:?}");
+        assert!(crate::error::said(&failed).contains(call), "{failed:?}");
+    }
 }
 
 /// The error `open_verified_with` answers when `pidfd_open` answers `errno`.

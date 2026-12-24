@@ -46,17 +46,18 @@ fn take_forced_sweep() -> Option<Error> {
 #[derive(Debug)]
 pub(crate) enum SignalTreeCooperativelyOutcome {
     /// The cooperative signal went out, and `result` is what the check after it found; the sweep says
-    /// `earlier` was sent before it.
+    /// `earlier` was sent before it. `unsignalled`: [`StopTarget::unsignalled`].
     Sent {
         result: Result<(), Error>,
         earlier: Option<String>,
+        unsignalled: bool,
     },
     /// The call ends now, with this error: nothing was sent, or what the root's number names was
     /// skipped and nothing else is left to signal.
     End(Error),
-    /// The tree's freeze fell short, nothing was sent, and the action answered this error: the call sweeps
-    /// at once, with no grace, and the error is its cooperative error.
-    Unfrozen(Error),
+    /// The tree's freeze fell short, nothing was sent, and the action answered `error`: the call sweeps
+    /// at once, with no grace, and the error is its cooperative error. `unsignalled`: as in `Sent`.
+    Unfrozen { error: Error, unsignalled: bool },
     /// [`TerminateOutcome::RootThroughPidfd`](crate::containment::TerminateOutcome::RootThroughPidfd):
     /// the stop's signal went to the root through its pidfd (`PidfdShutdown`), and the call waits the
     /// grace and kills through it. The signal is the one the route was given; the last is the error of
@@ -390,14 +391,18 @@ impl Child {
     /// **The grace starts when the stop action returns.** An action that does not return holds the call. On a
     /// cgroup leaf the `SIGTERM` waits for the tree's freeze at most the grace, cut to the timeout; a tree that
     /// has not frozen by then, or whose freeze fails, is sent nothing and swept at once (see
-    /// `stop::send_signal`).
+    /// `stop::send_signal`). If the call then succeeds, it logs the action's error once: at `warn` if a freeze was
+    /// tried and no signal of the call went out, else at `debug`. A thaw the kernel refuses after the `SIGTERM` is
+    /// logged at `warn` and is not in the call's error; the tree stays frozen until a sweep or `kill_tree` ends it,
+    /// also when the call returns early.
     ///
     /// **An action's error ends the call before its grace unless its last prepared send was made.** When
     /// the last prepared send of the child's stop action was refused, or failed before it was made, or the
     /// action made none, the action's own `Err` is the call's answer, with nothing waited and nothing
     /// killed; this holds even when an earlier send of the same action went out and a later step failed.
     /// When its last prepared send was made, the call goes on to the grace and the sweep and keeps the
-    /// action's error as the refusal above. An action of the caller's own that makes no prepared send and
+    /// action's error as the refusal above. When that send was not made because the tree's freeze fell short,
+    /// the call goes on to the sweep with no grace, and keeps the action's error the same way. An action of the caller's own that makes no prepared send and
     /// returns `Ok` goes on to the grace and the sweep, with nothing assumed about what it sent. An action that
     /// returns `Ok` after its last prepared send was refused goes on the same way, and the refusal is logged at
     /// `debug`.
@@ -612,11 +617,14 @@ impl Child {
             .as_ref()
             .err()
             .is_some_and(|error| target.ran_into_deadline(error));
+        let unsignalled = target.unsignalled();
         match (target.into_tree_record(), acted) {
-            (Some(TreeRecord::Sent { earlier, .. }), result) => {
-                SignalTreeCooperativelyOutcome::Sent { result, earlier }
-            }
-            (Some(TreeRecord::Unfrozen(report)), Ok(())) => {
+            (Some(TreeRecord::Sent { earlier, .. }), result) => SignalTreeCooperativelyOutcome::Sent {
+                result,
+                earlier,
+                unsignalled,
+            },
+            (Some(TreeRecord::Unfrozen { report }), Ok(())) => {
                 log::debug!(
                     "graceful_shutdown_tree({}): the action went on after the tree's freeze fell short: {report}",
                     self.pid()
@@ -624,9 +632,12 @@ impl Child {
                 SignalTreeCooperativelyOutcome::Sent {
                     result: Ok(()),
                     earlier: None,
+                    unsignalled,
                 }
             }
-            (Some(TreeRecord::Unfrozen(_)), Err(e)) => SignalTreeCooperativelyOutcome::Unfrozen(e),
+            (Some(TreeRecord::Unfrozen { .. }), Err(error)) => {
+                SignalTreeCooperativelyOutcome::Unfrozen { error, unsignalled }
+            }
             (None | Some(TreeRecord::NotSent(..)), Err(e)) if !ran_into_deadline => {
                 SignalTreeCooperativelyOutcome::End(e)
             }
@@ -640,6 +651,7 @@ impl Child {
                 SignalTreeCooperativelyOutcome::Sent {
                     result,
                     earlier: record.is_none().then(|| STOP_ACTION.to_owned()),
+                    unsignalled,
                 }
             }
             #[cfg(target_os = "linux")]
@@ -662,10 +674,9 @@ impl Child {
     /// shutdown is finished by its caller, sync or async, which waits for what that kill reached.
     #[cfg(unix)]
     pub(crate) fn holders_shutdown(&self, call: &SkipCall<'_>, skip: Skip) -> HoldersShutdown<'_> {
-        let (kill, mut wait) = {
-            let root_handle = self.proc.hold(self.pid());
-            self.tree.kill_unsettled(Some(&root_handle)).split()
-        };
+        let root = self.proc.hold(self.pid());
+        let (kill, wait) = self.tree.kill_unsettled(Some(&root)).split_unrooted();
+        let mut wait = wait.in_group_of(root);
         let settled = call.holders_settled(&self.tree, skip, kill);
         wait.reaching(settled.killed_again);
         HoldersShutdown {
@@ -862,6 +873,7 @@ pub(crate) mod fault {
             super::SignalTreeCooperativelyOutcome::Sent {
                 result: Err(error),
                 earlier: Some(default_stop().earlier()),
+                unsignalled: false,
             }
         })
     }
