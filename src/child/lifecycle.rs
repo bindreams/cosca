@@ -400,8 +400,8 @@ impl Child {
     /// while such a member is still finishing its exit: a live member is always in the Job's list, so
     /// this holds only during its exit. A later wait on the same Job whose count of processes ever
     /// (`TotalProcesses`) has not changed since a confirmation answers from that count, so a skipped
-    /// member is not looked for again. [`kill_tree`](Child::kill_tree) reports such a member as
-    /// unobserved; a caller that needs one named uses it.
+    /// member is not looked for again. A [`kill_tree`](Child::kill_tree) that makes the kill names a member that
+    /// refuses its listing, drained or not, but one that refuses only afterwards only when it does not see the drain.
     pub fn wait_tree(&self) -> Result<crate::containment::TreeDrain, Error> {
         let drain = self.tree.wait_drained(None)?;
         if self.root_report_follows(drain)? {

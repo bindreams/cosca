@@ -2,7 +2,7 @@
 //! reused, then killed or dropped. The sync `OwnedChild` signals through its held pidfd. They pin
 //! that against a rewrite of its signal path.
 
-use crate::test_child::pid_reuse::{in_fresh_pid_ns, reap_behind_and_reuse, reuser_id, sigusr1_and_wait};
+use crate::test_child::pid_reuse::{in_fresh_pid_ns, reap_behind_and_reuse, sigusr1_and_wait};
 use crate::test_child::reaped_elsewhere::assert_one_reaped_elsewhere_warn;
 use crate::test_child::Console;
 use crate::test_groups::{namespaces, pidfd_group_signal};
@@ -129,22 +129,16 @@ fn spawn_group_blocker() -> (crate::Child, crate::PipeWriter) {
 }
 
 /// A root reaped behind its handle's back, its pid reused: `kill_tree` sends no `killpg` by the
-/// number and answers `Unassessable`, with one `warn` naming the group. The reap is foreign, so a
-/// correct call reads no number. The root's number is forced, after the reap and the reuse, to read
-/// as the reuser: with the root's own start token (`same_tick`) or the next one, so a mutant that
-/// reads it fails here whichever tick the real reuser started in.
+/// number and answers `Unassessable`, with one `warn` naming the group.
 ///
-/// Mutants: the precondition assert kept (a debug panic on the later-tick read); `killpg` sent;
-/// the decision taken on the number alone (the same-tick read reads as the root).
-fn kill_tree_after_a_foreign_reap_and_reuse(same_tick: bool) {
+/// Mutant: `killpg` sent.
+fn kill_tree_after_a_foreign_reap_and_reuse_body() {
     crate::log_capture::install();
     let recorder = crate::containment::unix::fault::record_kill_group();
-    let (mut child, writer) = spawn_group_blocker();
+    let (child, writer) = spawn_group_blocker();
     let pid = child.pid();
     drop(writer);
     let reuser = reap_behind_and_reuse(pid);
-    let read = reuser_id(child.id().expect(crate::test_child::IDENTITY_READ), same_tick);
-    child.proc.number_reads_always(read);
 
     let mark = crate::log_capture::mark();
     let err = child
@@ -164,36 +158,22 @@ fn kill_tree_after_a_foreign_reap_and_reuse(same_tick: bool) {
         "the reuser must have been signalled by the test alone"
     );
 }
-fn kill_tree_after_a_foreign_reap_and_reuse_body() {
-    kill_tree_after_a_foreign_reap_and_reuse(false);
-}
-fn kill_tree_after_a_foreign_reap_and_same_tick_reuse_body() {
-    kill_tree_after_a_foreign_reap_and_reuse(true);
-}
 in_fresh_pid_ns!(
     namespaces_kill_tree_after_a_foreign_reap_and_reuse_sends_no_killpg,
     fixture_sync_kill_tree_reuse_driver,
     fixture_sync_kill_tree_reuse_init,
     kill_tree_after_a_foreign_reap_and_reuse_body
 );
-in_fresh_pid_ns!(
-    namespaces_kill_tree_after_a_foreign_reap_and_same_tick_reuse_sends_no_killpg,
-    fixture_sync_kill_tree_same_tick_driver,
-    fixture_sync_kill_tree_same_tick_init,
-    kill_tree_after_a_foreign_reap_and_same_tick_reuse_body
-);
 
-/// `terminate_tree`'s twin of [`kill_tree_after_a_foreign_reap_and_reuse`], with the later-tick
-/// read forced. Same mutants.
+/// `terminate_tree`'s twin of [`kill_tree_after_a_foreign_reap_and_reuse_body`]. Mutant: the
+/// `SIGTERM` sent.
 fn terminate_tree_after_a_foreign_reap_and_reuse_body() {
     crate::log_capture::install();
     let recorder = crate::containment::unix::fault::record_term_group();
-    let (mut child, writer) = spawn_group_blocker();
+    let (child, writer) = spawn_group_blocker();
     let pid = child.pid();
     drop(writer);
     let reuser = reap_behind_and_reuse(pid);
-    let read = reuser_id(child.id().expect(crate::test_child::IDENTITY_READ), false);
-    child.proc.number_reads_always(read);
 
     let mark = crate::log_capture::mark();
     let err = child
@@ -225,21 +205,17 @@ in_fresh_pid_ns!(
 
 /// `graceful_shutdown_tree` of a root reaped behind its handle's back, its pid reused: neither the
 /// `SIGTERM` nor a kill goes out by the number, and the call ends at once with one `warn` naming
-/// the group. The root's number is forced, after the reap and the reuse, to read as a later-tick
-/// reuser, so a foreign reap answered as `Trusted` is caught whichever tick the real reuser started
-/// in.
+/// the group.
 ///
 /// Mutant: a foreign reap answered as `Trusted`.
 fn graceful_shutdown_tree_after_a_foreign_reap_and_reuse_body() {
     crate::log_capture::install();
     let killed = crate::containment::unix::fault::record_kill_group();
     let termed = crate::containment::unix::fault::record_term_group();
-    let (mut child, writer) = spawn_group_blocker();
+    let (child, writer) = spawn_group_blocker();
     let pid = child.pid();
     drop(writer);
     let reuser = reap_behind_and_reuse(pid);
-    let read = reuser_id(child.id().expect(crate::test_child::IDENTITY_READ), false);
-    child.proc.number_reads_always(read);
 
     let mark = crate::log_capture::mark();
     let err = child

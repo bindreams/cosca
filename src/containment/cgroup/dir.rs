@@ -67,8 +67,12 @@ pub(crate) fn id_of_handle(handle_type: libc::c_int, handle_bytes: libc::c_uint,
 pub(crate) enum CreateError {
     /// The `mkdir` failed: nothing was made.
     Mkdir(io::Error),
-    /// The `openat2` that holds the new leaf failed. The leaf is removed, or a warning names it.
-    Hold(Openat2Failure),
+    /// The `openat2` that holds the new leaf answered `open`. The leaf is removed again, but for an
+    /// `rmdir` that failed with `left`.
+    Hold {
+        open: rustix::io::Errno,
+        left: Option<rustix::io::Errno>,
+    },
 }
 
 /// How an `openat2` on a leaf failed.
@@ -82,7 +86,7 @@ pub(crate) enum Openat2Failure {
 
 impl Openat2Failure {
     /// The failure an `openat2` that answered `errno` is.
-    fn of(errno: rustix::io::Errno) -> Openat2Failure {
+    pub(crate) fn of(errno: rustix::io::Errno) -> Openat2Failure {
         match crate::identity::FailedCall::openat2(errno).refusal() {
             Some(refusal) => Openat2Failure::Refused(refusal),
             None => Openat2Failure::Other(errno),
@@ -110,7 +114,7 @@ impl LeafDir {
 
     /// Create the leaf `name` under `parent` and hold both. The leaf is held with [`open_beneath`],
     /// as every later step reaches it and what is under it: a host that refuses `openat2` refuses
-    /// it here, and the leaf just made is removed.
+    /// it here, and the leaf just made is removed, or is the caller's to report.
     pub(crate) fn create(parent: OwnedFd, name: &str) -> Result<LeafDir, CreateError> {
         rustix::fs::mkdirat(&parent, name, Mode::from_raw_mode(0o777)).map_err(|e| CreateError::Mkdir(e.into()))?;
         #[cfg(test)]
@@ -122,18 +126,20 @@ impl LeafDir {
         let held = open_beneath(parent.as_fd(), name);
         let dir = match held {
             Ok(dir) => dir,
-            Err(e) => {
+            Err(open) => {
                 // The directory it just made, still empty: nothing is placed in a leaf before it
                 // is held.
-                if let Err(rm) = rustix::fs::unlinkat(&parent, name, AtFlags::REMOVEDIR) {
-                    log::warn!(
-                        "cgroup leaf {name} was not removed: rmdir failed ({rm_report}) after it could not be opened \
-                         ({report}); it stays on this host until a cgroup manager reaps it",
-                        rm_report = crate::error::Report(&rm),
-                        report = crate::error::Report(&e)
-                    );
+                #[cfg(test)]
+                if super::fault::take_force_occupy_before_unwind() {
+                    let occupant = Path::new(name).join("occupant");
+                    rustix::fs::mkdirat(&parent, &occupant, Mode::from_raw_mode(0o777)).expect("occupy the leaf");
                 }
-                return Err(CreateError::Hold(Openat2Failure::of(e)));
+                let left = match rustix::fs::unlinkat(&parent, name, AtFlags::REMOVEDIR) {
+                    Ok(()) => None,
+                    Err(e) if gone(e) => None,
+                    Err(e) => Some(e),
+                };
+                return Err(CreateError::Hold { open, left });
             }
         };
         Ok(LeafDir {
@@ -387,15 +393,35 @@ fn visited_id(tree: &Tree, node: usize, cgroup: BorrowedFd<'_>) -> io::Result<Op
     }
 }
 
-/// The lines of `cgroup.procs` of every cgroup under `dir`, not `dir` itself, and the first failure
-/// that kept a cgroup from being listed. The id of each cgroup it visits is recorded in `known`;
-/// one that cannot be read fails nothing and is not recorded. A [`traverse`] of the tree, with the
-/// same bounds as [`find_descendant`]: two descriptors at most, one visit per cgroup. A cgroup
-/// removed during the walk has no member left to list and is skipped, as is `dir` itself gone. A
-/// threaded cgroup lists no process of its own: its threads' processes are listed by its threaded
-/// domain. A cgroup whose `cgroup.procs` cannot be read is still walked under; one that cannot be
-/// opened or listed, or one behind a mount (`EXDEV`), is passed over with what is under it.
+/// What a walk read of the members of some cgroups.
+#[derive(Default)]
+pub(super) struct Members {
+    /// Their `cgroup.procs` lines.
+    pub(super) lines: Vec<String>,
+    /// Whether a cgroup could not be read for a mount on it.
+    pub(super) behind_a_mount: bool,
+    /// The first other failure that kept a cgroup from being read.
+    pub(super) unread: Option<io::Error>,
+}
+
+/// The lines [`members_under`] `dir`, and the first failure that kept a cgroup from being listed:
+/// `EXDEV` where a mount alone did.
 pub(crate) fn procs_under(dir: BorrowedFd<'_>, known: &Swept) -> (Vec<String>, Option<io::Error>) {
+    let members = members_under(dir, known);
+    let mount = members
+        .behind_a_mount
+        .then(|| io::Error::from_raw_os_error(libc::EXDEV));
+    (members.lines, members.unread.or(mount))
+}
+
+/// The members of every cgroup under `dir`, not of `dir` itself. The id of each cgroup it visits is
+/// recorded in `known`; one that cannot be read fails nothing and is not recorded. A [`traverse`] of
+/// the tree, with the same bounds as [`find_descendant`]: two descriptors at most, one visit per
+/// cgroup. A cgroup removed during the walk has no member left to list and is skipped, as is `dir`
+/// itself gone. A threaded cgroup lists no process of its own: its threads' processes are listed by its
+/// threaded domain. A cgroup whose `cgroup.procs` cannot be read is still walked under; one that cannot
+/// be opened or listed, or one behind a mount (`EXDEV`), is passed over with what is under it.
+pub(super) fn members_under(dir: BorrowedFd<'_>, known: &Swept) -> Members {
     let mut lines = Vec::new();
     let traversed = traverse(&mut Tree::new(), dir, false, |tree, node, cgroup| {
         match procs_of(tree, node, cgroup) {
@@ -416,13 +442,17 @@ pub(crate) fn procs_under(dir: BorrowedFd<'_>, known: &Swept) -> (Vec<String>, O
             Err(e) => Err(at_cgroup(e, tree, node)),
         }
     });
-    let failure = match traversed {
-        Ok(Traversed::Listed { behind_a_mount: false }) | Err(Failure::RootGone(_)) => None,
-        Ok(Traversed::Listed { behind_a_mount: true }) => Some(io::Error::from_raw_os_error(libc::EXDEV)),
+    let (behind_a_mount, unread) = match traversed {
+        Ok(Traversed::Listed { behind_a_mount }) => (behind_a_mount, None),
         Ok(Traversed::Stopped) => unreachable!("the visitor of a listing never stops the walk"),
-        Err(failure) => Some(failure.into_error()),
+        Err(Failure::RootGone(_)) => (false, None),
+        Err(Failure::Other { first, behind_a_mount }) => (behind_a_mount, Some(first)),
     };
-    (lines, failure)
+    Members {
+        lines,
+        behind_a_mount,
+        unread,
+    }
 }
 
 /// The `cgroup.procs` of `cgroup`, empty for a threaded cgroup: the kernel answers a read of a
@@ -430,7 +460,7 @@ pub(crate) fn procs_under(dir: BorrowedFd<'_>, known: &Swept) -> (Vec<String>, O
 /// An `EOPNOTSUPP` from a cgroup that is not threaded, or whose `cgroup.type` cannot be read, is
 /// the answer; one whose `cgroup.type` read finds it gone answers that error, which the visitor skips.
 /// `tree` and `node` name `cgroup` (see [`traverse`]).
-fn procs_of(tree: &Tree, node: usize, cgroup: BorrowedFd<'_>) -> io::Result<String> {
+pub(super) fn procs_of(tree: &Tree, node: usize, cgroup: BorrowedFd<'_>) -> io::Result<String> {
     let read = |file: &str| {
         use std::io::Read as _;
         let mut content = String::new();
@@ -469,7 +499,7 @@ fn procs_of(tree: &Tree, node: usize, cgroup: BorrowedFd<'_>) -> io::Result<Stri
 enum Visit {
     /// List the cgroup, and visit what is under it.
     Continue,
-    /// The cgroup is gone: nothing is under it to visit.
+    /// Do not visit what is under it: the cgroup is gone.
     Skip,
     /// End the traversal.
     Stop,
@@ -485,18 +515,18 @@ enum Traversed {
 }
 
 /// Why a [`traverse`] failed.
-enum Failure {
+pub(super) enum Failure {
     /// The root is gone, so nothing of what was under it was listed.
     RootGone(io::Error),
     /// The first of any other failures, a visitor's error included, once every other cgroup was
-    /// visited.
-    Other(io::Error),
+    /// visited; `behind_a_mount` as in [`Traversed::Listed`].
+    Other { first: io::Error, behind_a_mount: bool },
 }
 
 impl Failure {
     fn into_error(self) -> io::Error {
         match self {
-            Failure::RootGone(e) | Failure::Other(e) => e,
+            Failure::RootGone(e) | Failure::Other { first: e, .. } => e,
         }
     }
 }
@@ -505,19 +535,19 @@ impl Failure {
 /// deep the cgroup under it, so the tree costs the bytes of its names and no more. A cgroup's path
 /// is rebuilt only where it is used, to open it. Node 0 is the root, the cgroup the traversal
 /// started at.
-struct Tree {
-    nodes: Vec<Node>,
+pub(super) struct Tree {
+    pub(super) nodes: Vec<Node>,
 }
 
-struct Node {
+pub(super) struct Node {
     parent: usize,
-    name: std::ffi::OsString,
+    pub(super) name: std::ffi::OsString,
 }
 
 impl Tree {
-    const ROOT: usize = 0;
+    pub(super) const ROOT: usize = 0;
 
-    fn new() -> Tree {
+    pub(super) fn new() -> Tree {
         Tree {
             nodes: vec![Node {
                 parent: Self::ROOT,
@@ -527,7 +557,7 @@ impl Tree {
     }
 
     /// Add the cgroup `name` under `parent`.
-    fn push(&mut self, parent: usize, name: &OsStr) -> usize {
+    pub(super) fn push(&mut self, parent: usize, name: &OsStr) -> usize {
         self.nodes.push(Node {
             parent,
             name: name.to_owned(),
@@ -591,7 +621,6 @@ fn traverse(
     mut visit: impl FnMut(&Tree, usize, BorrowedFd<'_>) -> io::Result<Visit>,
 ) -> Result<Traversed, Failure> {
     use std::collections::VecDeque;
-    use std::os::unix::ffi::OsStrExt as _;
 
     debug_assert_eq!(tree.nodes.len(), 1, "a traversal starts from a tree of its root alone");
     let mut pending: VecDeque<usize> = VecDeque::from([Tree::ROOT]);
@@ -601,7 +630,6 @@ fn traverse(
         #[cfg(test)]
         super::fault::run_before_walk_open(&tree.path(node));
         let is_root = node == Tree::ROOT;
-        let skippable = |e: rustix::io::Errno| gone(e) && !is_root;
         // Only `ENOENT` is a removal here (see the doc).
         let cgroup = match step_fault(tree, node, WalkStep::Open).and_then(|()| open_cgroup(dir, &tree.names(node))) {
             Ok(cgroup) => cgroup,
@@ -618,7 +646,12 @@ fn traverse(
                 continue;
             }
             // Not through `keep_failure`, which reads `ENODEV` at the root as gone.
-            Err(e) if is_root => return Err(Failure::Other(at_cgroup(io::Error::from(e), tree, node))),
+            Err(e) if is_root => {
+                return Err(Failure::Other {
+                    first: at_cgroup(io::Error::from(e), tree, node),
+                    behind_a_mount,
+                })
+            }
             Err(e) => {
                 keep_failure(&mut first_failure, tree, node, e)?;
                 continue;
@@ -635,67 +668,85 @@ fn traverse(
                 }
             }
         }
-        // Listing needs a readable descriptor; `cgroup` is `O_PATH`.
-        let listing = match step_fault(tree, node, WalkStep::List).and_then(|()| {
-            rustix::fs::openat(
-                &cgroup,
-                ".",
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-        }) {
-            Ok(listing) => listing,
-            Err(e) if skippable(e) => continue,
-            Err(e) => {
-                keep_failure(&mut first_failure, tree, node, e)?;
-                continue;
-            }
-        };
-        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); LISTING_BUFFER];
-        let mut entries = rustix::fs::RawDir::new(&listing, &mut buf);
-        while let Some(entry) = entries.next() {
-            let entry = match step_fault(tree, node, WalkStep::Entries).and(entry) {
-                Ok(entry) => entry,
-                Err(e) if skippable(e) => break,
-                Err(e) => {
-                    // The cgroups queued from the entries before it are still visited.
-                    keep_failure(&mut first_failure, tree, node, e)?;
-                    break;
-                }
-            };
-            let name = entry.file_name();
-            if matches!(name.to_bytes(), b"." | b"..") {
-                continue;
-            }
-            let entry_name = OsStr::from_bytes(name.to_bytes());
-            match entry_fault(tree, node, entry_name).and_then(|()| is_dir(cgroup.as_fd(), entry.file_type(), name)) {
-                Ok(true) => pending.push_back(tree.push(node, entry_name)),
-                Ok(false) => {}
-                // `is_dir` skipped an entry gone since, so this is no removal of the root.
-                Err(e) => keep_failure(&mut first_failure, tree, node, e)?,
-            }
-        }
-        // A removed `dir` still lists, as nothing: read one of its files, after the listing, which
-        // a removal during it then cannot have cut short unseen.
-        if is_root && confirm_root {
-            if let Err(e) = step_fault(tree, node, WalkStep::Alive).and_then(|()| {
-                rustix::fs::openat(&cgroup, "cgroup.events", OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
-            }) {
-                keep_failure(&mut first_failure, tree, node, e)?;
-            }
-        }
+        let listed = tree.nodes.len();
+        list_children(tree, node, cgroup.as_fd(), is_root && confirm_root, &mut first_failure)?;
+        pending.extend(listed..tree.nodes.len());
     }
     match first_failure {
-        Some(e) => Err(Failure::Other(e)),
+        Some(first) => Err(Failure::Other { first, behind_a_mount }),
         None => Ok(Traversed::Listed { behind_a_mount }),
     }
+}
+
+/// Add each child cgroup of the cgroup `node` of `tree`, open as `cgroup`, to `tree` under it. What
+/// keeps one from being listed is kept in `first_failure` (see [`keep_failure`]); a cgroup gone
+/// lists nothing, unless it is the root. `confirm` is [`traverse`]'s `confirm_root`, at the root.
+pub(super) fn list_children(
+    tree: &mut Tree,
+    node: usize,
+    cgroup: BorrowedFd<'_>,
+    confirm: bool,
+    first_failure: &mut Option<io::Error>,
+) -> Result<(), Failure> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let skippable = |e: rustix::io::Errno| gone(e) && node != Tree::ROOT;
+    // Listing needs a readable descriptor; `cgroup` is `O_PATH`.
+    let listing = match step_fault(tree, node, WalkStep::List).and_then(|()| {
+        rustix::fs::openat(
+            cgroup,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    }) {
+        Ok(listing) => listing,
+        Err(e) if skippable(e) => return Ok(()),
+        Err(e) => return keep_failure(first_failure, tree, node, e),
+    };
+    let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); LISTING_BUFFER];
+    let mut entries = rustix::fs::RawDir::new(&listing, &mut buf);
+    while let Some(entry) = entries.next() {
+        let entry = match step_fault(tree, node, WalkStep::Entries).and(entry) {
+            Ok(entry) => entry,
+            Err(e) if skippable(e) => break,
+            Err(e) => {
+                // The cgroups added from the entries before it stay.
+                keep_failure(first_failure, tree, node, e)?;
+                break;
+            }
+        };
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let entry_name = OsStr::from_bytes(name.to_bytes());
+        match entry_fault(tree, node, entry_name).and_then(|()| is_dir(cgroup, entry.file_type(), name)) {
+            Ok(true) => {
+                tree.push(node, entry_name);
+            }
+            Ok(false) => {}
+            // `is_dir` skipped an entry gone since, so this is no removal of the root.
+            Err(e) => keep_failure(first_failure, tree, node, e)?,
+        }
+    }
+    // A removed root still lists, as nothing: read one of its files, after the listing, which a
+    // removal during it then cannot have cut short unseen.
+    if confirm {
+        if let Err(e) = step_fault(tree, node, WalkStep::Alive)
+            .and_then(|()| rustix::fs::openat(cgroup, "cgroup.events", OFlags::PATH | OFlags::CLOEXEC, Mode::empty()))
+        {
+            keep_failure(first_failure, tree, node, e)?;
+        }
+    }
+    Ok(())
 }
 
 /// A step of the walk at one cgroup, as a test makes it fail (see `fault::fail_walk_step`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WalkStep {
-    /// The `openat2` of the cgroup's path: the walk's, and the sweep's of a cgroup's parent before
-    /// it removes the cgroup.
+    /// The `openat2` of the cgroup's path: the walk's, the sweep's of a cgroup's parent before it
+    /// removes the cgroup, and a look's of a leaf's child ([`LeafDir::occupants`]).
     Open,
     /// The read of the cgroup's id.
     Id,
@@ -715,7 +766,7 @@ pub(crate) enum WalkStep {
 }
 
 /// What a test made `step` of the walk at the cgroup `node` of `tree` fail with, or `Ok`.
-fn step_fault(tree: &Tree, node: usize, step: WalkStep) -> rustix::io::Result<()> {
+pub(super) fn step_fault(tree: &Tree, node: usize, step: WalkStep) -> rustix::io::Result<()> {
     #[cfg(test)]
     if let Some(errno) = super::fault::walk_step_failure(&tree.path(node), step) {
         return Err(rustix::io::Errno::from_raw_os_error(errno));
@@ -821,7 +872,7 @@ fn open_cgroup(dir: BorrowedFd<'_>, names: &[&OsStr]) -> rustix::io::Result<Owne
 
 /// Open the directory at `path` under `dir`, never across a mount or a symlink, nor out of `dir`,
 /// as an `O_PATH` descriptor above stdio.
-fn open_beneath(dir: BorrowedFd<'_>, path: impl rustix::path::Arg) -> rustix::io::Result<OwnedFd> {
+pub(super) fn open_beneath(dir: BorrowedFd<'_>, path: impl rustix::path::Arg) -> rustix::io::Result<OwnedFd> {
     use rustix::fs::ResolveFlags;
 
     let fd = rustix::fs::openat2(
@@ -840,7 +891,7 @@ fn gone(e: rustix::io::Errno) -> bool {
 }
 
 /// [`gone`], for an error that carries an `errno`.
-fn gone_io(e: &io::Error) -> bool {
+pub(super) fn gone_io(e: &io::Error) -> bool {
     e.raw_os_error()
         .is_some_and(|errno| gone(rustix::io::Errno::from_raw_os_error(errno)))
 }
@@ -911,7 +962,7 @@ fn remove_children(dir: BorrowedFd<'_>, swept: &Swept) -> io::Result<usize> {
     let mut first = match traversed {
         // A leaf already gone has nothing left to remove.
         Ok(_) | Err(Failure::RootGone(_)) => None,
-        Err(Failure::Other(e)) => Some(e),
+        Err(Failure::Other { first, .. }) => Some(first),
     };
     // A removal's error at `at` is the answer unless the traversal failed first; then it is said at
     // debug, and the traversal's is the answer.

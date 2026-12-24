@@ -152,6 +152,23 @@ pub(crate) fn parse_procs_line(line: &str) -> ProcsLine {
     }
 }
 
+/// Whether `line` is the first to list its pid, which `seen` records: a member that moved from one
+/// cgroup to another between their reads is listed by both, and the kernel documents that one
+/// `cgroup.procs` may list a pid twice. A line with no pid always is.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "the readers of a leaf's listing are this function's only callers and are linux-gated; kept host-agnostic"
+    )
+)]
+pub(crate) fn first_listed(line: &ProcsLine, seen: &mut std::collections::HashSet<u32>) -> bool {
+    match line {
+        ProcsLine::Pid(pid) => seen.insert(*pid),
+        ProcsLine::Unseen | ProcsLine::NoPid(_) => true,
+    }
+}
+
 #[cfg(test)]
 #[path = "parse_tests.rs"]
 mod parse_tests;

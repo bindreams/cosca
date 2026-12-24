@@ -172,7 +172,7 @@ fn a_held_member_only_an_earlier_kill_reached_is_killed() {
         root.id().expect(IDENTITY_READ),
         crate::identity::HostKernel,
     )));
-    tree.killed.record_reached([id]);
+    tree.killed.reached().record([id]);
     tree.hold_walked(
         crate::containment::treewalk::Sighting::Listing(crate::test_child::over_fake::whole_listing(vec![id])),
         None,

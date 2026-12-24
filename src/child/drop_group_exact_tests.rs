@@ -45,7 +45,7 @@ fn tear_down(mut child: crate::Child, teardown: Teardown) -> Option<crate::error
                 crate::containment::dispatch::TeardownCaller::Drop,
                 crate::child::owned::teardown::Disposition::Leave,
             );
-            // Its `Drop` does this one teardown.
+            // Already torn down: `Drop` must not do it again.
             child.kill_on_drop = false;
             torn.failures
         }
@@ -219,83 +219,51 @@ fn a_drop_of_a_root_its_handle_cannot_read_with_no_member_left_still_skips_the_g
     #[fixture(pidfd_group_signal)] _group: &Group,
     #[fixture(stray_signal)] _stray: &Group,
 ) {
-    use crate::identity::Resolved;
     crate::log_capture::install();
     let mut child = session_cat().spawn().expect("spawn");
-    let id = child.id().expect(crate::test_child::IDENTITY_READ);
     reap_root(&child, Reap::Foreign);
     let mark = crate::log_capture::mark();
     let capture = Capture::start();
-    let fake = child.proc.script_over(|f| {
-        f.peeks([Err(std::io::Error::other("forced peek failure"))])
-            .number_reads([(Resolved::Found(id), crate::identity::UnknownCause::default())])
-    });
+    let fake = child
+        .proc
+        .script_over(|f| f.peeks([Err(std::io::Error::other("forced peek failure"))]));
     drop(child);
     fake.assert_peeks_exhausted();
-    fake.assert_number_reads_exhausted();
     let steps = capture.group_steps();
     assert_eq!(steps, [], "nothing was sent to the group");
     let skips = crate::log_capture::records_since_on_current_thread(mark, "so it does not kill its process group");
     assert_eq!(skips.len(), 1, "{skips:?}");
 }
 
-/// 6.9+: a root whose handle cannot say whether it was reaped, but whose number reads as no process
-/// and whose pidfd shows its group has no member, is reaped: the teardown sends nothing, does not
-/// warn of a skipped kill, and the tree counts as killed. The one look that shows the reap decides
-/// the kill and words the report. Mutant: "the kill decides on the handle's raw `Unknown`, the report
-/// on the reap the number showed".
-fn an_unreadable_handle_with_a_gone_number_and_an_empty_group_is_reaped(teardown: Teardown) {
-    use crate::identity::Resolved;
-    crate::log_capture::install();
+/// 6.9+: a failed elevated spawn's cleanup of a root whose handle cannot say whether it was reaped,
+/// with no group member left, sends nothing; the skipped kill is the error's one cleanup failure.
+///
+/// Mutant: a root whose number names no process is taken for reaped.
+#[skuld::test]
+fn a_failed_elevated_spawns_cleanup_of_a_root_its_handle_cannot_read_reports_the_skip_for_an_empty_group(
+    #[fixture(pidfd_group_signal)] _group: &Group,
+    #[fixture(stray_signal)] _stray: &Group,
+) {
     let mut child = session_cat().spawn().expect("spawn");
+    let pid = child.pid();
     reap_root(&child, Reap::Foreign);
-    let mark = crate::log_capture::mark();
     let capture = Capture::start();
-    let fake = child.proc.script_over(|f| {
-        f.peeks([Err(std::io::Error::other("forced peek failure"))])
-            .number_reads([(Resolved::Gone, crate::identity::UnknownCause::default())])
-    });
-    let cleanup = match teardown {
-        Teardown::Drop => {
-            let torn = child.tear_down(
-                crate::containment::dispatch::TeardownCaller::FailedRun,
-                crate::child::owned::teardown::Disposition::Leave,
-            );
-            assert!(
-                matches!(
-                    torn.fate,
-                    crate::error::ChildFate::Reaped | crate::error::ChildFate::Killed | crate::error::ChildFate::Gone
-                ),
-                "{:?}",
-                torn.fate
-            );
-            assert!(child.tree.is_killed(), "an emptied group is a killed tree");
-            torn.failures
-        }
-        Teardown::FinishElevated => tear_down(child, teardown),
-    };
+    let fake = child
+        .proc
+        .script_over(|f| f.peeks([Err(std::io::Error::other("forced peek failure"))]));
+    let cleanup = tear_down(child, Teardown::FinishElevated);
     fake.assert_peeks_exhausted();
-    fake.assert_number_reads_exhausted();
     assert_eq!(capture.group_steps(), [], "nothing was sent to the group");
-    assert!(cleanup.is_none(), "no skipped kill: {cleanup:?}");
-    let warns = crate::log_capture::warns_since(mark, "");
-    assert_eq!(warns, Vec::<String>::new(), "nothing was left behind");
-}
-
-#[skuld::test]
-fn a_teardown_of_an_unreadable_handle_with_a_gone_number_and_an_empty_group_does_not_warn(
-    #[fixture(pidfd_group_signal)] _group: &Group,
-    #[fixture(stray_signal)] _stray: &Group,
-) {
-    an_unreadable_handle_with_a_gone_number_and_an_empty_group_is_reaped(Teardown::Drop);
-}
-
-#[skuld::test]
-fn a_failed_elevated_spawns_cleanup_of_an_unreadable_handle_with_a_gone_number_and_an_empty_group_does_not_warn(
-    #[fixture(pidfd_group_signal)] _group: &Group,
-    #[fixture(stray_signal)] _stray: &Group,
-) {
-    an_unreadable_handle_with_a_gone_number_and_an_empty_group_is_reaped(Teardown::FinishElevated);
+    let cleanup = cleanup.expect("the skipped kill is in the cleanup");
+    assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
+    assert!(
+        matches!(
+            &**cleanup.first(),
+            crate::error::Error::Unassessable { detail, .. }
+                if detail.contains(&format!("did not kill its process group (pgid {pid})"))
+        ),
+        "{cleanup:?}"
+    );
 }
 
 /// 6.9+: a drop that finds, listed by its group's number, a process the root's pidfd shows is not a

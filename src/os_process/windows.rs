@@ -14,11 +14,11 @@ use windows::Win32::System::Threading::{
 };
 
 use super::child::{KillRefusal, OsChild, OsHandle, PeekOutcome, TryObserveOutcome};
-use super::{Exit, OsProcess, WaitFor};
+use super::{Exit, OpenFailure, OsProcess, WaitFor};
 use crate::error::{win32_io_error, Error};
 use crate::identity::{
-    resolution_of, windows_exit_look, windows_handle_rights, windows_open_dropping_refused, windows_terminate_held,
-    HandleIdentity, Kernel, Look, Opened, ProcessId, Termination,
+    resolution_of, windows_exit_look, windows_handle_rights, windows_is_access_denied, windows_open_dropping_refused,
+    windows_terminate_held, HandleIdentity, Kernel, Look, Opened, ProcessId, Termination,
 };
 use crate::signal::{Sent, Sig};
 use crate::wait::exit_only::{self, Target};
@@ -57,7 +57,7 @@ impl<K> std::fmt::Debug for WindowsProcess<K> {
 impl<K: Kernel + Send> WindowsProcess<K> {
     /// Open the process `id` names, asking `kernel`, which the process then owns. `Ok(None)`: it is
     /// gone, or its pid now names another process.
-    pub(crate) fn open(kernel: K, id: ProcessId) -> Result<Option<Self>, Error> {
+    pub(crate) fn open(kernel: K, id: ProcessId) -> Result<Option<Self>, OpenFailure> {
         let Some((handle, granted)) = open_verified(&kernel, id)? else {
             return Ok(None);
         };
@@ -71,7 +71,7 @@ impl<K: Kernel + Send> WindowsProcess<K> {
 
     /// Open the process holding `pid` now, with the id read through `kernel` from the one handle the
     /// process is built on. `Ok(None)`: no process has the pid.
-    pub(crate) fn open_pid(kernel: K, pid: u32) -> Result<Option<(ProcessId, Self)>, Error> {
+    pub(crate) fn open_pid(kernel: K, pid: u32) -> Result<Option<(ProcessId, Self)>, OpenFailure> {
         let Some((handle, granted)) = open_granted(pid)? else {
             return Ok(None);
         };
@@ -150,17 +150,29 @@ fn holds_process(kernel: &dyn Kernel, handle: HANDLE, id: ProcessId) -> Result<b
 }
 
 /// Opens `pid` with the rights it grants (see the module doc). `None`: no process has the pid.
-fn open_granted(pid: u32) -> Result<Option<(OwnedHandle, PROCESS_ACCESS_RIGHTS)>, Error> {
+fn open_granted(pid: u32) -> Result<Option<(OwnedHandle, PROCESS_ACCESS_RIGHTS)>, OpenFailure> {
     let (opened, granted) = windows_open_dropping_refused(pid, &[PROCESS_SYNCHRONIZE, PROCESS_TERMINATE]);
     match opened {
         // SAFETY: the open hands over a fresh handle that nothing else owns.
         Opened::Found(h) => Ok(Some((unsafe { OwnedHandle::from_raw_handle(h.0 as _) }, granted))),
         Opened::Gone => Ok(None),
-        // `Denied` is not absence. It can also be a non-access failure that ended the mask search early.
-        Opened::Denied(e) => Err(Error::Unassessable {
-            detail: format!("pid {pid} could not be opened"),
-            source: Some(Error::io_cause(win32_io_error(e))),
-        }),
+        Opened::Denied(e) => Err(denied_open(pid, e)),
+    }
+}
+
+/// The failure of an [`Opened::Denied`] open of `pid` with `e`, which is not absence. An access denial is the last
+/// mask's, the query alone: the holder refuses every open. Any other failure ended the mask search early and says
+/// nothing of the holder.
+fn denied_open(pid: u32, e: windows::core::Error) -> OpenFailure {
+    let hidden = windows_is_access_denied(&e);
+    let error = Error::Unassessable {
+        detail: format!("pid {pid} could not be opened"),
+        source: Some(Error::io_cause(win32_io_error(e))),
+    };
+    if hidden {
+        OpenFailure::HolderHidden(error)
+    } else {
+        OpenFailure::Finished(error)
     }
 }
 
@@ -170,7 +182,7 @@ fn open_granted(pid: u32) -> Result<Option<(OwnedHandle, PROCESS_ACCESS_RIGHTS)>
 pub(crate) fn open_verified(
     kernel: &dyn Kernel,
     id: ProcessId,
-) -> Result<Option<(OwnedHandle, PROCESS_ACCESS_RIGHTS)>, Error> {
+) -> Result<Option<(OwnedHandle, PROCESS_ACCESS_RIGHTS)>, OpenFailure> {
     let Some((handle, granted)) = open_granted(id.pid())? else {
         return Ok(None); // no such pid => exited
     };

@@ -1,7 +1,9 @@
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, HANDLE};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_MEMORY, ERROR_NO_SYSTEM_RESOURCES, HANDLE,
+};
 use windows::Win32::System::Threading::CreateEventW;
 
 use crate::error::Error;
@@ -376,7 +378,9 @@ fn open_verified_of_an_access_denied_live_process_answers_its_own_refusal() {
     let mut opens = Vec::new();
     let io = denied_open_source(&done, |id| {
         let mark = crate::log_capture::mark();
-        let result = super::open_verified(&crate::identity::HostKernel, id).map(|_| ());
+        let result = super::open_verified(&crate::identity::HostKernel, id)
+            .map(|_| ())
+            .map_err(crate::os_process::OpenFailure::into_open_error);
         opens = crate::log_capture::records_since_on_current_thread(mark, &format!("OpenProcess({}, ", id.pid()));
         result
     });
@@ -393,6 +397,26 @@ fn open_verified_of_an_access_denied_live_process_answers_its_own_refusal() {
         masks.len(),
         "a refused mask is asked for again: {masks:#?}"
     );
+}
+
+/// Only an access denial says that something holds the pid and hides who.
+///
+/// Mutants: every refused open is a hidden holder; none is.
+#[skuld::test]
+fn only_an_access_denied_open_says_that_the_holder_is_hidden() {
+    for (code, hidden) in [
+        (ERROR_ACCESS_DENIED, true),
+        (ERROR_NOT_ENOUGH_MEMORY, false),
+        (ERROR_NO_SYSTEM_RESOURCES, false),
+    ] {
+        let failure = super::denied_open(4, windows::core::Error::from_hresult(code.to_hresult()));
+
+        assert_eq!(
+            matches!(failure, OpenFailure::HolderHidden(_)),
+            hidden,
+            "{code:?}: {failure:?}"
+        );
+    }
 }
 
 /// The `Unassessable` source of a refused open of the unkillable fixture, which `call` runs `id`

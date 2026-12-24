@@ -280,7 +280,13 @@ In order:
    outcome with the members its own walk tried (`KillReport`, which the settlement takes whole, so it tries
    none of them again), and the identities of the members it reached, which `kill_tree` re-opens by identity, one
    at a time, to wait for each (then the root through its owner's handle, then the tree's own drain
-   edge, where its kill landed on one); the async `kill_tree`s and the async `graceful_shutdown_tree`
+   edge, where its kill landed on one). The member wait tells whether each process the kill reached has been
+   reported exited; the edge, whether anything is left in the tree, a process forked after the listing included. A
+   `kill_tree` of a tree already killed waits for those of the same members that no wait has seen exit
+   (`ReachedMembers`, which the tree owns and each wait borrows), and for the edge where it proves the
+   tree empty. A member the kill identified whose later open shows only that some process holds its pid
+   (`OpenFailure::HolderHidden`) is left to such an edge: a drain settles it, and without one the refusal
+   is in the answer. The async `kill_tree`s and the async `graceful_shutdown_tree`
    escalations await the same wait (`KillWait::wait_async`, which shares everything but the awaited calls
    with `wait`). The send-only callers (the drop, `send_kill_tree`, sync or async) call
    `Contains::send_kill`, which returns the outcome alone: the same kill, and for a cgroup leaf and a
@@ -298,14 +304,7 @@ In order:
    over a `Waits` trait (`child/graceful/shutdown.rs`): the sync `Child` runs them with blocking waits
    through `run_ready` (one poll, a panic on `Pending`), and the async `Child` awaits them. `Waits`
    extends `StopWaits` (`stop/waits.rs`), the waits a stop action makes: `BlockingDriver` blocks,
-   `tokio::stop::AsyncDriver` awaits. The root's identity read by number, which a drop uses to catch a
-   reap by another that the handle cannot report, is `OsChild::number_holder`. The OS box reads the
-   number through the kernel it owns (`OsChild::kernel()`), and `OwnedChild` asks the box. A test
-   states the read on the fake of the layer it holds, as it states peeks. For a spawned child that
-   is its `FakeProcess`: `number_reads` answers one read each, and `number_reads_always` answers
-   every later one. Only the identity read's own tests state `FakeKernel` rows for it, and the one
-   helper that gives a policy test a real read's cause: `test_support::emfile_number_read` runs
-   `ProcessId::of_with` over a refused `pidfd_open` row.
+   `tokio::stop::AsyncDriver` awaits.
 5. **Spawn:** produces an `OsChild`, its pipes, its containment and its elevation, for both halves.
    The one fork that execs is `child::spawn::fork_exec` ([#383](https://github.com/bindreams/cosca/issues/383)
    S2): a clone kind (Linux: a raw clone, vfork without `CLONE_VM` or plain; macOS: plain, by

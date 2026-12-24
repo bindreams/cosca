@@ -125,7 +125,7 @@ fn read_in(kernel: &dyn Kernel, dir: &ProcDir, pid: RawPid) -> StatOutcome {
 
 /// `read`, a read of `pid`'s `stat`. A failed read is `Gone` only when `kill(pid, 0)` says so. Otherwise
 /// a read whose task exited is `Replaced`, and any other is `Unknown` with what the read knows: a refusal
-/// or an unreadable `stat`, as [`pid_file::read`] classes it, and no cause for an absence (`hidepid`, a
+/// or an unreadable `stat`, as [`pid_file::read`] classes it, or that the record is hidden or absent (`hidepid`, a
 /// racing exit). A whole-table scan has the other policy for `Gone`: it never asks `kill(pid, 0)`.
 fn resolve_read(
     kernel: &dyn Kernel,
@@ -141,7 +141,7 @@ fn resolve_read(
             _ => StatOutcome::Replaced,
         },
         Ok(ReadOutcome::Missing(e) | ReadOutcome::Hidden(e)) => {
-            resolve_unreadable(kernel, pid, crate::error::Report(&e), UnknownCause::default())
+            resolve_unreadable(kernel, pid, crate::error::Report(&e), UnknownCause::of_hidden_record())
         }
         Ok(ReadOutcome::Refused(refusal)) => {
             let requirement = refusal.requirement().to_owned();

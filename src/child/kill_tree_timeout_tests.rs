@@ -6,14 +6,16 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::containment::fake::{FakeContains, SendGate};
+#[cfg(any(target_os = "linux", windows))]
+use crate::containment::fake::undrained_edge;
+use crate::containment::fake::{drained_edge, FakeContains, SendGate, EDGE_KIND};
 use crate::containment::Containment;
 use crate::error::Error;
 use crate::identity::Liveness;
 use crate::os_process::fake::Answer;
 #[cfg(feature = "tokio")]
 use crate::test_child::over_fake::tokio_child_with;
-use crate::test_child::over_fake::{child_with, live_member, root_looking, the_root};
+use crate::test_child::over_fake::{child_with, ended_at_the_block, live_member, root_looking, the_root};
 use crate::wait::block_probe;
 
 /// A timeout of zero still sends the kill, then looks once at the member it reached and at the root, blocks on
@@ -177,19 +179,6 @@ fn a_kill_tree_timeout_counts_the_sweep_against_the_timeout() {
     _ = member.wait();
 }
 
-/// Ends the member `writer` holds at this thread's next block, and says whether that block came.
-fn ended_at_the_block(writer: crate::PipeWriter) -> (block_probe::Armed, Rc<Cell<bool>>) {
-    let blocked = Rc::new(Cell::new(false));
-    let armed = block_probe::on_blocking({
-        let blocked = blocked.clone();
-        move || {
-            blocked.set(true);
-            drop(writer);
-        }
-    });
-    (armed, blocked)
-}
-
 /// A member a timed-out kill named stays with the handle: a later `kill_tree` of the tree that kill settled
 /// `Killed` sends nothing and waits for it.
 ///
@@ -221,6 +210,82 @@ fn a_kill_tree_after_a_timed_out_one_waits_for_the_member_it_named() {
         "the killed tree is sent nothing again"
     );
     _ = member.wait();
+}
+
+/// A tree's drain edge can read "empty" before a member's own exit shows. A later `kill_tree` of a killed tree whose
+/// edge reads so still waits for the member the first kill reached.
+///
+/// Mutants (Linux, Windows; a macOS marker's edge proves nothing, and is not waited on): the members are recorded only
+/// where the edge does not prove the tree empty; the later wait takes only the edge.
+#[skuld::test]
+fn a_kill_tree_of_a_killed_tree_whose_edge_reads_empty_waits_for_the_member_the_first_kill_reached() {
+    let (member, writer, id) = live_member();
+    let root = root_looking([]);
+    let (_files, edge) = drained_edge();
+    let (fake, sends) = FakeContains::new(EDGE_KIND, false);
+    let child = child_with(&root, fake.missing_the_root().reaching([id]).with_edge(edge));
+    let timed_out = child.kill_tree_timeout(Duration::ZERO);
+    let Err(Error::TimedOut { members, .. }) = &timed_out else {
+        panic!("the member was running at its one look: {timed_out:?}");
+    };
+    assert_eq!(members, &[id], "{timed_out:?}");
+    let drain = child.tree.wait_drained(crate::wait::deadline_from(Duration::ZERO));
+    assert!(
+        !matches!(drain, Err(_) | Ok(crate::containment::TreeDrain::MembersRemain)),
+        "the edge reads empty: {drain:?}"
+    );
+    let (blocking, blocked) = ended_at_the_block(writer);
+
+    let answer = child.kill_tree();
+
+    let after = id.is_alive();
+    // Ends a member the call did not wait for.
+    drop(blocking);
+    _ = member.wait();
+    assert!(
+        blocked.get(),
+        "the later kill returned with the member running: {answer:?}"
+    );
+    answer.expect("the member exited");
+    assert_eq!(after, Liveness::Dead, "the member exited before the call returned");
+    assert_eq!(
+        sends.lock().unwrap().as_slice(),
+        ["kill"],
+        "the killed tree is sent nothing again"
+    );
+}
+
+/// A later `kill_tree` of a killed tree waits for the tree's drain too, which alone covers a process the first kill's
+/// listing did not name.
+///
+/// Mutant: the later wait takes only the members the first kill reached.
+#[cfg(any(target_os = "linux", windows))]
+#[skuld::test]
+fn a_kill_tree_of_a_killed_tree_waits_for_the_drain_that_proves_it_empty() {
+    let root = root_looking([]);
+    let (_kept, edge, empty) = undrained_edge();
+    let (fake, sends) = FakeContains::new(EDGE_KIND, false);
+    let child = child_with(&root, fake.missing_the_root().with_edge(edge));
+    child
+        .kill_tree()
+        .expect("the first kill states that it reached no member");
+    let blocked = Rc::new(Cell::new(false));
+    let _blocking = block_probe::on_blocking({
+        let blocked = blocked.clone();
+        move || {
+            blocked.set(true);
+            empty();
+        }
+    });
+
+    child.kill_tree().expect("the tree drained");
+
+    assert!(blocked.get(), "the later kill did not wait for the drain");
+    assert_eq!(
+        sends.lock().unwrap().as_slice(),
+        ["kill"],
+        "the killed tree is sent nothing again"
+    );
 }
 
 /// A timed-out kill that also failed for another member leaves the tree unvouched, so a later `kill_tree` kills

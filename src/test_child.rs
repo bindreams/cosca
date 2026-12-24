@@ -69,6 +69,7 @@ pub(crate) mod reaped_elsewhere;
 #[cfg(target_os = "linux")]
 pub(crate) mod member;
 
+pub(crate) mod numbers;
 pub(crate) mod over_fake;
 
 #[cfg(any(target_os = "linux", all(windows, feature = "tokio")))]

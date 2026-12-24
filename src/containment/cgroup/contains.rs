@@ -62,12 +62,14 @@ impl Contains for CgroupLeaf {
     /// [`hard_kill`](CgroupLeaf::hard_kill)). The members `cgroup.procs` lists, in the leaf and in
     /// every cgroup under it, are read before the kill, each proved through its pidfd and named by
     /// its identity, so that a wait over it can wait for each member's own exit. The listing is kept
-    /// because the edge alone does not prove each listed member has exited.
+    /// because the leaf can read empty before a member's own exit shows (below Linux 6.19), and because it names
+    /// the members still running when a wait runs out.
     ///
     /// Once the kill has landed, each listed member is placed through its pidfd
     /// ([`reached_by_kill`](CgroupLeaf::reached_by_kill)): one still in the leaf was reached whatever
     /// its credentials, and is waited for; one found outside is not waited for (see there); one that
-    /// cannot be placed is an error saying its exit cannot be observed.
+    /// cannot be placed is an error saying its exit cannot be observed, which the drain settles if the member's number
+    /// hid its holder.
     ///
     /// The root is not a listed member: its owner waits for it. It is reported killed when the kill
     /// reached it ([`TreeKill::root_reach`]), as its place after the kill says

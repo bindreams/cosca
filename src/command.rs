@@ -680,7 +680,7 @@ impl Command {
     /// pidfd names the group exactly, whoever reaped the root, so the drop kills the group while it
     /// has a member left, and sends nothing and logs no skipped kill once it has none. A root whose
     /// handle cannot say whether it was reaped has its group killed the same way while the group has
-    /// a member.
+    /// a member; once it has none, the drop logs the skipped kill.
     ///
     /// The reaper is one outside the handle: nothing pins the number after its reap, so a `killpg` to
     /// it could hit an unrelated process that reused it. That covers a process group, and a macOS fd
@@ -689,9 +689,9 @@ impl Command {
     /// root still holds its pid, so a reaped root walks nothing (on macOS it is skipped for a root
     /// launchd holds or whose handle cannot say). A cgroup and a Job Object name their tree without
     /// the number, and still kill. A descendant that outlived a root reaped elsewhere keeps running.
-    /// The evidence is the child's own handle (on Linux its pidfd), or the number no longer reading as
-    /// the root. If the handle cannot say (a failed peek), the same kills are skipped and a warning
-    /// says so; the root itself is still killed through its handle, and a tree walk walks as usual.
+    /// The evidence is the child's own handle (on Linux its pidfd). If the handle cannot say (a failed
+    /// peek), the same kills are skipped and a warning says so; the root itself is still killed through
+    /// its handle, and a tree walk walks as usual.
     ///
     /// **On macOS, a root whose zombie launchd holds** (its tracer died, so this process no longer
     /// pins its pid) is neither signalled, waited for nor reaped by the drop, which logs one `warn`

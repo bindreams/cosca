@@ -20,7 +20,6 @@ use std::time::Duration;
 
 use crate::test_child::Console;
 
-use crate::identity::{ProcessId, Resolved};
 use crate::test_child::reaped_elsewhere::kill_own_child;
 #[cfg(target_os = "linux")]
 use crate::test_groups::cgroup;
@@ -137,7 +136,7 @@ fn said_eof(stderr: &[u8]) -> bool {
     String::from_utf8_lossy(stderr).lines().any(|line| line == "eof")
 }
 
-/// How the root was reaped before the entry point ran, and what its pid reads as then.
+/// How the root was reaped before the entry point ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reap {
     None,
@@ -150,9 +149,8 @@ enum Reap {
     /// time.
     #[cfg(target_os = "macos")]
     Unpinned,
-    ForeignFree,
-    ForeignReused,
-    /// [`ForeignFree`](Reap::ForeignFree), seen by a `try_wait` first: it answers `ECHILD`.
+    Foreign,
+    /// [`Foreign`](Reap::Foreign), seen by a `try_wait` first: it answers `ECHILD`.
     ForeignSeen,
 }
 
@@ -163,8 +161,7 @@ impl Reap {
         Reap::Unanswered,
         #[cfg(target_os = "macos")]
         Reap::Unpinned,
-        Reap::ForeignFree,
-        Reap::ForeignReused,
+        Reap::Foreign,
         Reap::ForeignSeen,
     ];
 
@@ -193,18 +190,6 @@ impl Reap {
         }
         let _ = mechanism;
         true
-    }
-
-    /// What every read of the root's pid answers after the reap: nothing, another process, or no
-    /// answer.
-    fn read(self, root: ProcessId) -> Option<Resolved<ProcessId>> {
-        match self {
-            Reap::None | Reap::Waited | Reap::Unanswered => None,
-            #[cfg(target_os = "macos")]
-            Reap::Unpinned => None,
-            Reap::ForeignFree | Reap::ForeignSeen => Some(Resolved::Gone),
-            Reap::ForeignReused => Some(Resolved::Found(root.with_other_value())),
-        }
     }
 }
 
@@ -257,14 +242,6 @@ impl Reap {
             assert!(fake.repeats() > 0, "{self:?}: no look took the repeated answer");
         }
         let _ = (self, script);
-    }
-
-    /// States what makes the root's number read as this reap, through the kernel the child owns.
-    fn state_reads(self, child: &mut crate::Child) {
-        let id = child.id().expect(crate::test_child::IDENTITY_READ);
-        if let Some(read) = self.read(id) {
-            child.proc.number_reads_always(read);
-        }
     }
 
     /// Puts the real root's answers back in place of [`script`](Self::script)'s, for the cell's
@@ -766,7 +743,6 @@ fn run_sync(mechanism: Mechanism, reap: Reap, op: Op, without_group_signal: bool
         }
     }
     let scripted = reap.script(&mut child);
-    reap.state_reads(&mut child);
 
     let _released = release_when_the_drain_blocks(mechanism, &stdin);
     #[cfg(target_os = "linux")]
@@ -907,7 +883,6 @@ async fn run_tokio(mechanism: Mechanism, reap: Reap, op: Op, without_group_signa
         }
     }
     let scripted = reap.script(&mut child.inner);
-    reap.state_reads(&mut child.inner);
 
     let _released = release_when_the_drain_blocks(mechanism, &stdin);
     #[cfg(target_os = "linux")]
@@ -996,8 +971,7 @@ fn check_matrix(mechanisms: &[Mechanism], without_group_signal: bool) {
 /// The process group, the tree walk, and on macOS both fd markers.
 ///
 /// Mutants: a root the handle's own wait saw exit is read as reaped (no `killpg` after the wait);
-/// `root_number` answers `Trusted` for any of a foreign reap, an own reap whose pid is
-/// reused or names nothing (a group), or (macOS) a root that is
+/// `root_number` answers `Trusted` for a foreign reap, or (macOS) for a root that is
 /// `Unpinned` or `Unknown`; the holders sweep skipped after a reap or for an untrusted root; an
 /// `Unpinned` root signalled as a holder; `treewalk::hard_kill` or `treewalk::terminate` walks
 /// without `anchor`; (Linux) a root kill through the handle after the group's kill, which macOS

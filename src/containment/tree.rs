@@ -192,9 +192,9 @@ impl Tree {
     /// The one kill of this tree: the mechanism's, as it decides it from `root`, sent once and settled
     /// into the tree's state in the same call. A caller that comes while another's kill runs, or a tree walk's
     /// stop ([`terminate`](Self::terminate)), waits for it to end. A tree already killed is sent nothing and
-    /// answers `Ok`; its wait is for what the earlier kills reached: the drain edge where it proves them gone
-    /// ([`DrainEdge::proves_exit`]), else the members recorded
-    /// ([`TreeKilled::reached`](crate::containment::TreeKilled::reached)). A waiting kill may kill it again: see
+    /// answers `Ok`; its wait is for the members the earlier kills reached that no wait has settled
+    /// ([`TreeKilled::reached`](crate::containment::TreeKilled::reached)) and, where it proves the tree empty
+    /// ([`DrainEdge::proves_empty`]), for the drain edge. A waiting kill may kill it again: see
     /// [`TreeKilled::claim`](crate::containment::TreeKilled::claim). A kill that kills again waits for those
     /// recorded members too, besides what it reaches. `wait` says whether the members the kill reaches are read
     /// for a wait. The wait is never for the root, which is its owner's to wait for. The kill writes the tree's
@@ -220,10 +220,9 @@ impl Tree {
             ClaimOutcome::DeadlinePassed => unreachable!("a tree kill's claim has no deadline"),
             ClaimOutcome::Killed => {
                 let wait = match wait {
-                    // The edge only where it proves the members gone: the earlier kill did not wait on an
-                    // advisory one, and its members are recorded instead.
+                    // The edge only where it proves the tree empty: the earlier kill did not wait on an advisory one.
                     KillTree::Waiting => UnrootedWait::after_earlier_kill(
-                        mechanism.drain_edge().filter(DrainEdge::proves_exit),
+                        mechanism.drain_edge().filter(DrainEdge::proves_empty),
                         self.killed.reached(),
                         mechanism.kernel(),
                     ),
@@ -251,19 +250,18 @@ impl Tree {
             }
             self.killed.record_unidentified(&claimed, record);
         }
-        // A later kill of the tree waits for what this one reached wherever the tree's edge does not prove
-        // it gone: no edge, or an advisory one. One that kills again waits for what the earlier kills reached too,
-        // which joins the wait once this kill's own reach is recorded. The settlement reads what this kill handled
-        // from its report, never from the wait.
-        if !mechanism.drain_edge().is_some_and(|edge| edge.proves_exit()) {
-            let earlier = match wait {
-                KillTree::Waiting => self.killed.reached(),
-                KillTree::SendOnly => Vec::new(),
-            };
-            self.killed
-                .record_reached(killed.members().iter().filter_map(|member| member.identity()));
-            killed.reaching(earlier);
-        }
+        // A later kill of the tree waits for what this one reached. One that kills again waits for what the earlier
+        // kills reached too, which joins the wait once this kill's own reach is recorded. The settlement reads what
+        // this kill handled from its report, never from the wait.
+        let earlier = match wait {
+            KillTree::Waiting => self.killed.reached().unsettled(),
+            KillTree::SendOnly => Vec::new(),
+        };
+        self.killed
+            .reached()
+            .record(killed.members().iter().filter_map(|member| member.identity()));
+        killed.reaching(earlier);
+        killed.settles_in(self.killed.reached());
         let report = report.in_call(call.walk);
         // A walk not made keeps what it would reach for a walk from the root, where one can follow.
         let unwalked = matches!(report.outcome, TreeKillOutcome::Unwalked(_));
