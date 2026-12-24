@@ -296,9 +296,10 @@ fn two_reads_of_the_current_session_are_equal() {
     );
 }
 
-/// A session that could not be read says which file and why. A blank boot id is one too.
+/// A session that could not be read says which file and why. A blank boot id is one too, and one that changes at each
+/// read.
 ///
-/// Mutants: a blank boot id is kept; the cause is dropped.
+/// Mutants: a blank boot id is kept; the file is read once; the cause is dropped.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_session_with_an_unreadable_file_names_the_file_and_the_cause() {
@@ -311,11 +312,18 @@ fn a_session_with_an_unreadable_file_names_the_file_and_the_cause() {
     std::fs::write(&blank, "\n").expect("write");
     let missing = dir.path().join("missing");
     let below_a_file = blank.join("time");
+    // Another id at each read, as when it is mounted over `boot_id`.
+    let changing = Path::new("/proc/sys/kernel/random/uuid").to_path_buf();
     let (boot_id, pid_ns) = (Path::new(BOOT_ID_PATH), Path::new(PID_NS_PATH));
     let time_ns = Path::new(TIME_NS_PATH);
     let rows = [
         (session_at(&missing, pid_ns, time_ns), &missing, ErrorKind::NotFound),
         (session_at(&blank, pid_ns, time_ns), &blank, ErrorKind::InvalidData),
+        (
+            session_at(&changing, pid_ns, time_ns),
+            &changing,
+            ErrorKind::InvalidData,
+        ),
         (session_at(boot_id, &missing, time_ns), &missing, ErrorKind::NotFound),
         (
             session_at(boot_id, pid_ns, &below_a_file),
@@ -352,8 +360,8 @@ fn a_boot_id_is_the_kernels_only_on_procfs() {
     std::fs::write(&file, format!("{BOOT_ID}\n")).expect("write");
     let mounted = read(&file).expect("a session");
     assert_eq!(mounted.boot, Some(Boot::Mounted(BOOT_ID.into())));
-    // Any file of procfs shows it: this one holds a UUID too.
-    let procfs = read("/proc/sys/kernel/random/uuid".as_ref()).expect("a session");
+    // Any file of procfs shows it; `boot_id` itself is a mounted one in LXC.
+    let procfs = read("/proc/sys/kernel/ostype".as_ref()).expect("a session");
     assert!(matches!(procfs.boot, Some(Boot::Kernel(_))), "got {procfs:?}");
 
     let refused = std::thread::scope(|scope| {

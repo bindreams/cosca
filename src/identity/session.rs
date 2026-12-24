@@ -58,7 +58,9 @@ impl Boot {
 /// one, so equal numbers do not prove an equal namespace.
 ///
 /// A boot id mounted over the kernel's is taken to be new at each start of its container, as systemd-nspawn and LXC
-/// make it. A fixed file mounted there makes two boots look like one.
+/// make it. A fixed file mounted there makes two boots look like one. One that gives another id at each read, as
+/// `/proc/sys/kernel/random/uuid` does, names no boot: the current session is then
+/// [`Unreadable`](SessionErrorKind::Unreadable).
 ///
 /// A Windows `BootId` counts the boots of one installation, so two hosts, clones of one image, and one host whose
 /// registry or disk was rolled back can have the same. An id of the other boot is then admitted, and names a

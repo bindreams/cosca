@@ -1027,18 +1027,29 @@ pub(super) fn session_at(
 /// The boot id in the file at `path`, and whether that is the kernel's own file: it is on procfs, and one mounted
 /// over it is on the filesystem it came from. Both are asked of one open file.
 fn boot_at(path: &std::path::Path) -> std::io::Result<Boot> {
-    use std::io::Read as _;
+    use std::io::{Read as _, Seek as _};
 
     let mut file = std::fs::File::open(path)?;
-    let mut id = String::new();
-    file.read_to_string(&mut id)?;
-    let id = id.trim();
+    let mut read = || -> std::io::Result<String> {
+        let mut id = String::new();
+        file.rewind()?;
+        file.read_to_string(&mut id)?;
+        Ok(id)
+    };
+    let id = read()?;
     // A container runtime that binds `/dev/null` over the file makes the read succeed, and an empty id would
     // equal the next boot's.
-    if id.is_empty() {
+    if id.trim().is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "the file is empty",
+        ));
+    }
+    // `uuid`, beside `boot_id` on procfs, gives another id at each read. Mounted over it, it names no boot.
+    if read()? != id {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the file gives another id at each read",
         ));
     }
     let boot = if rustix::fs::fstatfs(&file)?.f_type == rustix::fs::PROC_SUPER_MAGIC {
@@ -1046,7 +1057,7 @@ fn boot_at(path: &std::path::Path) -> std::io::Result<Boot> {
     } else {
         Boot::Mounted
     };
-    Ok(boot(id.to_owned()))
+    Ok(boot(id.trim().to_owned()))
 }
 
 /// The inode of this process's own pidfd: `Some` on pidfs, `None` where pidfds have none.
