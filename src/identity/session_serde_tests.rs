@@ -51,7 +51,7 @@ fn each_platforms_session_has_its_stored_form() {
     }
 }
 
-/// A record of 0.11 and before, which held an id and its session in one, is refused by its version, whichever
+/// An older one-id record, which held an id and its session in one, is refused by its version, whichever
 /// platform wrote it.
 ///
 /// Mutant: the version is not compared.

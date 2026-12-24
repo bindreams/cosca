@@ -1,7 +1,7 @@
 //! An id read back from storage: [`UncheckedProcessId`].
 
 #[cfg(any(windows, feature = "serde", test))]
-use super::{Key, RawPid};
+use super::{backend, Key, RawPid};
 use super::{ProcessId, Session};
 use crate::error::Error;
 
@@ -38,32 +38,11 @@ impl TryFrom<StoredId> for UncheckedProcessId {
 #[error("no process here can have pid {0}")]
 pub(crate) struct InvalidPid(RawPid);
 
-/// Whether a `ProcessId` of this platform can have `pid`. Not whether it may be signalled: the send decides that.
-/// Linux: an open by pid takes neither 0 nor a number above `i32::MAX`.
-#[cfg(all(target_os = "linux", any(feature = "serde", test)))]
-fn can_be_held(pid: RawPid) -> bool {
-    super::probe::signal_target(pid).is_some()
-}
-
-/// Whether a `ProcessId` of this platform can have `pid`. Not whether it may be signalled: the send decides that.
-/// macOS: 0 is `kernel_task`, and a number above `i32::MAX` turns negative in a C call.
-#[cfg(all(target_os = "macos", any(feature = "serde", test)))]
-fn can_be_held(pid: RawPid) -> bool {
-    i32::try_from(pid).is_ok()
-}
-
-/// Whether a `ProcessId` of this platform can have `pid`. Not whether it may be signalled: the send decides that.
-/// Windows: a pid is a whole `DWORD`, and no process opens as pid 0.
-#[cfg(windows)]
-fn can_be_held(pid: RawPid) -> bool {
-    pid != 0
-}
-
 impl UncheckedProcessId {
     /// The one way in.
     #[cfg(any(windows, feature = "serde", test))]
     pub(crate) fn new(pid: RawPid, key: Key) -> Result<UncheckedProcessId, InvalidPid> {
-        if can_be_held(pid) {
+        if backend::can_be_held(pid) {
             Ok(UncheckedProcessId(ProcessId { pid, key }))
         } else {
             Err(InvalidPid(pid))
@@ -90,7 +69,7 @@ impl UncheckedProcessId {
         Ok(self.0)
     }
 
-    /// The id. Reads nothing and cannot fail. The caller states that the id was written in the current session. If
+    /// The id. Reads nothing. The caller states that the id was written in the current session. If
     /// that is false, the id can name another process, or read a live one as gone.
     pub fn assume_current_session(&self) -> ProcessId {
         self.0

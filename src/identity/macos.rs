@@ -609,18 +609,21 @@ pub(super) fn session() -> Result<super::Session, crate::error::Error> {
     })
 }
 
+/// Whether a `ProcessId` can have `pid`: 0 is `kernel_task`, and a number above `i32::MAX` turns negative in a C
+/// call.
+#[cfg(any(feature = "serde", test))]
+pub(super) fn can_be_held(pid: RawPid) -> bool {
+    i32::try_from(pid).is_ok()
+}
+
 /// The boot id in `written`, the bytes the boot-session sysctl wrote: its text up to the first NUL,
-/// which must be UTF-8 and not empty. `Err` says what is wrong with it.
+/// which must be UTF-8 and not blank. `Err` says what is wrong with it.
 fn boot_id_of(written: &[u8]) -> Result<&str, &'static str> {
     let value = std::ffi::CStr::from_bytes_until_nul(written)
         .map_err(|_| "the value is not NUL-terminated")?
         .to_str()
         .map_err(|_| "the value is not UTF-8")?;
-    // An empty id would equal every other boot's.
-    if value.is_empty() {
-        return Err("the value is empty");
-    }
-    Ok(value)
+    super::session::boot_id(value).ok_or("the value is empty")
 }
 
 #[cfg(test)]

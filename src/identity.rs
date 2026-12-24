@@ -373,7 +373,7 @@ impl ProcessId {
         self.pid
     }
 
-    /// The key. Ordering is by [`OrderKey`], never by this.
+    /// Ordering is by [`OrderKey`], never by this.
     #[cfg(any(windows, test))]
     pub(crate) fn key(&self) -> Key {
         self.key

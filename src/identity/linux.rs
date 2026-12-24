@@ -980,6 +980,13 @@ fn boot_time_secs() -> Option<u64> {
         .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
+/// Whether a `ProcessId` can have `pid`. Not whether it may be signalled: the send decides that. An open by pid
+/// takes neither 0 nor a number above `i32::MAX`.
+#[cfg(any(feature = "serde", test))]
+pub(super) fn can_be_held(pid: RawPid) -> bool {
+    super::probe::signal_target(pid).is_some()
+}
+
 // The current session =====
 
 pub(super) const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
@@ -1036,14 +1043,13 @@ fn booted_at(path: &std::path::Path) -> std::io::Result<Session> {
         Ok(id)
     };
     let id = read()?;
-    // A container runtime that binds `/dev/null` over the file makes the read succeed, and an empty id would
-    // equal the next boot's.
-    if id.trim().is_empty() {
+    // A container runtime can bind `/dev/null` over the file.
+    let Some(boot_id) = super::session::boot_id(&id) else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "the file is empty",
         ));
-    }
+    };
     // `uuid`, beside `boot_id` on procfs, gives another id at each read. Mounted over it, it names no boot.
     if read()? != id {
         return Err(std::io::Error::new(
@@ -1051,7 +1057,7 @@ fn booted_at(path: &std::path::Path) -> std::io::Result<Session> {
             "the file gives another id at each read",
         ));
     }
-    let id = Some(id.trim().to_owned());
+    let id = Some(boot_id.to_owned());
     Ok(if rustix::fs::fstatfs(&file)?.f_type == rustix::fs::PROC_SUPER_MAGIC {
         Session {
             boot: id,

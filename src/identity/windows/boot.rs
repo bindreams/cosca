@@ -16,7 +16,8 @@ const CALL: &str = "NtQueryInformationProcess(ProcessTelemetryIdInformation)";
 const FIRST_BUFFER: usize = 1 << 10;
 
 /// Where the answer holds `BootId`, a `u32`: `PROCESS_TELEMETRY_ID_INFORMATION`, which the `windows` crate does not
-/// have, starts with two 4-byte fields, six 8-byte ones and `SessionId`.
+/// have, starts with two 4-byte fields, six 8-byte ones and `SessionId`. Its first field, `HeaderSize`, says where
+/// the fixed part ends and data of variable length begins.
 const BOOT_ID_AT: usize = 60;
 
 /// The boot is the `BootId` that Windows gives in the telemetry id of a process, here this one's.
@@ -50,14 +51,20 @@ fn session_from(ask: impl FnMut(&mut [usize], u32) -> Asked) -> Result<Session, 
 }
 
 fn boot_id_in(answer: &[u8]) -> io::Result<u32> {
-    answer
-        .get(BOOT_ID_AT..)
-        .and_then(|rest| rest.first_chunk())
-        .map(|bytes| u32::from_ne_bytes(*bytes))
-        .ok_or_else(|| {
-            let ends = format!("the answer of {CALL} ends at byte {}, before its BootId", answer.len());
-            io::Error::new(io::ErrorKind::InvalidData, ends)
-        })
+    let header = u32_at(answer, 0).map_or(0, |size| size as usize);
+    let fixed = &answer[..header.min(answer.len())];
+    u32_at(fixed, BOOT_ID_AT).ok_or_else(|| {
+        let ends = format!(
+            "the answer of {CALL} ends at byte {}, its header at byte {header}, before its BootId",
+            answer.len()
+        );
+        io::Error::new(io::ErrorKind::InvalidData, ends)
+    })
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    let field = bytes.get(at..)?.first_chunk()?;
+    Some(u32::from_ne_bytes(*field))
 }
 
 #[cfg(test)]

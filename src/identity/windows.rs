@@ -46,6 +46,11 @@ pub(crate) mod processes;
 pub(super) use self::boot::session;
 use self::kernel::Kernel;
 
+/// Whether a `ProcessId` can have `pid`, a whole `DWORD`: no process opens as pid 0.
+pub(super) fn can_be_held(pid: RawPid) -> bool {
+    pid != 0
+}
+
 /// 100 ns intervals between 1601-01-01 (FILETIME epoch) and 1970-01-01 (Unix).
 const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
 

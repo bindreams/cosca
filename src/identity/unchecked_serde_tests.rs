@@ -47,7 +47,7 @@ fn a_damaged_id_is_a_decode_error() {
     let mut damaged: Vec<String> = vec![
         r#"{"pid":4242}"#.into(),
         r#"{"pid":4242,"key":123}"#.into(),
-        // The record of 0.11 and before.
+        // An older one-id record.
         r#"{"v":3,"platform":"windows","pid":4242,"token":"134301578477907396"}"#.into(),
     ];
     // On macOS pid 0 is `kernel_task`.

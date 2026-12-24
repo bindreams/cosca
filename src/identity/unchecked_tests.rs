@@ -57,6 +57,34 @@ fn an_id_of_another_session_is_refused_with_both_sessions_in_the_error() {
     assert!(detail.contains(&std::process::id().to_string()), "the pid: {detail}");
 }
 
+/// Mutant: `check` compares the sessions without asking which kind of key the id has.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn an_id_keyed_by_start_time_is_refused_in_another_time_namespace_and_a_pidfs_id_is_not() {
+    let live = Session::current().expect("this session");
+    let mut other = live.clone();
+    other.time_ns = Some(live.time_ns.unwrap_or(0) + 1);
+    let answer = |key| {
+        UncheckedProcessId::new(4242, key)
+            .expect("a pid")
+            .check_against(&other, Ok(live.clone()))
+    };
+    for key in [Key::Ticks(7), Key::ThreadTicks(7)] {
+        let refused = answer(key);
+        assert!(
+            matches!(
+                &refused,
+                Err(Error::Session {
+                    kind: SessionErrorKind::ForeignTimeNamespace,
+                    ..
+                })
+            ),
+            "{key:?}: got {refused:?}"
+        );
+    }
+    assert_eq!(answer(Key::Pidfs(7)).expect("not keyed by a clock").pid(), 4242);
+}
+
 /// Mutant: an id is admitted when the current session cannot be read.
 #[skuld::test]
 fn check_returns_the_error_of_a_current_session_that_cannot_be_read() {

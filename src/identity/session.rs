@@ -185,11 +185,16 @@ impl Session {
     /// Not asked of the time namespace: a kernel can have none.
     fn lacks_a_field_of(&self, live: &Session) -> bool {
         let has_boot = match (&self.boot, &self.mounted_boot) {
-            (Some(id), None) | (None, Some(id)) => !id.trim().is_empty(),
+            (Some(id), None) | (None, Some(id)) => boot_id(id).is_some(),
             _ => false,
         };
         !has_boot || (self.pid_ns.is_none() && live.pid_ns.is_some())
     }
+}
+
+/// The boot id in `text`. Blank text is none: it would equal that of every other boot.
+pub(super) fn boot_id(text: &str) -> Option<&str> {
+    Some(text.trim()).filter(|id| !id.is_empty())
 }
 
 /// The error of a current session whose `what`, a file or a call, could not be read.

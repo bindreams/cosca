@@ -60,7 +60,6 @@ thiserror = "2"
 log = "0.4"
 # Zeroize the password held for Auth::Stdin so it never lingers in freed memory.
 zeroize = "1"
-# Only the identity types use it.
 serde = { version = "1", optional = true, features = ["derive"] }
 # `macros` is required by the library, not only tests: `communicate` uses `tokio::try_join!`,
 # which is gated behind tokio's `macros` feature. `net`: `AsyncFd` (the death-watch
@@ -75,7 +74,7 @@ backon = { version = "=1.6.0", default-features = false }
 tempfile = "3.11"
 # Reads `COSCA_TESTING_TEMP_ROOT` from a `.env` file (`cosca-path/src/test_temp_root.rs`).
 dotenvy = "0.15"
-# A concrete format to pin the stored form of an identity against.
+# Formats to pin the stored form of an identity against. `rmp-serde` writes structs without field names.
 rmp-serde = "1"
 serde_json = "1"
 # `test-util`: `start_paused` virtual clock for the deadline tests. `rt-multi-thread`: the multi-thread
