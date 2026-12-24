@@ -5,12 +5,12 @@ use std::ffi::{OsStr, OsString};
 use crate::error::Error;
 
 /// A variable's name, compared by its bytes.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct EnvKey(OsString);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct EnvKey<'a>(&'a OsStr);
 
-impl EnvKey {
-    pub(crate) fn new(name: &OsStr) -> Self {
-        Self(name.to_os_string())
+impl<'a> EnvKey<'a> {
+    pub(crate) fn new(name: &'a OsStr) -> Self {
+        Self(name)
     }
 }
 
