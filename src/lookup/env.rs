@@ -1,9 +1,6 @@
-//! An environment ([`Env`]), which of its pairs a child can be given, and the `PATH` a search reads from
-//! it. On Windows also the environment block, and the wide strings handed to Win32.
+//! An environment ([`Env`]), and which of its pairs a child can be given. On Windows also the environment block, and the wide strings handed to Win32.
 
 use std::ffi::OsStr;
-#[cfg(unix)]
-use std::ffi::OsString;
 
 use crate::error::Error;
 
@@ -67,19 +64,6 @@ pub(crate) fn ensure_child_pair(key: &OsStr, value: &OsStr) -> Result<(), Error>
         ));
     }
     Ok(())
-}
-
-/// The `PATH` of `env`: the value of its first entry named exactly `PATH`, as `getenv` reads it. `None`
-/// when it has none.
-///
-/// That is `getenv`'s answer only because no name holds `=` after its first character: a spawn
-/// refuses such a pair ([`ensure_child_pair`]), and the reading of this process's environment never
-/// makes one. A pair `("PATH=/x", "y")` would be the child's `PATH`, `/x=y`, and not taken here.
-#[cfg(unix)]
-pub(crate) fn path_of(env: &[(OsString, OsString)]) -> Option<&OsStr> {
-    env.iter()
-        .find(|(name, _)| name == "PATH")
-        .map(|(_, value)| value.as_os_str())
 }
 
 #[cfg(test)]

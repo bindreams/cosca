@@ -87,7 +87,7 @@ fn an_exec_that_fails_gives_its_errno_record() {
     // Exactly named, so that no search refuses it before the exec.
     let mut cmd = Command::new();
     cmd.raw_executable("/nonexistent/cosca-core").arg("cosca-core");
-    let missing = crate::test_support::program(&cmd, Vec::new());
+    let missing = crate::test_support::program(&cmd, &crate::Env::new());
     let mut spawned = started(fork_libc, &missing, &|_| Ok(()));
     assert_eq!(
         settled(&mut spawned.status),

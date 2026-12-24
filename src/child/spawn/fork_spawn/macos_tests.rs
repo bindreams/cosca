@@ -543,7 +543,7 @@ unsafe fn sends_and_fails_its_exec(kind: CloneKind) -> Result<Fork, i32> {
 fn missing() -> Program {
     let mut cmd = crate::Command::new();
     cmd.raw_executable("/nonexistent/cosca-core").arg("cosca-core");
-    crate::test_support::program(&cmd, Vec::new())
+    crate::test_support::program(&cmd, &crate::Env::new())
 }
 
 /// A child that sends its channel and fails its exec does not start, with the exec's errno, and is torn down

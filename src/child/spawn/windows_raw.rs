@@ -30,11 +30,11 @@
 //!
 //! # What the list does not cover
 //!
-//! - The std route (a command with no `executable()` and no fd >= 3) is `std::process::Command`: it
-//!   passes `bInheritHandles` TRUE with no list, so its child inherits every inheritable handle.
-//!   That is why `spawn_lock` is held on both routes. A raw child ignores the ends of another cosca spawn because it has a
-//!   list; a std-route spawn has none, and would take a raw spawn's ends if it ran in the window
-//!   below.
+//! - The std route (a command with no `executable()`, `raw_executable()`, `close_fds()` or fd >= 3)
+//!   is `std::process::Command`: it passes `bInheritHandles` TRUE with no list, so its child inherits
+//!   every inheritable handle. That is why `spawn_lock` is held on both routes. A raw child ignores
+//!   the ends of another cosca spawn because it has a list; a std-route spawn has none, and would take
+//!   a raw spawn's ends if it ran in the window below.
 //! - The ends are inheritable between the mark and the close. Another spawner in this process
 //!   that passes `bInheritHandles` TRUE with no list (an application's or library's own
 //!   `CreateProcessW`) can take them in that window unless its caller holds
@@ -78,8 +78,8 @@ use crate::child::owned::OwnedChild;
 use crate::child::spawn::held_teardown::tear_down_after_failed_windows_attach;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::{
-    attach_or_fault, null_end, reject_batch_path, resolve_identity, resolve_stdio, spawn_lock, ChildEnd, Classify,
-    ResolvedStdioEnds, SpawnFailure,
+    attach_or_fault, child_env, null_end, reject_batch_path, resolve_identity, resolve_stdio, spawn_lock, ChildEnd,
+    Classify, ResolvedStdioEnds, SpawnFailure,
 };
 use crate::child::Child;
 use crate::command::{Arguments, Command, EnvOp, ExecutableSpec};
@@ -273,12 +273,15 @@ fn build_fd_table(child_ends: &BTreeMap<Fd, ChildEnd>) -> Result<crt_fds::FdTabl
 
 /// What a Windows spawn reads of this process once, before its routes split: the environment, the
 /// child's environment made from it, and the directory the child runs in. Every route takes these
-/// from here, so no two steps of one spawn see different readings. The uncontained std route, which
-/// std hands this process's environment again at `CreateProcessW`, also gets the `=X:` its directory
-/// was completed from ([`apply_to_std`](Self::apply_to_std)).
+/// from here, so no two steps of one spawn see different readings, with one exception: the environment of an
+/// uncontained child of the std route, which std reads itself ([`apply_to_std`](Self::apply_to_std)).
 pub(crate) struct SpawnEnv {
-    /// The reading the std route builds its child's environment from.
-    pub(crate) reading: EnvReading,
+    /// Whether this process's environment carries the nesting marker: this process is inside a contained
+    /// root's tree.
+    pub(crate) marker_present: bool,
+    /// Whether this spawn is a containment root ([`is_root_spawn`](crate::containment::dispatch::is_root_spawn)).
+    is_root: bool,
+    contained: bool,
     /// The child's own environment, as the block a raw spawn hands it.
     block: Vec<u16>,
     /// The variables of `block`. A read is the child's: the first entry of a name, as
@@ -321,7 +324,7 @@ impl Refusal {
 
 impl SpawnEnv {
     pub(crate) fn is_root(&self) -> bool {
-        self.reading.is_root
+        self.is_root
     }
 
     /// `current_dir`, as [`run_dir`](Self::run_dir) completed it.
@@ -340,28 +343,49 @@ impl SpawnEnv {
             .map_err(Refusal::error)
     }
 
-    /// Give the std backend's command the child's environment ([`EnvReading::apply_to_std`]), with
-    /// the `=X:` a drive-relative `current_dir` was completed from pinned to this reading's value.
-    /// That makes std build the child's block (sorted, as std does) where it would pass this
-    /// process's verbatim.
-    pub(crate) fn apply_to_std(&self, std_cmd: &mut std::process::Command) {
-        self.reading.apply_to_std(std_cmd);
-        let pin = match self.dir() {
-            Ok(Some(Completed {
-                origin: Origin::DriveVar { var, value },
-                ..
-            })) => EnvOp::Set(var.clone(), value.clone()),
-            // The child's value is kept as it is: one naming no directory, or none.
-            Ok(Some(Completed {
-                origin: Origin::DriveRoot { var },
-                ..
-            })) => match self.child.get(var) {
-                Some(value) => EnvOp::Set(var.clone(), value.to_os_string()),
-                None => EnvOp::Remove(var.clone()),
-            },
-            _ => return,
+    /// Give the std backend's command the child's environment. A contained child gets the whole of this
+    /// reading, so std does not read this process's environment again at `CreateProcessW`. An uncontained one
+    /// gets the command's calls and the `=X:` its directory was completed from, and no other variable of this
+    /// reading: std lays what it is handed over a reading of its own, and a child given variables of both could
+    /// have an environment this process never had. It cannot be given the whole reading either: after an
+    /// `env_clear` std searches the child's `PATH` before the application's directory and `System32`, so a
+    /// call for another name would change which program runs.
+    pub(crate) fn apply_to_std(&self, calls: &[EnvOp], std_cmd: &mut std::process::Command) {
+        if self.contained {
+            std_cmd.env_clear().envs(self.child.iter());
+            return;
+        }
+        for call in calls {
+            match call {
+                EnvOp::Set(name, value) => _ = std_cmd.env(name, value),
+                EnvOp::Remove(name) => _ = std_cmd.env_remove(name),
+                EnvOp::Clear => _ = std_cmd.env_clear(),
+            }
+        }
+        let dir = self.dir();
+        debug_assert!(
+            dir.is_ok(),
+            "a refused directory is returned before std is handed anything"
+        );
+        let Ok(Some(done)) = dir else {
+            return;
         };
-        crate::child::spawn::apply_env(std_cmd, std::slice::from_ref(&pin));
+        let var = match &done.origin {
+            Origin::DriveVar { var, value } => {
+                debug_assert_eq!(
+                    self.child.get(var),
+                    Some(value.as_os_str()),
+                    "the directory was taken from the child's {var:?}"
+                );
+                var
+            }
+            Origin::DriveRoot { var } => var,
+            Origin::Written | Origin::ProcessCwd => return,
+        };
+        match self.child.get(var) {
+            Some(value) => _ = std_cmd.env(var, value),
+            None => _ = std_cmd.env_remove(var),
+        }
     }
 
     /// The `=X:` directories of the child's environment, resumed from completing `run_dir`.
@@ -376,101 +400,51 @@ pub(crate) fn spawn_env(cmd: &Command) -> Result<SpawnEnv, Error> {
 }
 
 /// Read this process's environment once and derive `cmd`'s [`SpawnEnv`] from it, with `process_cwd`
-/// as the spawn's one read of this process's cwd. The containment marker decision is made here,
-/// early, so the image is resolved against the final environment, marker included.
+/// as the spawn's one read of this process's cwd.
 pub(crate) fn spawn_env_with(
     cmd: &Command,
     process_cwd: impl FnOnce() -> Result<PathBuf, Error>,
 ) -> Result<SpawnEnv, Error> {
-    let reading = EnvReading::read(cmd)?;
-    // Verbatim only when nothing reads the environment for a decision: a contained spawn's
-    // environment must be the one std would build from the same reading, and std cannot pass a
-    // block verbatim.
-    let child_env = if reading.ops.is_empty() && !reading.contained {
-        env_block::ChildEnv::inherit(&reading.block)
+    spawn_env_over(cmd, read_block()?, process_cwd)
+}
+
+/// `cmd`'s [`SpawnEnv`], where `inherited` is this process's environment block as the spawn read it. The
+/// containment marker decision is made here, early, so the image is resolved against the final
+/// environment, marker included.
+fn spawn_env_over(
+    cmd: &Command,
+    inherited: Vec<u16>,
+    process_cwd: impl FnOnce() -> Result<PathBuf, Error>,
+) -> Result<SpawnEnv, Error> {
+    let mut child = Env::from_block(&inherited);
+    let marker_present = child.get(crate::containment::NESTED_ENV).is_some();
+    let req = cmd.contain_request();
+    let is_root = crate::containment::dispatch::is_root_spawn(marker_present, req.mode);
+    let marks = crate::containment::dispatch::windows_contain_setup(&req, is_root).marker_env;
+    let changed = marks || !cmd.env_ops().is_empty();
+    // An unchanged child is handed the block as it was read, an entry that names no variable included.
+    let block = if changed {
+        child_env::apply(&mut child, cmd.env_ops());
+        if marks {
+            child_env::mark(&mut child);
+        }
+        env_block::block_of(&child)
     } else {
-        reading.captured()
+        inherited
     };
-    let block = child_env.into_block();
-    let child = Env::from_block(&block);
     let drive_dirs = DriveDirs::with_probe(&child, Path::is_dir);
     let run_dir = complete_base(cmd.get_current_dir(), process_cwd, &drive_dirs).map_err(Refusal::of);
     let probed = drive_dirs.probed();
     Ok(SpawnEnv {
-        reading,
+        marker_present,
+        is_root,
+        contained: req.mode.is_some(),
         block,
         child,
         run_dir,
         named: cmd.get_current_dir().is_some(),
         probed,
     })
-}
-
-/// One read of this process's environment for a Windows spawn, and the containment marker decision
-/// made from it. Both backends build the child's environment from it: the raw one in
-/// [`spawn_env_with`], the std one in [`EnvReading::apply_to_std`].
-pub(crate) struct EnvReading {
-    /// The block as it was read, which an unchanged child is handed.
-    block: Vec<u16>,
-    env: Env,
-    /// Whether `env` carries the nesting marker: this process is inside a contained root's tree.
-    pub(crate) marker_present: bool,
-    /// Whether this spawn is a containment root ([`is_root_spawn`](crate::containment::dispatch::is_root_spawn)).
-    is_root: bool,
-    contained: bool,
-    /// The command's env ops, then the marker's when this spawn sets it ([`child_ops`]).
-    ops: Vec<EnvOp>,
-}
-
-impl EnvReading {
-    /// Read this process's environment for a spawn of `cmd`.
-    fn read(cmd: &Command) -> Result<Self, Error> {
-        let block = read_block()?;
-        let env = Env::from_block(&block);
-        let marker_present = env.get(crate::containment::NESTED_ENV).is_some();
-        let req = cmd.contain_request();
-        let is_root = crate::containment::dispatch::is_root_spawn(marker_present, req.mode);
-        let marker_env = crate::containment::dispatch::windows_contain_setup(&req, is_root).marker_env;
-        Ok(Self {
-            block,
-            env,
-            marker_present,
-            is_root,
-            contained: req.mode.is_some(),
-            ops: child_ops(cmd.env_ops(), marker_env),
-        })
-    }
-
-    /// The reading with the ops applied, rebuilt.
-    fn captured(&self) -> env_block::ChildEnv {
-        env_block::ChildEnv::capture(&self.env, &self.ops)
-    }
-
-    /// Give the std backend's command the child's environment. A contained child gets the whole of
-    /// it, from this reading, so std does not read this process's environment again at
-    /// `CreateProcessW`. An uncontained child gets this process's environment as of
-    /// `CreateProcessW`, with the ops merged in by std.
-    pub(crate) fn apply_to_std(&self, std_cmd: &mut std::process::Command) {
-        if !self.contained {
-            crate::child::spawn::apply_env(std_cmd, &self.ops);
-            return;
-        }
-        std_cmd.env_clear();
-        std_cmd.envs(self.captured().captured_vars().expect("a capture is never inherited"));
-    }
-}
-
-/// `ops`, plus the inherited root marker when `marker_env`. Appended AFTER the user's ops so it
-/// survives a user `env_clear()` and is named as std names it.
-fn child_ops(ops: &[EnvOp], marker_env: bool) -> Vec<EnvOp> {
-    let mut ops = ops.to_vec();
-    if marker_env {
-        ops.push(EnvOp::Set(
-            OsString::from(crate::containment::NESTED_ENV),
-            OsString::from("1"),
-        ));
-    }
-    ops
 }
 
 /// Mark each listed handle inheritable, then spawn. Returns a Result WITHOUT `?`-ing so the caller
