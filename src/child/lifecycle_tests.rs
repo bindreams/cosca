@@ -249,6 +249,132 @@ fn a_treewalk_request_is_promoted_to_the_fd_marker_which_drains() {
     _ = child.wait();
 }
 
+/// macOS: every drain wait over a root that closed its marker and runs on says so, and does not wait for it.
+/// Once the root has exited by itself, the answer is a closed marker's.
+///
+/// Mutant: the verdict ignores what the drain showed of the root.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn wait_tree_says_that_a_running_root_dropped_its_marker() {
+    use crate::containment::TreeDrain;
+
+    let (child, writer) = crate::test_child::held_unmarked_root();
+    let answers = [
+        child.wait_tree(),
+        child.wait_tree_timeout(Duration::MAX),
+        child.wait_tree_timeout(Duration::ZERO),
+    ];
+    let running = child.try_wait();
+    drop(writer);
+    let status = child.wait().expect("reap the root");
+    let after = child.wait_tree();
+
+    for answer in answers {
+        assert_eq!(answer.expect("the marker closed"), TreeDrain::RootUnmarked);
+    }
+    assert!(matches!(running, Ok(None)), "the root ran on: {running:?}");
+    assert!(status.success(), "nothing was sent to the root: {status:?}");
+    assert_eq!(after.expect("the root exited"), TreeDrain::AllMarkersClosed);
+}
+
+/// macOS: once a kill through this handle reached the root that dropped its marker, the wait is for the
+/// root's exit, and the answer is a closed marker's.
+///
+/// Mutant: the verdict ignores the tree's record of the kill (caught here only when the root's exit has not begun
+/// at the read; `a_closed_marker_answers_by_what_its_root_does` catches it on every run).
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn wait_tree_after_a_kill_of_a_root_that_dropped_its_marker_waits_for_its_exit() {
+    use crate::containment::TreeDrain;
+
+    let (child, writer) = crate::test_child::held_unmarked_root();
+    let before = child.wait_tree();
+    let killed = child.send_kill_tree();
+    // Released after the kill, so a kill that sent nothing fails the status assertion.
+    drop(writer);
+    let after = child.wait_tree();
+    let reported = child.try_wait();
+
+    assert_eq!(before.expect("the marker closed"), TreeDrain::RootUnmarked);
+    killed.expect("send_kill_tree");
+    assert_eq!(after.expect("the killed root exits"), TreeDrain::AllMarkersClosed);
+    let status = reported
+        .expect("look at the root")
+        .expect("the root's exit is reported");
+    crate::test_child::assert_killed("the root", status);
+}
+
+/// macOS: one look at a tree whose marker is closed, for each state its root can be in: the root is a fake whose
+/// looks are stated, and the marker reads whether the exit has begun through a kernel that states it. No user
+/// space can hold a real root between the start of its exit and its report.
+///
+/// Mutants: the verdict ignores what the drain showed of the root; an exit that has begun is read as a running
+/// root; the verdict ignores the tree's record of the kill.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_closed_marker_answers_by_what_its_root_does() {
+    use crate::containment::fake::{FakeContains, EDGE_KIND};
+    use crate::containment::fdmarker::fdmarker_tests::marker_without_holders;
+    use crate::containment::TreeDrain::{self, AllMarkersClosed, MembersRemain, RootUnmarked};
+    use crate::identity::{short_info_with_exit, spawn_kernel, FakeKernel, HostKernel, ProcessId, Resolved};
+    use crate::os_process::fake::Answer::{self, Exited, Running};
+    use crate::test_child::over_fake::{child_with, root_looking};
+
+    struct Row {
+        state: &'static str,
+        /// One look by the drain, unless a kill is on record, and one for the root's report, if it follows.
+        looks: Vec<Answer>,
+        exit_begun: bool,
+        killed: bool,
+        answer: TreeDrain,
+    }
+    let row = |state, looks, exit_begun, killed, answer| Row {
+        state,
+        looks,
+        exit_begun,
+        killed,
+        answer,
+    };
+    let rows = [
+        row("runs", vec![Running], false, false, RootUnmarked),
+        row("exit begun", vec![Running, Running], true, false, MembersRemain),
+        row(
+            "exit begun, then reported",
+            vec![Running, Exited],
+            true,
+            false,
+            AllMarkersClosed,
+        ),
+        row("exit reported", vec![Exited, Exited], true, false, AllMarkersClosed),
+        row("killed, exit not begun", vec![Running], false, true, MembersRemain),
+        row("killed, exit reported", vec![Exited], true, true, AllMarkersClosed),
+    ];
+    let pid = std::process::id();
+    let Resolved::Found(id) = ProcessId::of(pid) else {
+        panic!("this process has an identity");
+    };
+
+    for row in rows {
+        let begun = row.exit_begun;
+        let kernel =
+            FakeKernel::over(&HostKernel).on_every_short_bsd(pid, move || Ok(short_info_with_exit(pid, begun)));
+        let marker = {
+            // The marker's pipe is made under the spawn lock, as every install is.
+            let _serialize = crate::spawn_lock();
+            marker_without_holders(id, None, spawn_kernel(kernel))
+        };
+        let (fake, _) = FakeContains::new(EDGE_KIND, false);
+        let child = child_with(&root_looking(row.looks), fake.with_edge(marker));
+        if row.killed {
+            child.kill().expect("the kill was delivered");
+        }
+
+        let answer = child.wait_tree_timeout(Duration::ZERO);
+
+        assert_eq!(answer.expect("the marker is closed"), row.answer, "{}", row.state);
+    }
+}
+
 // `Child::wait_deadline` (portable) =====
 
 use std::time::Instant;

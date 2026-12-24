@@ -1,4 +1,4 @@
-use super::{ContainMode, Containment, Nesting, TreeStop};
+use super::{ContainMode, Containment, Nesting, TreeDrain, TreeStop};
 
 /// The default tree stop is `SIGTERM`.
 #[cfg(unix)]
@@ -179,4 +179,22 @@ async fn best_effort_contains_an_async_child_and_kill_tree_ends_it() {
     child.kill_tree().await.expect("kill_tree");
     drop(stdin);
     assert!(!child.wait().await.expect("wait").success(), "the child was killed");
+}
+
+/// What each verdict becomes when its drain did not show the root, and which of them lets a sweep be skipped. Only
+/// a closed marker changes: a kernel's count holds for the tree the root has left.
+///
+/// Mutants: a closed marker keeps its verdict; a kernel's count becomes `RootUnmarked` (a root that left its
+/// cgroup leaf); `RootUnmarked` lets a sweep be skipped.
+#[skuld::test]
+fn a_drain_that_did_not_show_the_root_changes_only_a_closed_markers_verdict() {
+    for (verdict, without_root, skips) in [
+        (TreeDrain::AllMembersExited, TreeDrain::AllMembersExited, true),
+        (TreeDrain::AllMarkersClosed, TreeDrain::RootUnmarked, false),
+        (TreeDrain::RootUnmarked, TreeDrain::RootUnmarked, false),
+        (TreeDrain::MembersRemain, TreeDrain::MembersRemain, false),
+    ] {
+        assert_eq!(verdict.with_root_outside(), without_root, "{verdict:?}");
+        assert_eq!(verdict.permits_skipping_sweep(), skips, "{verdict:?}");
+    }
 }

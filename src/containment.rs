@@ -110,6 +110,10 @@ pub enum Containment {
     /// `pkexec` wrapper never reports this variant, since that wrapper closes every descriptor
     /// >= 3 before exec; an already-elevated caller's spawn has no such wrapper and can.
     ///
+    /// A `sudo`, `doas` or `pkexec` run as an ordinary program, not through
+    /// [`elevate`](crate::Command::elevate), reports this variant and drops the marker, which
+    /// [`wait_tree`](crate::Child::wait_tree) answers with [`TreeDrain::RootUnmarked`].
+    ///
     /// A program started without cosca during the spawn can inherit the marker too: see
     /// [`spawn_lock`](crate::spawn_lock).
     FdMarker,
@@ -163,10 +167,10 @@ pub enum Containment {
 /// has exited — safe to skip a hard sweep on. A process moved out of a cgroup, the root included, is
 /// not covered by it. [`Containment::FdMarker`]'s pipe EOF is ADVISORY, not membership-owning: a live process
 /// can leave the marker's holder set early by closing its own copy of the inherited descriptor
-/// (deliberately, or as a side effect of something else it does) while remaining alive —
-/// undetectable by this edge alone. Treat `AllMarkersClosed` as "no more evidence of survivors
-/// from this channel", never as proof no survivor exists; in particular, never use it alone to
-/// skip a hard sweep.
+/// (deliberately, or as a side effect of something else it does) while remaining alive. The wait
+/// looks for that in the root alone and answers `RootUnmarked`; a descendant that did it goes unseen.
+/// Treat `AllMarkersClosed` as "no more evidence of survivors from this channel", never as proof no
+/// survivor exists; in particular, never use it alone to skip a hard sweep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeDrain {
     /// Every member of the tree has exited, confirmed by a kernel-owned membership count. Statuses have
@@ -176,6 +180,10 @@ pub enum TreeDrain {
     /// The macOS fd marker's last held copy of the marker descriptor closed. Advisory, not
     /// authoritative — see this type's own doc.
     AllMarkersClosed,
+    /// The macOS fd marker's last held copy closed while the root ran on, and no kill through this handle
+    /// had reached the root: the root itself dropped the descriptor, as `sudo`, `doas` and `pkexec` do. It
+    /// says nothing about the tree, which may be running whole.
+    RootUnmarked,
     /// The tree was not seen drained by the deadline.
     MembersRemain,
 }
@@ -184,14 +192,25 @@ impl TreeDrain {
     /// Whether this verdict is, on its own with no corroboration, positive kernel-confirmed
     /// proof the whole tree exited — strong enough that a hard sweep afterward would be pure
     /// overhead and can be skipped. Only `AllMembersExited` qualifies; see this type's own doc
-    /// for why `AllMarkersClosed` does not. Named for the decision, not the mechanism, and
-    /// matched exhaustively (no wildcard) so adding a future variant is a compile error HERE —
-    /// the one place this decision is made — rather than a silent default at every call site
-    /// that would otherwise need its own copy of this match.
+    /// for why `AllMarkersClosed` does not, and `RootUnmarked` says nothing of the tree. Named for the
+    /// decision, not the mechanism, and matched exhaustively (no wildcard) so adding a future
+    /// variant is a compile error HERE — the one place this decision is made — rather than a silent
+    /// default at every call site that would otherwise need its own copy of this match.
     pub(crate) fn permits_skipping_sweep(&self) -> bool {
         match self {
             TreeDrain::AllMembersExited => true,
-            TreeDrain::AllMarkersClosed | TreeDrain::MembersRemain => false,
+            TreeDrain::AllMarkersClosed | TreeDrain::RootUnmarked | TreeDrain::MembersRemain => false,
+        }
+    }
+
+    /// This verdict of a drain that did not show the root
+    /// ([`DrainEdge::showed_root`](drain_edge::DrainEdge::showed_root)): the root runs outside what drained.
+    /// A marker's then says nothing of the tree. A kernel-owned membership's still holds for every process
+    /// in the tree, which the root has left.
+    pub(crate) fn with_root_outside(self) -> TreeDrain {
+        match self {
+            TreeDrain::AllMarkersClosed | TreeDrain::RootUnmarked => TreeDrain::RootUnmarked,
+            TreeDrain::AllMembersExited | TreeDrain::MembersRemain => self,
         }
     }
 }

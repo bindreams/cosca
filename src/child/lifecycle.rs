@@ -2,6 +2,7 @@
 //! `proc` handle.
 
 use std::io;
+use std::ops::ControlFlow;
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
@@ -9,6 +10,7 @@ use super::owned::teardown::Disposition;
 use super::owned::{ChildWaitOutcome, OwnedChild};
 use super::spawn::FrontFate;
 use super::Child;
+use crate::containment::TreeDrain;
 use crate::error::{ChildFate, Error};
 use crate::identity::ProcessId;
 use crate::os_process::child::{ExitRecord, Foreign};
@@ -371,7 +373,8 @@ impl Child {
     /// root's exit to be reported to this handle, so a [`try_wait`](Child::try_wait) or a drop right
     /// after sees it; a root found outside the tree by the one read the drain makes of its place (moved
     /// out of the leaf, or closed its marker) is not waited for, unless a kill through this handle
-    /// reached it. Only the root's report is waited for
+    /// reached it. On macOS a root that closed its marker and runs on is answered with
+    /// [`TreeDrain::RootUnmarked`], which says nothing about its tree. Only the root's report is waited for
     /// (see [`ProcessId::is_alive`] for a member's). Where the root is (on macOS, whether its exit has
     /// begun) is read only when no kill through this handle reached it.
     ///
@@ -405,24 +408,31 @@ impl Child {
     /// member is not looked for again. A [`kill_tree`](Child::kill_tree) names a member that
     /// refused its kill's listing, drained or not, but one that refuses only afterwards only when it does not see the
     /// drain.
-    pub fn wait_tree(&self) -> Result<crate::containment::TreeDrain, Error> {
-        let drain = self.tree.wait_drained(None)?;
-        if self.root_report_follows(drain)? {
-            self.proc.exited_by(None)?;
+    pub fn wait_tree(&self) -> Result<TreeDrain, Error> {
+        match self.after_drain(self.tree.wait_drained(None)?)? {
+            ControlFlow::Break(answer) => Ok(answer),
+            ControlFlow::Continue(drain) => {
+                self.proc.exited_by(None)?;
+                Ok(drain)
+            }
         }
-        Ok(drain)
     }
 
-    /// Whether, after `drain`, the root's exit report is to be waited for: the drain's answer is
-    /// recorded ([`record_drain`](Child::record_drain)), and the tree's record then says whether the root
-    /// ended ([`Tree::root_ended`](crate::containment::Tree::root_ended)), whose report always follows.
-    /// `MembersRemain` records nothing.
-    pub(crate) fn root_report_follows(&self, drain: crate::containment::TreeDrain) -> Result<bool, Error> {
-        if drain == crate::containment::TreeDrain::MembersRemain {
-            return Ok(false);
+    /// What a wait does once the tree's edge answered `drain`: `Continue`, wait for the root's exit report and
+    /// then answer the verdict it holds; `Break`, answer its verdict now. The drain's answer is recorded
+    /// ([`record_drain`](Child::record_drain)), and the tree's record then says whether the root ended
+    /// ([`Tree::root_ended`](crate::containment::Tree::root_ended)), whose report always follows. A root that did
+    /// not is outside what drained ([`TreeDrain::with_root_outside`]). `MembersRemain` records nothing.
+    pub(crate) fn after_drain(&self, drain: TreeDrain) -> Result<ControlFlow<TreeDrain, TreeDrain>, Error> {
+        if drain == TreeDrain::MembersRemain {
+            return Ok(ControlFlow::Break(drain));
         }
         self.record_drain()?;
-        Ok(self.tree.root_ended())
+        Ok(if self.tree.root_ended() {
+            ControlFlow::Continue(drain)
+        } else {
+            ControlFlow::Break(drain.with_root_outside())
+        })
     }
 
     /// Like [`wait_tree`](Child::wait_tree) but bounded by `timeout`. `TreeDrain::MembersRemain`
@@ -431,13 +441,13 @@ impl Child {
     /// not seen drained, or the root's exit not reported, by the deadline; on Windows the wait answers
     /// from the job's list as of its last look, in which a member that has just exited can still
     /// appear. The limits stated at [`wait_tree`](Child::wait_tree) hold.
-    pub fn wait_tree_timeout(&self, timeout: Duration) -> Result<crate::containment::TreeDrain, Error> {
+    pub fn wait_tree_timeout(&self, timeout: Duration) -> Result<TreeDrain, Error> {
         let deadline = crate::wait::deadline_from(timeout);
-        let drain = self.tree.wait_drained(deadline)?;
-        if !self.root_report_follows(drain)? || self.proc.exited_by(deadline)? {
-            return Ok(drain);
+        match self.after_drain(self.tree.wait_drained(deadline)?)? {
+            ControlFlow::Break(answer) => Ok(answer),
+            ControlFlow::Continue(drain) if self.proc.exited_by(deadline)? => Ok(drain),
+            ControlFlow::Continue(_) => Ok(TreeDrain::MembersRemain),
         }
-        Ok(crate::containment::TreeDrain::MembersRemain)
     }
 }
 

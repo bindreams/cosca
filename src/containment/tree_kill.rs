@@ -967,10 +967,16 @@ fn root_unobserved(cause: Error) -> Error {
 }
 
 /// What a wait for a tree's edge with no deadline comes to: `MembersRemain` is a verdict only of a
-/// deadline's expiry, so one here says the edge did not hold, and the tree is not drained.
+/// deadline's expiry, so one here says the edge did not hold, and the tree is not drained. `RootUnmarked` says
+/// nothing of the tree, so it is no drain either: no edge answers it, only a child's own wait does, and a marker's
+/// edge is never a kill's.
 fn drained(verdict: TreeDrain) -> Result<(), Error> {
     match verdict {
         TreeDrain::AllMembersExited | TreeDrain::AllMarkersClosed => Ok(()),
+        TreeDrain::RootUnmarked => Err(Error::Unassessable {
+            detail: "the tree's root dropped the marker and runs on, so the marker's end shows no drain".to_owned(),
+            source: None,
+        }),
         TreeDrain::MembersRemain => Err(Error::Unassessable {
             detail: "the tree's drain edge reported members remaining from a wait with no deadline".to_owned(),
             source: None,

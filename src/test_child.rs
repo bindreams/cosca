@@ -360,6 +360,25 @@ pub(crate) fn held_contained_blocker(stdout: crate::Stdio) -> (crate::Child, cra
     held_blocker(stdout, Console::Hidden, |cmd| _ = cmd.contain())
 }
 
+/// macOS: a contained root that closes its marker and runs on, and the write end of its stdin, whose end ends
+/// it. The root (`bash`, which recognizes the marker's two-digit fd) is told the fd on its stdin. The marker's
+/// drain is the moment it has closed it.
+#[cfg(target_os = "macos")]
+pub(crate) fn held_unmarked_root() -> (crate::Child, crate::PipeWriter) {
+    use std::io::Write as _;
+
+    let (stdin, mut writer) = held_writer_stdin();
+    let mut cmd = command(Console::Hidden);
+    cmd.args(["/bin/bash", "-c", "read fd; eval \"exec ${fd}>&-\"; exec cat"]);
+    cmd.stdin(stdin).expect("set stdin");
+    _ = cmd.contain();
+    let child = cmd.spawn().expect("spawn bash");
+    assert_eq!(child.containment(), crate::Containment::FdMarker);
+    let fd = child.test_fdmarker_fd().expect("a marker's fd");
+    writeln!(writer, "{fd}").expect("tell the root its marker's fd");
+    (child, writer)
+}
+
 /// [`held_contained_blocker`] on this process's console, for a test of the graceful signals.
 pub(crate) fn held_contained_blocker_on_console(stdout: crate::Stdio) -> (crate::Child, crate::PipeWriter) {
     held_blocker(stdout, Console::Asked, |cmd| _ = cmd.contain())

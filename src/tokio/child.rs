@@ -8,6 +8,7 @@ mod suspended;
 pub use suspended::SuspendedChild;
 
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 use std::process::ExitStatus;
 
 use crate::containment::dispatch::Swept;
@@ -497,7 +498,8 @@ impl Child {
     /// collected by this call, only the root's own `wait`/`try_wait` does that. On Windows an empty
     /// process list is not the drain, within the limit stated at
     /// [`Child::wait_tree`](crate::Child::wait_tree). Once the drain is seen it awaits the root's exit
-    /// report, as [`Child::wait_tree`](crate::Child::wait_tree) says. Requires a mechanism with a real
+    /// report, or answers for a macOS root that dropped its marker, as
+    /// [`Child::wait_tree`](crate::Child::wait_tree) says. Requires a mechanism with a real
     /// kernel drain edge (`Unsupported` otherwise — cgroup v2, a Windows job object, and the macOS fd
     /// marker have one; `ProcessGroup`/`Session`/`TreeWalk` and an uncontained or
     /// nested-`Delegated` child do not). No polling interval: macOS waits on the reactor; Linux
@@ -513,11 +515,13 @@ impl Child {
     pub async fn wait_tree(&self) -> Result<crate::containment::TreeDrain, Error> {
         let edge = self.inner.tree.require_drain_edge()?;
         require_drivers(WaitKind::Drain);
-        let drain = edge.wait_async(None).await?;
-        if self.inner.root_report_follows(drain)? {
-            super::drive::exited_until(self.inner.proc.os_process(), None).await?;
+        match self.inner.after_drain(edge.wait_async(None).await?)? {
+            ControlFlow::Break(answer) => Ok(answer),
+            ControlFlow::Continue(drain) => {
+                super::drive::exited_until(self.inner.proc.os_process(), None).await?;
+                Ok(drain)
+            }
         }
-        Ok(drain)
     }
 
     /// Like [`wait_tree`](Child::wait_tree) but bounded by `timeout`.
@@ -544,13 +548,12 @@ impl Child {
         let drain = edge
             .wait_async(deadline.and_then(|d| d.at_on(ClockKind::Tokio)))
             .await?;
-        if !self.inner.root_report_follows(drain)?
-            || super::drive::exited_until(
-                self.inner.proc.os_process(),
-                deadline.and_then(|d| d.at_on(ClockKind::ASYNC_PROCESS_WAIT)),
-            )
-            .await?
-        {
+        let drain = match self.inner.after_drain(drain)? {
+            ControlFlow::Break(answer) => return Ok(answer),
+            ControlFlow::Continue(drain) => drain,
+        };
+        let by = deadline.and_then(|d| d.at_on(ClockKind::ASYNC_PROCESS_WAIT));
+        if super::drive::exited_until(self.inner.proc.os_process(), by).await? {
             return Ok(drain);
         }
         Ok(crate::containment::TreeDrain::MembersRemain)

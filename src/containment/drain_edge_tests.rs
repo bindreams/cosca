@@ -75,23 +75,12 @@ fn marker_a_root_that_exits_on_its_own_is_shown_when_the_drain_fires() {
 }
 
 /// macOS: a root that closed its marker and runs on left the tree, so the marker's edge does not show it.
-/// The root (`bash`, which recognizes the marker's two-digit fd) is told the fd on its stdin.
 ///
 /// Mutant: the marker's edge shows a root whose exit has not begun.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn marker_a_root_that_closed_its_marker_is_not_shown() {
-    use std::io::Write as _;
-
-    let (stdin, mut writer) = crate::test_child::held_writer_stdin();
-    let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
-    cmd.args(["/bin/bash", "-c", "read fd; eval \"exec ${fd}>&-\"; exec cat"]);
-    cmd.stdin(stdin).expect("set stdin");
-    _ = cmd.contain();
-    let child = cmd.spawn().expect("spawn bash");
-    assert_eq!(child.containment(), crate::Containment::FdMarker);
-    let fd = child.test_fdmarker_fd().expect("a marker's fd");
-    writeln!(writer, "{fd}").expect("tell the root its marker's fd");
+    let (child, writer) = crate::test_child::held_unmarked_root();
     let edge = child.tree.drain_edge().expect("a marker has a drain edge");
 
     edge.wait(None).expect("the marker drains when the root closes it");
