@@ -26,13 +26,8 @@ fn exited() -> ReapAnswer {
     ReapAnswer::Exited(ExitRecord::Status(std::process::ExitStatus::default()))
 }
 
-/// Tears `child` down as its `Drop` does, its number reading as its own root's (Unix).
+/// Tears `child` down as its `Drop` does.
 fn drop_now(child: &mut Child) -> Remains {
-    #[cfg(unix)]
-    {
-        let id = child.id().expect("the fake root's identity");
-        child.proc.number_reads_always(crate::identity::Resolved::Found(id));
-    }
     child.tear_down(TeardownCaller::Drop, Disposition::Leave)
 }
 
@@ -201,11 +196,6 @@ fn an_unvouched_tree_is_in_the_cleanup() {
             .reaching_the_root();
         let mut child = child_with(&root, fake);
         child.kill_on_drop = true;
-        #[cfg(unix)]
-        {
-            let id = child.id().expect("the fake root's identity");
-            child.proc.number_reads_always(crate::identity::Resolved::Found(id));
-        }
 
         let mark = crate::log_capture::mark();
         let (fate, cleanup, handed_back) = tear_down(child);

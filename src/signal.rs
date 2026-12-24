@@ -206,8 +206,7 @@ pub(crate) fn send_pidfd(
 
 /// A process's unique id by pid: the 64-bit id that is never reused and survives `exec`, which is
 /// the only identity macOS checks a by-pid action against. `Ok(None)` is a pid with no process
-/// (`ESRCH`); `Err` is a failed read. Tests only: production spawns take the child's own
-/// report (`child::spawn::unique_report`).
+/// (`ESRCH`); `Err` is a failed read. Tests only: a spawn takes the id the child sends.
 #[cfg(all(target_os = "macos", test))]
 pub(crate) fn read_identity(
     kernel: &dyn crate::identity::Kernel,
@@ -217,7 +216,7 @@ pub(crate) fn read_identity(
 }
 
 /// The error for adopting a child whose by-pid identity read failed as `failure`. Tests
-/// only: a spawn takes the child's own report.
+/// only: a spawn takes the id the child sends.
 #[cfg(all(target_os = "macos", test))]
 pub(crate) fn identity_unreadable(pid: u32, failure: crate::identity::PidinfoFailure) -> crate::error::Error {
     crate::error::Error::Unassessable {

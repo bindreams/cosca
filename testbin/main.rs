@@ -1163,6 +1163,14 @@ fn main() {
             let (process, thread) = unsafe { (GetErrorMode(), GetThreadErrorMode()) };
             exit(((thread << 16) | process) as i32);
         }
+        // Prints the signals its main thread blocks, one name a line: the mask its parent's spawn handed down.
+        #[cfg(target_os = "macos")]
+        "signal-mask" => {
+            let mask = nix::sys::signal::SigSet::thread_get_mask().expect("read the signal mask");
+            for signal in mask.iter() {
+                println!("{signal}");
+            }
+        }
         #[cfg(windows)]
         "spawn-console-child" => new_console::run(&args[2], &args[3], &args[4], &args[5..]),
         #[cfg(windows)]

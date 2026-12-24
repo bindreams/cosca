@@ -110,16 +110,17 @@ fn marker_a_root_that_closed_its_marker_is_not_shown() {
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn marker_a_root_whose_exit_cannot_be_read_is_unassessable() {
-    use crate::containment::fdmarker::{fdmarker_tests, Marker};
+    use crate::containment::fdmarker::{fdmarker_tests, install, Marker};
 
     let (child, writer) = crate::test_child::held_contained_blocker(crate::Stdio::null());
     let id = child.id.expect("the root's identity");
     let (rootless, refused) = {
         // Each marker's pipe is made under the spawn lock, as every install is.
         let _serialize = crate::child::spawn::spawn_lock();
-        let mut cmd = std::process::Command::new("true");
-        let prepared = fdmarker_tests::install_on(&mut cmd, &[]).expect("install a scratch marker");
-        drop(cmd);
+        let mut steps = crate::child::spawn::in_child::InChild::default();
+        let host = crate::identity::spawn_kernel(crate::identity::HostKernel);
+        let prepared = install(&mut steps, &[], &host).expect("install a scratch marker");
+        drop(steps);
         let refused = fdmarker_tests::marker_without_holders(
             id,
             None,

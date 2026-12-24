@@ -27,7 +27,7 @@ impl<K: Kernel + Send> ExitEdge for ArmedEdge<'_, K> {
 }
 
 /// What a [`MoveFailed`](super::MoveFailed)'s error calls the child.
-pub(super) const CHILD: &str = "start-suspended";
+pub(super) const CHILD: &str = "child";
 
 /// What that error calls what the wait looks at for the child's exit.
 pub(super) const EXIT: &str = "exit";

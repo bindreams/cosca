@@ -1281,9 +1281,7 @@ pub(crate) fn unreadable_opened(pid: RawPid) -> FakeKernel<'static> {
 
 /// The assert-free identity reads every `exit_only` check uses.
 #[cfg(target_os = "macos")]
-pub(crate) use backend::{
-    held_by, link, origin, own_unique_id, ExitState, Held, Link, Origin, PidinfoFailure, UniqInfo, LAUNCHD,
-};
+pub(crate) use backend::{held_by, link, own_unique_id, ExitState, Held, Link, PidinfoFailure, UniqInfo, LAUNCHD};
 
 /// What a unique-id read answers, for the rows a test states.
 #[cfg(all(test, target_os = "macos"))]

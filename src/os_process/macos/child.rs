@@ -207,9 +207,10 @@ impl<K> std::fmt::Debug for MacosChild<K> {
 }
 
 impl<K: Kernel + Send> MacosChild<K> {
-    /// Take over the child `pid`, whose unique id the spawn read as `unique`, asking `kernel`, which
+    /// Take over the child `pid`, which the test started, and whose unique id is `unique`, asking `kernel`, which
     /// the child then owns. A pid already past registration (`ESRCH`) is not a failure
-    /// ([`ChildKqueues::arm`]). Any other refusal is, and the caller tears the child down.
+    /// ([`ChildKqueues::arm`]). Any other refusal is.
+    #[cfg(test)]
     pub(crate) fn new(kernel: K, pid: u32, unique: u64) -> Result<MacosChild<K>, Error> {
         Ok(ChildKqueues::new(&kernel)?.arm(kernel, pid)?.adopt(unique))
     }

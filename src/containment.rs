@@ -437,10 +437,7 @@ pub(crate) use dispatch::DropView;
 pub(crate) use dispatch::{attach, prepare, Attachment, Prepared, TreeKilled};
 #[cfg(unix)]
 pub(crate) use dispatch::{child_marker_op, MarkerOp};
-#[allow(
-    unused_imports,
-    reason = "a mechanism is named outside containment/ only by tests and the macOS late spawn"
-)]
+#[allow(unused_imports, reason = "a mechanism is named outside containment/ only by tests")]
 pub(crate) use mechanism::{Contains, Mechanism};
 #[cfg(all(test, unix))]
 pub(crate) use root::Refusal;

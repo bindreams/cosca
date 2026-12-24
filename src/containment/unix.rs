@@ -154,7 +154,7 @@ impl Contains for Group {
     }
 }
 
-/// Apply pre-spawn session setup: a `setsid` step in the spawn's in-child hook (root spawns
+/// Apply pre-spawn session setup: a `setsid` step in the spawn's in-child steps (root spawns
 /// only, `ContainMode::Session`).
 ///
 /// `setsid` makes the child a session leader *and* process-group leader (pgid

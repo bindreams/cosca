@@ -118,18 +118,14 @@ fn kill_tree_below_6_9_after_wait_kills_the_group_left_behind() {
 }
 
 /// 6.9+: after this handle's wait, `kill_tree` signals the group through the root's pidfd, which
-/// names it exactly, whatever the root's number reads (here forced to name no process, as after a
-/// foreign reap).
+/// names it exactly.
 ///
 /// Mutant: the group is signalled by its number once the handle's wait has seen the exit.
 #[skuld::test]
-fn kill_tree_after_this_handles_wait_kills_the_group_through_the_pidfd_whatever_the_number_reads(
-    #[fixture(pidfd_group_signal)] _group: &Group,
-) {
-    let (mut child, member) = root_with_a_member(crate::Command::spawn);
+fn kill_tree_after_this_handles_wait_kills_the_group_through_the_pidfd(#[fixture(pidfd_group_signal)] _group: &Group) {
+    let (child, member) = root_with_a_member(crate::Command::spawn);
     kill_own_child(child.pid());
     child.wait().expect("this handle's wait sees the root exit");
-    child.proc.number_reads_always(crate::identity::Resolved::Gone);
     let capture = Capture::start();
     let result = child.kill_tree();
     let steps = capture.group_steps();

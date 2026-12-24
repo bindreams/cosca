@@ -347,47 +347,7 @@ fn dropping_a_tree_walk_child_whose_handle_cannot_say_still_walks_from_its_pid()
     blocker.assert_killed();
 }
 
-/// An `Unknown` read of the root's number means the root is not known to be reaped: the drop kills as
-/// for any unreaped root, and says the read failed. Mutants: `Unknown` is treated as reaped; the root
-/// is killed again after the group.
-#[skuld::test]
-fn dropping_an_unreaped_child_whose_number_reads_unknown_kills_and_logs_the_failed_read() {
-    crate::log_capture::install();
-    let teardowns = record_root_teardowns();
-    let (mut child, stdin) = session_blocker(Command::spawn);
-    let blocker = release_at_drop_kill(stdin);
-    let pid = child.pid();
-    let fake = child.proc.script_over(|f| {
-        f.number_reads([(
-            crate::identity::Resolved::Unknown,
-            crate::identity::UnknownCause::default(),
-        )])
-    });
-    let sends = Capture::start();
-
-    let mark = crate::log_capture::mark();
-    drop(child);
-
-    fake.assert_number_reads_exhausted();
-    let steps = sends.group_steps();
-    assert!(
-        steps.iter().any(|s| matches!(s, GroupStep::Group(_, libc::SIGKILL))),
-        "the drop killed the group: {steps:?}"
-    );
-    blocker.assert_killed();
-    assert_eq!(
-        teardowns.count(),
-        0,
-        "the group's kill is the one kill: the root gets none of its own"
-    );
-    assert_eq!(drop_warns_since(mark), []);
-    let reads = crate::log_capture::records_since_on_current_thread(mark, "could not be read");
-    assert_eq!(reads.len(), 1, "{reads:?}");
-    assert_eq!(reads[0].0, log::Level::Debug);
-    assert!(reads[0].1.contains(&format!("{pid}")), "{reads:?}");
-}
-
-/// A root reaped by someone else is seen through its number. Mutant: the identity read dropped.
+/// A root reaped by someone else is seen through its handle. Mutant: the handle's look dropped.
 #[skuld::test]
 fn dropping_a_foreign_reaped_process_group_child_sends_no_killpg(#[fixture(stray_signal)] _stray: &Group) {
     crate::log_capture::install();
@@ -957,55 +917,4 @@ fn fd_marker_with_a_group_drop_after_a_foreign_reap_neither_signals_the_group_no
     let warns = drop_warns_since(mark);
     assert_eq!(warns.len(), 1, "{warns:?}");
     assert!(warns[0].1.contains(&format!("pgid {pid}")), "{warns:?}");
-}
-
-/// The decision from its inputs, over every handle-peek and number-read combination. Mutants: the
-/// handle's peek ignored; `Unknown` read as reaped; the different-process arm dropped.
-#[skuld::test]
-fn a_root_is_reaped_by_its_handle_peek_or_by_its_number_reading_gone_or_different() {
-    use crate::identity::{ProcessId, Resolved};
-    let id = ProcessId::from_parts_for_test(4242, crate::identity::Key::for_test(7));
-    let other = id.with_other_value();
-    for (handle_reaped, now, reaped) in [
-        (true, Resolved::Found(id), true),
-        (true, Resolved::Found(other), true),
-        (true, Resolved::Gone, true),
-        (true, Resolved::Unknown, true),
-        (false, Resolved::Found(id), false),
-        (false, Resolved::Found(other), true),
-        (false, Resolved::Gone, true),
-        (false, Resolved::Unknown, false),
-    ] {
-        assert_eq!(
-            super::root_reaped(handle_reaped, Some(id), now),
-            reaped,
-            "handle_reaped {handle_reaped}, now {now:?}"
-        );
-    }
-}
-
-/// A root with no identity has nothing its number can be compared with: the number shows it reaped
-/// only by naming no process, and the handle decides otherwise.
-///
-/// Mutants: a number that names a process reads as another process; a number that names none reads
-/// as reaped no more.
-#[skuld::test]
-fn a_root_with_no_identity_is_reaped_by_its_handle_peek_or_a_number_naming_no_process() {
-    use crate::identity::{ProcessId, Resolved};
-
-    let other = ProcessId::from_parts_for_test(4242, crate::identity::Key::for_test(7));
-    for (handle_reaped, now, reaped) in [
-        (true, Resolved::Found(other), true),
-        (true, Resolved::Gone, true),
-        (true, Resolved::Unknown, true),
-        (false, Resolved::Found(other), false),
-        (false, Resolved::Gone, true),
-        (false, Resolved::Unknown, false),
-    ] {
-        assert_eq!(
-            super::root_reaped(handle_reaped, None, now),
-            reaped,
-            "handle_reaped {handle_reaped}, now {now:?}"
-        );
-    }
 }

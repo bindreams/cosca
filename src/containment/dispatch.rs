@@ -401,71 +401,25 @@ pub(crate) struct DropView {
     /// The caller's name, prefixing its log lines.
     pub(crate) caller: TeardownCaller,
     pub(crate) root_pid: u32,
-    /// The root's state as the look found it: the handle's own answer
-    /// ([`RootState`](crate::signal::RootState)), or `Reaped` when the root's number shows the reap
-    /// the handle could not.
+    /// The root's state as the look found it: the handle's own answer.
     pub(crate) root: RootState,
 }
 
 #[cfg(unix)]
 impl DropView {
-    /// Read the state a drop or a failed-spawn cleanup decides on: the root's number first, then
-    /// the handle's own answer ([`RootState`](crate::signal::RootState)). The handle is exact
-    /// where the number is not: a foreign reap followed by a same-tick reuse still reads as this
-    /// root by its start token. A root with no identity (`id` is `None`) has nothing the number can
-    /// be compared with, so only a number that names no process shows it reaped, and the handle
-    /// decides alone otherwise.
-    ///
-    /// The number read is `root_pid`'s, whatever pid `proc`'s box has learned.
+    /// Read the state a drop or a failed-spawn cleanup decides on: the root's own handle's answer.
     ///
     /// Reading emits no `warn`: the caller reports once, with a
     /// [`DropReport`](crate::child::drop_report::DropReport). `caller` names itself in log lines.
-    pub(crate) fn read(
-        caller: TeardownCaller,
-        root_pid: u32,
-        id: Option<crate::identity::ProcessId>,
-        proc: &crate::child::owned::OwnedChild,
-    ) -> DropView {
-        let label = caller.label();
-        let (now, unread) = proc.number_holder(root_pid);
-        let state = proc.state();
-        let handle_reaped = matches!(state, RootState::Reaped);
-        let root = if crate::child::root_reaped(handle_reaped, id, now) {
-            // The number shows the reap where the handle could not say; say so in the log.
-            match &state {
-                RootState::Unknown(e) => log::debug!(
-                    "{label}: the root's own handle could not say whether it was reaped ({report}), but its number shows it reaped",
-                    report = crate::error::Report(e)
-                ),
-                RootState::Unpinned => log::debug!(
-                    "{label}: the root is not pinned by this process, but its number shows it reaped"
-                ),
-                RootState::Unreaped | RootState::Reaped => {}
-            }
-            RootState::Reaped
-        } else {
-            state
-        };
-        let view = DropView { caller, root_pid, root };
-        if now.is_unknown() && !handle_reaped {
-            let why = unread
-                .into_error(&format!("pid {root_pid}"))
-                .map_or_else(String::new, |e| format!(": {}", crate::error::Report(&e)));
-            if view.unsettled() {
-                log::debug!(
-                    "{label}: the root's number ({root_pid}) could not be read either; kills by that number are skipped{why}"
-                );
-            } else {
-                log::debug!(
-                    "{label}: the root's number ({root_pid}) could not be read; treating the root as not reaped{why}"
-                );
-            }
+    pub(crate) fn read(caller: TeardownCaller, root_pid: u32, proc: &crate::child::owned::OwnedChild) -> DropView {
+        DropView {
+            caller,
+            root_pid,
+            root: proc.state(),
         }
-        view
     }
 
-    /// The handle could not settle whether the root is still ours to act on, and nothing else did:
-    /// `Unknown`, or `Unpinned`.
+    /// The handle could not settle whether the root is still ours to act on: `Unknown`, or `Unpinned`.
     pub(crate) fn unsettled(&self) -> bool {
         matches!(self.root, RootState::Unknown(_) | RootState::Unpinned)
     }
@@ -1721,7 +1675,7 @@ pub(crate) fn is_root_spawn(marker_present: bool, mode: Option<ContainMode>) -> 
 #[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum UnixSetup {
-    /// Add the `setsid` step to the spawn's in-child hook (ContainMode::Session). Must NOT be
+    /// Add the `setsid` step to the spawn's in-child steps (ContainMode::Session). Must NOT be
     /// combined with ProcessGroup on the same Command (EPERM on a session leader).
     Session,
     /// Add the process group step to the spawn's in-child steps (ContainMode::Strongest or default).
@@ -1734,7 +1688,7 @@ pub(crate) enum UnixSetup {
 
 /// Decide which Unix mechanism to apply for `mode` (root spawns only).
 /// Keeping this as a pure function makes the mutual-exclusivity invariant
-/// directly unit-testable without inspecting `std::process::Command` internals.
+/// directly unit-testable without a spawn.
 #[cfg(unix)]
 pub(crate) fn unix_setup_for(mode: Option<ContainMode>) -> UnixSetup {
     match mode {
@@ -1817,8 +1771,7 @@ pub(crate) fn child_marker_op(req: &ContainRequest, marker_present: bool) -> Mar
 
 /// Phase 1 (before spawn): env-marker root detection + pre-spawn OS setup. `marker_present` is
 /// whether the spawn's one reading of this process's environment carries the nesting marker. On
-/// Unix, what the child does for itself between `fork` and `exec` goes into `steps`, which the
-/// caller registers.
+/// Unix, what the child does for itself between `fork` and `exec` goes into `steps`.
 ///
 /// `teardown_warn_after` is the spawn policy's: the cgroup leaf made here warns once this long into
 /// each of its waits for its drain, whoever drops or abandons it (principle 2). The leaf owns a clone
@@ -2063,7 +2016,7 @@ pub(crate) struct AttachFailure {
     pub(crate) cleanup: Option<Failures>,
     /// The program never ran, and the attach proves it: on Linux the child's own report (a
     /// `Strongest` child stopped before `exec` because its placement in its leaf was refused, or a
-    /// child in any mode sent no report, which its hook only leaves unsent by ending the child
+    /// child in any mode sent no report, which its steps only leave unsent by ending the child
     /// before `exec`); on Windows a strict root that could not be put in its Job Object and is proved not
     /// to have run (`prove_not_started`). Every other failure may have started the program.
     #[cfg_attr(
@@ -2084,7 +2037,7 @@ pub(crate) struct AttachFailure {
 /// The not-started failure of a child that is not in its leaf (`reason`, in the leaf at `path`), or
 /// `reason` back when the child may have run its program.
 ///
-/// The program never ran when the child sent no report (its hook ends it before `exec` after every
+/// The program never ran when the child sent no report (its steps end it before `exec` after every
 /// report it can send), or, under `strict`, its placement write failed (it stops before `exec`). A
 /// failed write otherwise is a child that went on in the process group. The error names the leaf;
 /// the write's errno is its source, and a failed read of `cgroup.procs` for the diagnosis a second
