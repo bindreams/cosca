@@ -320,17 +320,15 @@ impl KillOutcome {
     }
 }
 
-/// Warn of a best-effort kill of `id` with `signal` that sent nothing to a process that may be
-/// running, for the fd marker's sweep, whose error does not name it.
+/// Warn that `signal` did not go out to `id`, which may be running, for the cause `why`: for the fd marker's sweep,
+/// whose error does not name it.
 #[cfg(target_os = "macos")]
-pub(crate) fn warn_if_not_attempted(id: ProcessId, signal: Sig, outcome: &KillOutcome) {
-    if let KillOutcome::NotOpened(why) | KillOutcome::Refused(why) = outcome {
-        log::warn!(
-            "treewalk: pid {} was sent no {signal}: {report}",
-            id.pid(),
-            report = crate::error::Report(why)
-        );
-    }
+pub(crate) fn warn_not_sent(id: ProcessId, signal: Sig, why: &Error) {
+    log::warn!(
+        "treewalk: pid {} was sent no {signal}: {report}",
+        id.pid(),
+        report = crate::error::Report(why)
+    );
 }
 
 /// What a walk found: the genuine members, and the candidates it could not assess.
