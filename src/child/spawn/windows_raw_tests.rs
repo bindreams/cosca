@@ -7,7 +7,7 @@
 use super::*;
 use crate::command::Command;
 use crate::error::Error;
-use crate::test_child::Console;
+use crate::test_child::{expect_io, Console};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStringExt;
 
@@ -24,18 +24,7 @@ fn nul_between(prefix: &str, suffix: &str) -> OsString {
 
 /// The name was accepted and searched, and nothing matched: the spawn's miss.
 fn assert_not_found<T: std::fmt::Debug>(name: &str, got: Result<T, Error>) {
-    match got {
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-        other => panic!("{name:?} was searched and missed, so it must be NotFound, got {other:?}"),
-    }
-}
-
-/// The `Display` of an `Io(InvalidInput)` refusal; panics on anything else, naming what came back.
-fn invalid_input_message(via: &str, r: Result<(), Error>) -> String {
-    match r {
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => e.to_string(),
-        other => panic!("{via}: expected Io(InvalidInput), got {other:?}"),
-    }
+    expect_io(&got.expect_err(name), std::io::ErrorKind::NotFound, name);
 }
 
 /// Every way a caller can name a program, in one place: `reject_batch_program` reads
@@ -73,13 +62,13 @@ fn a_nul_before_a_batch_extension_is_diagnosed_as_a_nul_not_a_batch_refusal() {
     let token = nul_between(r"C:\tools\setup", ".bat");
     // Premise: the shared gate refuses this as a NUL as well, never as a batch file — so an
     // `Unsupported` reaching the caller could only be the batch rule misfiring.
-    invalid_input_message(
-        "the shared gate",
-        crate::child::spawn::reject_batch_path(std::path::Path::new(&token)),
-    );
+    let what = "the shared gate";
+    let refused = crate::child::spawn::reject_batch_path(std::path::Path::new(&token)).expect_err(what);
+    expect_io(&refused, std::io::ErrorKind::InvalidInput, what);
     for (via, c) in commands_with_token(&token) {
-        // An `Ok`, or any downstream error kind, panics in the helper.
-        let msg = invalid_input_message(via, reject_batch_program(&c));
+        // An `Ok`, or any downstream error kind, fails here.
+        let refused = reject_batch_program(&c).expect_err(via);
+        let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, via).to_string();
         assert!(
             !msg.contains('\0'),
             "{via}: the refusal must not carry a raw NUL into logs: {msg:?}"
@@ -106,7 +95,8 @@ fn a_clean_batch_token_is_still_refused_as_a_batch() {
 fn a_nul_in_the_program_token_is_not_blamed_on_the_environment() {
     let token = nul_between("setup.bat", "junk");
     for (via, c) in commands_with_token(&token) {
-        let msg = invalid_input_message(via, reject_batch_program(&c));
+        let refused = reject_batch_program(&c).expect_err(via);
+        let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, via).to_string();
         assert!(
             msg.contains("program path"),
             "{via}: must name the program path, got {msg}"
@@ -125,7 +115,8 @@ fn a_nul_in_the_program_token_is_not_blamed_on_the_environment() {
 fn a_nul_in_an_argument_is_blamed_on_its_index() {
     let mut c = crate::test_child::command(Console::Hidden);
     c.args([OsString::from("a"), nul_between("b", "c"), OsString::from("d")]);
-    let msg = invalid_input_message("argv", super::raw_program_and_line(&c).map(|_| ()));
+    let refused = super::raw_program_and_line(&c).map(drop).expect_err("argv");
+    let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, "argv").to_string();
     assert!(msg.contains("argument 1"), "must name the offending element, got {msg}");
 }
 
@@ -399,10 +390,8 @@ fn target_rejects_an_empty_exact_program() {
     // CreateProcessW treats the two alike is undocumented. Fail closed rather than find out.
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.raw_executable("").args(["tool"]);
-    match image(&cmd) {
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => {}
-        other => panic!("an empty exact program must be Io(InvalidInput), got {other:?}"),
-    }
+    let what = "an empty exact program";
+    expect_io(&image(&cmd).expect_err(what), std::io::ErrorKind::InvalidInput, what);
 }
 
 /// End to end, the batch gate's token check runs first, and it refuses a name that names no file
@@ -415,13 +404,9 @@ fn a_spawn_of_a_program_that_names_no_file_is_invalid_input() {
         let mut search = crate::test_child::command(Console::Hidden);
         search.executable(n).args(["tool"]);
         for (via, mut c) in [("raw_executable", exact), ("executable", search)] {
-            match c.spawn() {
-                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => {}
-                other => panic!(
-                    "{via}({n:?}) names no file and must be Io(InvalidInput), got {:?}",
-                    other.map(|_| "a child")
-                ),
-            }
+            let what = format!("{via}({n:?}), which names no file");
+            let refused = c.spawn().map(drop).expect_err(&what);
+            expect_io(&refused, std::io::ErrorKind::InvalidInput, &what);
         }
     }
 }
@@ -436,10 +421,8 @@ fn target_rejects_an_exact_program_that_names_no_file() {
     for n in [r"C:\t\dir\", r"C:\t\.", ".", "..", "C:", r"C:\t\...", r"C:\t\. "] {
         let mut cmd = crate::test_child::command(Console::Hidden);
         cmd.raw_executable(n).args(["tool"]);
-        match image(&cmd) {
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => {}
-            other => panic!("{n:?} names no file and must be Io(InvalidInput), got {other:?}"),
-        }
+        let what = format!("{n:?}, which names no file");
+        expect_io(&image(&cmd).expect_err(&what), std::io::ErrorKind::InvalidInput, &what);
     }
 }
 
