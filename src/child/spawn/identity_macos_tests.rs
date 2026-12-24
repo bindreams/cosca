@@ -1151,17 +1151,23 @@ fn a_contained_child_found_gone_has_its_markers_holders_killed() {
     assert_eq!(fate, crate::error::ChildFate::Gone);
 }
 
-/// A contained root whose check is refused fails the spawn, which kills the marker's holders and reaps
-/// the root. The spawn's one warn says that the process group was sent nothing.
+/// A contained root whose check is refused fails the spawn with the refusal, which kills the marker's
+/// holders and reaps the root. The spawn's one warn says that the process group was sent nothing.
 ///
-/// Mutants: a root with a marker is not one whose tree its identity names, so the attach fails and
-/// sweeps nothing; the group's note is made only for a child found gone.
+/// Mutants: a root with a marker is not one whose tree needs its identity, so the attach fails and
+/// sweeps nothing; the group's note is made only for a child found gone; the error is built from the
+/// read's cause, and not from the refused check.
 #[skuld::test]
 fn a_contained_child_whose_identity_is_refused_has_its_markers_holders_killed() {
     let (error, pid, tree, mark) = fail_a_tree_at_its_identity_check(refuse_the_check);
     assert!(!tree.grandchild_survived(), "the marker's holders are killed");
     let (cause, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
     assert!(matches!(cause, Error::Unassessable { .. }), "{cause:?}");
+    assert_eq!(
+        crate::error::first_os_code(&cause),
+        Some(libc::EPERM),
+        "the error carries the refusal: {cause:?}"
+    );
     assert_eq!(fate, crate::error::ChildFate::Reaped);
     let warns = crate::log_capture::warns_since(mark, "");
     assert_eq!(warns.len(), 1, "{warns:?}");
@@ -1173,10 +1179,68 @@ fn a_contained_child_whose_identity_is_refused_has_its_markers_holders_killed() 
     );
 }
 
+/// The marker's holders are signalled before the root is ended through its box. The root holds the marker
+/// too, so the sweep signals it as one of them.
+///
+/// Mutant: the root is ended before the sweep.
+#[skuld::test]
+fn the_holders_of_a_child_that_failed_its_identity_check_are_signalled_before_its_end() {
+    use crate::send_log::Via;
+
+    let sent = crate::send_log::Capture::start();
+    let (_, _, tree, _) = fail_a_tree_at_its_identity_check(refuse_the_check);
+    assert!(!tree.grandchild_survived(), "the marker's holders are killed");
+    let vias: Vec<Via> = sent.entries().into_iter().map(|(_, _, via)| via).collect();
+    assert_eq!(
+        vias.first(),
+        Some(&Via::Identity),
+        "the sweep signals first: {:?}",
+        sent.entries()
+    );
+    assert!(
+        vias.iter()
+            .skip_while(|&&via| via == Via::Identity)
+            .all(|&via| via == Via::Handle),
+        "no holder is signalled after the root's own kill: {:?}",
+        sent.entries()
+    );
+}
+
+/// A nested tree-walk member owns no tree, so its containment does without its identity: a refused check
+/// keeps it, with none. Runs in a process of its own, since the nesting variable is process-wide.
+///
+/// Mutant: a tree walk's member is named as its root is.
+#[skuld::test]
+fn a_nested_tree_walk_member_whose_identity_is_refused_is_kept_without_one() {
+    use crate::test_own_process::{own_process, test_path};
+    use crate::test_spawn::spawn;
+
+    let Some(_done) = own_process(
+        test_path!(a_nested_tree_walk_member_whose_identity_is_refused_is_kept_without_one),
+        spawn,
+    ) else {
+        return;
+    };
+    std::env::set_var(crate::containment::NESTED_ENV, "1");
+    let (mut cmd, _writer) = sync_blocker();
+    cmd.contain_with(crate::ContainMode::TreeWalk);
+    let kernel = Arc::new(FakeKernel::over(&HostKernel));
+    let _hook = fault::set_at(SpawnPoint::AfterIdentityRead, {
+        let kernel = Arc::clone(&kernel);
+        move || refuse_the_check(fault::spawn_pid(), &kernel)
+    });
+    let child = spawn_over(&mut cmd, Arc::clone(&kernel)).expect("a refused check keeps a nested member");
+    assert!(kernel.all_rows_taken(), "the check was the refused one");
+    assert_eq!(child.id(), None, "the child has no identity");
+    assert_eq!(child.containment(), crate::Containment::Delegated);
+    child.kill().expect("a kept child is killed through its unique id");
+    child.wait().expect("a kept child is waited on");
+}
+
 /// A tree walk's root with no marker is named only by its identity too, so a refused check fails the spawn
 /// with the check's error, and the root, which has no holders to sweep, is reaped.
 ///
-/// Mutant: only a root with a marker is one whose tree its identity names.
+/// Mutant: only a root with a marker is one whose tree needs its identity.
 #[skuld::test]
 fn a_tree_walk_root_with_no_marker_whose_identity_is_refused_is_reaped() {
     let (mut cmd, _writer) = sync_blocker();
