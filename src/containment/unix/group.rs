@@ -342,7 +342,7 @@ fn probed(pass: &Pass<'_>, pid: RawPid, sys: super::Sys<'_>) -> MemberOutcome {
             // but logged: every other "member did not clear" branch in this module records
             // its cause, and this is the one that produces the primary, expected outcome of
             // the whole feature (a confirmed refusal), so it should be no less traceable.
-            log::debug!("containment::unix::group: kill({pid}, 0) refused: EPERM");
+            log::debug!("containment::unix::group: signal 0 to pid {pid} refused: EPERM");
             MemberOutcome::refused(Error::Io(e.into()))
         }
         Err(e) => {
@@ -350,7 +350,7 @@ fn probed(pass: &Pass<'_>, pid: RawPid, sys: super::Sys<'_>) -> MemberOutcome {
             // not evidence the tree came down either — the conservative "we don't know"
             // answer, not a guess in either direction.
             log::warn!(
-                "containment::unix::group: kill({pid}, 0) answered {report}, neither EPERM nor ESRCH",
+                "containment::unix::group: signal 0 to pid {pid} answered {report}, neither EPERM nor ESRCH",
                 report = crate::error::Report(&e)
             );
             MemberOutcome::not_assessed(Error::Io(e.into()))
@@ -358,25 +358,12 @@ fn probed(pass: &Pass<'_>, pid: RawPid, sys: super::Sys<'_>) -> MemberOutcome {
     }
 }
 
-/// The outcome of the listed member `pid` where nothing could show, before its probe, that the pid is still its own.
-/// It is not probed by its bare pid.
-fn not_re_verified(pid: RawPid) -> MemberOutcome {
-    log::warn!(
-        "containment::unix::group: pid {pid} could not be re-verified (access denied?) \
-         — treated as unassessable, not probed"
-    );
-    MemberOutcome::not_assessed(Error::Unassessable {
-        detail: "its identity could not be re-verified (access denied?), so it was not probed".to_owned(),
-        source: None,
-    })
-}
-
 /// Whether the group `pgid`'s `SIGCONT` reached `pid`, whose signal 0 was refused: the send went to it, and it is in
 /// the session the caller kept through the send.
 fn took_sigcont(pid: RawPid, pgid: i32, delivery: Delivery) -> bool {
     if !delivery.went_to(pgid, pid) {
         log::debug!(
-            "containment::unix::group: kill({pid}, 0) refused: EPERM, and the group's SIGCONT did not go to it \
+            "containment::unix::group: signal 0 to pid {pid} refused: EPERM, and the group's SIGCONT did not go to it \
              ({reach:?}), so the refusal stands",
             reach = delivery.reach
         );
@@ -398,7 +385,7 @@ fn took_sigcont(pid: RawPid, pgid: i32, delivery: Delivery) -> bool {
         }
         Ok(session) if session == own => {
             log::debug!(
-                "containment::unix::group: kill({pid}, 0) refused: EPERM, but pid {pid} is in this process's \
+                "containment::unix::group: signal 0 to pid {pid} refused: EPERM, but it is in this process's \
                  session, so the SIGCONT reached it"
             );
             true

@@ -562,7 +562,7 @@ fn member_cause(code: i32) -> crate::error::Error {
 }
 
 /// The members of the `Several` an error holds as its `source`, as `(pid named, OS code)`.
-fn members_below(error: &crate::error::Error) -> Vec<(String, Option<i32>)> {
+pub(super) fn members_below(error: &crate::error::Error) -> Vec<(String, Option<i32>)> {
     use std::error::Error as _;
     let source = error.source().and_then(|s| s.downcast_ref::<crate::error::Error>());
     let Some(crate::error::Error::Several(list)) = source else {

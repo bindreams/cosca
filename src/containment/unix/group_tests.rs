@@ -494,7 +494,7 @@ fn a_member_whose_pidfd_cannot_be_opened_is_unassessable_and_nothing_is_sent() {
 /// the leader's `stat` is read by the listing, then by the member's identity, then by the look at
 /// its liveness, then by the re-verify before the probe.
 ///
-/// A re-verify the kernel refuses leaves the member unassessable. Mutant: "the member
+/// A re-verify that fails leaves the member unassessable, with the read's errno. Mutant: "the member
 /// is re-verified through `HostKernel`": the probe reaches it and the group is `Cleared`.
 #[cfg(target_os = "linux")]
 #[skuld::test]
@@ -505,7 +505,7 @@ fn converge_re_verifies_a_member_through_its_kernel() {
 
     let kernel = FakeKernel::over(&HostKernel)
         .live_without_pidfs(pid, pidfd_of(pid))
-        .on_read_after(&format!("{pid}/stat"), 3, Err(libc::EACCES));
+        .on_read_after(&format!("{pid}/stat"), 3, Err(libc::EMFILE));
     let state = super::converge(
         &kernel,
         pid as i32,
@@ -518,16 +518,17 @@ fn converge_re_verifies_a_member_through_its_kernel() {
     assert!(
         matches!(&state, Ok(GroupState::Unassessed { members }) if members.len() == 1
             && members[0].0 == pid
-            && first_os_code(&members[0].1).is_none()),
+            && first_os_code(&members[0].1) == Some(libc::EMFILE)),
         "got {state:?}"
     );
 }
 
 /// What a `SIGTERM` pass over the group a live child leads says of it, and whether it was probed, where each probe is
-/// refused and the read of the child's `stat` at the re-verify, the fourth, answers `re_verify`; `root` has the group.
+/// refused and `re_verify` states, for the child's pid, what the re-verify meets: its read of the `stat` is the fourth,
+/// and its open of the pidfd the first after the third. `root` has the group.
 #[cfg(target_os = "linux")]
 fn pass_re_verifying(
-    re_verify: impl FnOnce(u32) -> Result<Vec<u8>, i32>,
+    re_verify: impl FnOnce(u32, FakeKernel<'static>) -> FakeKernel<'static>,
     root: crate::signal::RootState,
 ) -> (u32, Result<GroupState, ListingFailure>, bool) {
     use crate::send_log::{Capture, GroupStep};
@@ -535,10 +536,10 @@ fn pass_re_verifying(
     let mut child = StdChild::spawn(&mut member_command(0));
     await_member_ready(&mut child);
     let pid = child.id();
-    let answer = re_verify(pid);
-    let kernel = FakeKernel::over(&HostKernel)
-        .live_without_pidfs(pid, pidfd_of(pid))
-        .on_read_after(&format!("{pid}/stat"), 3, answer.as_deref().map_err(|errno| *errno));
+    let kernel = re_verify(
+        pid,
+        FakeKernel::over(&HostKernel).live_without_pidfs(pid, pidfd_of(pid)),
+    );
     let root = std::cell::Cell::new(Some(root));
     let root = crate::test_support::stated_root::StatedRoot::with_state(std::process::id(), || {
         root.take().expect("the root is checked once")
@@ -560,40 +561,62 @@ fn pass_re_verifying(
     (pid, state, probed)
 }
 
-/// The words of the one member `state` could not assess, `pid`, and whether its error has a cause.
-#[cfg(target_os = "linux")]
-fn one_unassessed(state: &Result<GroupState, ListingFailure>, pid: u32) -> (String, bool) {
-    use std::error::Error as _;
+/// The error of the one member `state` could not assess, `pid`.
+#[track_caller]
+fn one_unassessed(state: &Result<GroupState, ListingFailure>, pid: u32) -> &crate::error::Error {
     let Ok(GroupState::Unassessed { members }) = state else {
         panic!("got {state:?}");
     };
     assert_eq!(members.iter().map(|(pid, _)| *pid).collect::<Vec<_>>(), [pid]);
-    (members[0].1.to_string(), members[0].1.source().is_some())
+    &members[0].1
 }
 
-/// A member whose re-verify cannot say is not probed, and its error says so: that its identity could not be
-/// re-verified, with no cause below it. One warn tells it.
+/// A member that cannot be opened at its re-verify is not probed, and its error is the open's own, with the errno of
+/// the call that failed: the `pidfd_open` itself (no descriptor free, or refused), or the `stat` read after it. A
+/// `stat` that `hidepid` hides has no errno to give. The error is the answer, so nothing is logged as a warning.
 ///
-/// Mutant: the member's error is the failed open's own.
+/// Mutants: a failed open is an exit (`Cleared`); the member's error has no cause; a warn says it too.
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn a_member_that_cannot_be_re_verified_is_not_probed_and_its_error_says_so() {
-    crate::log_capture::install();
-    let mark = crate::log_capture::mark();
+fn a_member_that_cannot_be_opened_is_not_probed_and_its_error_is_the_opens() {
+    use rustix::io::Errno;
 
-    let (pid, state, probed) = pass_re_verifying(|_| Err(libc::EACCES), crate::signal::RootState::Unreaped);
+    type ReVerify = fn(u32, FakeKernel<'static>) -> FakeKernel<'static>;
+    let rows: [(&str, ReVerify, &str, Option<i32>); 4] = [
+        (
+            "no descriptor for the pidfd",
+            |pid, host| host.on_pidfd_open_after_reads(pid, &format!("{pid}/stat"), 3, Err(Errno::MFILE)),
+            "pidfd_open",
+            Some(libc::EMFILE),
+        ),
+        (
+            "a refused pidfd_open",
+            |pid, host| host.on_pidfd_open_after_reads(pid, &format!("{pid}/stat"), 3, Err(Errno::PERM)),
+            "requires pidfd_open",
+            Some(libc::EPERM),
+        ),
+        (
+            "no descriptor for the stat",
+            |pid, host| host.on_read_after(&format!("{pid}/stat"), 3, Err(libc::EMFILE)),
+            "existence query could not be read",
+            Some(libc::EMFILE),
+        ),
+        (
+            "a hidden stat",
+            |pid, host| host.on_read_after(&format!("{pid}/stat"), 3, Err(libc::EACCES)),
+            "existence query could not be read",
+            None,
+        ),
+    ];
+    let _no_warnings = crate::log_capture::warn_watch();
+    for (row, re_verify, words, errno) in rows {
+        let (pid, state, probed) = pass_re_verifying(re_verify, crate::signal::RootState::Unreaped);
 
-    let (said, caused) = one_unassessed(&state, pid);
-    assert!(
-        said.contains("its identity could not be re-verified (access denied?), so it was not probed"),
-        "{said}"
-    );
-    assert!(!caused, "{state:?}");
-    assert!(!probed, "{state:?}");
-    assert_eq!(
-        crate::log_capture::levels_since(mark, &format!("pid {pid} could not be re-verified")),
-        [log::Level::Warn]
-    );
+        let why = one_unassessed(&state, pid);
+        assert_eq!(first_os_code(why), errno, "{row}: {why:?}");
+        assert!(crate::error::said(why).contains(words), "{row}: {why:?}");
+        assert!(!probed, "{row}: {state:?}");
+    }
 }
 
 /// The root's check comes before a member's re-verify: where both fail, the member's error is the check's.
@@ -602,11 +625,14 @@ fn a_member_that_cannot_be_re_verified_is_not_probed_and_its_error_says_so() {
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_probe_that_the_roots_check_stops_says_so_whatever_the_re_verify_would_say() {
-    let (pid, state, probed) = pass_re_verifying(|_| Err(libc::EACCES), crate::signal::RootState::Reaped);
+    let (pid, state, probed) = pass_re_verifying(
+        |pid, host| host.on_read_after(&format!("{pid}/stat"), 3, Err(libc::EMFILE)),
+        crate::signal::RootState::Reaped,
+    );
 
-    let (said, _) = one_unassessed(&state, pid);
-    assert!(said.contains("so it is not probed"), "{said}");
-    assert!(!said.contains("re-verified"), "{said}");
+    let why = one_unassessed(&state, pid);
+    assert!(why.to_string().contains("so it is not probed"), "{why:?}");
+    assert_eq!(first_os_code(why), None, "{why:?}");
     assert!(!probed, "{state:?}");
 }
 
@@ -617,7 +643,13 @@ fn a_probe_that_the_roots_check_stops_says_so_whatever_the_re_verify_would_say()
 #[skuld::test]
 fn a_member_whose_pid_has_a_new_owner_at_the_re_verify_is_not_probed() {
     let (_, state, probed) = pass_re_verifying(
-        |pid| Ok(crate::test_child::stat_of_a_new_owner(pid)),
+        |pid, host| {
+            host.on_read_after(
+                &format!("{pid}/stat"),
+                3,
+                Ok(&crate::test_child::stat_of_a_new_owner(pid)),
+            )
+        },
         crate::signal::RootState::Unreaped,
     );
 
@@ -2131,6 +2163,112 @@ fn a_refused_member_read_is_unreadable_and_a_refused_group_listing_fails_with_it
     let listing_refused = FakeKernel::new().on_group_pids(GROUP, Err(libc::EPERM));
     let err = failed(members(&listing_refused, GROUP), "a refused listing lists nothing");
     assert_eq!(first_os_code(&err), Some(libc::EPERM), "{err:?}");
+}
+
+/// What a `SIGTERM` pass over group `GROUP` says where its one listed member, `MEMBER`, runs at the listing and at the
+/// look at its liveness, and `re_verify` states what the read of its pid right before its probe answers. No probe is
+/// made in any row; `root` has the group.
+#[cfg(target_os = "macos")]
+fn pass_re_verifying(
+    row: &str,
+    re_verify: impl FnOnce(crate::identity::FakeKernel<'static>) -> crate::identity::FakeKernel<'static>,
+    root: fn() -> crate::signal::RootState,
+) -> Result<GroupState, ListingFailure> {
+    use crate::send_log::{Capture, GroupStep};
+
+    let runs = in_group(GROUP as u32, 0);
+    let kernel = re_verify(
+        crate::identity::FakeKernel::new()
+            .on_group_pids(GROUP, Ok(&[MEMBER as i32]))
+            .on_record(MEMBER, MEMBER_ID, runs)
+            .on_record(MEMBER, MEMBER_ID, runs),
+    );
+    let sends = Capture::start();
+    let state = super::converge(
+        &kernel,
+        GROUP,
+        Signal::SIGTERM,
+        TO_THE_GROUP,
+        Some(&crate::test_support::stated_root::StatedRoot::with_state(
+            std::process::id(),
+            root,
+        )),
+        &mut crate::containment::unix::KillReach::default(),
+    );
+    let steps = sends.group_steps_with_probes();
+    assert!(
+        !steps.iter().any(|step| matches!(step, GroupStep::Member(..))),
+        "{row}: the pid was probed: {steps:?}"
+    );
+    assert!(kernel.all_rows_taken(), "{row}: the member is read as often as stated");
+    state
+}
+
+/// The group of [`pass_re_verifying`].
+#[cfg(target_os = "macos")]
+const GROUP: i32 = 4400;
+/// Its member: a pid no process holds here.
+#[cfg(target_os = "macos")]
+const MEMBER: u32 = 2_000_000_000;
+/// The unique id of its member.
+#[cfg(target_os = "macos")]
+const MEMBER_ID: u64 = 9401;
+
+/// A listed member whose pid another process holds, or none, right before its probe is no survivor, and the pid is not
+/// probed.
+///
+/// Mutants: a pid with a new owner is probed; a free pid is probed.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_member_whose_pid_changed_hands_before_its_probe_is_not_probed() {
+    let unreaped = || crate::signal::RootState::Unreaped;
+    let new_owner = pass_re_verifying(
+        "a new owner",
+        |kernel| kernel.on_record(MEMBER, MEMBER_ID + 1, in_group(GROUP as u32, 0)),
+        unreaped,
+    );
+    assert!(matches!(new_owner, Ok(GroupState::Cleared)), "got {new_owner:?}");
+    let free = pass_re_verifying(
+        "a free pid",
+        |kernel| kernel.on_unique_info(MEMBER, crate::identity::UniqRead::Gone),
+        unreaped,
+    );
+    assert!(matches!(free, Ok(GroupState::Cleared)), "got {free:?}");
+}
+
+/// A listed member whose identity cannot be read right before its probe is not probed, and its error carries the read's
+/// errno.
+///
+/// Mutants: an unread identity is an exit (`Cleared`); the errno is dropped.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_member_whose_identity_cannot_be_read_before_its_probe_is_not_probed_and_keeps_the_errno() {
+    let state = pass_re_verifying(
+        "a refused read",
+        |kernel| kernel.on_unique_info(MEMBER, crate::identity::UniqRead::Refused(libc::EPERM)),
+        || crate::signal::RootState::Unreaped,
+    );
+
+    let why = one_unassessed(&state, MEMBER);
+    assert_eq!(first_os_code(why), Some(libc::EPERM), "{why:?}");
+}
+
+/// The root's check comes before a member's re-verify: where it fails, the member's error is the check's, and its pid
+/// is not read again.
+///
+/// Mutant: the member is re-verified first.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_probe_that_the_roots_check_stops_reads_the_member_no_more() {
+    // A read made all the same finds the pid free: an exit, and a cleared group.
+    let state = pass_re_verifying(
+        "a reaped root",
+        |kernel| kernel.on_every_unique_info(MEMBER, || crate::identity::UniqRead::Gone),
+        || crate::signal::RootState::Reaped,
+    );
+
+    let why = one_unassessed(&state, MEMBER);
+    assert!(why.to_string().contains("so it is not probed"), "{why:?}");
 }
 
 /// A group with a pid whose read is refused is never cleared: the kill still reaches every member that

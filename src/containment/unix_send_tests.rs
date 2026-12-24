@@ -278,9 +278,52 @@ fn a_group_kill_whose_first_send_went_by_the_number_sends_its_next_send_through_
     assert_eq!(status.signal(), Some(libc::SIGKILL), "got {status:?}");
 }
 
-/// `kill_group` of a fresh group of three over the host's kernel, on a thread of its own under the
-/// seccomp filter `deny` installs: its answer with what the root's handle was sent, the group's steps, and the
-/// leader's status.
+/// What a send to a fresh [`group_of_three`] on a filtered thread came to.
+#[cfg(target_os = "linux")]
+struct FilteredSend<T> {
+    answer: T,
+    /// The group's steps, with no probe.
+    steps: Vec<GroupStep>,
+    members: [u32; 2],
+    /// How the leader ended, once its stdin was closed after the send.
+    status: std::process::ExitStatus,
+}
+
+/// `send` to a fresh group of three, by its number and its root, over the host's kernel, on a thread of its own under
+/// the seccomp filter `deny` installs.
+#[cfg(target_os = "linux")]
+fn send_to_a_group_on_a_filtered_thread<T: Send>(
+    deny: impl FnOnce() + Send,
+    send: impl FnOnce(i32, &StatedRoot<'_>) -> T + Send,
+) -> FilteredSend<T> {
+    use std::os::fd::AsFd as _;
+    let (mut child, stdin, members) = group_of_three();
+    let pidfd = crate::containment::cgroup::test_support::pidfd_of(child.id());
+    let pgid = child.id() as i32;
+    let (answer, steps) = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                deny();
+                let root = StatedRoot::with_state(pgid as u32, || crate::signal::RootState::Unreaped)
+                    .with_pidfd(pidfd.as_fd(), &crate::identity::HostKernel);
+                let capture = crate::send_log::Capture::start();
+                (send(pgid, &root), capture.group_steps())
+            })
+            .join()
+            .expect("the sending thread")
+    });
+    drop(stdin);
+    let status = child.wait().expect("reap the leader");
+    FilteredSend {
+        answer,
+        steps,
+        members,
+        status,
+    }
+}
+
+/// `kill_group` by [`send_to_a_group_on_a_filtered_thread`]: its answer with what the root's handle was sent, the
+/// group's steps, and the leader's status.
 #[cfg(target_os = "linux")]
 fn kill_a_group_on_a_filtered_thread(
     deny: impl FnOnce() + Send,
@@ -289,26 +332,52 @@ fn kill_a_group_on_a_filtered_thread(
     Vec<GroupStep>,
     std::process::ExitStatus,
 ) {
-    use std::os::fd::AsFd as _;
-    let (mut child, stdin, _) = group_of_three();
-    let pidfd = crate::containment::cgroup::test_support::pidfd_of(child.id());
-    let pgid = child.id() as i32;
-    let (killed, steps) = std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                deny();
-                let root = StatedRoot::with_state(pgid as u32, || crate::signal::RootState::Unreaped)
-                    .with_pidfd(pidfd.as_fd(), &crate::identity::HostKernel);
-                let capture = crate::send_log::Capture::start();
-                let killed = kill_group(pgid, Some(&root), &mut super::KillReach::default());
-                (killed.map(|()| root.signal_calls()), capture.group_steps())
-            })
-            .join()
-            .expect("the sending thread")
+    let sent = send_to_a_group_on_a_filtered_thread(deny, |pgid, root| {
+        kill_group(pgid, Some(root), &mut super::KillReach::default()).map(|()| root.signal_calls())
     });
-    drop(stdin);
-    let status = child.wait().expect("reap the leader");
-    (killed, steps, status)
+    (sent.answer, sent.steps, sent.status)
+}
+
+/// A host whose filter refuses `pidfd_send_signal` (`EPERM`) lets no signal of cosca's reach the group: a cooperative
+/// stop sends nothing by a number, and its answer names every member that is still up, with the errno.
+///
+/// Mutants: a listed member is probed by its number (only the root is named); a refused group send is retried by the
+/// number (the leader dies of `SIGTERM`).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_cooperative_stop_under_a_filter_that_refuses_pidfd_sends_names_every_member_and_sends_nothing() {
+    let sent = send_to_a_group_on_a_filtered_thread(
+        || crate::test_seccomp::deny_pidfd_send_signal_on_this_thread(libc::EPERM),
+        |pgid, root| super::term_group(pgid, Some(root)),
+    );
+
+    let by_number = |step: &GroupStep| {
+        matches!(
+            step,
+            GroupStep::Group(Route::Number, _)
+                | GroupStep::Leader(Route::Number, _)
+                | GroupStep::Member(Route::Number, ..)
+        )
+    };
+    assert!(!sent.steps.iter().any(by_number), "{:?}", sent.steps);
+    assert_eq!(
+        sent.status.code(),
+        Some(0),
+        "nothing reached the leader: {:?}",
+        sent.status
+    );
+    let error = sent.answer.expect_err("nobody took the signal");
+    assert!(matches!(error, crate::error::Error::Containment { .. }), "{error:?}");
+    let refusers = super::unix_tests::members_below(&error);
+    for member in sent.members {
+        let refusal = format!("pid {member}: refused the signal");
+        assert!(
+            refusers
+                .iter()
+                .any(|(said, code)| said.ends_with(&refusal) && *code == Some(libc::EPERM)),
+            "pid {member}: {refusers:?}"
+        );
+    }
 }
 
 /// A group send that the kernel answers `EINVAL` goes by the group's

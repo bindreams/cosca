@@ -85,6 +85,52 @@ fn an_unlisted_root_that_takes_a_cooperative_signal_is_no_refuser() {
     }
 }
 
+/// The root's own pidfd names it exactly, so its probe needs no check of its number: one whose handle cannot say
+/// whether it was reaped, or says it was, is still probed and judged by the probe's answer.
+///
+/// Mutant: the root is probed only after a check of its number (`Unassessed`, and no probe).
+#[skuld::test]
+fn a_root_whose_number_cannot_be_checked_is_still_probed_through_its_pidfd() {
+    use crate::send_log::{Capture, GroupStep, Route};
+
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let pid = child.id();
+    let (pidfd, group) = (pidfd_of(pid), without_group_signal());
+    let states = [
+        ("unsure", unsure as fn() -> RootState),
+        ("reaped", || RootState::Reaped),
+    ];
+
+    for (said, state) in states {
+        let root = StatedRoot::with_state(pid, state).with_pidfd(pidfd.as_fd(), &group);
+        for refuses in [false, true] {
+            let _refusing = refuses.then(fault::refuse_probes);
+            let sends = Capture::start();
+
+            let state = pass(
+                &FakeKernel::over(&HostKernel),
+                pid,
+                Signal::SIGTERM,
+                TO_THE_GROUP,
+                &root,
+            );
+
+            let members: Vec<_> = sends
+                .group_steps_with_probes()
+                .into_iter()
+                .filter(|step| matches!(step, GroupStep::Member(..)))
+                .collect();
+            assert_eq!(members, [GroupStep::Member(Route::Pidfd, pid, 0)], "{said}: {state:?}");
+            if refuses {
+                assert_refused_by(&state, pid, said);
+            } else {
+                assert!(matches!(state, Ok(GroupState::Cleared)), "{said}: got {state:?}");
+            }
+        }
+    }
+}
+
 /// An exited root whose probe would be refused, as another user's zombie refuses it, is no refuser.
 ///
 /// Mutant: the root's exit is not looked at.

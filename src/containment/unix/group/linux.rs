@@ -4,9 +4,8 @@ use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 
 use super::{
-    failed_listing, judge, not_re_verified, probed, reach, resend_sigkill, resend_through, root_check_before_send,
-    second_look, unread, GroupState, Listing, ListingFailure, Member, MemberOutcome, Pass, RefusedListing, RootLook,
-    RootPlace, SecondLook,
+    failed_listing, judge, probed, reach, resend_sigkill, resend_through, root_check_before_send, second_look, unread,
+    GroupState, Listing, ListingFailure, Member, MemberOutcome, Pass, RefusedListing, RootLook, RootPlace, SecondLook,
 };
 use crate::containment::{unix, MemberName, Root};
 use crate::error::Error;
@@ -58,7 +57,8 @@ impl Handle<'_> {
     }
 
     /// Signal 0 through the pidfd. The root's own names it exactly. The listing found any other by the group's number,
-    /// so the root's check goes first: it shows whether that number is still the root's group.
+    /// so the root's check goes first: it shows whether that number is still the root's group. A listed member that
+    /// cannot be opened is not probed by its bare pid: it is not assessed, for the open's error.
     pub(super) fn probe(&self, pass: &Pass<'_>) -> Option<MemberOutcome> {
         let pid = self.pid();
         if !matches!(self, Handle::Root { .. }) {
@@ -72,7 +72,7 @@ impl Handle<'_> {
                 opened = match crate::os_process::open_with(pass.kernel, *id) {
                     Ok(Some(os)) => os,
                     Ok(None) => return Some(MemberOutcome::Ended),
-                    Err(_) => return Some(not_re_verified(pid)),
+                    Err(failure) => return Some(MemberOutcome::not_assessed(failure.into_open_error())),
                 };
                 opened.os_handle()
             }

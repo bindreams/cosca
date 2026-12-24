@@ -1,8 +1,8 @@
 //! The macOS half of a group's pass: the kernel's own listing of a group, and probes by number.
 
 use super::{
-    failed_listing, not_re_verified, probed, resend_sigkill, root_check_before_send, second_look, unread, GroupState,
-    Listing, ListingFailure, Member, MemberOutcome, Pass, RootLook, RootPlace, SecondLook,
+    failed_listing, probed, resend_sigkill, root_check_before_send, second_look, unread, GroupState, Listing,
+    ListingFailure, Member, MemberOutcome, Pass, RootLook, RootPlace, SecondLook,
 };
 use crate::containment::{unix, MemberName, Root};
 use crate::error::Error;
@@ -51,7 +51,8 @@ impl Handle {
         if let Err(stopped) = root_check_before_send(pass.root, pid, None) {
             return stopped;
         }
-        match ProcessId::of_with(pass.kernel, pid).0 {
+        let (read, cause) = ProcessId::of_with(pass.kernel, pid);
+        match read {
             Resolved::Found(live) if live == self.0.id => {}
             Resolved::Found(_) => {
                 log::debug!(
@@ -62,7 +63,7 @@ impl Handle {
             }
             Resolved::Gone => return Some(MemberOutcome::Ended),
             // Unlike another process's identity, an unread one says nothing of who holds the pid.
-            Resolved::Unknown => return Some(not_re_verified(pid)),
+            Resolved::Unknown => return Some(MemberOutcome::not_assessed(unread(pid, cause))),
         }
         let Some(target) = crate::identity::probe::signal_target(pid) else {
             // Defence in depth: a kernel-reported pid is never 0 or overflowing, so this should be
