@@ -294,7 +294,7 @@ fn a_send_on_a_released_tree_that_kept_its_mechanism_asserts() {
     let asserts = |send: &dyn Fn()| catch_unwind(AssertUnwindSafe(send)).is_err();
     assert!(asserts(&|| _ = tree.kill_unsettled(None)), "kill did not assert");
     assert!(
-        asserts(&|| _ = tree.terminate(1, None, None, crate::containment::TreeStop::default())),
+        asserts(&|| _ = tree.terminate(1, None, None, crate::containment::TreeStop::default(), None)),
         "terminate did not assert"
     );
     assert!(asserts(&|| _ = tree.would_reach(1, None)), "would_reach did not assert");
@@ -315,7 +315,15 @@ fn killing_or_terminating_a_tree_that_holds_no_mechanism_panics() {
         );
         assert!(
             catch_unwind(AssertUnwindSafe(|| {
-                _ = tree.terminate(1, None, None, crate::child::graceful::fault::default_stop());
+                let how = crate::child::graceful::fault::default_stop();
+                _ = tree.terminate(
+                    1,
+                    None,
+                    None,
+                    how,
+                    #[cfg(unix)]
+                    None,
+                );
             }))
             .is_err(),
             "terminate did not panic"
@@ -404,7 +412,7 @@ fn terminate_sends_the_signal_it_is_given(mode: crate::ContainMode, gives: Conta
         let root = child.proc.hold(child.pid());
         let outcome = child
             .tree
-            .terminate(child.pid(), Some(&root), None, TreeStop::of(Signal::Usr1));
+            .terminate(child.pid(), Some(&root), None, TreeStop::of(Signal::Usr1), None);
         let TerminateOutcome::Sent {
             result: Ok(()),
             earlier,

@@ -566,13 +566,14 @@ gets exactly two promises, both checked against a monotonic clock:
   duration computed earlier and reused. No new round of work starts once the deadline has passed.
   A single non-blocking final check at expiry (principle 8's "re-reads state at expiry and reports
   what it finds") is required and is not itself a new round of work: it looks once, at most, and
-  reports what it finds, without starting further work contingent on the answer. This is proved
-  structurally, not by timing: a `#[cfg(test)]` seam reports the deadline (or remaining time) a
-  wait was actually armed with, or whether a blocking call happened at all, and a test clock
-  advanced past the deadline shows the next check returning without another round. That seam is
-  introduced by [#207] (the cgroup drain waits); [#242] tracks the gap until it lands. The macOS
-  kqueue wait ([#240]) has no seam: what it does after a `kevent` that returned no event is a pure
-  function with a value table, and real-clock tests cover the rest.
+  reports what it finds, without starting further work contingent on the answer. One send is not cut:
+  a tree kill's, with its wait for another call's sends to the same tree, because the kill is always
+  sent ([#1076]). This is proved structurally, not by timing: a `#[cfg(test)]` seam reports the
+  deadline (or remaining time) a wait was actually armed with, or whether a blocking call happened
+  at all, and a test clock advanced past the deadline shows the next check returning without another
+  round. That seam is introduced by [#207] (the cgroup drain waits); [#242] tracks the gap until it
+  lands. The macOS kqueue wait ([#240]) has no seam: what it does after a `kevent` that returned no
+  event is a pure function with a value table, and real-clock tests cover the rest.
 
 cosca promises no upper bound on how late after the deadline it actually reports the outcome —
 scheduler, load, a suspended process, or a waiting primitive's own rounding below its API can delay
@@ -600,3 +601,4 @@ stacked fix PR that resolves it.
 [#210]: https://github.com/bindreams/cosca/pull/210
 [#240]: https://github.com/bindreams/cosca/pull/240
 [#242]: https://github.com/bindreams/cosca/issues/242
+[#1076]: https://github.com/bindreams/cosca/issues/1076

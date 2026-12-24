@@ -186,6 +186,7 @@ impl FakeContains {
 
     /// A mechanism whose successive [`send_terminate`](Contains::send_terminate)s saw `sightings`, as a tree
     /// walk's list the tree.
+    #[cfg(unix)]
     pub(crate) fn seeing(self, sightings: impl IntoIterator<Item = Sighting>) -> FakeContains {
         *self.sightings.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = sightings.into_iter().collect();
         self
@@ -193,6 +194,7 @@ impl FakeContains {
 
     /// A mechanism whose successive stated kills ([`answering_kills`](Self::answering_kills)) each made a walk
     /// that tried these members ([`TreeKill::handling`]).
+    #[cfg(unix)]
     pub(crate) fn handling(self, handled: impl IntoIterator<Item = Vec<ProcessId>>) -> FakeContains {
         *self.handled.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = handled.into_iter().collect();
         self

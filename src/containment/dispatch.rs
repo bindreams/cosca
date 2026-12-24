@@ -622,6 +622,8 @@ pub(crate) enum ClaimOutcome<'a> {
     Killed,
     /// The tree is this caller's to send to, and to record what came of it; that ends when the claim drops.
     Claimed(TreeClaim<'a>),
+    /// The caller's deadline passed while another caller held the claim: the tree is not this caller's to send to.
+    DeadlinePassed,
 }
 
 /// One caller's sends to the tree and their record, which every other claim waits for.
@@ -791,16 +793,35 @@ impl TreeKilled {
     /// that one to end and decides from what it recorded: a kill that failed leaves the tree to this caller.
     ///
     /// A tree walk's stop claims because it lists the tree: a kill that settled between the walk and the record of
-    /// its list would not be judged against that list. No other mechanism's stop lists anything, so none claims.
-    pub(crate) fn claim(&self, kind: crate::containment::KillTree) -> ClaimOutcome<'_> {
+    /// its list would not be judged against that list. No other mechanism's stop lists anything, so none claims. On
+    /// Windows a tree walk's stop does not either: it makes no walk, and its event is sent before it could claim.
+    ///
+    /// The wait ends by `deadline`, on the real clock (`None`: no bound). Only a stop has one, as a stop may be left
+    /// unsent, while a tree kill is always sent. The claim is looked at before the clock: a free one is taken whatever
+    /// the deadline.
+    pub(crate) fn claim(
+        &self,
+        kind: crate::containment::KillTree,
+        deadline: Option<std::time::Instant>,
+    ) -> ClaimOutcome<'_> {
+        use std::sync::PoisonError;
+
         let mut locked = self.lock();
         while locked.claimed {
-            #[cfg(test)]
-            crate::wait::block_probe::blocking(None, crate::wait::block_probe::WaitObject::Condvar);
-            locked = self
-                .claim_ended
-                .wait(locked)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let remaining = crate::wait::remaining(deadline);
+            if remaining.is_some_and(|remaining| remaining.is_zero()) {
+                return ClaimOutcome::DeadlinePassed;
+            }
+            locked = crate::wait::block_on_condvar(locked, remaining, |locked, armed| match armed {
+                None => self.claim_ended.wait(locked).unwrap_or_else(PoisonError::into_inner),
+                Some(armed) => {
+                    let (locked, _) = self
+                        .claim_ended
+                        .wait_timeout(locked, armed)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    locked
+                }
+            });
         }
         let unseen = locked.unidentified.as_ref().is_some_and(|kill| !kill.seen());
         let kills_again = unseen && matches!(kind, crate::containment::KillTree::Waiting);

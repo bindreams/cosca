@@ -215,8 +215,9 @@ impl Tree {
             unreachable!("Tree::kill on a tree that is not contained: the tree calls check require_contained at their public entry");
         };
         debug_assert!(!self.released, "a send on a released tree");
-        let claimed = match self.killed.claim(wait) {
+        let claimed = match self.killed.claim(wait, None) {
             ClaimOutcome::Claimed(claimed) => claimed,
+            ClaimOutcome::DeadlinePassed => unreachable!("a tree kill's claim has no deadline"),
             ClaimOutcome::Killed => {
                 let wait = match wait {
                     // The edge only where it proves the members gone: the earlier kill did not wait on an
@@ -411,38 +412,45 @@ impl Tree {
 
     /// Send the cooperative stop `how` to the tree (signal-only), as [`kill`](Self::kill) decides it
     /// from `root`: the outcome says what went out, or what was skipped and what the caller does about
-    /// it. What its walk found is held for `call` ([`hold_walked`](Self::hold_walked)), under the tree's claim
-    /// ([`TreeKilled::claim`](crate::containment::TreeKilled::claim)) from before the walk, so no kill settles
-    /// between the two. On Unix a tree walk's tree already killed is sent nothing: its root was killed or is gone,
-    /// so a walk would meet only members still dying, and one forked past the kill is that kill's own limit. As for
+    /// it. What its walk found is held for `call` ([`hold_walked`](Self::hold_walked)). As for
     /// [`kill`](Self::kill), the caller has checked [`require_contained`](Self::require_contained): a tree
     /// with no mechanism panics in every build, and a released tree is asserted in debug.
+    ///
+    /// On Unix a tree walk's stop holds the tree's claim
+    /// ([`TreeKilled::claim`](crate::containment::TreeKilled::claim)) from before the walk to the record of its list,
+    /// so no kill settles between the two. The wait for the claim ends by `deadline`, on the real clock (`None`: no
+    /// bound), with nothing sent ([`DeadlinePassed`](TerminateOutcome::DeadlinePassed)). A tree already killed is
+    /// sent nothing: its root was killed or is gone, so a walk would meet only members still dying, and one forked
+    /// past the kill is that kill's own limit.
     pub(crate) fn terminate(
         &self,
         pid: u32,
         root: Option<&dyn Root>,
         call: Option<&WalkToken>,
         how: TreeStop,
+        #[cfg(unix)] deadline: Option<std::time::Instant>,
     ) -> TerminateOutcome {
         let Holder::Contained(mechanism) = &self.holder else {
             unreachable!("Tree::terminate on a tree that is not contained: the tree calls check require_contained at their public entry");
         };
         debug_assert!(!self.released, "a send on a released tree");
-        if mechanism.kind() != Containment::TreeWalk {
-            let (outcome, sighting) = mechanism.send_terminate(pid, root, how);
-            debug_assert!(matches!(sighting, Sighting::Nothing), "only a tree walk lists the tree");
-            return outcome;
-        }
+        let walks = mechanism.kind() == Containment::TreeWalk;
         // `SendOnly`: a stop never kills a killed tree again.
-        let _claimed = match self.killed.claim(KillTree::SendOnly) {
-            ClaimOutcome::Claimed(claimed) => Some(claimed),
-            #[cfg(unix)]
-            ClaimOutcome::Killed => return TerminateOutcome::NoneReached { result: Ok(()) },
-            // The stop function has already sent, and `how` holds its answer.
-            #[cfg(windows)]
-            ClaimOutcome::Killed => None,
+        #[cfg(unix)]
+        let _claimed = if walks {
+            match self.killed.claim(KillTree::SendOnly, deadline) {
+                ClaimOutcome::Claimed(claimed) => Some(claimed),
+                ClaimOutcome::Killed => return TerminateOutcome::NoneReached { result: Ok(()) },
+                ClaimOutcome::DeadlinePassed => return TerminateOutcome::DeadlinePassed,
+            }
+        } else {
+            None
         };
         let (outcome, sighting) = mechanism.send_terminate(pid, root, how);
+        debug_assert!(
+            walks || matches!(sighting, Sighting::Nothing),
+            "only a tree walk lists the tree"
+        );
         self.hold_walked(sighting, call);
         outcome
     }
@@ -760,6 +768,10 @@ mod tree_tests;
 #[cfg(test)]
 #[path = "tree_one_kill_tests.rs"]
 mod tree_one_kill_tests;
+
+#[cfg(all(test, unix))]
+#[path = "tree_timed_stop_tests.rs"]
+mod tree_timed_stop_tests;
 
 #[cfg(test)]
 #[path = "tree_drop_kill_tests.rs"]

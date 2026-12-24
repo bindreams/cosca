@@ -286,12 +286,14 @@ fn two_kill_trees_at_once_send_one_kill() {
 }
 
 /// A stated member, which no process is.
-fn member(pid: u32) -> crate::identity::ProcessId {
+#[cfg(unix)]
+pub(super) fn member(pid: u32) -> crate::identity::ProcessId {
     crate::identity::ProcessId::from_parts_for_test(pid, crate::identity::Key::for_test(1))
 }
 
 /// The sighting of a `SIGTERM` walk that found `members` and read every process it met, from a root that ran.
-fn whole(members: &[crate::identity::ProcessId]) -> crate::containment::treewalk::Sighting {
+#[cfg(unix)]
+pub(super) fn whole(members: &[crate::identity::ProcessId]) -> crate::containment::treewalk::Sighting {
     crate::containment::treewalk::Sighting::Listing(crate::test_child::over_fake::whole_listing(members.to_vec()))
 }
 
@@ -300,7 +302,7 @@ fn tree_of(fake: FakeContains) -> crate::containment::Tree {
 }
 
 /// A send-only kill of `tree`: the sweep of the graceful shutdown `walk`, or (`None`) another caller's kill.
-fn kill_of(
+pub(super) fn kill_of(
     tree: &crate::containment::Tree,
     walk: Option<&crate::containment::treewalk::WalkToken>,
 ) -> Result<(), Error> {
@@ -320,7 +322,14 @@ fn kill_during_a_stop(
     std::thread::scope(|scope| {
         let stop = scope.spawn(|| {
             let how = crate::child::graceful::fault::default_stop();
-            tree.terminate(ABSENT_PID, None, call, how)
+            tree.terminate(
+                ABSENT_PID,
+                None,
+                call,
+                how,
+                #[cfg(unix)]
+                None,
+            )
         });
         gate.wait_entered();
         let kill = scope.spawn(|| {
@@ -383,6 +392,7 @@ fn a_kill_during_a_shutdowns_walk_that_meets_an_unlisted_member_leaves_the_sweep
 /// so its sweep vouches for the tree.
 ///
 /// Mutants: the walk takes no claim; it takes the claim only to record its list.
+#[cfg(unix)]
 #[skuld::test]
 fn a_kill_during_a_shutdowns_walk_that_ends_a_listed_member_leaves_the_sweep_ok() {
     let listed = member(8);
@@ -413,6 +423,7 @@ fn a_kill_during_a_shutdowns_walk_that_ends_a_listed_member_leaves_the_sweep_ok(
 /// shutdown's sweep is `Ok`.
 ///
 /// Mutants: the walk takes no claim; it takes the claim only to record its list.
+#[cfg(unix)]
 #[skuld::test]
 fn a_kill_during_a_separate_terminate_tree_leaves_the_tree_killed_for_a_shutdowns_sweep() {
     let listed = member(8);
@@ -476,9 +487,9 @@ fn a_terminate_tree_during_a_kill_tree_sends_nothing_to_the_killed_tree() {
 }
 
 /// A kill does not wait for a stop that makes no walk: that stop has nothing to record on the tree, so its order
-/// with the kill does not matter.
+/// with the kill does not matter. On Windows no stop makes one, a tree walk's included.
 ///
-/// Mutant: the stop of every mechanism takes the tree's claim.
+/// Mutants: the stop of every mechanism takes the tree's claim; a tree walk's takes it on Windows too.
 #[skuld::test]
 fn a_kill_does_not_wait_for_a_stop_that_makes_no_walk() {
     let mut waits = Vec::new();
@@ -488,6 +499,8 @@ fn a_kill_does_not_wait_for_a_stop_that_makes_no_walk() {
         Containment::ProcessGroup,
         Containment::Session,
         Containment::FdMarker,
+        #[cfg(windows)]
+        Containment::TreeWalk,
     ] {
         let gate = SendGate::default();
         let (fake, sends) = FakeContains::new(kind, false);

@@ -471,7 +471,8 @@ impl Child {
     /// end by `timeout` from the call's start. What [`terminate_timeout`](Child::terminate_timeout) says of the
     /// bound (which waits it covers, and that the proxy's start is not covered), of `wait_exit` and of the
     /// answers holds here, and so does what the sync
-    /// [`terminate_tree_timeout`](crate::Child::terminate_tree_timeout) says of a cgroup tree that has not frozen.
+    /// [`terminate_tree_timeout`](crate::Child::terminate_tree_timeout) says of a cgroup tree that has not frozen and
+    /// of a `TreeWalk` tree that another call is sending to. The wait for that other call blocks the thread.
     ///
     /// # Runtime
     ///

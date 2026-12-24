@@ -533,6 +533,30 @@ pub(crate) fn clamp_block(remaining: Duration) -> Duration {
     remaining.min(MAX_BLOCK)
 }
 
+/// One `Condvar` block, under the lock: `wait` blocks on it for the time it is given (`None`: for ever), which is
+/// `remaining`, clamped. The caller decides expiry from the clock after the wake.
+pub(crate) fn block_on_condvar<G>(
+    lock: G,
+    remaining: Option<Duration>,
+    wait: impl FnOnce(G, Option<Duration>) -> G,
+) -> G {
+    let Some(remaining) = remaining else {
+        #[cfg(test)]
+        block_probe::blocking(None, block_probe::WaitObject::Condvar);
+        return wait(lock, None);
+    };
+    let armed = clamp_block(remaining);
+    debug_assert!(armed <= remaining, "a block was armed longer than the time remaining");
+    #[cfg(test)]
+    block_probe::blocking(Some(armed), block_probe::WaitObject::Condvar);
+    #[cfg(test)]
+    let started = Instant::now();
+    let lock = wait(lock, Some(armed));
+    #[cfg(test)]
+    test_clock::advance_by_elapsed_if_frozen(started.elapsed());
+    lock
+}
+
 /// The clamp [`win32_timeout_ms`] applies to a finite `remaining` (production:
 /// `WIN32_INFINITE - 1`); `wait_clamp_seam` lowers it so tests reach the re-arm path quickly.
 #[cfg_attr(
@@ -552,7 +576,7 @@ fn win32_wait_clamp() -> u32 {
 
 /// Test-only, thread-local record of the timeout each block or recheck pause was armed with on this
 /// thread (`None` = unbounded): a `poll` round, a Win32 wait, a [`crate::os_process::drive`] pause,
-/// a cgroup drain's listener, or an `OwnedChild`'s `Condvar` block.
+/// a cgroup drain's listener, or a `Condvar` block ([`block_on_condvar`](super::block_on_condvar)).
 /// A test proves a deadline wait armed nothing longer than the time remaining, and blocked at all,
 /// from the log.
 ///
@@ -611,7 +635,7 @@ pub(crate) mod block_probe {
         Freeze,
         /// A task awaiting a cgroup leaf's `frozen 1`: nothing blocks, as [`DrainAwait`](Self::DrainAwait).
         FreezeAwait,
-        /// Another waiter's reap: nothing to look at.
+        /// What another thread does under its hold, a child's reap or the sends to a tree: nothing to look at.
         Condvar,
     }
 
@@ -626,7 +650,7 @@ pub(crate) mod block_probe {
     #[derive(Debug)]
     pub(crate) struct Block<'a> {
         /// `Some(1)` for the first block of a wait this hook sees. `None` at a block that is no
-        /// round of a thread's wait: a `Condvar` block (another waiter's reap) and a task's await
+        /// round of a thread's wait: a `Condvar` block (another thread's hold) and a task's await
         /// ([`WaitObject::is_await`]), which blocks no thread.
         #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "only macOS tests read it"))]
         pub(crate) n: Option<u32>,
@@ -663,7 +687,7 @@ pub(crate) mod block_probe {
 
     /// The one call a block site makes, just before the blocking call: records what the block is
     /// armed for (`None`: no timeout) and runs the hooks [`on_each_block`] armed. Every lock the
-    /// wait took is released, except a `Condvar` block's: it holds the child's lock. A task's await
+    /// wait took is released, except a `Condvar` block's: it holds the lock that the block releases. A task's await
     /// ([`WaitObject::DrainAwait`], [`WaitObject::FreezeAwait`]) blocks no thread: the hooks run at
     /// it, but it is not recorded for [`take`] and is not counted as a block by any hook.
     pub(crate) fn blocking(armed: Option<Duration>, on: WaitObject<'_>) {
@@ -755,7 +779,7 @@ pub(crate) mod block_probe {
     /// from its own arming. One armed by a running hook is kept, and first sees the next block. A
     /// block made while a hook runs is not one that hook sees.
     ///
-    /// A hook run at a `Condvar` block holds the child's lock: it must not take it.
+    /// A hook run at a `Condvar` block holds the lock that the block releases: it must not take it.
     pub(crate) fn on_each_block(hook: impl FnMut(&Block<'_>) + 'static) -> Armed {
         let id = NEXT_ID.with(|next| next.replace(next.get() + 1));
         ON_BLOCK.with(|hooks| {
@@ -848,9 +872,9 @@ pub(crate) mod block_probe {
         })
     }
 
-    /// Run `hook`, under the `OwnedChild`'s lock, just before this thread's next block on that
-    /// handle's `Condvar`. The wait releases the lock atomically, so a hook that signals the test
-    /// proves the waiter is inside the `Condvar` before anything else can take the lock.
+    /// Run `hook` just before this thread's next `Condvar` block, under the lock that the block releases.
+    /// The wait releases it atomically, so a hook that signals the test proves the waiter is inside the `Condvar`
+    /// before anything else can take the lock.
     pub(crate) fn on_condvar_block(hook: impl FnOnce() + 'static) -> Armed {
         on_condvar_block_with(move |_| hook())
     }

@@ -160,12 +160,12 @@ impl Child {
     /// **What the bound covers.** The waits cosca makes for an answer: the console-event proxy's answer (the
     /// default's route for a child outside this process's console on Windows, and
     /// `stop::send_console_event_via_proxy`), [`StopTarget::wait_exit`](crate::StopTarget::wait_exit), and on a
-    /// tree target the wait for a Linux cgroup tree's freeze (`stop::send_signal`). It
-    /// does not cover the proxy's start, nor what an action of the caller's own does on its own (a read of a
-    /// control pipe, a call to a service): the call returns by the timeout only when the action waits through
-    /// the waits above alone. A timeout that passes between the check that refuses one already past and the
-    /// proxy's start still starts the proxy: the wait after it is one look, so a proxy that has not answered by
-    /// then answers `TimedOut` with outcome `Unknown`.
+    /// tree target the wait for a Linux cgroup tree's freeze and, on Unix, for what another call is sending to a
+    /// `TreeWalk` tree (`stop::send_signal`). It does not cover the proxy's start, nor what an action of the
+    /// caller's own does on its own (a read of a control pipe, a call to a service): the call returns by the
+    /// timeout only when the action waits through the waits above alone. A timeout that passes between the
+    /// check that refuses one already past and the proxy's start still starts the proxy: the wait after it is one
+    /// look, so a proxy that has not answered by then answers `TimedOut` with outcome `Unknown`.
     ///
     /// **`wait_exit`** waits for the shorter of its grace and what is left of the timeout. For a root still
     /// running at the timeout it answers [`Error::TimedOut`](crate::error::Error::TimedOut) naming the root,
@@ -519,7 +519,12 @@ impl Child {
     ///
     /// **The kill is always sent.** A timeout that runs out during the stop action or the grace cuts the grace
     /// short, to nothing if it has passed (the tree is looked at once), and the sweep is sent whatever is left.
-    /// It then looks once at each member, the root and the drain and waits no further.
+    /// It then looks once at each member, the root and the drain and waits no further. The timeout does not cut the
+    /// kill's send, including its wait for what another call is sending to this tree.
+    ///
+    /// **On Unix, a `TreeWalk` tree that another call is still sending to** when the timeout runs out is sent no stop,
+    /// only the kill, so this call has listed no member. A root that has exited by then, with no kill having ended the
+    /// tree, is answered [`Error::Unassessable`], as [`kill_tree`](Child::kill_tree) answers it.
     ///
     /// **An action's [`Error::TimedOut`]** is answered as for
     /// [`graceful_shutdown_timeout`](Child::graceful_shutdown_timeout): once this timeout has cut one of the action's

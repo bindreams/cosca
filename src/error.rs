@@ -385,7 +385,8 @@ pub enum Error {
     ///
     /// `members`: what the call was waiting for and did not see exit, empty where nothing is named. From
     /// [`terminate_timeout`](crate::Child::terminate_timeout)'s `wait_exit`: the root, when it has an identity. From
-    /// the console-event proxy: empty. From a graceful shutdown: see
+    /// the console-event proxy: empty. From a stop of a `TreeWalk` tree that another call was still sending to (Unix):
+    /// empty. From a graceful shutdown: see
     /// [`Child::graceful_shutdown_timeout`](crate::Child::graceful_shutdown_timeout) and
     /// [`Child::graceful_shutdown_tree_timeout`](crate::Child::graceful_shutdown_tree_timeout). From a tree kill:
     /// see [`Process::kill_tree_timeout`](crate::Process::kill_tree_timeout) and
