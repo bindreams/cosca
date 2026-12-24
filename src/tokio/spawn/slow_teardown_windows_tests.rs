@@ -39,7 +39,7 @@ fn teardown_with_an_exit_under_way(backend: Backend, force: fn(bool)) -> (ChildF
     let _warn = crate::tokio::child::fault::warn_slow_teardowns_after(std::time::Duration::ZERO);
     let _end = crate::wait::block_probe::on_blocking(move || drop(writer));
     let kernel =
-        std::sync::Arc::new(refusing_the_next_terminate().on_creation_token(Ok(crate::identity::Key::from_raw(1))));
+        std::sync::Arc::new(refusing_the_next_terminate().on_any_creation_token(Ok(crate::identity::Key::from_raw(1))));
     force(true);
     let spawned = crate::child::spawn::spawn_uncommitted(
         cmd.as_sync_mut(),

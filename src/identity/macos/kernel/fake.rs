@@ -8,70 +8,13 @@
 
 use std::fmt::Arguments;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use super::Kernel;
+use crate::identity::fake_rows::Rows;
 use crate::identity::kinfo::kinfo_proc;
 use crate::identity::{RawPid, ReadErr, Record, Resolved, UniqInfo, UniqRead};
 use crate::os_process::macos::kqueue::{Kqueue, Subscription};
-
-/// The rows of one call kind: what each answers for, and the answer. A row answers once; an
-/// `every` row answers each call no row of the kind answers.
-struct Rows<A, T> {
-    once: Mutex<Vec<(A, T)>>,
-    every: Mutex<Vec<(A, EveryAnswer<T>)>>,
-}
-
-/// What an `every` row makes at each call it answers.
-type EveryAnswer<T> = Arc<dyn Fn() -> T + Send + Sync>;
-
-impl<A: PartialEq, T> Rows<A, T> {
-    fn new() -> Self {
-        Rows {
-            once: Mutex::new(Vec::new()),
-            every: Mutex::new(Vec::new()),
-        }
-    }
-
-    /// Adds a row. Through a shared reference, so a row can be stated after the kernel is shared.
-    fn push(&self, asked: A, answer: T) {
-        self.once
-            .lock()
-            .expect("no thread panics holding the rows")
-            .push((asked, answer));
-    }
-
-    /// Adds an `every` row for `asked`, in place of the one it had.
-    fn push_every(&self, asked: A, answer: impl Fn() -> T + Send + Sync + 'static) {
-        let mut rows = self.every.lock().expect("no thread panics holding the rows");
-        rows.retain(|(row, _)| *row != asked);
-        rows.push((asked, Arc::new(answer)));
-    }
-
-    /// Whether every once row has answered. An `every` row is never left over.
-    fn spent(&self) -> bool {
-        self.once.lock().expect("no thread panics holding the rows").is_empty()
-    }
-
-    /// The first row for `asked`, which it removes; else the first `every` row for it. An `every`
-    /// answer runs with no lock held, so one that panics or takes rows itself leaves the rows usable.
-    fn take(&self, asked: &A) -> Option<T> {
-        {
-            let mut rows = self.once.lock().expect("no thread panics holding the rows");
-            if let Some(at) = rows.iter().position(|(row, _)| row == asked) {
-                return Some(rows.remove(at).1);
-            }
-        }
-        let answer = self
-            .every
-            .lock()
-            .expect("no thread panics holding the rows")
-            .iter()
-            .find(|(row, _)| row == asked)
-            .map(|(_, answer)| Arc::clone(answer))?;
-        Some(answer())
-    }
-}
 
 /// What `sysctl(KERN_PROC_PID)` answers: the read, and the failure that left it `Unknown`.
 type KinfoAnswer = (Resolved<kinfo_proc>, Option<io::Error>);

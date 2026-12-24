@@ -458,7 +458,7 @@ fn a_uac_child_whose_identity_cannot_be_read_is_kept_without_one() {
     use crate::os_process::child::PeekOutcome;
 
     let owner = Suspended::spawn();
-    let kernel = FakeKernel::new().on_creation_token(Err(HRESULT::from_win32(ERROR_ACCESS_DENIED.0)));
+    let kernel = FakeKernel::new().on_creation_token(owner.pid, Err(HRESULT::from_win32(ERROR_ACCESS_DENIED.0)));
     let adopted = adopt_launched(owner.duplicate(), SpawnPolicy::SYNC, spawn_kernel(kernel));
 
     let Ok(RunasOutcome::Launched { owned, id, .. }) = adopted else {

@@ -217,7 +217,8 @@ fn a_jobs_kill_waits_through_the_kernel_the_job_holds() {
 
     let mut member = crate::test_child::StdChild::spawn(std::process::Command::new("cmd").args(["/C", "exit 0"]));
     member.wait().expect("the member exits");
-    let kernel = Arc::new(FakeKernel::new().on_creation_token(Err(HRESULT::from_win32(ERROR_ACCESS_DENIED.0))));
+    let kernel =
+        Arc::new(FakeKernel::new().on_creation_token(member.id(), Err(HRESULT::from_win32(ERROR_ACCESS_DENIED.0))));
     let mut job = super::JobHandle::create_empty_for_test();
     job.kernel = kernel.clone();
 

@@ -1,23 +1,35 @@
 //! A stated-facts [`Kernel`]: the answers its rows hold, and nothing the kernel would do. A call
-//! with no row left panics, naming the call: a test states every call the code under test makes.
+//! with no row left panics, naming the call, except under [`FakeKernel::over`], which passes it to
+//! the real kernel.
 //!
-//! The rows of a call kind are taken in the order they were stated, and each answers one call. A
-//! refusing row answers without calling `TerminateProcess`: the process stays alive. Rows are
-//! keyed by call order, not by handle: a test driving several terminates through one kernel states
-//! them in that order.
+//! `creation_token` rows are keyed by the pid of the handle the call is asked of (`GetProcessId`);
+//! an any-pid row is for a pid the test cannot know beforehand.
+//!
+//! `terminate`, `start_state` and `processes` rows are keyed by call order, not by handle: each
+//! answers one call, in the order stated. `start_state` is asked of a `FakeProcess`'s event handle,
+//! which has no pid. A refusing `terminate` row answers without calling `TerminateProcess`: the
+//! process stays alive.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use windows::core::HRESULT;
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE};
+use windows::Win32::System::Threading::GetProcessId;
 
 use super::{Kernel, ListedProcess, StartupRead};
-use crate::identity::Key;
+use crate::identity::fake_rows::Rows;
+use crate::identity::{Key, RawPid};
 
-pub(crate) struct FakeKernel {
-    /// The answers of the `creation_token` calls, in call order; `Err` is the failure's `HRESULT`.
-    creation_tokens: Mutex<VecDeque<Result<Key, HRESULT>>>,
+/// What a `creation_token` row answers; `Err` is the failure's `HRESULT`.
+type TokenAnswer = Result<Key, HRESULT>;
+
+pub(crate) struct FakeKernel<'a> {
+    /// What answers a call the rows have nothing for. `None`: such a call panics.
+    real: Option<&'a dyn Kernel>,
+    creation_tokens: Rows<RawPid, TokenAnswer>,
+    /// The any-pid `creation_token` answers.
+    any_pid_creation_tokens: Rows<(), TokenAnswer>,
     /// The raw handles the `creation_token` calls were asked of, in call order.
     creation_token_handles: Mutex<Vec<isize>>,
     /// The answers of the `terminate` calls, in call order; `Err` is the failure's `HRESULT`.
@@ -35,20 +47,22 @@ fn access_denied() -> HRESULT {
 }
 
 /// A kernel whose one `terminate` is refused as an exit under way. A second call panics.
-pub(crate) fn refusing_the_next_terminate() -> FakeKernel {
+pub(crate) fn refusing_the_next_terminate() -> FakeKernel<'static> {
     FakeKernel::new().on_terminate(Err(access_denied()))
 }
 
 /// A kernel whose one process list is refused with `ERROR_ACCESS_DENIED`. Any other call panics.
-pub(crate) fn refusing_the_process_list() -> FakeKernel {
+pub(crate) fn refusing_the_process_list() -> FakeKernel<'static> {
     let refused = std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.0 as i32);
     FakeKernel::new().on_processes(Err(refused))
 }
 
-impl FakeKernel {
+impl<'a> FakeKernel<'a> {
     pub(crate) fn new() -> Self {
         FakeKernel {
-            creation_tokens: Mutex::new(VecDeque::new()),
+            real: None,
+            creation_tokens: Rows::new(),
+            any_pid_creation_tokens: Rows::new(),
             creation_token_handles: Mutex::new(Vec::new()),
             terminates: Mutex::new(VecDeque::new()),
             start_states: Mutex::new(VecDeque::new()),
@@ -56,12 +70,23 @@ impl FakeKernel {
         }
     }
 
-    /// The next `creation_token` call after the earlier rows answers `answer`, and reads nothing.
-    pub(crate) fn on_creation_token(mut self, answer: Result<Key, HRESULT>) -> Self {
-        self.creation_tokens
-            .get_mut()
-            .expect("no thread holds the rows")
-            .push_back(answer);
+    /// A kernel that answers its rows and passes every other call to `real`.
+    pub(crate) fn over(real: &'a dyn Kernel) -> Self {
+        FakeKernel {
+            real: Some(real),
+            ..Self::new()
+        }
+    }
+
+    /// The next `creation_token` call for `pid` answers `answer`, and reads nothing.
+    pub(crate) fn on_creation_token(self, pid: RawPid, answer: TokenAnswer) -> Self {
+        self.creation_tokens.push(pid, answer);
+        self
+    }
+
+    /// The next `creation_token` call that no row of its pid answers answers `answer`.
+    pub(crate) fn on_any_creation_token(self, answer: TokenAnswer) -> Self {
+        self.any_pid_creation_tokens.push((), answer);
         self
     }
 
@@ -100,18 +125,14 @@ impl FakeKernel {
             .clone()
     }
 
-    /// Whether every stated row has answered a call. A row left over is a call the test expected and
-    /// the code never made, or made in another order.
+    /// Whether every row has answered. A row left over is a call the test expected and the code never made.
     pub(crate) fn all_rows_taken(&self) -> bool {
         self.terminates
             .lock()
             .expect("no thread panics holding the rows")
             .is_empty()
-            && self
-                .creation_tokens
-                .lock()
-                .expect("no thread panics holding the rows")
-                .is_empty()
+            && self.creation_tokens.spent()
+            && self.any_pid_creation_tokens.spent()
             && self
                 .start_states
                 .lock()
@@ -123,43 +144,60 @@ impl FakeKernel {
                 .expect("no thread panics holding the rows")
                 .is_empty()
     }
+
+    /// The kernel that answers a call no row answers; `asked` says what the call was.
+    fn real(&self, asked: std::fmt::Arguments<'_>) -> &'a dyn Kernel {
+        self.real
+            .unwrap_or_else(|| panic!("the fake kernel has no row left for {asked}"))
+    }
 }
 
-impl Kernel for FakeKernel {
+impl Kernel for FakeKernel<'_> {
     fn creation_token(&self, handle: HANDLE) -> windows::core::Result<Key> {
         self.creation_token_handles
             .lock()
             .expect("no thread panics holding the handles")
             .push(handle.0 as isize);
+        // SAFETY: the caller's handle; the call only reads it. A failed call answers 0: a handle that
+        // names no process, or one without a query right.
+        let pid = unsafe { GetProcessId(handle) };
+        assert_ne!(
+            pid,
+            0,
+            "creation_token of a handle GetProcessId cannot read: {}",
+            std::io::Error::last_os_error()
+        );
         let row = self
             .creation_tokens
-            .lock()
-            .expect("no thread panics holding the rows")
-            .pop_front();
-        match row.expect("the fake kernel has no row left for creation_token") {
-            Ok(key) => Ok(key),
-            Err(code) => Err(windows::core::Error::from_hresult(code)),
+            .take(&pid)
+            .or_else(|| self.any_pid_creation_tokens.take(&()));
+        match row {
+            Some(answer) => answer.map_err(windows::core::Error::from_hresult),
+            None => self
+                .real(format_args!("creation_token of pid {pid}"))
+                .creation_token(handle),
         }
     }
 
-    fn terminate(&self, _handle: HANDLE, _exit_code: u32) -> windows::core::Result<()> {
+    fn terminate(&self, handle: HANDLE, exit_code: u32) -> windows::core::Result<()> {
         let row = self
             .terminates
             .lock()
             .expect("no thread panics holding the rows")
             .pop_front();
-        match row.expect("the fake kernel has no row left for terminate") {
-            Ok(()) => Ok(()),
-            Err(code) => Err(windows::core::Error::from_hresult(code)),
+        match row {
+            Some(answer) => answer.map_err(windows::core::Error::from_hresult),
+            None => self.real(format_args!("terminate")).terminate(handle, exit_code),
         }
     }
 
-    fn start_state(&self, _handle: HANDLE) -> std::io::Result<StartupRead> {
-        self.start_states
+    fn start_state(&self, handle: HANDLE) -> std::io::Result<StartupRead> {
+        let row = self
+            .start_states
             .lock()
             .expect("no thread panics holding the rows")
-            .pop_front()
-            .expect("the fake kernel has no row left for start_state")
+            .pop_front();
+        row.unwrap_or_else(|| self.real(format_args!("start_state")).start_state(handle))
     }
 
     fn processes(&self) -> std::io::Result<Vec<ListedProcess>> {
@@ -168,6 +206,6 @@ impl Kernel for FakeKernel {
             .lock()
             .expect("no thread panics holding the rows")
             .pop_front();
-        row.expect("the fake kernel has no row left for processes")
+        row.unwrap_or_else(|| self.real(format_args!("processes")).processes())
     }
 }
