@@ -3,7 +3,7 @@
 use super::signal_mask;
 
 /// This process's status, of its main thread.
-pub(super) fn state() -> String {
+pub(crate) fn state() -> String {
     std::fs::read_to_string("/proc/self/status").expect("read this process's status")
 }
 

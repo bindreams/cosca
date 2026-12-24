@@ -2,12 +2,16 @@
 
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 
+use super::super::platform::{accept_until, LAST_SIGNAL};
 use super::super::test_support::{reset, start_with};
 use super::{block, change_mask, set_action};
 use crate::os_process::fork::Fork;
 use crate::os_process::macos::fork::{fork_libc, CloneKind, NewChild};
 use crate::test_child::fixture_role::FixtureRole;
+use crate::test_child::signal_state::{bit, signal_mask, state, thread_mask};
+use crate::test_own_process::{own_process, test_path};
 use crate::test_support::{exit_status, tool};
 
 /// Every way the core forks a child.
@@ -114,4 +118,44 @@ fn a_signal_that_only_the_calling_thread_accepts_is_handled_during_a_spawn() {
 #[skuld::test]
 fn a_signal_sent_while_the_only_thread_spawns_is_handled_on_it() {
     assert_passes(&ON_MAIN);
+}
+
+/// A signal that the companion was given before it ends is handled there, and it ends with every signal blocked, so that
+/// it is given no other. Its life is run on the test's own thread, which `pthread_kill` gives the signal while it is
+/// blocked.
+///
+/// Mutant: the companion ends without looking for a signal.
+#[skuld::test]
+fn the_companion_handles_a_signal_it_was_given_before_it_ends() {
+    let Some(_done) = own_process(
+        test_path!(the_companion_handles_a_signal_it_was_given_before_it_ends),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    set_action(libc::SIGUSR1, note_thread as *const () as libc::sighandler_t);
+    block(libc::SIGUSR1);
+    // SAFETY: reads a register of the calling thread.
+    let this = unsafe { libc::pthread_self() };
+    // SAFETY: the calling thread is alive.
+    assert_eq!(unsafe { libc::pthread_kill(this, libc::SIGUSR1) }, 0, "pthread_kill");
+    let pending = || signal_mask(&state(), "SigPnd:");
+    assert_ne!(pending() & bit(libc::SIGUSR1), 0, "the test needs the signal pending");
+    let (until, ended) = mpsc::channel();
+    drop(until);
+    // SAFETY: an all-zero set is valid: the mask that accepts every signal.
+    let accepts_every = unsafe { std::mem::zeroed() };
+
+    accept_until(ended, accepts_every);
+
+    assert_eq!(HANDLED_ON.load(Ordering::Relaxed), this, "the signal was not handled");
+    assert_eq!(pending(), 0, "a signal is still pending");
+    // No thread can block these two.
+    let unblockable = bit(libc::SIGKILL) | bit(libc::SIGSTOP);
+    let every: u64 = (1..=LAST_SIGNAL).map(bit).sum();
+    assert_eq!(
+        thread_mask(),
+        every & !unblockable,
+        "the companion ends while it accepts a signal"
+    );
 }

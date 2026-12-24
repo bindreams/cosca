@@ -19,10 +19,9 @@
 //! In the parent the mask is restored first, and only then does the companion end: the other way round, a signal
 //! between the two would find no thread that accepts it.
 //!
-//! One caller is not covered: a GCD worker. XNU passes over a worker while any other thread accepts, so the companion
-//! gets the worker's signals from its start to its end, and one given to it in the instant it ends can be lost. A
-//! worker's mask is reset after each work item, so a program that relies on a worker to take a signal loses signals
-//! between items already.
+//! Whoever the caller is, the companion may be given a signal until it ends. XNU passes over a thread that runs a
+//! handler of the same signal, and over a GCD worker while any other thread accepts. So the companion retires before it
+//! ends ([`accept_until`]): it blocks every signal, and unblocks them again as long as it finds that it was given one.
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -63,20 +62,14 @@ impl SignalPlan {
         } else {
             Some(Companion::start().map_err(SpawnError::Thread)?)
         };
-        // SAFETY: an all-zero set is valid, and `sigfillset` fills it.
-        let every = unsafe {
-            let mut every: libc::sigset_t = std::mem::zeroed();
-            libc::sigfillset(&mut every);
-            every
-        };
-        let mask = set_thread_mask(&every).map_err(SpawnError::Mask)?;
+        let mask = set_thread_mask(Some(&every_signal())).map_err(SpawnError::Mask)?;
         Ok(SignalPlan { kind, mask, companion })
     }
 
     /// Puts the spawning thread's mask back, in the parent, and then ends the companion.
     pub(super) fn in_parent(self) {
         // Cannot fail: the block's call, which differs in the set alone, succeeded.
-        let restored = set_thread_mask(&self.mask);
+        let restored = set_thread_mask(Some(&self.mask));
         debug_assert_eq!(restored.err(), None, "pthread_sigmask(SIG_SETMASK)");
         // Only now that this thread accepts signals again: one that came between an earlier end and the restore would
         // be lost.
@@ -100,8 +93,8 @@ impl SignalPlan {
     }
 }
 
-/// A thread that only accepts the signals its creator does, while the creator blocks them. Its drop ends it and waits
-/// for that, so a handler that ran on it has returned.
+/// A thread that does nothing but accept its creator's signals while the creator blocks them. Drop retires it
+/// ([`accept_until`]) and joins it, so every signal it was given has been handled and its handlers have returned.
 struct Companion {
     /// Nothing is sent: the thread ends when this end is dropped. `None` only during the drop.
     until: Option<mpsc::Sender<()>>,
@@ -111,10 +104,12 @@ struct Companion {
 
 impl Companion {
     fn start() -> io::Result<Companion> {
+        let inherited = set_thread_mask(None).map_err(io::Error::from_raw_os_error)?;
         let (until, ended) = mpsc::channel();
+        // With std's default stack size: this process's handlers run on the thread.
         let thread = std::thread::Builder::new()
             .name("cosca-signals".into())
-            .spawn(move || _ = ended.recv())?;
+            .spawn(move || accept_until(ended, inherited))?;
         Ok(Companion {
             until: Some(until),
             thread: Some(thread),
@@ -127,16 +122,55 @@ impl Drop for Companion {
         drop(self.until.take());
         if let Some(thread) = self.thread.take() {
             let joined = thread.join();
-            debug_assert!(joined.is_ok(), "the companion only waits");
+            debug_assert!(joined.is_ok(), "the companion panicked");
         }
     }
 }
 
-/// Sets the calling thread's mask to `set` and returns the replaced one. For the parent alone: the child may not
-/// call `pthread_sigmask`. The parent may not call `sigprocmask`, which on XNU sets the mask of every thread. `Err`
-/// is the errno.
-fn set_thread_mask(set: &libc::sigset_t) -> Result<libc::sigset_t, i32> {
-    // SAFETY: valid pointers to two sets, of which an all-zero one is valid.
+/// The companion's life: it accepts what its mask, `inherited`, does until the sender of `ended` is dropped, and then
+/// retires. On return every signal is blocked on the thread, and none that `inherited` accepts is pending there.
+pub(super) fn accept_until(ended: mpsc::Receiver<()>, inherited: libc::sigset_t) {
+    // The error is the dropped sender's.
+    _ = ended.recv();
+    loop {
+        // By `SIG_SETMASK`: XNU picks a thread for a signal and marks the signal pending there under one hold of the
+        // process's lock, which this call takes before it returns and `SIG_BLOCK` does not. So from here on no sender
+        // picks this thread, and `sigpending` shows the signal of one that already had.
+        let blocked = set_thread_mask(Some(&every_signal()));
+        debug_assert_eq!(blocked.err(), None, "pthread_sigmask(SIG_SETMASK)");
+        // SAFETY: an all-zero set is valid, and is the out-parameter.
+        let pending = unsafe {
+            let mut pending: libc::sigset_t = std::mem::zeroed();
+            let read = libc::sigpending(&mut pending);
+            debug_assert_eq!(read, 0, "sigpending");
+            pending
+        };
+        // One that `inherited` blocks would stay pending in every round.
+        if pending & !inherited == 0 {
+            return;
+        }
+        // The kernel runs its handler before this call returns.
+        let unblocked = set_thread_mask(Some(&inherited));
+        debug_assert_eq!(unblocked.err(), None, "pthread_sigmask(SIG_SETMASK)");
+    }
+}
+
+/// The set of every signal.
+fn every_signal() -> libc::sigset_t {
+    // SAFETY: an all-zero set is valid, and `sigfillset` fills it.
+    unsafe {
+        let mut every: libc::sigset_t = std::mem::zeroed();
+        libc::sigfillset(&mut every);
+        every
+    }
+}
+
+/// Sets the calling thread's mask to `set` (`None` leaves it) and returns the one before. For the parent alone: the
+/// child may not call `pthread_sigmask`. The parent may not call `sigprocmask`, which on XNU sets the mask of every
+/// thread. `Err` is the errno.
+fn set_thread_mask(set: Option<&libc::sigset_t>) -> Result<libc::sigset_t, i32> {
+    let set = set.map_or(std::ptr::null(), std::ptr::from_ref);
+    // SAFETY: `set` is null, which changes nothing, or valid; an all-zero set is valid, and is the out-parameter.
     unsafe {
         let mut old: libc::sigset_t = std::mem::zeroed();
         match libc::pthread_sigmask(libc::SIG_SETMASK, set, &mut old) {
