@@ -318,7 +318,7 @@ In order:
    command's `Command::on_lookup_error`), and the child gets the file found. A name with a `/` goes to the
    child as written, and nothing looks it up: the child's `chdir` and exec give the error. A
    spawn checks what its caller wrote once, at its entry and before anything is opened or searched
-   (`child::spawn::ensure_deliverable`): the environment pairs and, on Unix, a NUL in every field, named as the
+   (`child::spawn::ensure_deliverable`): the environment calls and, on Unix, a NUL in every field, named as the
    caller named it. `find` checks the entries of the `Env` it is handed, the public environment type, which also says what a read, a set and a removal of a
    duplicated name do. Elevation's detection
    of its front (`sudo`, `doas`, `pkexec`) on this process's `PATH` calls `lookup::find` too: a miss

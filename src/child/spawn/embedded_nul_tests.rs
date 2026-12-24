@@ -57,6 +57,13 @@ const FIELDS: &[Field] = &[
         "the environment key contains a NUL",
     ),
     (
+        "an environment name to remove",
+        |c| {
+            c.args(["/bin/true"]).env_remove("A\0B");
+        },
+        "the environment key contains a NUL",
+    ),
+    (
         "an environment value",
         |c| {
             c.args(["/bin/true"]).env("COSCA_NUL", "a\0b");
@@ -85,7 +92,7 @@ const FIELDS: &[Field] = &[
         },
         CWD,
     ),
-    // Before the stdio, which every spawn sets up before its containment.
+    // Before the stdio.
     (
         "argument 1 of a contained command whose stdio is refused",
         |c| {
@@ -117,7 +124,7 @@ const FIELDS: &[Field] = &[
         },
         ENV_VALUE,
     ),
-    // Through what an elevated spawn refuses, after the check.
+    // An elevated spawn refuses these shapes too; the NUL is named first.
     (
         "argv[0] beside executable()",
         |c| {
@@ -136,6 +143,20 @@ const FIELDS: &[Field] = &[
         "executable()",
         |c| {
             c.executable("/bin/tr\0ue").args(["true"]);
+        },
+        PROGRAM,
+    ),
+    (
+        "executable() without arguments",
+        |c| {
+            c.executable("/bin/tr\0ue");
+        },
+        PROGRAM,
+    ),
+    (
+        "raw_executable() without arguments",
+        |c| {
+            c.raw_executable("/bin/tr\0ue");
         },
         PROGRAM,
     ),
@@ -236,7 +257,7 @@ fn a_nul_is_named_by_the_elevated_spawn() {
     assert_named([FIELDS, ELEVATED_FIELDS], |cmd| cmd.elevate().spawn().map(drop));
 }
 
-/// As the three above, for the tokio spawns.
+/// The blocking, suspended and elevated cases, through the tokio spawns.
 #[cfg(feature = "tokio")]
 #[skuld::test]
 async fn a_nul_is_named_by_the_tokio_spawns() {

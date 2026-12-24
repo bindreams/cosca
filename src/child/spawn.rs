@@ -60,7 +60,7 @@ pub(crate) fn spawn_uncommitted<K: crate::identity::Kernel + Send + 'static>(
 }
 
 /// Refuses `cmd` if a field its caller wrote cannot be handed to a child, before anything is opened, searched
-/// or prepared: each pair it sets in the child's environment and, on Unix, a NUL in any other field, by the
+/// or prepared: its environment calls and, on Unix, a NUL in any other field, by the
 /// caller's own name for it (an elevation tool's command line shifts the arguments). In order: the program, the
 /// arguments, the environment, `current_dir`, the program of `Auth::Askpass`.
 ///
@@ -69,8 +69,10 @@ pub(crate) fn ensure_deliverable(cmd: &Command) -> Result<(), Error> {
     #[cfg(unix)]
     ensure_deliverable_argv(cmd)?;
     for op in cmd.env_ops() {
-        if let EnvOp::Set(key, value) = op {
-            crate::lookup::env::ensure_child_pair(key, value)?;
+        match op {
+            EnvOp::Set(key, value) => crate::lookup::env::ensure_child_pair(key, value)?,
+            EnvOp::Remove(key) => crate::lookup::env::ensure_no_nul_key(key)?,
+            EnvOp::Clear => {}
         }
     }
     #[cfg(unix)]
@@ -135,7 +137,7 @@ fn spawn_over(
     kernel: crate::identity::SpawnKernel,
 ) -> Result<Child, SpawnFailure> {
     assert_spawn_lock_not_held();
-    // Once, before the routes split (elevated or not, then the backends) and before anything is read for them.
+    // Once, before the routes split (elevated or not, then the backends).
     ensure_deliverable(cmd).not_started()?;
     let kill_on_drop = cmd.get_kill_on_drop();
     // One reading before the routes split; see `windows_raw::SpawnEnv`.

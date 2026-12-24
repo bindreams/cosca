@@ -579,6 +579,9 @@ impl Command {
         self
     }
 
+    /// Remove the variable `k` from the child's environment.
+    ///
+    /// A spawn refuses a `k` that holds a NUL with [`std::io::ErrorKind::InvalidInput`], before any child exists.
     pub fn env_remove(&mut self, k: impl Into<OsString>) -> &mut Command {
         self.env_ops.push(EnvOp::Remove(k.into()));
         self

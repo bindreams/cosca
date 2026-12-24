@@ -28,6 +28,17 @@ use posix::{process_entries, EnvKey};
 #[cfg(windows)]
 pub(crate) use wide::{debug_assert_no_nul_wide, ensure_no_nul_wide, to_wide_nul};
 
+/// Refuse a name that holds a NUL, with `InvalidInput`: no variable has one.
+pub(crate) fn ensure_no_nul_key(key: &OsStr) -> Result<(), Error> {
+    if key.as_encoded_bytes().contains(&0) {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the environment key contains a NUL",
+        )));
+    }
+    Ok(())
+}
+
 /// Refuse a pair no child can read back as the variable it names, with `InvalidInput`:
 ///
 /// - a NUL in either part, at which the child's entry would end;
@@ -47,10 +58,8 @@ pub(crate) fn ensure_child_pair(key: &OsStr, value: &OsStr) -> Result<(), Error>
             message,
         )))
     };
+    ensure_no_nul_key(key)?;
     let name = key.as_encoded_bytes();
-    if name.contains(&0) {
-        return refused("the environment key contains a NUL".into());
-    }
     if value.as_encoded_bytes().contains(&0) {
         return refused("the environment value contains a NUL".into());
     }
