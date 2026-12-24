@@ -3,10 +3,11 @@
 //! The child is cloned with [`CloneKind::Vfork`]: the parent is suspended until the child's `execve` or
 //! exit, so every record the child wrote is in the status channel when the clone returns, and the
 //! parent reads them without waiting. The pidfd comes from the clone, so the box over the child exists
-//! at once. The spawn's answer is decided by the records alone:
+//! at once. No handler of this process runs in the child ([`Handlers::Reset`]). The spawn's answer is
+//! decided by the records alone:
 //!
-//! - an errno record: a step or the `execve` failed, the program did not start, and the errno is the
-//!   spawn's error;
+//! - an errno record: the signal reset, a step or the `execve` failed, the program did not start, and the
+//!   spawn's error holds the errno;
 //! - no ready record: the child ended before its `execve`; the program did not start, and the child is
 //!   torn down through its box. Exception: a refused placement, which goes to the attach (see
 //!   `OnFailure::refusing_placement`);
@@ -127,7 +128,7 @@ pub(in crate::child::spawn) fn start_via(
 ) -> Result<Started, SpawnFailure> {
     let options = CloneOptions {
         kind: CloneKind::Vfork,
-        handlers: Handlers::Kept,
+        handlers: Handlers::Reset,
         parent_end: None,
     };
     let unlistable = steps.unlistable().cloned();
@@ -136,8 +137,8 @@ pub(in crate::child::spawn) fn start_via(
 }
 
 /// Spawns `program` held before its `execve`, after `steps` (whose last is the hold [`prepare_hold`]
-/// readied), under `lock` ([`clone_child`] releases it). The child is cloned [`CloneKind::Plain`] with
-/// handlers reset, since it runs beside this process. Returns the child and the hold `resume` releases.
+/// readied), under `lock` ([`clone_child`] releases it). The child is cloned [`CloneKind::Plain`], since it
+/// runs beside this process. Returns the child and the hold `resume` releases.
 fn start_held(
     program: &Program,
     steps: InChild,
@@ -253,9 +254,11 @@ pub(super) fn not_spawned(error: SpawnError) -> Error {
                 refusal.errno(),
             )))),
         },
-        SpawnError::Fork(errno) | SpawnError::Pipe(errno) | SpawnError::Mask(errno) => {
-            Error::Io(io::Error::from_raw_os_error(errno))
-        }
+        SpawnError::Mask(errno) => Error::Io(io_context(
+            "blocking the calling thread's signals while the child is made",
+            io::Error::from_raw_os_error(errno),
+        )),
+        SpawnError::Fork(errno) | SpawnError::Pipe(errno) => Error::Io(io::Error::from_raw_os_error(errno)),
     }
 }
 

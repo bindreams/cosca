@@ -242,11 +242,20 @@ fn start_over(fork: ForkFn, placement: Option<(&mut CgroupLeaf, bool)>) -> Resul
         Some((channel, refusing)) => (Some(channel), refusing),
         None => (None, false),
     };
-    let program = program_of("/bin/true", &["true"]);
+    start_of(fork, &program_of("/bin/true", &["true"]), placement, refusing_placement)
+}
+
+/// [`start_via`] over `fork` of `program`, with no steps.
+pub(super) fn start_of(
+    fork: ForkFn,
+    program: &Program,
+    placement: Option<&mut CgroupLeaf>,
+    refusing_placement: bool,
+) -> Result<Started, SpawnFailure> {
     let lock = crate::child::spawn::spawn_lock();
     start_via(
         fork,
-        &program,
+        program,
         InChild::default(),
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         OnFailure {
@@ -1276,13 +1285,50 @@ fn a_failed_walk_of_close_fds_names_the_step_and_the_call() {
     }
 }
 
+/// A failed signal reset in the child, and a signal mask this process could not block, are `Error::Io` that
+/// says which of the two failed, with its errno. The errno of a failed `execve` is the error itself, as std's
+/// is.
+///
+/// Mutants: the reset's, or the mask's, error is the bare errno, which reads as the `execve`'s; the
+/// `execve`'s errno is wrapped.
+#[skuld::test]
+fn a_failed_signal_reset_or_mask_block_is_named_and_an_exec_errno_stays_raw() {
+    use super::fork_exec::{Failure, SpawnError};
+    use crate::error::{first_os_code, Report};
+
+    let of = |failure| super::failed(4_000_001, failure, None);
+    let rows = [
+        (
+            of(Failure::Reset(libc::EPERM)),
+            "resetting the child's signal actions and mask",
+        ),
+        (
+            super::platform::not_spawned(SpawnError::Mask(libc::EPERM)),
+            "blocking the calling thread's signals",
+        ),
+    ];
+    for (err, said) in rows {
+        assert!(matches!(err, Error::Io(_)), "{err:?}");
+        let text = Report(&err).to_string();
+        assert!(text.contains(said), "{text}");
+        assert_eq!(first_os_code(&err), Some(libc::EPERM), "{err:?}");
+    }
+    match of(Failure::Exec(libc::EPERM)) {
+        Error::Io(e) => assert_eq!(e.raw_os_error(), Some(libc::EPERM), "{e:?}"),
+        other => panic!("expected Io, got {other:?}"),
+    }
+}
+
 /// The held spawn of `/bin/true` through `fork`, as `spawn` makes it, with no containment.
 fn start_held_over(fork: ForkFn) -> Result<(Started, crate::child::spawn::hold::Hold), SpawnFailure> {
     start_held_of(fork, &program_of("/bin/true", &["true"]))
 }
 
 /// [`start_held_over`] of `program`.
-fn start_held_of(fork: ForkFn, program: &Program) -> Result<(Started, crate::child::spawn::hold::Hold), SpawnFailure> {
+pub(super) fn start_held_of(
+    fork: ForkFn,
+    program: &Program,
+) -> Result<(Started, crate::child::spawn::hold::Hold), SpawnFailure> {
     let mut steps = InChild::default();
     let gate = prepare_hold(&crate::identity::HostKernel, &mut steps, program).expect("ready the hold");
     GATE.set(gate.as_raw_fd());

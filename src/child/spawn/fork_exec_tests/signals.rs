@@ -5,14 +5,16 @@ use std::os::fd::{AsFd, AsRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 
 use super::super::platform::{kernel_sigaction, set_thread_mask, KernelSigAction};
-use super::super::{CloneOptions, Failure, Progress, SpawnError};
+use super::super::{CloneOptions, Failure, Handlers, Progress, SpawnError};
 use super::{
-    held_until_released, kept, nonblocking_pipe, report_failed, reset, signal_mask, start_with, started_with,
+    held_until_released, nonblocking_pipe, report_failed, reset, signal_mask, start_with, started_with,
     status_of_program, terminating_signal, tool, STEP_EXIT,
 };
 use crate::os_process::linux::fork::{fails_with, fork_with_pidfd, CloneKind, Fork, NewChild};
 use crate::test_own_process::{own_process, test_path};
 use crate::test_support::{blocked_in, exit_status, settled};
+
+const KINDS: [CloneKind; 2] = [CloneKind::Vfork, CloneKind::Plain];
 
 /// The write end [`write_own_pid`] writes to.
 static CAUGHT: AtomicI32 = AtomicI32::new(-1);
@@ -29,7 +31,7 @@ extern "C" fn write_own_pid(_: libc::c_int) {
 
 /// Catches `signal` in this process with [`write_own_pid`], set by libc, and returns the read end, not
 /// blocking, of the pipe it writes to. The write end stays open for the rest of the process.
-fn catch(signal: libc::c_int) -> std::io::PipeReader {
+pub(crate) fn catch(signal: libc::c_int) -> std::io::PipeReader {
     let (read, write) = nonblocking_pipe();
     CAUGHT.store(OwnedFd::from(write).into_raw_fd(), Ordering::Relaxed);
     set_action(signal, write_own_pid as *const () as libc::sighandler_t);
@@ -113,17 +115,18 @@ fn send(child: &NewChild, signal: libc::c_int) {
         .unwrap_or_else(|e| panic!("pidfd_send_signal({signal}): {e}"));
 }
 
-/// Whether `child`, held at a `read`, is blocked in it.
-fn blocked_in_read(child: &NewChild) -> std::io::Result<bool> {
-    blocked_in(&format!("/proc/{}", child.pid), &[libc::SYS_read])
-}
+/// The call [`held_until_released`] holds a child at.
+const READ: &[libc::c_long] = &[libc::SYS_read];
 
-/// Waits until `child`, held at a `read`, has taken the `signal` sent to it: the signal has left its
-/// pending sets, and the child is blocked in a `read` again or has ended. A pipe's `read` that wakes to
-/// a signal returns the end, not `EINTR`, if the write end is gone by then, so the release waits for this.
-fn taken(child: &NewChild, signal: libc::c_int) {
+/// Waits until the unreaped child `pid`, held at one of `calls`, has taken the `signal` sent to it: the
+/// signal has left its pending sets, and the child is blocked in one of `calls` again or has ended. A call
+/// that wakes to a signal returns the release, not `EINTR`, if that is there by then, so the release waits
+/// for this.
+pub(crate) fn taken(pid: libc::pid_t, signal: libc::c_int, calls: &[libc::c_long]) {
+    // A `poll` that was stopped and continued goes on as `restart_syscall`.
+    let calls = [calls, &[libc::SYS_restart_syscall]].concat();
     loop {
-        let status = std::fs::read_to_string(format!("/proc/{}/status", child.pid)).unwrap();
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
         if status
             .lines()
             .any(|line| line.starts_with("State:") && line.contains('Z'))
@@ -132,7 +135,7 @@ fn taken(child: &NewChild, signal: libc::c_int) {
         }
         let pending = signal_mask(&status, "SigPnd:") | signal_mask(&status, "ShdPnd:");
         // `EACCES` is a child that began to exit after its status was read: the next status shows it.
-        let blocked = match blocked_in_read(child) {
+        let blocked = match blocked_in(&format!("/proc/{pid}"), &calls) {
             Ok(blocked) => blocked,
             Err(e) if e.raw_os_error() == Some(libc::EACCES) => false,
             Err(e) => panic!("read the child's syscall: {e}"),
@@ -146,7 +149,7 @@ fn taken(child: &NewChild, signal: libc::c_int) {
 
 /// A fork whose child raises `SIGNAL` on its own thread as it enters the core: a signal that arrives
 /// between the clone and the reset.
-unsafe fn fork_raising<const SIGNAL: libc::c_int>(kind: CloneKind) -> Result<Fork, i32> {
+pub(crate) unsafe fn fork_raising<const SIGNAL: libc::c_int>(kind: CloneKind) -> Result<Fork, i32> {
     // SAFETY: the caller's contract.
     let fork = unsafe { fork_with_pidfd(kind) }?;
     if matches!(fork, Fork::Child) {
@@ -253,7 +256,7 @@ fn a_reset_child_dies_of_a_terminating_signal_this_process_catches() {
     let caught = catch(libc::SIGTERM);
     let (release_read, release_write) = std::io::pipe().unwrap();
     let held = held_until_released(&release_read, &release_write);
-    let spawned = started_with(reset(), &tool("/bin/true"), &|_| held());
+    let spawned = started_with(reset(CloneKind::Plain), &tool("/bin/true"), &|_| held());
     send(&spawned.child, libc::SIGTERM);
     drop(release_write);
     assert_eq!(terminating_signal(&spawned.child), Some(libc::SIGTERM));
@@ -275,9 +278,16 @@ fn a_reset_child_keeps_a_caught_default_ignored_signal_pending_for_the_program()
     };
     let _caught = catch(libc::SIGWINCH);
     block(libc::SIGWINCH);
-    let dump = status_of_program(reset(), fork_raising::<{ libc::SIGWINCH }>);
-    assert_ne!(signal_mask(&dump, "SigPnd:") & bit(libc::SIGWINCH), 0, "{dump}");
-    assert_ne!(signal_mask(&dump, "SigBlk:") & bit(libc::SIGWINCH), 0, "{dump}");
+    for kind in KINDS {
+        let dump = status_of_program(reset(kind), fork_raising::<{ libc::SIGWINCH }>);
+        for field in ["SigPnd:", "SigBlk:"] {
+            assert_ne!(
+                signal_mask(&dump, field) & bit(libc::SIGWINCH),
+                0,
+                "{kind:?}, {field} {dump}"
+            );
+        }
+    }
 }
 
 /// A signal whose default is to ignore it, caught by this process and sent to a held child whose
@@ -298,13 +308,13 @@ fn a_caught_default_ignored_signal_sent_to_a_reset_child_runs_no_handler_of_this
     let caught = catch(libc::SIGWINCH);
     let (release_read, release_write) = std::io::pipe().unwrap();
     let held = held_until_released(&release_read, &release_write);
-    let mut spawned = started_with(reset(), &tool("/bin/true"), &|_| held());
+    let mut spawned = started_with(reset(CloneKind::Plain), &tool("/bin/true"), &|_| held());
     // The signal must find the hold's `read` under way, or there is nothing for it to interrupt.
-    while !blocked_in_read(&spawned.child).expect("read the child's syscall") {
+    while !blocked_in(&format!("/proc/{}", spawned.child.pid), READ).expect("read the child's syscall") {
         std::thread::yield_now();
     }
     send(&spawned.child, libc::SIGWINCH);
-    taken(&spawned.child, libc::SIGWINCH);
+    taken(spawned.child.pid, libc::SIGWINCH, READ);
     drop(release_write);
     assert_eq!(
         settled(&mut spawned.status),
@@ -315,9 +325,9 @@ fn a_caught_default_ignored_signal_sent_to_a_reset_child_runs_no_handler_of_this
     assert!(!ran_in_a_child(&caught), "the child ran this process's handler");
 }
 
-/// A signal libc keeps for itself (glibc's 32), caught in this process, kills a held child it is sent
-/// to, as it would kill the program: libc's `sigaction` refuses the signal, and the reset still leaves
-/// it at `SIG_DFL`.
+/// A signal libc keeps for itself (glibc's 32), caught in this process, kills a child it reaches before the
+/// `execve`, as it would kill the program: libc's `sigaction` refuses the signal, and the reset still
+/// leaves it at `SIG_DFL`.
 ///
 /// Mutant: the reset reads and sets each action through libc's `sigaction`, which refuses signal 32 and
 /// leaves this process's handler (the child runs it and goes on to `/bin/true`).
@@ -340,16 +350,18 @@ fn a_signal_libc_refuses_kills_a_reset_child() {
         "this libc's sigaction accepts signal {LIBCS_OWN}: the test needs one it refuses"
     );
     let caught = catch_past_libc(LIBCS_OWN);
-    let (release_read, release_write) = std::io::pipe().unwrap();
-    let held = held_until_released(&release_read, &release_write);
-    let spawned = started_with(reset(), &tool("/bin/true"), &|_| held());
-    send(&spawned.child, LIBCS_OWN);
-    drop(release_write);
-    assert_eq!(terminating_signal(&spawned.child), Some(LIBCS_OWN));
-    assert!(!ran_in_a_child(&caught), "the child ran this process's handler");
+    for kind in KINDS {
+        let spawned = start_with(reset(kind), fork_raising::<LIBCS_OWN>, &tool("/bin/true"), &|_| Ok(()))
+            .unwrap_or_else(|e| panic!("the spawn of a {kind:?} child failed: {e:?}"));
+        assert_eq!(terminating_signal(&spawned.child), Some(LIBCS_OWN), "{kind:?}");
+        assert!(
+            !ran_in_a_child(&caught),
+            "{kind:?}: the child ran this process's handler"
+        );
+    }
 }
 
-/// A signal this process ignores stays ignored in the program, as `execve` leaves it.
+/// A signal this process ignores stays ignored in the program, as `execve` leaves it, a stop signal too.
 ///
 /// Mutant: the reset sets ignored signals to `SIG_DFL`.
 #[skuld::test]
@@ -360,9 +372,20 @@ fn an_ignored_signal_stays_ignored_in_the_program_of_a_reset_child() {
     ) else {
         return;
     };
-    set_action(libc::SIGHUP, libc::SIG_IGN);
-    let dump = status_of_program(reset(), fork_with_pidfd);
-    assert_ne!(signal_mask(&dump, "SigIgn:") & bit(libc::SIGHUP), 0, "{dump}");
+    let ignored = [libc::SIGHUP, libc::SIGTSTP];
+    for signal in ignored {
+        set_action(signal, libc::SIG_IGN);
+    }
+    for kind in KINDS {
+        let dump = status_of_program(reset(kind), fork_with_pidfd);
+        for signal in ignored {
+            assert_ne!(
+                signal_mask(&dump, "SigIgn:") & bit(signal),
+                0,
+                "{kind:?}, signal {signal}: {dump}"
+            );
+        }
+    }
 }
 
 /// The program of a child whose handlers were reset runs with the spawning thread's mask, not the
@@ -379,8 +402,10 @@ fn a_reset_childs_program_gets_the_spawning_threads_mask() {
     };
     block(libc::SIGUSR1);
     let mask = thread_mask();
-    let dump = status_of_program(reset(), fork_with_pidfd);
-    assert_eq!(signal_mask(&dump, "SigBlk:"), mask, "{dump}");
+    for kind in KINDS {
+        let dump = status_of_program(reset(kind), fork_with_pidfd);
+        assert_eq!(signal_mask(&dump, "SigBlk:"), mask, "{kind:?}: {dump}");
+    }
 }
 
 /// A spawn whose child resets its handlers leaves the calling thread's mask as it found it.
@@ -389,9 +414,11 @@ fn a_reset_childs_program_gets_the_spawning_threads_mask() {
 #[skuld::test]
 fn a_reset_spawn_leaves_the_calling_threads_mask_as_it_was() {
     let before = thread_mask();
-    let spawned = started_with(reset(), &tool("/bin/true"), &|_| Ok(()));
-    assert_eq!(thread_mask(), before);
-    assert_eq!(exit_status(&spawned.child), 0);
+    for kind in KINDS {
+        let spawned = started_with(reset(kind), &tool("/bin/true"), &|_| Ok(()));
+        assert_eq!(thread_mask(), before, "{kind:?}");
+        assert_eq!(exit_status(&spawned.child), 0, "{kind:?}");
+    }
 }
 
 /// A reset spawn whose fork fails is the fork's error, and leaves the calling thread's mask as it
@@ -401,13 +428,21 @@ fn a_reset_spawn_leaves_the_calling_threads_mask_as_it_was() {
 #[skuld::test]
 fn a_reset_spawn_whose_fork_fails_leaves_the_calling_threads_mask_as_it_was() {
     let before = thread_mask();
-    let refused = start_with(reset(), |_| fails_with(libc::EAGAIN), &tool("/bin/true"), &|_| Ok(())).err();
-    assert!(matches!(refused, Some(SpawnError::Fork(libc::EAGAIN))), "{refused:?}");
-    assert_eq!(thread_mask(), before);
+    for kind in KINDS {
+        let refused = start_with(reset(kind), |_| fails_with(libc::EAGAIN), &tool("/bin/true"), &|_| {
+            Ok(())
+        })
+        .err();
+        assert!(
+            matches!(refused, Some(SpawnError::Fork(libc::EAGAIN))),
+            "{kind:?}: {refused:?}"
+        );
+        assert_eq!(thread_mask(), before, "{kind:?}");
+    }
 }
 
 /// The steps of a child whose handlers were reset run with them reset and with the spawning thread's
-/// mask: a signal sent to the held child acts as it would on the program.
+/// mask: a signal that arrives while they run acts as it would on the program.
 ///
 /// Mutant: the reset and the mask's restore run after the steps.
 #[skuld::test]
@@ -421,24 +456,30 @@ fn a_reset_childs_steps_run_with_the_handlers_reset_and_the_spawning_threads_mas
     let _caught = catch(libc::SIGTERM);
     block(libc::SIGUSR1);
     let mask = thread_mask();
-    let mut spawned = started_with(reset(), &tool("/bin/true"), &|reporter| {
-        // SAFETY: an all-zero `sigaction` is valid, and a null `act` only reads.
-        let default = unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut action);
-            action.sa_sigaction == libc::SIG_DFL
-        };
-        let spawning = set_thread_mask(libc::SIG_BLOCK, 0) == Ok(mask);
-        // SAFETY: in the child, which is where steps run.
-        unsafe { reporter.report(u16::from(default) | u16::from(spawning) << 1) }.map_err(report_failed)
-    });
-    assert_eq!(settled(&mut spawned.status), Progress::Ended { ready: true });
-    assert_eq!(
-        spawned.status.reported(),
-        Some(0b11),
-        "bit 0: SIGTERM is at SIG_DFL in the steps; bit 1: they have the spawning thread's mask"
-    );
-    assert_eq!(exit_status(&spawned.child), 0);
+    for kind in KINDS {
+        let mut spawned = started_with(reset(kind), &tool("/bin/true"), &|reporter| {
+            // SAFETY: an all-zero `sigaction` is valid, and a null `act` only reads.
+            let default = unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut action);
+                action.sa_sigaction == libc::SIG_DFL
+            };
+            let spawning = set_thread_mask(libc::SIG_BLOCK, 0) == Ok(mask);
+            // SAFETY: in the child, which is where steps run.
+            unsafe { reporter.report(u16::from(default) | u16::from(spawning) << 1) }.map_err(report_failed)
+        });
+        assert_eq!(
+            settled(&mut spawned.status),
+            Progress::Ended { ready: true },
+            "{kind:?}"
+        );
+        assert_eq!(
+            spawned.status.reported(),
+            Some(0b11),
+            "{kind:?}: bit 0: SIGTERM is at SIG_DFL in the steps; bit 1: they have the spawning thread's mask"
+        );
+        assert_eq!(exit_status(&spawned.child), 0, "{kind:?}");
+    }
 }
 
 /// A caught signal that this process does not block and that arrives between the clone and the reset
@@ -461,12 +502,16 @@ fn a_signal_that_arrives_before_the_reset_acts_after_it() {
         "the test needs SIGTERM unblocked"
     );
     let caught = catch(libc::SIGTERM);
-    let spawned = start_with(reset(), fork_raising::<{ libc::SIGTERM }>, &tool("/bin/true"), &|_| {
-        Ok(())
-    })
-    .unwrap_or_else(|e| panic!("the reset spawn failed: {e:?}"));
-    assert_eq!(terminating_signal(&spawned.child), Some(libc::SIGTERM));
-    assert!(!ran_in_a_child(&caught), "the child ran this process's handler");
+    for kind in KINDS {
+        let raising = fork_raising::<{ libc::SIGTERM }>;
+        let spawned = start_with(reset(kind), raising, &tool("/bin/true"), &|_| Ok(()))
+            .unwrap_or_else(|e| panic!("the spawn of a {kind:?} child failed: {e:?}"));
+        assert_eq!(terminating_signal(&spawned.child), Some(libc::SIGTERM), "{kind:?}");
+        assert!(
+            !ran_in_a_child(&caught),
+            "{kind:?}: the child ran this process's handler"
+        );
+    }
 }
 
 /// A call of the reset that fails is the child's failure record, and the program never runs: no
@@ -474,7 +519,8 @@ fn a_signal_that_arrives_before_the_reset_acts_after_it() {
 /// seccomp filter in the child.
 ///
 /// Mutants: the reset discards the result of the read of an action, of a set to `SIG_DFL`, of libc's
-/// `sigaction` setting the child's own handler, or of the mask's restore.
+/// `sigaction` setting the child's own handler (for a caught signal, or for a stop signal at its default),
+/// or of the mask's restore.
 #[skuld::test]
 fn a_refused_reset_is_the_childs_failure_and_the_program_never_runs() {
     let Some(_done) = own_process(
@@ -484,40 +530,52 @@ fn a_refused_reset_is_the_childs_failure_and_the_program_never_runs() {
         return;
     };
     let null = 0;
-    let rows: [(&str, Vec<libc::sock_filter>); 4] = [
+    let rows: [(&str, &[CloneKind], Vec<libc::sock_filter>); 5] = [
         (
             "the read of SIGTERM's action",
+            &KINDS,
             refusing(libc::SYS_rt_sigaction, &[(0, libc::SIGTERM as u64), (1, null)]),
         ),
         (
             "SIGTERM's SIG_DFL",
+            &KINDS,
             refusing(libc::SYS_rt_sigaction, &[(0, libc::SIGTERM as u64), (2, null)]),
         ),
         (
             "SIGWINCH's handler of the child's own",
+            &KINDS,
             refusing(libc::SYS_rt_sigaction, &[(0, libc::SIGWINCH as u64), (2, null)]),
         ),
         (
+            "the child's own handler for a SIGTSTP at its default",
+            &[CloneKind::Vfork],
+            refusing(libc::SYS_rt_sigaction, &[(0, libc::SIGTSTP as u64), (2, null)]),
+        ),
+        (
             "the mask's restore",
+            &KINDS,
             refusing(libc::SYS_rt_sigprocmask, &[(0, libc::SIG_SETMASK as u64)]),
         ),
     ];
     let _term = catch(libc::SIGTERM);
     let _winch = catch(libc::SIGWINCH);
-    for (refused, mut filter) in rows {
+    set_action(libc::SIGTSTP, libc::SIG_DFL);
+    for (refused, kinds, mut filter) in rows {
         let program = libc::sock_fprog {
             len: filter.len() as u16,
             filter: filter.as_mut_ptr(),
         };
         REFUSAL.store((&raw const program).cast_mut(), Ordering::Relaxed);
-        let mut spawned = start_with(reset(), fork_refusing, &tool("/bin/true"), &|_| Ok(()))
-            .unwrap_or_else(|e| panic!("{refused}: the reset spawn failed: {e:?}"));
-        assert_eq!(exit_status(&spawned.child), STEP_EXIT, "{refused}");
-        assert_eq!(
-            settled(&mut spawned.status),
-            Progress::Failed(Failure::Reset(libc::EPERM)),
-            "{refused}"
-        );
+        for &kind in kinds {
+            let mut spawned = start_with(reset(kind), fork_refusing, &tool("/bin/true"), &|_| Ok(()))
+                .unwrap_or_else(|e| panic!("{refused}: the spawn of a {kind:?} child failed: {e:?}"));
+            assert_eq!(exit_status(&spawned.child), STEP_EXIT, "{kind:?}, {refused}");
+            assert_eq!(
+                settled(&mut spawned.status),
+                Progress::Failed(Failure::Reset(libc::EPERM)),
+                "{kind:?}, {refused}"
+            );
+        }
     }
 }
 
@@ -539,28 +597,40 @@ fn a_reset_spawn_that_cannot_block_the_mask_fails_before_the_clone() {
         // SAFETY: `program` and its `filter` outlive the call.
         let installed = unsafe { install(&program) };
         assert_eq!(installed, Ok(()), "the filter");
-        let refused = start_with(reset(), |_| panic!("the spawn forked"), &tool("/bin/true"), &|_| Ok(())).err();
-        assert!(matches!(refused, Some(SpawnError::Mask(libc::EPERM))), "{refused:?}");
-        assert_eq!(thread_mask(), before);
+        for kind in KINDS {
+            let refused = start_with(reset(kind), |_| panic!("the spawn forked"), &tool("/bin/true"), &|_| {
+                Ok(())
+            })
+            .err();
+            assert!(
+                matches!(refused, Some(SpawnError::Mask(libc::EPERM))),
+                "{kind:?}: {refused:?}"
+            );
+            assert_eq!(thread_mask(), before, "{kind:?}");
+        }
     });
     if let Err(panic) = spawning.join() {
         std::panic::resume_unwind(panic);
     }
 }
 
-/// A child cloned with its handlers kept, as the ordinary spawn's is, runs with this process's.
+/// A child cloned with its handlers kept, as the elevation shim's is, runs with this process's.
 ///
 /// Mutant: the reset runs whatever the option.
 #[skuld::test]
-fn a_kept_vfork_child_runs_with_this_processs_handlers() {
+fn a_kept_child_runs_with_this_processs_handlers() {
     let Some(_done) = own_process(
-        test_path!(a_kept_vfork_child_runs_with_this_processs_handlers),
+        test_path!(a_kept_child_runs_with_this_processs_handlers),
         crate::test_spawn::spawn,
     ) else {
         return;
     };
     let _caught = catch(libc::SIGTERM);
-    let mut spawned = started_with(kept(CloneKind::Vfork), &tool("/bin/true"), &|reporter| {
+    let shims = CloneOptions {
+        handlers: Handlers::Kept,
+        ..reset(CloneKind::Plain)
+    };
+    let mut spawned = started_with(shims, &tool("/bin/true"), &|reporter| {
         // SAFETY: an all-zero `sigaction` is valid, and a null `act` only reads.
         let ours = unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
@@ -588,7 +658,7 @@ fn the_parent_end_is_closed_in_the_child_before_its_steps() {
     let fd = write.as_raw_fd();
     let options = CloneOptions {
         parent_end: Some(fd),
-        ..kept(CloneKind::Plain)
+        ..reset(CloneKind::Plain)
     };
     let mut spawned = started_with(options, &tool("/bin/true"), &|reporter| {
         // SAFETY: `fcntl` of a descriptor number, and the calling thread's errno.

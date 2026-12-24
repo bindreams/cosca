@@ -169,8 +169,9 @@ impl Command {
     ///
     /// A signal sent to a held child acts as it would on the program at its first instruction: one
     /// whose default ends a process ends it, even if this process catches it. A held child that ends
-    /// so fails `resume`. A held child that something stops (`SIGSTOP`, or `SIGTSTP` from a terminal)
-    /// holds `spawn_suspended_with`, or `resume`, until it is continued.
+    /// so fails `resume`. The exception is a `SIGTSTP`, `SIGTTIN` or `SIGTTOU` that this process catches:
+    /// it does nothing to a held child. A held child that something stops (`SIGSTOP`, or one of those
+    /// three at its default) holds `spawn_suspended_with`, or `resume`, until it is continued.
     ///
     /// A held child stopped when this process dies sees that death only once continued, and then exits
     /// without running its program. The kernel may send it `SIGHUP` and `SIGCONT`, which end it. A child

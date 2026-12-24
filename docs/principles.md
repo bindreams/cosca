@@ -70,9 +70,9 @@ drain do on Unix: it takes the wait as an argument and warns before it if what i
 ended within the threshold.
 
 What the spawn waits for on the pool is bounded by the child's own progress: the clone itself (the
-kernel holds the parent until the child's `exec` or exit) completes at `exec`, so a child stopped or
-stuck in D state between the clone and `exec` holds the pool thread. Cosca's placement report is a
-record on the status channel the spawn reads when the clone returns: it waits for nothing. A Linux
+kernel holds the parent until the child's `exec` or exit) completes at `exec`, so a child stopped by
+`SIGSTOP`, or stuck in D state, between the clone and `exec` holds the pool thread. Cosca's placement
+report is a record on the status channel the spawn reads when the clone returns: it waits for nothing. A Linux
 held spawn's clone does not wait for `exec`: the spawn waits instead for the child to reach its hold
 ([`await_move`](../src/child/spawn/moved_channel.rs)), bounded by the child's progress through its
 steps as the clone is, after `spawn_lock` is released, and reads the placement report once the child
