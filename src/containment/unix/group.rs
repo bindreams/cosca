@@ -25,7 +25,7 @@ use crate::identity::{Kernel, Liveness, ProcessId, RawPid};
 #[cfg_attr(target_os = "macos", path = "group/macos.rs")]
 mod os;
 
-use os::{members, Handle};
+use os::{members, Handle, NumberedMember};
 
 /// One process-group member as the listing found it, carrying the identity (built from the
 /// same record that named the pid) needed to re-verify later that a check still lands on the
@@ -69,10 +69,9 @@ pub(crate) struct RefusedListing {
 #[derive(Debug, Default)]
 pub(crate) struct Listing {
     pub(crate) members: Vec<Member>,
-    /// Pids of the group that no identity could be made for, each with the error that says why: `/proc` hides the
-    /// `stat` that holds it before Linux 6.9, or no descriptor was free. [`converge`] reaches each by its number.
-    /// macOS lists none.
-    pub(crate) numbered: Vec<(RawPid, Error)>,
+    /// Pids of the group that no identity could be made for: `/proc` hides the `stat` that holds it before Linux 6.9,
+    /// or no descriptor was free. [`converge`] reaches each by its number.
+    pub(crate) numbered: Vec<NumberedMember>,
     /// On Linux, pids whose group could not be asked: ones already seen in this group, and ones whose `stat` read failed
     /// without being refused.
     pub(crate) unreadable: Vec<(RawPid, Error)>,
@@ -726,7 +725,7 @@ pub(crate) fn converge(
         if let RootLook::ByItsHandle(outcome) = root_look {
             let root = root.pid();
             listed.retain(|member| member.id.pid() != root);
-            numbered.retain(|(pid, _)| *pid != root);
+            numbered.retain(|member| member.pid() != root);
             unreadable.retain(|(pid, _)| *pid != root);
             outcomes.push((root, outcome));
         }

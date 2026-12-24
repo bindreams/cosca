@@ -12,6 +12,19 @@ use crate::error::Error;
 use crate::identity::{Kernel, Liveness, ProcessId, RawPid};
 use crate::os_process::{OpenFailure, OsProcess};
 
+/// A pid of the group that no identity could be made for, and why.
+#[derive(Debug)]
+pub(crate) struct NumberedMember {
+    pub(crate) pid: RawPid,
+    pub(crate) why: Error,
+}
+
+impl NumberedMember {
+    pub(super) fn pid(&self) -> RawPid {
+        self.pid
+    }
+}
+
 /// How a pass holds a process of the group.
 pub(super) enum Handle<'a> {
     /// A listed member, by its identity: its pidfd is opened for the resend or the probe.
@@ -269,7 +282,7 @@ fn list_by_number(
             Err(cause) => {
                 // The identity read's own failure (no descriptor for the pidfd) says more than the `stat`'s.
                 let why = cause.into_error(&format!("pid {pid}")).unwrap_or(why);
-                out.numbered.push((pid, why));
+                out.numbered.push(NumberedMember { pid, why });
                 return Ok(());
             }
         },
@@ -372,12 +385,12 @@ pub(super) fn judge_root(pass: &Pass<'_>, root: &dyn Root) -> RootLook {
 /// is refused, was in the group when it was listed: unassessable, and sent nothing.
 pub(super) fn reach_numbered(
     pass: &Pass<'_>,
-    numbered: Vec<(RawPid, Error)>,
+    numbered: Vec<NumberedMember>,
     killed: &mut unix::KillReach,
 ) -> Vec<(RawPid, Option<MemberOutcome>)> {
     let pgid = pass.pgid;
     let mut outcomes = Vec::new();
-    for (pid, why) in numbered {
+    for NumberedMember { pid, why } in numbered {
         log::debug!(
             "containment::unix::group: pid {pid} has no identity ({report}), so it is reached by its number in pgid \
              {pgid}",

@@ -1282,11 +1282,11 @@ fn numbered(listed: Result<super::Listing, ListingFailure>, why: &str) -> crate:
         listed.members.is_empty() && listed.unreadable.is_empty(),
         "{why}: {listed:?}"
     );
-    let [(PID, _)] = &listed.numbered[..] else {
+    let [super::NumberedMember { pid: PID, .. }] = &listed.numbered[..] else {
         panic!("{why}: expected pid {PID} alone by its number, got {listed:?}");
     };
     let mut numbered = listed.numbered;
-    numbered.remove(0).1
+    numbered.remove(0).why
 }
 
 /// A listing that names nothing; `why` says what the row expected.

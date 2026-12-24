@@ -8,6 +8,16 @@ use crate::containment::{unix, MemberName, Root};
 use crate::error::Error;
 use crate::identity::{Kernel, Liveness, ProcessId, RawPid};
 
+/// A pid of the group that no identity could be made for: none, as the kernel's listing gives every member one.
+#[derive(Debug)]
+pub(crate) enum NumberedMember {}
+
+impl NumberedMember {
+    pub(super) fn pid(&self) -> RawPid {
+        match *self {}
+    }
+}
+
 /// How a pass holds a process of the group: by what its listing told of it.
 pub(super) struct Handle(Member);
 
@@ -95,14 +105,13 @@ pub(super) fn judge_root(_: &Pass<'_>, _: &dyn Root) -> RootLook {
     RootLook::AsListed
 }
 
-/// Nothing to reach: every member the listing found has an identity.
+/// Nothing to reach: a [`NumberedMember`] does not exist.
 pub(super) fn reach_numbered(
     _: &Pass<'_>,
-    numbered: Vec<(RawPid, Error)>,
+    numbered: Vec<NumberedMember>,
     _: &mut unix::KillReach,
 ) -> Vec<(RawPid, Option<MemberOutcome>)> {
-    debug_assert!(numbered.is_empty(), "macOS lists no member by its number");
-    Vec::new()
+    numbered.into_iter().map(|never| match never {}).collect()
 }
 
 /// Never known: a number is asked for its group with its identity, in one read.
