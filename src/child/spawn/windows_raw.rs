@@ -273,8 +273,8 @@ fn build_fd_table(child_ends: &BTreeMap<Fd, ChildEnd>) -> Result<crt_fds::FdTabl
 
 /// What a Windows spawn reads of this process once, before its routes split: the environment, the
 /// child's environment made from it, and the directory the child runs in. Every route takes these
-/// from here, so no two steps of one spawn see different readings. What the std route takes from here is
-/// [`apply_to_std`](Self::apply_to_std)'s.
+/// from here, so no two steps of one spawn see different readings, with one exception: the environment of an
+/// uncontained child of the std route, which std reads itself ([`apply_to_std`](Self::apply_to_std)).
 pub(crate) struct SpawnEnv {
     /// Whether this process's environment carries the nesting marker: this process is inside a contained
     /// root's tree.
@@ -282,8 +282,6 @@ pub(crate) struct SpawnEnv {
     /// Whether this spawn is a containment root ([`is_root_spawn`](crate::containment::dispatch::is_root_spawn)).
     is_root: bool,
     contained: bool,
-    /// Whether an env call or the nesting marker changes what the child inherits.
-    changed: bool,
     /// The child's own environment, as the block a raw spawn hands it.
     block: Vec<u16>,
     /// The variables of `block`. A read is the child's: the first entry of a name, as
@@ -345,26 +343,16 @@ impl SpawnEnv {
             .map_err(Refusal::error)
     }
 
-    /// Give the std backend's command the child's environment. A contained child gets the whole of it, so
-    /// std does not read this process's again at `CreateProcessW`. An uncontained one gets the command's
-    /// calls, then every variable but `PATH` as this reading has it: std searches a `PATH` it is handed, or
-    /// any after an `env_clear`, before the application's directory and `System32`, so handing it one no
-    /// call names would change which program runs. std then takes `PATH` from this process, the last entry
-    /// if there are two. A child whose environment nothing changes and whose directory came from no `=X:`
-    /// inherits this process's as it is.
+    /// Give the std backend's command the child's environment. A contained child gets the whole of this
+    /// reading, so std does not read this process's environment again at `CreateProcessW`. An uncontained one
+    /// gets the command's calls and the `=X:` its directory was completed from, and no other variable of this
+    /// reading: std lays what it is handed over a reading of its own, and a child given variables of both could
+    /// have an environment this process never had. It cannot be given the whole reading either: after an
+    /// `env_clear` std searches the child's `PATH` before the application's directory and `System32`, so a
+    /// call for another name would change which program runs.
     pub(crate) fn apply_to_std(&self, calls: &[EnvOp], std_cmd: &mut std::process::Command) {
         if self.contained {
             std_cmd.env_clear().envs(self.child.iter());
-            return;
-        }
-        let drive = match self.dir() {
-            Ok(Some(Completed {
-                origin: Origin::DriveVar { var, .. } | Origin::DriveRoot { var },
-                ..
-            })) => Some(var),
-            _ => None,
-        };
-        if !self.changed && drive.is_none() {
             return;
         }
         for call in calls {
@@ -374,13 +362,16 @@ impl SpawnEnv {
                 EnvOp::Clear => _ = std_cmd.env_clear(),
             }
         }
-        // The directory was completed onto the drive's root because the reading has no `=X:`.
-        if let Some(var) = drive.filter(|var| self.child.get(var).is_none()) {
-            std_cmd.env_remove(var);
+        if let Ok(Some(Completed {
+            origin: Origin::DriveVar { var, .. } | Origin::DriveRoot { var },
+            ..
+        })) = self.dir()
+        {
+            match self.child.get(var) {
+                Some(value) => _ = std_cmd.env(var, value),
+                None => _ = std_cmd.env_remove(var),
+            }
         }
-        let mut pinned = self.child.clone();
-        pinned.remove("PATH");
-        std_cmd.envs(pinned.iter());
     }
 
     /// The `=X:` directories of the child's environment, resumed from completing `run_dir`.
@@ -434,7 +425,6 @@ fn spawn_env_over(
         marker_present,
         is_root,
         contained: req.mode.is_some(),
-        changed,
         block,
         child,
         run_dir,

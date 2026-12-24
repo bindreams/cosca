@@ -29,11 +29,10 @@ mod getters;
 ///
 /// On Windows a command with none of [`executable`](Command::executable),
 /// [`raw_executable`](Command::raw_executable), [`close_fds`](Command::close_fds) and an fd >= 3 is started
-/// by std, which sorts a changed environment and passes on one entry of each name, the first. `PATH` is the
-/// exception: when this process holds it twice, a child that is not contained and whose command makes no
-/// call for `PATH` gets the last, because std searches a `PATH` it is handed before the system directories.
-/// Set `PATH` with `env`, or use `executable`, to choose. Without containment, a name removed and set again
-/// keeps its inherited spelling.
+/// by std, which sorts a changed environment and passes on one entry of each name. Of a name this process
+/// holds twice and no call names, a [contained](Command::contain) child gets the first entry and any other
+/// child the last. Set the name with `env`, or use `executable`, to choose. Without containment, a name
+/// removed and set again keeps its inherited spelling.
 ///
 /// # Programs started without cosca
 ///
