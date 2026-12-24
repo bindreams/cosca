@@ -303,14 +303,7 @@ In order:
    over a `Waits` trait (`child/graceful/shutdown.rs`): the sync `Child` runs them with blocking waits
    through `run_ready` (one poll, a panic on `Pending`), and the async `Child` awaits them. `Waits`
    extends `StopWaits` (`stop/waits.rs`), the waits a stop action makes: `BlockingDriver` blocks,
-   `tokio::stop::AsyncDriver` awaits. The root's identity read by number, which a drop uses to catch a
-   reap by another that the handle cannot report, is `OsChild::number_holder`. The OS box reads the
-   number through the kernel it owns (`OsChild::kernel()`), and `OwnedChild` asks the box. A test
-   states the read on the fake of the layer it holds, as it states peeks. For a spawned child that
-   is its `FakeProcess`: `number_reads` answers one read each, and `number_reads_always` answers
-   every later one. Only the identity read's own tests state `FakeKernel` rows for it, and the one
-   helper that gives a policy test a real read's cause: `test_support::emfile_number_read` runs
-   `ProcessId::of_with` over a refused `pidfd_open` row.
+   `tokio::stop::AsyncDriver` awaits.
 5. **Spawn:** produces an `OsChild`, its pipes, its containment and its elevation, for both halves.
    The one fork that execs is `child::spawn::fork_exec` ([#383](https://github.com/bindreams/cosca/issues/383)
    S2): a clone kind (Linux: a raw clone, vfork without `CLONE_VM` or plain; macOS: plain, by

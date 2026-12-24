@@ -1218,23 +1218,6 @@ impl Child {
     }
 }
 
-/// Whether the root has been reaped, from its inputs: the handle's own peek showed a reap by another
-/// (`handle_reaped`), or the root's number reads `Gone` or as another process.
-#[cfg(unix)]
-pub(crate) fn root_reaped(
-    handle_reaped: bool,
-    id: Option<ProcessId>,
-    now: crate::identity::Resolved<ProcessId>,
-) -> bool {
-    handle_reaped
-        || match now {
-            // With no identity to compare, a number that names a process says nothing: the handle decides.
-            crate::identity::Resolved::Found(now) => id.is_some_and(|id| now != id),
-            crate::identity::Resolved::Gone => true,
-            crate::identity::Resolved::Unknown => false,
-        }
-}
-
 /// With `kill_on_drop` set (the default), hard-kills the contained tree, then kills and reaps the
 /// root. See [`Command::kill_on_drop`](crate::Command::kill_on_drop) for the rest.
 ///

@@ -401,71 +401,25 @@ pub(crate) struct DropView {
     /// The caller's name, prefixing its log lines.
     pub(crate) caller: TeardownCaller,
     pub(crate) root_pid: u32,
-    /// The root's state as the look found it: the handle's own answer
-    /// ([`RootState`](crate::signal::RootState)), or `Reaped` when the root's number shows the reap
-    /// the handle could not.
+    /// The root's state as the look found it: the handle's own answer.
     pub(crate) root: RootState,
 }
 
 #[cfg(unix)]
 impl DropView {
-    /// Read the state a drop or a failed-spawn cleanup decides on: the root's number first, then
-    /// the handle's own answer ([`RootState`](crate::signal::RootState)). The handle is exact
-    /// where the number is not: a foreign reap followed by a same-tick reuse still reads as this
-    /// root by its start token. A root with no identity (`id` is `None`) has nothing the number can
-    /// be compared with, so only a number that names no process shows it reaped, and the handle
-    /// decides alone otherwise.
-    ///
-    /// The number read is `root_pid`'s, whatever pid `proc`'s box has learned.
+    /// Read the state a drop or a failed-spawn cleanup decides on: the root's own handle's answer.
     ///
     /// Reading emits no `warn`: the caller reports once, with a
     /// [`DropReport`](crate::child::drop_report::DropReport). `caller` names itself in log lines.
-    pub(crate) fn read(
-        caller: TeardownCaller,
-        root_pid: u32,
-        id: Option<crate::identity::ProcessId>,
-        proc: &crate::child::owned::OwnedChild,
-    ) -> DropView {
-        let label = caller.label();
-        let (now, unread) = proc.number_holder(root_pid);
-        let state = proc.state();
-        let handle_reaped = matches!(state, RootState::Reaped);
-        let root = if crate::child::root_reaped(handle_reaped, id, now) {
-            // The number shows the reap where the handle could not say; say so in the log.
-            match &state {
-                RootState::Unknown(e) => log::debug!(
-                    "{label}: the root's own handle could not say whether it was reaped ({report}), but its number shows it reaped",
-                    report = crate::error::Report(e)
-                ),
-                RootState::Unpinned => log::debug!(
-                    "{label}: the root is not pinned by this process, but its number shows it reaped"
-                ),
-                RootState::Unreaped | RootState::Reaped => {}
-            }
-            RootState::Reaped
-        } else {
-            state
-        };
-        let view = DropView { caller, root_pid, root };
-        if now.is_unknown() && !handle_reaped {
-            let why = unread
-                .into_error(&format!("pid {root_pid}"))
-                .map_or_else(String::new, |e| format!(": {}", crate::error::Report(&e)));
-            if view.unsettled() {
-                log::debug!(
-                    "{label}: the root's number ({root_pid}) could not be read either; kills by that number are skipped{why}"
-                );
-            } else {
-                log::debug!(
-                    "{label}: the root's number ({root_pid}) could not be read; treating the root as not reaped{why}"
-                );
-            }
+    pub(crate) fn read(caller: TeardownCaller, root_pid: u32, proc: &crate::child::owned::OwnedChild) -> DropView {
+        DropView {
+            caller,
+            root_pid,
+            root: proc.state(),
         }
-        view
     }
 
-    /// The handle could not settle whether the root is still ours to act on, and nothing else did:
-    /// `Unknown`, or `Unpinned`.
+    /// The handle could not settle whether the root is still ours to act on: `Unknown`, or `Unpinned`.
     pub(crate) fn unsettled(&self) -> bool {
         matches!(self.root, RootState::Unknown(_) | RootState::Unpinned)
     }

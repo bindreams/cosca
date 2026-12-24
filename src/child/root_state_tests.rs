@@ -1,5 +1,5 @@
 //! The sync `Child` asks its own handle whether the root is still its child: [`RootState`]. The
-//! drop and the failed-spawn cleanup act on that answer, not on the root's start token alone.
+//! drop and the failed-spawn cleanup act on that answer alone.
 
 use crate::log_capture::warns_since;
 use crate::signal::RootState;
@@ -26,11 +26,48 @@ fn state_after_own_wait_is_unreaped_without_a_warn() {
     assert_eq!(warns_since(mark, ""), Vec::<String>::new());
 }
 
+/// An uncontained root reaped elsewhere, whose handle is refused every look: nothing shows what became
+/// of it. The teardown ends at the refused wait, says `Unknown` and warns once.
+///
+/// Mutant: a root whose number names no process is taken for reaped.
+#[skuld::test]
+fn a_teardown_of_an_uncontained_root_whose_every_look_is_refused_is_unknown() {
+    use crate::child::owned::teardown::Disposition;
+    use crate::containment::dispatch::TeardownCaller;
+    use crate::error::ChildFate;
+    use crate::os_process::fake::ReapAnswer;
+
+    crate::log_capture::install();
+    let mut child = crate::test_child::command(Console::Hidden)
+        .args(["true"])
+        .spawn()
+        .expect("spawn");
+    crate::test_child::reaped_elsewhere::reap_behind(child.pid());
+    let fake = child.proc.script_over(|f| {
+        f.peeks([Err(std::io::Error::other("forced peek failure"))])
+            .reaps([ReapAnswer::Err(std::io::ErrorKind::PermissionDenied)])
+    });
+
+    let mark = crate::log_capture::mark();
+    let torn = child.tear_down(TeardownCaller::Drop, Disposition::Leave);
+    // Already torn down: `Drop` must not do it again.
+    child.kill_on_drop = false;
+
+    fake.assert_peeks_exhausted();
+    assert_eq!(torn.fate, ChildFate::Unknown);
+    let warns = warns_since(mark, "");
+    assert_eq!(warns.len(), 1, "one warn for the event: {warns:?}");
+    assert!(
+        warns[0].contains("RootState::Unknown") && warns[0].contains("the wait failed"),
+        "{warns:?}"
+    );
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
     use crate::containment::unix::fault::record_kill_group;
-    use crate::send_log::{Capture, GroupStep, Route, Via};
+    use crate::send_log::{Capture, Via};
     use crate::signal::Sig;
     use crate::test_child::pid_reuse::{in_fresh_pid_ns, reap_behind_and_reuse, sigusr1_and_wait};
     use crate::test_groups::namespaces;
@@ -58,23 +95,20 @@ mod linux {
         (child, writer)
     }
 
-    /// A process-group child reaped behind its back, its pid reused, and the number read as the
-    /// child's own identity (a same-tick reuse): the number still reads as the root, so only the
-    /// child's own pidfd shows the reap. The drop sends no `killpg` by the group's number.
+    /// A process-group child reaped behind its back, and its pid reused: the child's own pidfd shows
+    /// the reap. The drop sends no `killpg` by the group's number.
     ///
     /// Mutant: the drop takes no evidence from the handle (`DropView::read` ignores
     /// `proc.state()`).
-    fn drop_after_foreign_reap_and_same_tick_reuse_body() {
+    fn drop_after_foreign_reap_and_reuse_body() {
         let recorder = record_kill_group();
-        let (mut child, writer) = session_blocker();
+        let (child, writer) = session_blocker();
         assert!(
             child.tree.signals_a_group_for_test(),
             "the test needs a group named by the root's pid, which ContainMode::Session makes"
         );
-        let root = child.id().expect(crate::test_child::IDENTITY_READ);
         drop(writer);
-        let reuser = reap_behind_and_reuse(root.pid());
-        child.proc.number_reads_always(crate::identity::Resolved::Found(root));
+        let reuser = reap_behind_and_reuse(child.pid());
 
         drop(child);
 
@@ -90,15 +124,15 @@ mod linux {
         );
     }
     in_fresh_pid_ns!(
-        namespaces_sync_pgroup_drop_after_foreign_reap_and_same_tick_reuse_sends_no_killpg,
-        fixture_sync_pgroup_drop_root_reads_as_reuser_driver,
-        fixture_sync_pgroup_drop_root_reads_as_reuser_init,
-        drop_after_foreign_reap_and_same_tick_reuse_body
+        namespaces_sync_pgroup_drop_after_foreign_reap_and_reuse_sends_no_killpg,
+        fixture_sync_pgroup_drop_reuse_driver,
+        fixture_sync_pgroup_drop_reuse_init,
+        drop_after_foreign_reap_and_reuse_body
     );
 
     /// A peek that fails on the root's own pidfd cannot show the root is reaped or not: the drop
     /// names `RootState::Unknown`, skips the channels that name the tree by the root's number, and
-    /// still kills the root, through its pidfd.
+    /// still kills the root, through its pidfd, and reaps it.
     ///
     /// Mutant: `Unknown` is taken as `Reaped` (no root kill, and the log names no `Unknown`).
     #[skuld::test]
@@ -119,6 +153,7 @@ mod linux {
 
         fake.assert_peeks_exhausted();
         blocker.assert_killed();
+        assert!(!crate::test_child::is_unreaped_child(pid), "the drop reaped the root");
         assert!(
             crate::log_capture::contains_since(mark, "RootState::Unknown"),
             "the drop must name the unknown root state"
@@ -141,12 +176,10 @@ mod linux {
         );
     }
 
-    /// The records are labelled by the caller: a failed spawn's cleanup does not call itself a drop,
-    /// in the warn or in the read's `debug` line.
+    /// The warn is labelled by the caller: a failed spawn's cleanup does not call itself a drop.
     ///
-    /// Mutants: the report hardcodes "Child::drop"; `DropView::read` hardcodes "Child::drop"; the
-    /// cleanup leaves the handle armed, so its drop warns "already reaped" about a `Child` the
-    /// caller never received.
+    /// Mutants: the report hardcodes "Child::drop"; the cleanup leaves the handle armed, so its drop
+    /// warns "already reaped" about a `Child` the caller never received.
     ///
     /// Over a kernel without `PIDFD_SIGNAL_PROCESS_GROUP`, so the failed peek skips the group's kill
     /// and the root is killed alone through its handle; with the flag the recorder stops the only kill.
@@ -158,29 +191,20 @@ mod linux {
         // Released once the cleanup's root kill returned, before its reap.
         let blocker = crate::child::spawn::fault::release_between_kill_and_wait(writer);
         let mark = crate::log_capture::mark();
-        // The number is unreadable too, so the read says so in a `debug` line of its own.
-        let fake = child.proc.script_over(|f| {
-            f.peeks([Err(std::io::Error::other("forced peek failure"))])
-                .number_reads([(
-                    crate::identity::Resolved::Unknown,
-                    crate::identity::UnknownCause::default(),
-                )])
-        });
+        let fake = child
+            .proc
+            .script_over(|f| f.peeks([Err(std::io::Error::other("forced peek failure"))]));
 
         let err = crate::child::spawn::finish_elevated(child, Err(crate::error::Error::Io(std::io::Error::other("w"))))
             .expect_err("the spawn fails");
 
         fake.assert_peeks_exhausted();
-        fake.assert_number_reads_exhausted();
         blocker.assert_killed();
         // The cleanup's error and the Unknown warn report it; the handle it drops afterwards is
         // disarmed and says nothing more.
         let warns = warns_since(mark, "");
         assert_eq!(warns.len(), 1, "{warns:?} ({err:?})");
         assert!(warns[0].starts_with("finish_elevated:"), "{warns:?}");
-        let read = crate::log_capture::records_since_on_current_thread(mark, "could not be read either");
-        assert_eq!(read.len(), 1, "{read:?}");
-        assert!(read[0].1.starts_with("finish_elevated:"), "{read:?}");
     }
 
     /// The cleanup's records are worded from the read that stopped the tree's kill: the look saw the root
@@ -251,52 +275,8 @@ mod linux {
         );
     }
 
-    /// With the root's number unreadable too, the debug line does not claim the root is treated as
-    /// not reaped: its handle could not say, and the number-named kills are skipped. The root is killed and
-    /// reaped with nothing sent by its group's number: from 6.9 with its group through its pidfd, below it alone.
-    ///
-    /// Mutants: the line keeps its "treating the root as not reaped" text; the group is killed by its number.
-    #[skuld::test]
-    fn an_unknown_root_with_an_unreadable_number_does_not_claim_not_reaped() {
-        crate::log_capture::install();
-        let (mut child, writer) = session_blocker();
-        let blocker = crate::child::spawn::fault::release_at_drop_kill(writer);
-        let mark = crate::log_capture::mark();
-        let fake = child.proc.script_over(|f| {
-            f.peeks([Err(std::io::Error::other("forced peek failure"))])
-                .number_reads([(
-                    crate::identity::Resolved::Unknown,
-                    crate::identity::UnknownCause::default(),
-                )])
-        });
-        let pid = child.pid();
-        let sends = Capture::start();
-
-        drop(child);
-
-        fake.assert_peeks_exhausted();
-        fake.assert_number_reads_exhausted();
-        let steps = sends.group_steps();
-        assert!(
-            !steps.iter().any(|s| matches!(s, GroupStep::Group(Route::Number, _))),
-            "nothing went by the group's number: {steps:?}"
-        );
-        blocker.assert_killed();
-        assert!(!crate::test_child::is_unreaped_child(pid), "the drop reaped the root");
-        assert!(
-            !crate::log_capture::contains_since(mark, "treating the root as not reaped"),
-            "{:?}",
-            crate::log_capture::records_since(mark, "number")
-        );
-        assert!(
-            crate::log_capture::contains_since(mark, "could not be read either; kills by that number are skipped"),
-            "the line must say what happens instead: {:?}",
-            crate::log_capture::records_since(mark, "number")
-        );
-    }
-
-    /// The same read, for a failed spawn's cleanup: the tree kill is skipped and the tree is not
-    /// marked killed, so a later drop still warns about what was left.
+    /// A root whose handle cannot say whether it was reaped: the tree kill is
+    /// skipped and the tree is not marked killed, so a later drop still warns about what was left.
     ///
     /// Mutant: the skip marks the tree killed (or runs the kill, which marks it).
     #[skuld::test]
@@ -309,7 +289,6 @@ mod linux {
         let view = crate::containment::DropView::read(
             crate::containment::dispatch::TeardownCaller::Drop,
             child.pid(),
-            child.id,
             &child.proc,
         );
         fake.assert_peeks_exhausted();
