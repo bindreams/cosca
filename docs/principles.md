@@ -55,9 +55,11 @@ something it killed warn once past 1 s, as the drop's does, each naming what it 
   root to exit before the second sweep of its tree, then settles the reap as every failed spawn's
   teardown does);
 - on macOS, the wait for the killed holders of the fd marker of a child with no unique id, the child
-  among them when it held the marker, and of a start-suspended child whose start failed after its
-  program may have started, once the child itself is reaped (`wait_for_killed_holders` in
-  [`spawn.rs`](../src/child/spawn.rs)): a holder slow to finish exiting holds it;
+  among them when it held the marker, and for the killed tree (the marker's holders, or the
+  descendants of a tree walk's root with no marker) of a start-suspended child whose start failed
+  after its program may have started, and of a child that failed its identity check, once the child
+  itself is reaped (`wait_for_killed_members` in [`spawn.rs`](../src/child/spawn.rs)): a member slow
+  to finish exiting holds it;
 - on Linux, the wait for a child it killed that its status channel showed never ran the program
   ([`conclude`](../src/child/spawn/fork_spawn/linux.rs)), after `spawn_lock` is released;
 - on Linux, the wait for an elevation front its leaf's kill ended, in the teardown after the handle
@@ -70,9 +72,9 @@ drain do on Unix: it takes the wait as an argument and warns before it if what i
 ended within the threshold.
 
 What the spawn waits for on the pool is bounded by the child's own progress: the clone itself (the
-kernel holds the parent until the child's `exec` or exit) completes at `exec`, so a child stopped or
-stuck in D state between the clone and `exec` holds the pool thread. Cosca's placement report is a
-record on the status channel the spawn reads when the clone returns: it waits for nothing. A Linux
+kernel holds the parent until the child's `exec` or exit) completes at `exec`, so a child stopped by
+`SIGSTOP`, or stuck in D state, between the clone and `exec` holds the pool thread. Cosca's placement
+report is a record on the status channel the spawn reads when the clone returns: it waits for nothing. A Linux
 held spawn's clone does not wait for `exec`: the spawn waits instead for the child to reach its hold
 ([`await_move`](../src/child/spawn/moved_channel.rs)), bounded by the child's progress through its
 steps as the clone is, after `spawn_lock` is released, and reads the placement report once the child
@@ -284,7 +286,9 @@ cleanup of an abandoned spawn does the same while its child is unreaped, and sen
 reaped child nothing. The cleanup of a spawn that fails at its identity read sends the group
 nothing, whatever the root's state. These last two `warn` once that members of the root's process
 group may be left running. On macOS, which has no exact kill of a group, the cleanup of a group
-root whose spawn fails at its identity read warns the same.
+root whose spawn fails at its identity read warns the same; if the root is contained with an fd
+marker, the marker's holders are killed first, by their own identities. A tree walk's root with no
+marker has its descendants killed first instead, by a walk from the unique id the child reported.
 On Linux a member's identity is told through a pidfd on every kernel (its inode on 6.9+), so a
 member whose own `pidfd_open` fails (`EMFILE`) is not signalled: it is reported unassessable, and the
 other members are signalled. Where `pidfd_open` is refused, the group cannot be listed. A member

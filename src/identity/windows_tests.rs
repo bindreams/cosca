@@ -739,6 +739,26 @@ fn a_refusal_on_a_handle_without_terminate_or_synchronize_is_the_exit_once_the_c
     );
 }
 
+// in_job =====
+
+/// [`HostKernel`] answers membership of the job it is asked about: `true` for a live member, `false`
+/// for a live process outside it.
+#[skuld::test]
+fn the_host_tells_a_member_of_a_job_from_a_process_outside_it() {
+    use crate::identity::Kernel as _;
+    use std::os::windows::io::AsRawHandle as _;
+
+    let member = spawn_blocked_child();
+    let outsider = spawn_blocked_child();
+    let job = crate::containment::windows::JobHandle::create_empty_for_test();
+    job.assign_for_test(member.as_raw_handle())
+        .expect("assign the member to the job");
+    let raw_job = windows::Win32::Foundation::HANDLE(job.handle().as_raw_handle());
+
+    assert_eq!(HostKernel.in_job(handle_of(&member), raw_job), Ok(true));
+    assert_eq!(HostKernel.in_job(handle_of(&outsider), raw_job), Ok(false));
+}
+
 // order key =====
 
 fn order_key_of(id: crate::identity::ProcessId) -> crate::identity::OrderKey {
