@@ -378,9 +378,9 @@ impl Child {
     /// (errors `Unsupported` otherwise — use [`kill`](Child::kill) for a lone process).
     ///
     /// As the sync [`Child::kill_tree`](crate::Child::kill_tree): same `Ok`, errors and stated limits.
-    /// The kill is sent on the calling thread; the wait for the members, the root and the drain edge
-    /// is awaited, blocking no runtime thread. [`send_kill_tree`](Self::send_kill_tree) is the call
-    /// that only sends.
+    /// The kill is sent on the calling thread, which it blocks while another call is sending to this tree;
+    /// the wait for the members, the root and the drain edge is awaited.
+    /// [`send_kill_tree`](Self::send_kill_tree) is the call that only sends.
     ///
     /// Dropping the future after the kill was sent leaves the members killed and stops only the
     /// wait; what the handle's drop then waits for is stated on
@@ -399,7 +399,7 @@ impl Child {
     }
 
     /// As the sync [`Child::kill_tree_timeout`](crate::Child::kill_tree_timeout), awaited; `timeout` is counted on
-    /// tokio's clock.
+    /// tokio's clock. The kill is sent as [`kill_tree`](Self::kill_tree) sends it.
     ///
     /// # Runtime
     ///
@@ -417,8 +417,9 @@ impl Child {
 
     /// [`kill_tree`](Self::kill_tree) that sends and does not wait, as the sync
     /// [`Child::send_kill_tree`](crate::Child::send_kill_tree) does: `Ok` says every member was
-    /// reached, not that any has exited. It blocks no runtime thread; [`wait_tree`](Self::wait_tree)
-    /// waits where the mechanism has a drain edge.
+    /// reached, not that any has exited. It waits for no exit. It sends on the calling thread, which it
+    /// first blocks while another call is sending to this tree. [`wait_tree`](Self::wait_tree) waits
+    /// where the mechanism has a drain edge.
     pub fn send_kill_tree(&self) -> Result<(), Error> {
         self.inner.require_contained()?;
         self.inner.send_kill_tree_after("send_kill_tree", None)
@@ -449,6 +450,9 @@ impl Child {
     /// the action answers, with how its last prepared send went when it failed: the error is a
     /// [`StopError`](crate::stop::StopError), as for the sync call.
     ///
+    /// On Unix, the stop of a `TreeWalk` tree is sent on the calling thread, which it blocks while another
+    /// call is sending to this tree.
+    ///
     /// See [`terminate_tree_timeout`](Child::terminate_tree_timeout) to bound the waits.
     ///
     /// # Runtime
@@ -471,7 +475,8 @@ impl Child {
     /// end by `timeout` from the call's start. What [`terminate_timeout`](Child::terminate_timeout) says of the
     /// bound (which waits it covers, and that the proxy's start is not covered), of `wait_exit` and of the
     /// answers holds here, and so does what the sync
-    /// [`terminate_tree_timeout`](crate::Child::terminate_tree_timeout) says of a cgroup tree that has not frozen.
+    /// [`terminate_tree_timeout`](crate::Child::terminate_tree_timeout) says of a cgroup tree that has not frozen and
+    /// of a `TreeWalk` tree that another call is sending to. The wait for that other call blocks the thread.
     ///
     /// # Runtime
     ///

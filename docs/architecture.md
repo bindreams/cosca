@@ -138,8 +138,8 @@ What a child's cooperative stop sends is an action it stores, not a rule inside 
   `Process`, which has no stop action, takes the same `Deadline` in `kill_tree_timeout` and
   `graceful_shutdown_tree_timeout`: the untimed call's code with a deadline, the kill always sent, `TimedOut` at
   expiry, and nothing kept by the handle. `Child::kill_tree_timeout` is `kill_tree` with that `Deadline` on its
-  sweep's wait (`Swept::wait`). The send before it is not cut, including the wait for another call's kill of the
-  tree (`TreeKilled::claim`).
+  sweep's wait (`Swept::wait`). The sends are not cut, including the wait for another call's sends to the tree
+  (`TreeKilled::claim`).
 - **The proxy is a role, with one contract.** The console-event proxy is the host program, or the
   `cosca-ctrl-proxy` executable, started with the environment variable `__COSCA_HELPER=ctrl-proxy`. The
   variable, never the program's arguments, says a process is a helper: `cosca::init_helpers()`, first in
@@ -265,10 +265,10 @@ In order:
    in `Tree` or the drop teardown asks which mechanism it holds. The members a walk
    left stay in the settlement (`TreeKilled`, one lock), which asks the mechanism for the ones the
    call's own kill did not handle (`Contains::kill_left`: a walk kills them by identity, every other
-   mechanism hands the result back);
-   the cgroup leaf's awaitable steps go through `Contains::awaitable_release` from both the Linux
-   awaited drop teardown (`Tree::await_release_steps`) and `Release::wait_async`; every mechanism
-   answers it and only the leaf has steps. A mechanism's `Contains::kill` returns a `TreeKill`: its
+   mechanism hands the result back). It also keeps, for each running graceful shutdown, the list its
+   sweep may stand on. The cgroup leaf's awaitable steps go through `Contains::awaitable_release`
+   from both the Linux awaited drop teardown (`Tree::await_release_steps`) and `Release::wait_async`;
+   every mechanism answers it and only the leaf has steps. A mechanism's `Contains::kill` returns a `TreeKill`: its
    outcome with the members its own walk tried (`KillReport`, which the settlement takes whole, so it tries
    none of them again), and the identities of the members it reached, which `kill_tree` re-opens by identity, one
    at a time, to wait for each (then the root through its owner's handle, then the tree's own drain
