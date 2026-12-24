@@ -2,7 +2,7 @@
 //! release holds them.
 
 use super::session_tests::{linux_session, refused_kind};
-use super::Session;
+use super::{Boot, Session};
 use crate::error::SessionErrorKind;
 
 /// Every platform's form, on every host.
@@ -12,14 +12,14 @@ use crate::error::SessionErrorKind;
 fn each_platforms_session_has_its_stored_form() {
     let macos = Session {
         platform: "macos".into(),
-        boot: Some("8C4F2A51-3E0B-4D6A-9F27-6B1E0C5D7A93".into()),
+        boot: Some(Boot::Kernel("8C4F2A51-3E0B-4D6A-9F27-6B1E0C5D7A93".into())),
         pid_ns: None,
         time_ns: None,
         ..linux_session()
     };
     let windows = Session {
         platform: "windows".into(),
-        boot: Some("17".into()),
+        boot: Some(Boot::Kernel("17".into())),
         pid_ns: None,
         time_ns: None,
         ..linux_session()
@@ -27,13 +27,20 @@ fn each_platforms_session_has_its_stored_form() {
     let rows = [
         (
             linux_session(),
-            r#"{"v":4,"platform":"linux","boot":"36c39237-f06e-4e88-a74d-ea99d42b817c","pid_ns":4026531836,"time_ns":4026531834}"#,
+            r#"{"v":4,"platform":"linux","boot":{"kernel":"36c39237-f06e-4e88-a74d-ea99d42b817c"},"pid_ns":4026531836,"time_ns":4026531834}"#,
+        ),
+        (
+            Session {
+                boot: Some(Boot::Mounted("6edd7c2b-1b9f-4c1a-8a0e-0d3f7a2c9b51".into())),
+                ..linux_session()
+            },
+            r#"{"v":4,"platform":"linux","boot":{"mounted":"6edd7c2b-1b9f-4c1a-8a0e-0d3f7a2c9b51"},"pid_ns":4026531836,"time_ns":4026531834}"#,
         ),
         (
             macos,
-            r#"{"v":4,"platform":"macos","boot":"8C4F2A51-3E0B-4D6A-9F27-6B1E0C5D7A93"}"#,
+            r#"{"v":4,"platform":"macos","boot":{"kernel":"8C4F2A51-3E0B-4D6A-9F27-6B1E0C5D7A93"}}"#,
         ),
-        (windows, r#"{"v":4,"platform":"windows","boot":"17"}"#),
+        (windows, r#"{"v":4,"platform":"windows","boot":{"kernel":"17"}}"#),
     ];
     for (session, stored) in rows {
         assert_eq!(serde_json::to_string(&session).expect("serialize"), stored);

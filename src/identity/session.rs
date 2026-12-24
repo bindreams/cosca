@@ -8,6 +8,35 @@ use crate::error::{Error, SessionErrorKind};
 /// know. 1 to 3 were the formats of a record that held one id together with its session.
 pub(super) const SESSION_VERSION: u32 = 4;
 
+/// Which boot, and whose word that is.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "kebab-case")
+)]
+pub(super) enum Boot {
+    /// The kernel's own id: two that differ are two boots.
+    Kernel(String),
+    /// Linux: the id in a file mounted over the kernel's, as systemd-nspawn and LXC do. It names one start of a
+    /// container, so two that differ can be of one boot.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "only the Linux backend builds it")
+    )]
+    Mounted(String),
+}
+
+impl Boot {
+    /// The id itself, whoever says it.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn text(&self) -> &str {
+        match self {
+            Boot::Kernel(id) | Boot::Mounted(id) => id,
+        }
+    }
+}
+
 /// What ids written on this host are relative to: the format version, the platform, the boot, and on Linux the
 /// pid and time namespaces. Store one beside a batch of ids, read by the process that read the ids. The caller
 /// writes the file, atomically.
@@ -19,13 +48,16 @@ pub(super) const SESSION_VERSION: u32 = 4;
 ///
 /// | Platform | Boot | Namespaces |
 /// |---|---|---|
-/// | Linux | `/proc/sys/kernel/random/boot_id` | the inodes of `/proc/self/ns/pid` and `/proc/self/ns/time` |
+/// | Linux | `/proc/sys/kernel/random/boot_id`, and whether that is the kernel's file or one mounted over it | the inodes of `/proc/self/ns/pid` and `/proc/self/ns/time` |
 /// | macOS | the `kern.bootsessionuuid` sysctl | none |
 /// | Windows | the system's `BootId` | none |
 ///
 /// The time namespace counts only for ids keyed by start time (before Linux 6.9), and another one refuses them
 /// even if its clocks have the same offsets. The kernel can give a new namespace the inode number of a destroyed
 /// one, so equal numbers do not prove an equal namespace.
+///
+/// A boot id mounted over the kernel's is taken to be new at each start of its container, as systemd-nspawn and LXC
+/// make it. A fixed file mounted there makes two boots look like one.
 ///
 /// A Windows `BootId` counts the boots of one installation, so two hosts, clones of one image, and one host whose
 /// registry or disk was rolled back can have the same. An id of the other boot is then admitted, and names a
@@ -41,7 +73,7 @@ pub struct Session {
     /// The writer's [`std::env::consts::OS`].
     pub(super) platform: String,
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
-    pub(super) boot: Option<String>,
+    pub(super) boot: Option<Boot>,
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub(super) pid_ns: Option<u64>,
     /// `None` on a kernel without time namespaces too.
@@ -120,7 +152,11 @@ impl Session {
         } else if self.lacks_a_field_of(live) {
             Err(SessionErrorKind::Incomplete)
         } else if self.boot != live.boot {
-            Err(SessionErrorKind::ForeignBootSession)
+            // Only two ids of the kernel's own can show another boot.
+            match (&self.boot, &live.boot) {
+                (Some(Boot::Kernel(_)), Some(Boot::Kernel(_))) => Err(SessionErrorKind::ForeignBootSession),
+                _ => Err(SessionErrorKind::IncomparableBootSession),
+            }
         } else if self.pid_ns != live.pid_ns {
             Err(SessionErrorKind::ForeignPidNamespace)
         } else {

@@ -1,17 +1,20 @@
 //! Which stored sessions the current one admits, and what the current one is read from.
 
-use super::{Session, SESSION_VERSION};
+use super::{Boot, Session, SESSION_VERSION};
 use crate::error::{Error, SessionErrorKind};
 use crate::identity::Key;
 #[cfg(target_os = "linux")]
 use crate::test_groups::{namespaces, Group};
+
+const BOOT_ID: &str = "36c39237-f06e-4e88-a74d-ea99d42b817c";
+const OTHER_BOOT_ID: &str = "00000000-0000-0000-0000-000000000000";
 
 /// A Linux session, each field of its own.
 pub(in crate::identity) fn linux_session() -> Session {
     Session {
         version: SESSION_VERSION,
         platform: "linux".into(),
-        boot: Some("36c39237-f06e-4e88-a74d-ea99d42b817c".into()),
+        boot: Some(Boot::Kernel(BOOT_ID.into())),
         pid_ns: Some(4_026_531_836),
         time_ns: Some(4_026_531_834),
     }
@@ -47,7 +50,8 @@ fn an_equal_session_is_admitted() {
 
 /// Mutants: `admits` or `check` does not compare a field; a stored session that lacks a field is admitted; a
 /// missing boot is `ForeignBootSession`; a missing pid namespace is `ForeignPidNamespace`; the boot is compared
-/// before completeness.
+/// before completeness; a mounted boot id counts as the kernel's; only the boot id's text is compared; the pid
+/// namespace is compared before the boot.
 #[skuld::test]
 fn a_session_that_differs_in_one_field_or_lacks_it_is_refused_for_that_field() {
     let rows = [
@@ -59,8 +63,24 @@ fn a_session_that_differs_in_one_field_or_lacks_it_is_refused_for_that_field() {
             SessionErrorKind::ForeignPlatform,
         ),
         (
-            but(|s| s.boot = Some("00000000-0000-0000-0000-000000000000".into())),
+            but(|s| s.boot = Some(Boot::Kernel(OTHER_BOOT_ID.into()))),
             SessionErrorKind::ForeignBootSession,
+        ),
+        (
+            but(|s| s.boot = Some(Boot::Mounted(OTHER_BOOT_ID.into()))),
+            SessionErrorKind::IncomparableBootSession,
+        ),
+        // The same text under another source is not the same boot id.
+        (
+            but(|s| s.boot = Some(Boot::Mounted(BOOT_ID.into()))),
+            SessionErrorKind::IncomparableBootSession,
+        ),
+        (
+            but(|s| {
+                s.boot = Some(Boot::Mounted(OTHER_BOOT_ID.into()));
+                s.pid_ns = Some(4_026_532_417);
+            }),
+            SessionErrorKind::IncomparableBootSession,
         ),
         (but(|s| s.boot = None), SessionErrorKind::Incomplete),
         (
@@ -71,7 +91,7 @@ fn a_session_that_differs_in_one_field_or_lacks_it_is_refused_for_that_field() {
         // An incomplete session cannot say that its boot is another.
         (
             but(|s| {
-                s.boot = Some("00000000-0000-0000-0000-000000000000".into());
+                s.boot = Some(Boot::Kernel(OTHER_BOOT_ID.into()));
                 s.pid_ns = None;
             }),
             SessionErrorKind::Incomplete,
@@ -85,6 +105,23 @@ fn a_session_that_differs_in_one_field_or_lacks_it_is_refused_for_that_field() {
         );
         assert_eq!(refused_kind(&stored, &linux_session()), kind, "{stored:?}");
     }
+}
+
+/// A mounted boot id names one start of a container, so two that differ can be of one boot.
+///
+/// Mutants: only the stored side's source is looked at; every mounted boot id is refused.
+#[skuld::test]
+fn a_mounted_boot_id_cannot_show_another_boot() {
+    let live = but(|s| s.boot = Some(Boot::Mounted(BOOT_ID.into())));
+    for boot in [Boot::Kernel(OTHER_BOOT_ID.into()), Boot::Mounted(OTHER_BOOT_ID.into())] {
+        let stored = but(|s| s.boot = Some(boot));
+        assert_eq!(
+            stored.admits(&live, Key::for_test(1)),
+            Err(SessionErrorKind::IncomparableBootSession),
+            "{stored:?}"
+        );
+    }
+    assert_eq!(live.clone().admits(&live, Key::for_test(1)), Ok(()));
 }
 
 /// A time namespace shifts only start times, so it is each id's `check` that compares it.
@@ -131,8 +168,13 @@ fn the_comparisons_go_in_order_version_platform_completeness_boot_pid_namespace_
     assert_eq!(stored.admits(&live, key), Err(SessionErrorKind::ForeignPlatform));
     stored.platform.clone_from(&live.platform);
     assert_eq!(stored.admits(&live, key), Err(SessionErrorKind::Incomplete));
-    stored.boot = Some("00000000-0000-0000-0000-000000000000".into());
+    stored.boot = Some(Boot::Mounted(OTHER_BOOT_ID.into()));
     stored.pid_ns = Some(4_026_532_417);
+    assert_eq!(
+        stored.admits(&live, key),
+        Err(SessionErrorKind::IncomparableBootSession)
+    );
+    stored.boot = Some(Boot::Kernel(OTHER_BOOT_ID.into()));
     assert_eq!(stored.admits(&live, key), Err(SessionErrorKind::ForeignBootSession));
     stored.boot.clone_from(&live.boot);
     assert_eq!(stored.admits(&live, key), Err(SessionErrorKind::ForeignPidNamespace));
@@ -175,7 +217,8 @@ fn the_current_session_is_this_hosts() {
         let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").expect("read boot_id");
         let pid_ns = std::fs::metadata("/proc/self/ns/pid").expect("stat ns/pid").ino();
         assert_eq!(session.platform, "linux");
-        assert_eq!(session.boot.as_deref(), Some(boot.trim()));
+        // Mounted over the kernel's in an LXC or nspawn container.
+        assert_eq!(session.boot.as_ref().map(Boot::text), Some(boot.trim()));
         assert_eq!(session.pid_ns, Some(pid_ns));
         // Absent on a kernel without time namespaces.
         let time_ns = std::fs::metadata("/proc/self/ns/time").ok().map(|file| file.ino());
@@ -189,7 +232,7 @@ fn the_current_session_is_this_hosts() {
         assert!(out.status.success(), "sysctl -n kern.bootsessionuuid: {out:?}");
         let boot = String::from_utf8(out.stdout).expect("the boot session is UTF-8");
         assert_eq!(session.platform, "macos");
-        assert_eq!(session.boot.as_deref(), Some(boot.trim()));
+        assert_eq!(session.boot, Some(Boot::Kernel(boot.trim().into())));
         assert_eq!(session.pid_ns, None);
     }
     #[cfg(windows)]
@@ -198,7 +241,7 @@ fn the_current_session_is_this_hosts() {
         // `KUSER_SHARED_DATA.BootId`: the kernel's own copy, in the page it maps into every process.
         // SAFETY: the page is mapped at this address in every process, readable, and the field is a `u32`.
         let boot = unsafe { std::ptr::read_volatile((0x7FFE_0000_usize + 0x2C4) as *const u32) };
-        assert_eq!(session.boot, Some(boot.to_string()));
+        assert_eq!(session.boot, Some(Boot::Kernel(boot.to_string())));
         assert_eq!(session.pid_ns, None);
     }
 }
@@ -259,6 +302,46 @@ fn a_session_with_an_unreadable_file_names_the_file_and_the_cause() {
     }
 }
 
+/// Only a file on procfs is the kernel's own. A file mounted over it is on the filesystem it came from.
+///
+/// Mutants: every boot id is the kernel's; none is; `/proc` is asked, not the opened file; a refused `fstatfs` is
+/// taken for the kernel's.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_boot_id_is_the_kernels_only_on_procfs() {
+    use crate::identity::backend::{session_at, PID_NS_PATH, TIME_NS_PATH};
+    use std::path::Path;
+
+    let read = |boot_id: &Path| session_at(boot_id, PID_NS_PATH.as_ref(), TIME_NS_PATH.as_ref());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("boot_id");
+    std::fs::write(&file, format!("{BOOT_ID}\n")).expect("write");
+    let mounted = read(&file).expect("a session");
+    assert_eq!(mounted.boot, Some(Boot::Mounted(BOOT_ID.into())));
+    // Any file of procfs shows it: this one holds a UUID too.
+    let procfs = read("/proc/sys/kernel/random/uuid".as_ref()).expect("a session");
+    assert!(matches!(procfs.boot, Some(Boot::Kernel(_))), "got {procfs:?}");
+
+    let refused = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                crate::test_seccomp::deny_fstatfs_on_this_thread(libc::EPERM);
+                read(&file)
+            })
+            .join()
+            .expect("the filtered thread")
+    });
+    let Err(Error::Session { kind, detail, source }) = &refused else {
+        panic!("got {refused:?}");
+    };
+    assert_eq!(*kind, SessionErrorKind::Unreadable);
+    assert!(detail.contains(file.to_str().expect("UTF-8")), "{detail}");
+    assert!(
+        matches!(source.as_deref(), Some(Error::Io(e)) if e.raw_os_error() == Some(libc::EPERM)),
+        "got {source:?}"
+    );
+}
+
 /// A kernel without time namespaces has no such file, and every clock is the same.
 ///
 /// Mutant: the missing file is an error.
@@ -310,6 +393,7 @@ fn fixture_new_time_ns_outer() {
     let inner = crate::test_child::fixture_path!(fixture_new_time_ns_inner);
     let mut cmd = crate::test_child::fixture_command(inner);
     let (boot, pid_ns, time_ns) = (before.boot.unwrap(), before.pid_ns.unwrap(), before.time_ns.unwrap());
+    let boot = boot.text();
     cmd.env(OUTER_SESSION, format!("{boot} {pid_ns} {time_ns}"));
     crate::test_child::run_fixture_command(inner, cmd);
 }
@@ -324,14 +408,15 @@ fn fixture_new_time_ns_inner() {
     let [boot, pid_ns, time_ns] = outer.split(' ').collect::<Vec<_>>()[..] else {
         panic!("got {outer:?}");
     };
+    let live = Session::current().expect("this session");
+    assert_eq!(live.boot.as_ref().map(Boot::text), Some(boot));
     let outer = Session {
-        boot: Some(boot.into()),
+        boot: live.boot.clone(),
         pid_ns: Some(pid_ns.parse().expect("an inode")),
         time_ns: Some(time_ns.parse().expect("an inode")),
         ..Session::unscoped()
     };
-    let live = Session::current().expect("this session");
-    assert_eq!((&live.boot, live.pid_ns), (&outer.boot, outer.pid_ns));
+    assert_eq!(live.pid_ns, outer.pid_ns);
     assert_ne!(live.time_ns, outer.time_ns);
     outer.check().expect("a time namespace is for an id's check to refuse");
     assert_eq!(

@@ -50,6 +50,7 @@ use self::proc_read::ProcDir;
 use self::prove::Proof;
 use self::refusal::FailedCall;
 use super::probe::{classify_unreadable, SignalProbe};
+use super::session::Boot;
 use super::stat_parse::{parse_pgrp, parse_ppid, parse_starttime_jiffies, running_from_stat, Task};
 use super::{
     log_read_again, Candidate, Existence, GroupRead, Liveness, OrderedRead, ParentRead, RawPid, Resolved, Session,
@@ -987,8 +988,8 @@ pub(super) const PID_NS_PATH: &str = "/proc/self/ns/pid";
 pub(super) const TIME_NS_PATH: &str = "/proc/self/ns/time";
 
 /// The boot scopes the key, since the pidfs inodes and the clock ticks both start over with it. The pid namespace
-/// scopes the pid, since a container has the host's boot id and numbers its processes itself. The time namespace
-/// scopes a start time, since the namespace shifts the boot time it is counted from.
+/// scopes the pid, since a container numbers its processes itself, and most have the host's boot id. The time
+/// namespace scopes a start time, since the namespace shifts the boot time it is counted from.
 ///
 /// No `hidepid` mount hides a task's own `/proc` entries from it.
 pub(super) fn session() -> Result<Session, Error> {
@@ -1004,14 +1005,7 @@ pub(super) fn session_at(
     use super::session::unreadable;
     use std::os::unix::fs::MetadataExt as _;
 
-    let boot = std::fs::read_to_string(boot_id).map_err(|e| unreadable(boot_id.display(), e))?;
-    let boot = boot.trim();
-    // A container runtime that binds `/dev/null` over the file makes the read succeed, and an empty id would
-    // equal the next boot's.
-    if boot.is_empty() {
-        let empty = std::io::Error::new(std::io::ErrorKind::InvalidData, "the file is empty");
-        return Err(unreadable(boot_id.display(), empty));
-    }
+    let boot = boot_at(boot_id).map_err(|e| unreadable(boot_id.display(), e))?;
     let pid_ns = std::fs::metadata(pid_ns)
         .map_err(|e| unreadable(pid_ns.display(), e))?
         .ino();
@@ -1022,11 +1016,36 @@ pub(super) fn session_at(
         Err(e) => return Err(unreadable(time_ns.display(), e)),
     };
     Ok(Session {
-        boot: Some(boot.to_owned()),
+        boot: Some(boot),
         pid_ns: Some(pid_ns),
         time_ns,
         ..Session::unscoped()
     })
+}
+
+/// The boot id in the file at `path`, and whether that is the kernel's own file: it is on procfs, and one mounted
+/// over it is on the filesystem it came from. Both are asked of one open file.
+fn boot_at(path: &std::path::Path) -> std::io::Result<Boot> {
+    use std::io::Read as _;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut id = String::new();
+    file.read_to_string(&mut id)?;
+    let id = id.trim();
+    // A container runtime that binds `/dev/null` over the file makes the read succeed, and an empty id would
+    // equal the next boot's.
+    if id.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the file is empty",
+        ));
+    }
+    let boot = if rustix::fs::fstatfs(&file)?.f_type == rustix::fs::PROC_SUPER_MAGIC {
+        Boot::Kernel
+    } else {
+        Boot::Mounted
+    };
+    Ok(boot(id.to_owned()))
 }
 
 /// The inode of this process's own pidfd: `Some` on pidfs, `None` where pidfds have none.

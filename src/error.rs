@@ -119,6 +119,12 @@ pub enum SessionErrorKind {
     /// The ids were stored in another boot. A key of that boot can be another process's in this one.
     #[error("stored in another boot")]
     ForeignBootSession,
+    /// Linux: the boot ids differ, but at least one is not the kernel's own: a container runtime (systemd-nspawn,
+    /// LXC) mounted a file over it. The ids are of an earlier start of this container, or of this same boot, stored
+    /// on the host, in another container or under another mount of `/proc`; cosca cannot tell which. Forget them only
+    /// if your program knows that nothing outside this container, or under another `/proc` in it, uses its file.
+    #[error("stored under a boot id that cannot be compared with the current one")]
+    IncomparableBootSession,
     /// Linux: the ids were stored in another pid namespace, where a pid names another process.
     #[error("stored in another pid namespace")]
     ForeignPidNamespace,

@@ -175,7 +175,8 @@
 //! - `fstatfs` on a pidfd is how 6.9+ is told, and so how an identity is read. A refusal is not
 //!   `Unsupported`: [`Process::open`] is [`Error::Io`](error::Error::Io) naming `pidfs_ino`, and an
 //!   identity read is unknown, so a spawned child has no [`id`](Child::id) and a containment that
-//!   needs one fails the spawn.
+//!   needs one fails the spawn. [`Session::current`](identity::Session::current) asks it of the boot
+//!   id's file too, and a refusal there is [`Error::Session`](error::Error::Session) with `Unreadable`.
 //! - `pidfd_send_signal` (5.1) makes the kill and terminate of a child or an open process, and the
 //!   sends a group's `_tree` forms make through a pidfd. A refused send is never repeated by the
 //!   process's number, so the child keeps running. A filter that answers `EPERM` gives the errno

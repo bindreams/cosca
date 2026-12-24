@@ -7,7 +7,7 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 
 use super::nt_query::{read_whole, Asked};
 use crate::error::Error;
-use crate::identity::session::unreadable;
+use crate::identity::session::{unreadable, Boot};
 use crate::identity::Session;
 
 const CALL: &str = "NtQueryInformationProcess(ProcessTelemetryIdInformation)";
@@ -44,7 +44,7 @@ fn session_from(ask: impl FnMut(&mut [usize], u32) -> Asked) -> Result<Session, 
         .and_then(|reply| boot_id_in(reply.bytes()))
         .map_err(|e| unreadable("the system's BootId", e))?;
     Ok(Session {
-        boot: Some(boot.to_string()),
+        boot: Some(Boot::Kernel(boot.to_string())),
         ..Session::unscoped()
     })
 }
