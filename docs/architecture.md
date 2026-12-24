@@ -274,9 +274,15 @@ In order:
    at a time, to wait for each (then the root through its owner's handle, then the tree's own drain
    edge, where its kill landed on one). The member wait tells whether each process the kill reached has been
    reported exited; the edge, whether anything is left in the tree, a process forked after the listing included. A
-   `kill_tree` of a tree already killed waits for those of the same members that no wait has seen exit
-   (`ReachedMembers`, which the tree owns and each wait borrows), and for the edge where it proves the
-   tree empty. A member the kill identified whose later open shows only that some process holds its pid
+   `kill_tree` of a tree already killed answers for what the kills left (`KillRemainder`, which the tree owns
+   and each wait borrows), and for the edge where it proves the tree empty. The record holds the members reached
+   that no wait has seen exit, those a cgroup leaf could not place after its kill, what no later call can look
+   for, and whether the root could not be placed. `Tree::kill` and `Tree::kill_unsettled` record each kill
+   before they hand it out, so before its settlement, which adds the members it kills again. No send reads the
+   record. The mechanism places what is left to place, once in each call that waits
+   (`Contains::place`), before the wait; the wait places nothing. A kill's own call takes what it finds outside the
+   leaf to have left before the kill. A later call cannot, so there only an exit settles it.
+   A member the kill identified whose later open shows only that some process holds its pid
    (`OpenFailure::HolderHidden`) is left to such an edge: a drain settles it, and without one the refusal
    is in the answer. The async `kill_tree`s and the async `graceful_shutdown_tree`
    escalations await the same wait (`KillWait::wait_async`, which shares everything but the awaited calls
@@ -318,7 +324,7 @@ In order:
    command's `Command::on_lookup_error`), and the child gets the file found. A name with a `/` goes to the
    child as written, and nothing looks it up: the child's `chdir` and exec give the error. A
    spawn checks what its caller wrote once, at its entry and before anything is opened or searched
-   (`child::spawn::ensure_deliverable`): the environment pairs and, on Unix, a NUL in every field, named as the
+   (`child::spawn::ensure_deliverable`): the environment calls and, on Unix, a NUL in every field, named as the
    caller named it. `find` checks the entries of the `Env` it is handed, the public environment type, which also says what a read, a set and a removal of a
    duplicated name do. Elevation's detection
    of its front (`sudo`, `doas`, `pkexec`) on this process's `PATH` calls `lookup::find` too: a miss

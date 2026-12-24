@@ -384,13 +384,15 @@ impl Child {
     /// call waits until it exits. [`wait_tree_timeout`](Child::wait_tree_timeout) answers
     /// `MembersRemain` at its deadline instead.
     ///
-    /// On a cgroup leaf the root's place is read once, when the drain is seen, and the answer is kept. A
-    /// root another process moves across the leaf's boundary around that read is a stated limit: one moved
+    /// On a cgroup leaf the root's place is read once, when the drain is seen, and a root found in the leaf is recorded
+    /// as ended. A root another process moves across the leaf's boundary around that read is a stated limit: one moved
     /// into the leaf before the read is waited for until it exits, though nothing killed it, and so is one
-    /// moved out again after the read. The answer is kept, so later calls on this handle (this one,
+    /// moved out again after the read. The record is kept, so later calls on this handle (this one,
     /// [`kill_tree`](Child::kill_tree), [`graceful_shutdown_tree`](Child::graceful_shutdown_tree)) wait for
     /// that root too. [`kill`](Child::kill) from another thread reaches the root through its pidfd;
-    /// [`wait_tree_timeout`](Child::wait_tree_timeout) answers `MembersRemain` at its deadline.
+    /// [`wait_tree_timeout`](Child::wait_tree_timeout) answers `MembersRemain` at its deadline. A root found outside
+    /// the leaf is not recorded: this call does not wait for it, and a later `kill_tree` still answers for one that an
+    /// earlier kill could not place.
     ///
     /// # Limit (Windows)
     ///
@@ -400,8 +402,9 @@ impl Child {
     /// while such a member is still finishing its exit: a live member is always in the Job's list, so
     /// this holds only during its exit. A later wait on the same Job whose count of processes ever
     /// (`TotalProcesses`) has not changed since a confirmation answers from that count, so a skipped
-    /// member is not looked for again. A [`kill_tree`](Child::kill_tree) that makes the kill names a member that
-    /// refuses its listing, drained or not, but one that refuses only afterwards only when it does not see the drain.
+    /// member is not looked for again. A [`kill_tree`](Child::kill_tree) names a member that
+    /// refused its kill's listing, drained or not, but one that refuses only afterwards only when it does not see the
+    /// drain.
     pub fn wait_tree(&self) -> Result<crate::containment::TreeDrain, Error> {
         let drain = self.tree.wait_drained(None)?;
         if self.root_report_follows(drain)? {

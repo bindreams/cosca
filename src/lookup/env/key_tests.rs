@@ -1,8 +1,8 @@
 use super::*;
 use std::ffi::OsString;
 
-/// Keys longer than `i32::MAX` units are compared in pieces; small pieces must give the same
-/// answer as one whole-string call.
+/// A name longer than a piece is compared in several; small pieces must give the same answer as one
+/// that holds the whole name.
 #[skuld::test]
 fn chunked_comparison_matches_whole_string_comparison() {
     let keys: Vec<Vec<u16>> = [
@@ -22,16 +22,16 @@ fn chunked_comparison_matches_whole_string_comparison() {
     .iter()
     .map(|s| s.encode_utf16().collect())
     .collect();
+    fn in_pieces<const N: usize>(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
+        cmp_ignore_case::<N>(a.iter().copied(), b.iter().copied())
+    }
     for a in &keys {
         for b in &keys {
-            let whole = cmp_ignore_case(a, b, MAX_CHUNK);
-            for chunk in 1..=3 {
-                assert_eq!(
-                    cmp_ignore_case(a, b, chunk),
-                    whole,
-                    "{a:?} vs {b:?} in chunks of {chunk}"
-                );
-            }
+            assert!(a.len() < PIECE && b.len() < PIECE, "{a:?} and {b:?} fit one piece");
+            let whole = in_pieces::<PIECE>(a, b);
+            assert_eq!(in_pieces::<1>(a, b), whole, "{a:?} vs {b:?} in pieces of 1");
+            assert_eq!(in_pieces::<2>(a, b), whole, "{a:?} vs {b:?} in pieces of 2");
+            assert_eq!(in_pieces::<3>(a, b), whole, "{a:?} vs {b:?} in pieces of 3");
         }
     }
 }

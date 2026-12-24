@@ -417,6 +417,9 @@ mod tree;
 #[path = "containment/tree_kill.rs"]
 pub(crate) mod tree_kill;
 
+#[path = "containment/kill_remainder.rs"]
+pub(crate) mod kill_remainder;
+
 #[cfg(target_os = "linux")]
 #[path = "containment/tree_freeze.rs"]
 mod tree_freeze;

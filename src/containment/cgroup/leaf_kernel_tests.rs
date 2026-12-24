@@ -57,7 +57,7 @@ fn a_leaf_pins_the_members_it_lists_through_the_kernel_it_was_given() {
         "a member that could not be pinned is not listed: {listed:?}"
     );
     assert_eq!(unobserved.len(), 1, "it is reported: {unobserved:?}");
-    assert_eq!(unobserved[0].pid, Some(STATED), "{unobserved:?}");
+    assert_eq!(unobserved[0].pid(), Some(STATED), "{unobserved:?}");
 }
 
 /// The leaf's kill does not report a root its listing could not pin as a member whose exit cannot be
@@ -90,7 +90,7 @@ fn a_root_the_kills_listing_could_not_pin_is_not_reached_and_not_unobserved() {
         crate::containment::RootReach::NotReached,
         "a root the listing could not pin is not reached"
     );
-    let unobserved: Vec<Option<u32>> = wait.unobserved_for_test().iter().map(|unnamed| unnamed.pid).collect();
+    let unobserved: Vec<Option<u32>> = wait.unobserved_for_test().iter().map(|unnamed| unnamed.pid()).collect();
     assert_eq!(unobserved, [Some(member)], "only the member is unobserved");
 }
 
@@ -160,7 +160,7 @@ fn the_leafs_kill_reached_a_hidden_root_and_names_a_root_it_cannot_place() {
             "the kill landed: {sent:?}"
         );
         assert_eq!(wait.root_reach(), reach, "errno {errno}");
-        let named: Vec<Option<u32>> = wait.unobserved_for_test().iter().map(|unnamed| unnamed.pid).collect();
+        let named: Vec<Option<u32>> = wait.unobserved_for_test().iter().map(|unnamed| unnamed.pid()).collect();
         assert_eq!(named, unobserved, "errno {errno}");
 
         let (sent, wait) = Contains::send_kill(&leaf, Some(&root)).split();
@@ -192,7 +192,7 @@ fn the_leafs_kill_reached_a_root_whose_exit_was_seen_without_placing_it() {
     let (_, wait) = Contains::kill(&leaf, Some(&seen)).split();
 
     assert_eq!(wait.root_reach(), crate::containment::RootReach::Reached);
-    let named: Vec<Option<u32>> = wait.unobserved_for_test().iter().map(|unnamed| unnamed.pid).collect();
+    let named: Vec<Option<u32>> = wait.unobserved_for_test().iter().map(|unnamed| unnamed.pid()).collect();
     assert!(named.is_empty(), "nothing is unobserved: {named:?}");
 }
 
@@ -226,7 +226,7 @@ fn the_leafs_kill_reached_a_root_reaped_by_another() {
         crate::containment::RootReach::Reached,
         "a reaped root was in the tree"
     );
-    let named: Vec<Option<u32>> = wait.unobserved_for_test().iter().map(|unnamed| unnamed.pid).collect();
+    let named: Vec<Option<u32>> = wait.unobserved_for_test().iter().map(|unnamed| unnamed.pid()).collect();
     assert!(named.is_empty(), "nothing is unobserved: {named:?}");
 }
 

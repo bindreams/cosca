@@ -258,7 +258,8 @@ fn a_mapping_on_its_own_number_survives_the_mark() {
     let listing = FdListing::open();
     steps.close_inherited(listing.expect("the listing"));
     // The spawn closes the parent's copy: the pipe reads EOF once the child is done with its own.
-    let started = super::spawn_sh(&format!("echo mapped >&{mapped_fd}"), steps).expect("spawn");
+    // Through `/dev/fd`: dash's `>&` takes one digit, and the number depends on what the harness has open.
+    let started = super::spawn_sh(&format!("echo mapped > /dev/fd/{mapped_fd}"), steps).expect("spawn");
     assert_eq!(super::exit_code(&started), Some(0));
     assert_eq!(
         line_from(mapped_read),

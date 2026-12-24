@@ -89,7 +89,7 @@ impl JobHandle {
     }
 
     /// Terminate every process in the job. The handle stays open, so the job can still be
-    /// waited on ([`wait_drained`](JobHandle::wait_drained)) and disarmed; it closes in `Drop`.
+    /// waited on ([`wait_drained_past`](JobHandle::wait_drained_past)) and disarmed; it closes in `Drop`.
     ///
     /// Returns the `TerminateJobObject` failure rather than only logging it: a caller that is
     /// told teardown succeeded while the tree is still running has no way to notice, and the
@@ -213,7 +213,7 @@ impl JobHandle {
     /// that handle, which is then closed, so no handle is held per member. It is read before
     /// `TerminateJobObject`: the job's list is empty on its first read after the kill, whether or not
     /// the members have exited, so a list read after the kill would miss them. A member that exited
-    /// naturally can be named by a listing begun before its exit, so [`wait_drained_raw`] lists again
+    /// naturally can be named by a listing begun before its exit, so [`wait_drained_past`] lists again
     /// and a drain is only an empty listing. `root`, the root's pid, is left out: its owner waits for
     /// it. A member that cannot be named, or the listing itself failing, is returned as an error
     /// saying its exit cannot be observed, with its pid where it has one; the kill goes ahead
@@ -351,10 +351,7 @@ impl Gap {
 /// A failed listing of the job's members before a kill: `detail` says which, and that the members it
 /// would have named cannot be waited for.
 fn unlisted(detail: &str, cause: io::Error) -> Unnamed {
-    Unnamed::nameless(crate::error::Error::Unassessable {
-        detail: detail.to_owned(),
-        source: Some(crate::error::Error::io_cause(cause)),
-    })
+    Unnamed::nameless(detail.to_owned(), Some(crate::error::Error::io_cause(cause)))
 }
 
 /// `OpenProcess` for what proving membership and reading the identity need, and no more:
@@ -1160,7 +1157,7 @@ pub(crate) fn assign_held(proc_handle: std::os::windows::io::RawHandle, kernel: 
 }
 
 /// Read the job's LIVE member pids via `QueryInformationJobObject(JobObjectBasicProcessIdList)`
-/// — the authoritative, always-fresh source `wait_drained` re-consults every round, independent
+/// — the authoritative, always-fresh source `wait_drained_past` re-consults every round, independent
 /// of any completion-port message. Grows the buffer and retries (no bound on retries: a job
 /// that keeps growing needs an ever-larger buffer, but capping this would silently under-report
 /// live membership rather than fail loudly).
@@ -1276,19 +1273,12 @@ impl JobHandle {
     ///
     /// `deadline`: `None` is no deadline (see [`crate::wait::remaining`]). No interval is chosen
     /// anywhere in this path: every round blocks in one `WaitForMultipleObjects` call for exactly
-    /// the caller's own remaining time. What a deadline answers is stated at [`wait_drained_raw`].
+    /// the caller's own remaining time. What a deadline answers is stated at [`wait_drained_past`].
     ///
     /// The async drain runs the same rounds (`drain_round`) and awaits each
     /// round's handles where this blocks on them.
-    pub(crate) fn wait_drained(
-        &self,
-        deadline: Option<std::time::Instant>,
-    ) -> Result<crate::containment::TreeDrain, crate::error::Error> {
-        wait_drained_raw(self, deadline)
-    }
-
-    /// [`wait_drained`](Self::wait_drained) for a caller that has waited for the members `settled`
-    /// already ([`wait_drained_past`]).
+    ///
+    /// `settled`: the members the caller has waited for already ([`wait_drained_past`]).
     pub(crate) fn wait_drained_past(
         &self,
         deadline: Option<std::time::Instant>,
@@ -1322,7 +1312,7 @@ impl JobHandle {
     /// One round of the drain wait: list the live members, open each (up to the wait-set cap) with
     /// `SYNCHRONIZE`, and say what the round decided. `last_round` is whether the caller's deadline
     /// has already passed, on the caller's clock. What a round answers is stated at
-    /// [`wait_drained_raw`].
+    /// [`wait_drained_past`].
     #[cfg(feature = "tokio")]
     pub(crate) fn drain_round(&self, last_round: bool) -> Result<Round, crate::error::Error> {
         drain_round(&*self.kernel, HANDLE(self.handle().as_raw_handle()), last_round)
@@ -1508,16 +1498,9 @@ fn thread_entries_closing(
 ///
 /// An empty listing, the first one too, is confirmed by [`confirm_drained`]; one member still running
 /// at the deadline is `MembersRemain`.
-pub(crate) fn wait_drained_raw(
-    job: &JobHandle,
-    deadline: Option<std::time::Instant>,
-) -> Result<crate::containment::TreeDrain, crate::error::Error> {
-    wait_drained_past(job, deadline, &Settled::default())
-}
-
-/// [`wait_drained_raw`] for a caller that has already waited for the members `settled` (each exited,
-/// or failed in a way it reported): the confirmation of an empty listing does not wait for them or
-/// report them again.
+///
+/// The caller has already waited for the members `settled` (each exited, or failed in a way it reported):
+/// the confirmation of an empty listing does not wait for them or report them again.
 pub(crate) fn wait_drained_past(
     job_handle: &JobHandle,
     deadline: Option<std::time::Instant>,
@@ -1546,6 +1529,15 @@ pub(crate) fn wait_drained_past(
             Round::List | Round::Watch(_) => {}
         }
     }
+}
+
+/// [`wait_drained_past`] for a caller that has waited for no member.
+#[cfg(test)]
+pub(crate) fn wait_drained_raw(
+    job: &JobHandle,
+    deadline: Option<std::time::Instant>,
+) -> Result<crate::containment::TreeDrain, crate::error::Error> {
+    wait_drained_past(job, deadline, &Settled::default())
 }
 
 /// What a round of the drain wait decided.
@@ -1879,7 +1871,7 @@ fn member_unobserved(pid: u32, cause: crate::error::Error) -> crate::error::Erro
     }
 }
 
-/// One round of the drain wait, shared by the blocking driver ([`wait_drained_raw`]) and the async
+/// One round of the drain wait, shared by the blocking driver ([`wait_drained_past`]) and the async
 /// one: list the live members, open them, and say what to do next. `last_round` is whether the
 /// caller's deadline has passed, on the caller's clock.
 ///

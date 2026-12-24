@@ -56,6 +56,7 @@ fn setting_getters_answer_what_was_set() {
     let envs: Vec<_> = cmd.get_envs().collect();
     let want = [(OsStr::new("A"), Some(OsStr::new("1"))), (OsStr::new("B"), None)];
     assert_eq!(envs, want);
+    assert!(!cmd.get_env_clear());
     cmd.env_clear();
     assert!(cmd.get_env_clear());
     cmd.current_dir("dir")

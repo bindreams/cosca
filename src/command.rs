@@ -24,8 +24,10 @@ mod getters;
 /// A child gets this process's environment, read by the spawn, with the [`env`](Command::env) calls
 /// applied in order and then the [nesting](Command::nesting) marker, by the rules of [`Env`](crate::Env).
 /// Each changes only the name it gives: every other entry stays in its place, those of a name carried twice
-/// included, and a child that asks for such a name is given the first. On Unix an `environ` entry with no
-/// `=` after its first byte is not passed on.
+/// included, and a child that asks for such a name is given the first. An entry with no `=` after its first
+/// character is not passed on: on Unix never, on Windows when the environment is changed.
+///
+/// A name removed and set again is spelled as the later call spells it.
 ///
 /// # Programs started without cosca
 ///
@@ -543,6 +545,9 @@ impl Command {
         self
     }
 
+    /// Remove the variable `k` from the child's environment.
+    ///
+    /// A spawn refuses a `k` that holds a NUL with [`std::io::ErrorKind::InvalidInput`], before any child exists.
     pub fn env_remove(&mut self, k: impl Into<OsString>) -> &mut Command {
         self.env_ops.push(EnvOp::Remove(k.into()));
         self

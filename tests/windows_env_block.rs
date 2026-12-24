@@ -162,22 +162,58 @@ fn block_of_a_child_of(entries: &[&str], ops: &str) -> Vec<OsString> {
 #[skuld::test]
 fn a_change_touches_only_the_name_it_gives() {
     let system_root = format!("SystemRoot={}", std::env::var("SystemRoot").expect("SystemRoot"));
-    let root = system_root.as_str();
+    // Held, or Windows on Arm would add it in front of the entries.
+    let arch = format!(
+        "PROCESSOR_ARCHITECTURE={}",
+        std::env::var("PROCESSOR_ARCHITECTURE").expect("PROCESSOR_ARCHITECTURE")
+    );
+    let (root, arch) = (system_root.as_str(), arch.as_str());
     let marker = "__COSCA_GROUP_ROOT=1";
-    let entries = [root, "Path=a", "zz=1", "PATH=b", marker, "ß=1"];
+    let entries = [root, arch, "Path=a", "zz=1", "PATH=b", marker, "ß=1"];
     for (ops, want) in [
-        ("contain", vec![root, "Path=a", "zz=1", "PATH=b", marker, "ß=1"]),
-        ("set:ZZ=2", vec![root, "Path=a", "zz=2", "PATH=b", marker, "ß=1"]),
-        ("set:PATH=c", vec![root, "Path=c", "zz=1", marker, "ß=1"]),
-        ("remove:pATH", vec![root, "zz=1", marker, "ß=1"]),
-        ("remove:PATH set:pAth=x", vec!["pAth=x", root, "zz=1", marker, "ß=1"]),
-        ("contain remove:zz", vec![root, "Path=a", "PATH=b", marker, "ß=1"]),
+        ("contain", vec![root, arch, "Path=a", "zz=1", "PATH=b", marker, "ß=1"]),
+        ("set:ZZ=2", vec![root, arch, "Path=a", "zz=2", "PATH=b", marker, "ß=1"]),
+        ("set:PATH=c", vec![root, arch, "Path=c", "zz=1", marker, "ß=1"]),
+        ("remove:pATH", vec![root, arch, "zz=1", marker, "ß=1"]),
+        (
+            "remove:PATH set:pAth=x",
+            vec!["pAth=x", root, arch, "zz=1", marker, "ß=1"],
+        ),
+        ("contain remove:zz", vec![root, arch, "Path=a", "PATH=b", marker, "ß=1"]),
         (
             "set:New=1",
-            vec!["New=1", root, "Path=a", "zz=1", "PATH=b", marker, "ß=1"],
+            vec!["New=1", root, arch, "Path=a", "zz=1", "PATH=b", marker, "ß=1"],
         ),
     ] {
-        assert_eq!(block_of_a_child_of(&entries, ops), as_the_os_delivers(&want), "{ops}");
+        assert_eq!(
+            block_of_a_child_of(&entries, ops),
+            want.iter().map(OsString::from).collect::<Vec<_>>(),
+            "{ops}"
+        );
+    }
+}
+
+#[cfg(windows)]
+/// A name removed and set again is spelled as the later call spells it, inherited or not.
+///
+/// Mutant: a removal leaves the entry in place, so the set keeps its spelling.
+#[skuld::test]
+fn a_name_removed_and_set_again_is_spelled_as_the_later_call_spells_it() {
+    for (ops, want) in [
+        ("remove:PATH set:pAth=x", "pAth=x"),
+        ("contain remove:PATH set:pAth=x", "pAth=x"),
+        // Not inherited.
+        ("remove:New set:nEw=x", "nEw=x"),
+        ("contain remove:New set:nEw=x", "nEw=x"),
+    ] {
+        let args: Vec<String> = ops.split(' ').map(String::from).collect();
+        let block = child_block(&args);
+        let prefix = format!("{}=", want.split_once('=').unwrap().0).to_ascii_uppercase();
+        let got: Vec<_> = block
+            .iter()
+            .filter(|e| e.to_string_lossy().to_ascii_uppercase().starts_with(&prefix))
+            .collect();
+        assert_eq!(got, [want], "{ops}: {block:?}");
     }
 }
 

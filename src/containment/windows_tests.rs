@@ -44,19 +44,19 @@ fn job_handle_debug_does_not_panic() {
     assert!(s.contains("JobHandle"), "debug output: {s}");
 }
 
-/// `wait_drained` after `hard_kill` asks the kernel and reports the drain once the killed member
+/// `wait_drained_raw` after `hard_kill` asks the kernel and reports the drain once the killed member
 /// has exited.
 #[skuld::test]
 fn wait_drained_after_hard_kill_reports_the_drain() {
     let (mut child, job) = spawn_job_member();
     job.hard_kill().expect("hard_kill on a live job");
-    let verdict = job.wait_drained(None).expect("wait_drained after hard_kill");
+    let verdict = super::wait_drained_raw(&job, None).expect("wait_drained after hard_kill");
     assert_eq!(verdict, crate::containment::TreeDrain::AllMembersExited);
     let status = child.wait().expect("reap the killed member");
     assert!(!status.success(), "the member was killed: {status:?}");
 }
 
-/// Against the real OS, with no forced listing: once `wait_drained` answers `AllMembersExited` after
+/// Against the real OS, with no forced listing: once `wait_drained_raw` answers `AllMembersExited` after
 /// the job's kill, every member the job held (each opened before the kill) is signalled.
 ///
 /// Mutant: an empty listing answers `AllMembersExited` without the snapshot's members.
@@ -83,7 +83,7 @@ fn after_the_job_kill_the_drain_answers_only_once_every_member_is_signalled() {
         .collect();
 
     job.send_kill(None).outcome().into_result().expect("terminate the job");
-    let verdict = job.wait_drained(None).expect("wait for the job to drain");
+    let verdict = super::wait_drained_raw(&job, None).expect("wait for the job to drain");
 
     assert_eq!(verdict, crate::containment::TreeDrain::AllMembersExited);
     for (pid, handle) in &held {
@@ -666,14 +666,14 @@ fn a_second_empty_listing_with_no_process_since_takes_no_snapshot() {
     job.kernel = first.clone();
     let_member_exit(child);
     assert_eq!(
-        job.wait_drained(None).expect("the job drains"),
+        super::wait_drained_raw(&job, None).expect("the job drains"),
         crate::containment::TreeDrain::AllMembersExited
     );
     assert!(first.all_rows_taken(), "the first drain took its snapshot");
 
     let second = stating_one_snapshot();
     job.kernel = second.clone();
-    let verdict = job.wait_drained(None);
+    let verdict = super::wait_drained_raw(&job, None);
 
     assert_eq!(
         verdict.expect("the job drains"),
@@ -693,14 +693,14 @@ fn a_member_assigned_after_a_confirmed_drain_is_confirmed_too() {
     let (child, job) = spawn_job_member();
     let_member_exit(child);
     assert_eq!(
-        job.wait_drained(None).expect("the job drains"),
+        super::wait_drained_raw(&job, None).expect("the job drains"),
         crate::containment::TreeDrain::AllMembersExited
     );
     let _second = crate::test_child::spawn_more_blocker_in(&job);
     let forced = super::fault::force_job_pid_list(Vec::new());
     let zero = crate::wait::deadline_from(std::time::Duration::ZERO);
 
-    let verdict = job.wait_drained(zero);
+    let verdict = super::wait_drained_raw(&job, zero);
 
     drop(forced);
     job.hard_kill().expect("end the member");
@@ -739,7 +739,7 @@ fn a_drain_that_left_a_settled_member_out_does_not_stand_for_it_later() {
     let forced = super::fault::force_job_pid_lists([Vec::new(), Vec::new()]);
 
     let first = job.wait_drained_past(None, &Settled::new(vec![id], Vec::new()));
-    let second = job.wait_drained(None);
+    let second = super::wait_drained_raw(&job, None);
 
     drop(forced);
     assert_eq!(
@@ -816,7 +816,7 @@ fn a_pid_listed_twice_whose_membership_cannot_be_established_is_unobserved_with_
 
     assert!(members.iter().all(|id| id.pid() != pid), "{members:?}");
     assert_eq!(
-        unobserved.iter().filter(|unnamed| unnamed.pid == Some(pid)).count(),
+        unobserved.iter().filter(|unnamed| unnamed.pid() == Some(pid)).count(),
         1,
         "{unobserved:?}"
     );
@@ -917,22 +917,23 @@ fn list_members_reports_the_unproved_pids_and_the_listing_when_the_second_listin
     assert_eq!(
         unobserved
             .iter()
-            .filter(|unnamed| unnamed.pid == Some(refused.pid()))
+            .filter(|unnamed| unnamed.pid() == Some(refused.pid()))
             .count(),
         1,
         "the unproved pid is named: {unobserved:?}"
     );
     let listing = unobserved
-        .iter()
-        .find(|unnamed| unnamed.pid.is_none())
-        .expect("the failed listing is returned, nameless");
+        .into_iter()
+        .find(|unnamed| unnamed.pid().is_none())
+        .expect("the failed listing is returned, nameless")
+        .into_why();
     assert_eq!(
-        crate::error::first_os_code(listing.why()),
+        crate::error::first_os_code(&listing),
         Some(ERROR_NOT_ENOUGH_MEMORY.0 as i32),
         "{listing:?}"
     );
     assert!(
-        matches!(listing.why(), crate::error::Error::Unassessable { detail, .. }
+        matches!(&listing, crate::error::Error::Unassessable { detail, .. }
             if !detail.contains("before the kill")),
         "{listing:?}"
     );
@@ -1039,7 +1040,7 @@ fn a_gap_is_worded_for_a_send_by_what_is_known_of_its_pid_and_for_a_kill_alike()
         "pid 9 was listed by the job but its membership could not be established, so it is not asked"
     );
 
-    let killed = |gap: Gap| said(gap.for_kill().why());
+    let killed = |gap: Gap| said(&gap.for_kill().into_why());
     assert_eq!(
         killed(Gap::Unidentified { pid: 9, cause: cause() }),
         killed(Gap::Unproved { pid: 9, cause: cause() })
@@ -1923,7 +1924,7 @@ fn list_members_reports_a_member_the_second_look_cannot_identify() {
     assert!(kernel.all_rows_taken(), "both looks read the membership");
     assert!(members.is_empty(), "{members:?}");
     assert_eq!(
-        unobserved.iter().filter(|unnamed| unnamed.pid == Some(pid)).count(),
+        unobserved.iter().filter(|unnamed| unnamed.pid() == Some(pid)).count(),
         1,
         "{unobserved:?}"
     );

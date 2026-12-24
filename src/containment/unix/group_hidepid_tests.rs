@@ -88,7 +88,8 @@ fn kills_under(options: &CStr, listed: bool) {
         for (call, kill) in kills {
             let row = format!("{options:?}, a member {what}, {call}");
             let mut cmd = crate::Command::new();
-            cmd.args(["sh", "-c", "exec 3<&0; \"$@\" <&3 & echo $!; wait", "sh"])
+            // By its path: a directory of `PATH` that `nobody` may not search ends the lookup.
+            cmd.args(["/bin/sh", "-c", "exec 3<&0; \"$@\" <&3 & echo $!; wait", "sh"])
                 .args(argv);
             contain_without_cgroup(&mut cmd)
                 .stdin(crate::Stdio::pipe())

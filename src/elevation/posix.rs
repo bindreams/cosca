@@ -658,8 +658,7 @@ impl SanitizedEnv {
 }
 
 /// The caller's `.env()` through the request's sanitizer. A kept name that is not
-/// `[A-Za-z_][A-Za-z0-9_]*` is `Unsupported` for every caller. `Remove`/`Clear` are refused before
-/// this runs.
+/// `[A-Za-z_][A-Za-z0-9_]*` is `Unsupported` for every caller.
 fn sanitized_env(cmd: &Command) -> Result<SanitizedEnv, Error> {
     let mut env = crate::Env::new();
     crate::child::spawn::child_env::apply(&mut env, cmd.env_ops());

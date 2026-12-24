@@ -873,7 +873,3 @@ mod front;
 #[cfg(unix)]
 #[path = "posix_tests/setter.rs"]
 mod setter;
-
-#[cfg(unix)]
-#[path = "posix_tests/embedded_nul.rs"]
-mod embedded_nul;

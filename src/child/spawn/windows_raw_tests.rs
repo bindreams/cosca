@@ -66,7 +66,6 @@ fn a_nul_before_a_batch_extension_is_diagnosed_as_a_nul_not_a_batch_refusal() {
     let refused = crate::child::spawn::reject_batch_path(std::path::Path::new(&token)).expect_err(what);
     expect_io(&refused, std::io::ErrorKind::InvalidInput, what);
     for (via, c) in commands_with_token(&token) {
-        // An `Ok`, or any downstream error kind, fails here.
         let refused = reject_batch_program(&c).expect_err(via);
         let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, via).to_string();
         assert!(

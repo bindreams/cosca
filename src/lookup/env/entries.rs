@@ -65,7 +65,8 @@ impl Env {
 
     /// The value of `name`: its first entry's.
     pub fn get(&self, name: impl AsRef<OsStr>) -> Option<&OsStr> {
-        let key = EnvKey::new(name.as_ref());
+        let name = name.as_ref();
+        let key = EnvKey::new(name);
         self.entries
             .iter()
             .find(|(name, _)| EnvKey::new(name) == key)
@@ -82,21 +83,22 @@ impl Env {
         let name = name.as_ref();
         let key = EnvKey::new(name);
         let mut value = Some(value.as_ref().to_os_string());
+        // Where a new name goes: the index of the first entry whose name sorts after it.
+        let mut after = None;
+        let mut others = 0;
         self.entries.retain_mut(|(present, held)| {
-            if EnvKey::new(present) != key {
-                return true;
+            let order = EnvKey::new(present).cmp(&key);
+            if order.is_eq() {
+                // Taken by the first match, so a later one finds none and goes.
+                return value.take().map(|value| *held = value).is_some();
             }
-            // Taken by the first match, so a later one finds none and goes.
-            match value.take() {
-                Some(value) => {
-                    *held = value;
-                    true
-                }
-                None => false,
+            if order.is_gt() {
+                after.get_or_insert(others);
             }
+            others += 1;
+            true
         });
         if let Some(value) = value {
-            let after = self.entries.iter().position(|(present, _)| EnvKey::new(present) > key);
             self.entries
                 .insert(after.unwrap_or(self.entries.len()), (name.to_os_string(), value));
         }
@@ -104,7 +106,8 @@ impl Env {
 
     /// Remove every entry of `name`.
     pub fn remove(&mut self, name: impl AsRef<OsStr>) {
-        let key = EnvKey::new(name.as_ref());
+        let name = name.as_ref();
+        let key = EnvKey::new(name);
         self.entries.retain(|(present, _)| EnvKey::new(present) != key);
     }
 

@@ -19,7 +19,7 @@ const ASKPASS: &str = "the Auth::Askpass program contains an embedded NUL";
 /// On no `PATH`.
 const NOWHERE: &str = "cosca-embedded-nul-no-such-program";
 
-/// The places of a command every spawn takes, an elevated one too.
+/// The places every spawn has.
 const FIELDS: &[Field] = &[
     (
         "the program",
@@ -57,6 +57,13 @@ const FIELDS: &[Field] = &[
         "the environment key contains a NUL",
     ),
     (
+        "an environment name to remove",
+        |c| {
+            c.args(["/bin/true"]).env_remove("A\0B");
+        },
+        "the environment key contains a NUL",
+    ),
+    (
         "an environment value",
         |c| {
             c.args(["/bin/true"]).env("COSCA_NUL", "a\0b");
@@ -85,7 +92,7 @@ const FIELDS: &[Field] = &[
         },
         CWD,
     ),
-    // Before the stdio, which every spawn sets up before its containment.
+    // Before the stdio.
     (
         "argument 1 of a contained command whose stdio is refused",
         |c| {
@@ -117,10 +124,7 @@ const FIELDS: &[Field] = &[
         },
         ENV_VALUE,
     ),
-];
-
-/// The places set through what an elevated spawn refuses.
-const UNELEVATED_FIELDS: &[Field] = &[
+    // An elevated spawn refuses these shapes too; the NUL is named first.
     (
         "argv[0] beside executable()",
         |c| {
@@ -139,6 +143,20 @@ const UNELEVATED_FIELDS: &[Field] = &[
         "executable()",
         |c| {
             c.executable("/bin/tr\0ue").args(["true"]);
+        },
+        PROGRAM,
+    ),
+    (
+        "executable() without arguments",
+        |c| {
+            c.executable("/bin/tr\0ue");
+        },
+        PROGRAM,
+    ),
+    (
+        "raw_executable() without arguments",
+        |c| {
+            c.raw_executable("/bin/tr\0ue");
         },
         PROGRAM,
     ),
@@ -212,7 +230,7 @@ fn assert_named(tables: [&'static [Field]; 2], mut spawn: impl FnMut(&mut crate:
 fn misnamed(what: &str, spawned: Result<(), Error>, words: &str) -> Option<String> {
     match spawned {
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput && e.to_string() == words => None,
-        Err(e) => Some(format!("{what}: {e}")),
+        Err(e) => Some(format!("{what}: {e:?}")),
         Ok(()) => Some(format!("{what}: spawned")),
     }
 }
@@ -220,27 +238,26 @@ fn misnamed(what: &str, spawned: Result<(), Error>, words: &str) -> Option<Strin
 /// Mutants: the check runs after the search; an argument is left out of it.
 #[skuld::test]
 fn a_nul_is_named_by_the_spawn() {
-    assert_named([FIELDS, UNELEVATED_FIELDS], |cmd| cmd.spawn().map(drop));
+    assert_named([FIELDS, &[]], |cmd| cmd.spawn().map(drop));
 }
 
 /// Mutant: the suspended spawn makes no check.
 #[skuld::test]
 fn a_nul_is_named_by_the_suspended_spawn() {
-    assert_named([FIELDS, UNELEVATED_FIELDS], |cmd| {
-        cmd.spawn_suspended_with(SUSPEND).map(drop)
-    });
+    assert_named([FIELDS, &[]], |cmd| cmd.spawn_suspended_with(SUSPEND).map(drop));
 }
 
 /// An elevated spawn names the caller's own argument, not the one in the tool's command line, whichever tool
 /// this host has.
 ///
-/// Mutants: the check reads the derived command, whose arguments are shifted; `Auth::Askpass` is left out.
+/// Mutants: the check reads the derived command, whose arguments are shifted; `Auth::Askpass` is left out; the
+/// refusal of `executable()` comes before the check.
 #[skuld::test]
 fn a_nul_is_named_by_the_elevated_spawn() {
     assert_named([FIELDS, ELEVATED_FIELDS], |cmd| cmd.elevate().spawn().map(drop));
 }
 
-/// As the three above, for the tokio spawns.
+/// The blocking, suspended and elevated cases, through the tokio spawns.
 #[cfg(feature = "tokio")]
 #[skuld::test]
 async fn a_nul_is_named_by_the_tokio_spawns() {
@@ -252,11 +269,11 @@ async fn a_nul_is_named_by_the_tokio_spawns() {
         })
     };
     let mut wrong = Vec::new();
-    for (what, mut cmd, words) in rows([FIELDS, UNELEVATED_FIELDS]) {
+    for (what, mut cmd, words) in rows([FIELDS, &[]]) {
         let spawned = cmd.spawn().await.map(drop);
         wrong.extend(misnamed(&format!("{what}: spawn"), spawned, words));
     }
-    for (what, mut cmd, words) in rows([FIELDS, UNELEVATED_FIELDS]) {
+    for (what, mut cmd, words) in rows([FIELDS, &[]]) {
         let spawned = cmd.spawn_suspended_with(SUSPEND).await.map(drop);
         wrong.extend(misnamed(&format!("{what}: suspended"), spawned, words));
     }

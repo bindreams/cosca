@@ -1,6 +1,8 @@
 //! Per-OS containment dispatch (two-phase: prepare before spawn, attach after).
 
+use crate::containment::kill_remainder::KillRemainder;
 use crate::containment::mechanism::{Contains, Mechanism};
+use crate::containment::tree_kill::{Earlier, Placing};
 use crate::containment::{ContainMode, ContainRequest, Nesting, Skip, Tree};
 use crate::error::{Error, Failures};
 #[cfg(unix)]
@@ -469,9 +471,9 @@ impl DropView {
 /// ([`left_for_drop`](Self::left_for_drop)); a caller that has just run a kill reads the kill's own [`SettleOutcome`].
 ///
 /// Beside the state, the record that the root ended ([`root_ended`](Self::root_ended)), which holds
-/// whatever the state: a kill can end the root and leave a member running; and the members the kills
-/// reached that no wait has settled ([`ReachedMembers`]), which a later kill of a `Killed` tree waits for beside the edge.
-/// A member with no identity is not among them; see [`Locked::unidentified`].
+/// whatever the state: a kill can end the root and leave a member running; and what the kills reached or could not
+/// observe that no wait has settled ([`KillRemainder`]), which a later kill of a `Killed` tree answers for beside the
+/// edge. A group's member with no identity is not in it; see [`Locked::unidentified`].
 #[derive(Debug, Default)]
 pub(crate) struct TreeKilled {
     state: std::sync::Mutex<Locked>,
@@ -480,38 +482,8 @@ pub(crate) struct TreeKilled {
     /// Set once the root is known not to run, and never cleared: an ended root does not run again.
     root_ended: RootEnded,
     /// Written before the settlement that may make the tree `Killed` (a re-kill's under its lock), so a reader
-    /// that sees `Killed` sees them.
-    reached: ReachedMembers,
-}
-
-/// The members the kills of a handle reached and have an identity for, less those a wait has settled, whatever the
-/// tree's drain edge proves: the edge can say that the tree is empty before a member's own exit shows. Each was sent
-/// its kill, so a wait for it waits for an exit already caused. A [`KillWait`](crate::containment::KillWait) borrows
-/// the record and takes each member out as it settles it: from then on the member's number may name another process.
-///
-/// For a wait alone, never for a send: absence here does not show that no kill reached a member.
-#[derive(Debug, Default)]
-pub(crate) struct ReachedMembers(std::sync::Mutex<Vec<crate::identity::ProcessId>>);
-
-impl ReachedMembers {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<crate::identity::ProcessId>> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Adds `members`, which a kill reached. One reached again is held again.
-    pub(crate) fn record(&self, members: impl IntoIterator<Item = crate::identity::ProcessId>) {
-        self.lock().extend(members);
-    }
-
-    /// The members no wait has settled.
-    pub(crate) fn unsettled(&self) -> Vec<crate::identity::ProcessId> {
-        self.lock().clone()
-    }
-
-    /// Takes out every entry of `member`, which a wait settled. One settled already, by another wait, has none.
-    pub(crate) fn settle(&self, member: crate::identity::ProcessId) {
-        self.lock().retain(|&reached| reached != member);
-    }
+    /// that sees `Killed` sees it.
+    remainder: KillRemainder,
 }
 
 /// The record that the root does not run: set and never cleared, shared by the tree
@@ -810,7 +782,7 @@ impl TreeKilled {
     }
 
     /// Records that the root does not run: a kill of this handle reached it, or a drain of the tree
-    /// showed it in the tree.
+    /// showed it in the tree. A root not placed ([`root_unplaced`](Self::root_unplaced)) is then settled.
     pub(crate) fn record_root_ended(&self) {
         self.root_ended.record();
     }
@@ -825,10 +797,24 @@ impl TreeKilled {
         self.root_ended.is_recorded()
     }
 
-    /// The members the kills of this handle reached. A kill that finds the tree `Killed` sends nothing and waits for
-    /// the unsettled ones, as the kill that reached them would have.
-    pub(crate) fn reached(&self) -> &ReachedMembers {
-        &self.reached
+    /// What the kills of this handle left. A kill that finds the tree `Killed` sends nothing and answers for it, as the
+    /// kill that left it would have.
+    pub(crate) fn remainder(&self) -> &KillRemainder {
+        &self.remainder
+    }
+
+    /// Whether a kill that landed left the root to place, and the root is not recorded as ended since.
+    pub(crate) fn root_unplaced(&self) -> bool {
+        self.remainder.root_unplaced(&self.root_ended)
+    }
+
+    /// Records where a later call found what a kill that landed could not place, and answers what the call is left with
+    /// ([`KillRemainder::placed`]).
+    pub(crate) fn placed(&self, placing: Placing) -> Earlier {
+        if let Some(Ok(())) = placing.root {
+            self.record_root_ended();
+        }
+        self.remainder.placed(placing, &self.root_ended)
     }
 
     /// Records that a walk of this handle met a process it could not read: the tree is
@@ -1584,7 +1570,7 @@ impl TreeKilled {
             killed_again.is_empty() || mechanism.is_none_or(|mechanism| mechanism.drain_edge().is_none()),
             "only a mechanism with no drain edge kills again"
         );
-        self.reached.record(killed_again.iter().copied());
+        self.remainder.record(killed_again.iter().copied(), &[]);
         *state = after;
         Settled { answer, killed_again }
     }
