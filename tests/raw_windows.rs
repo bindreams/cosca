@@ -654,6 +654,37 @@ fn a_bare_argv0_does_not_load_a_binary_planted_in_the_process_cwd() {
     assert_eq!(s.trim(), "notfound", "helper report: {s}");
 }
 
+#[cfg(windows)]
+/// A program that is not there is `NotFound`, named in the message, with `ERROR_FILE_NOT_FOUND` down the
+/// chain.
+///
+/// Mutant: the error holds no source.
+#[skuld::test]
+fn a_missing_program_is_named_and_carries_the_os_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cosca-missing.exe").to_str().unwrap().to_owned();
+    for name in ["cosca-missing", &path] {
+        let mut argv = common::command(common::Console::Hidden);
+        argv.args([name]);
+        let mut exe = common::command(common::Console::Hidden);
+        exe.executable(name).args(["x"]);
+        for (what, mut c) in [("argv", argv), ("executable()", exe)] {
+            let e = c.spawn().map(drop).expect_err(what);
+            assert_eq!(cosca::error::first_os_code(&e), Some(2), "{what}, {name}: {e:?}");
+            let cosca::error::Error::Io(io) = &e else {
+                panic!("{what}, {name}: expected an Io error, got {e:?}");
+            };
+            assert_eq!(io.kind(), std::io::ErrorKind::NotFound, "{what}, {name}");
+            assert_eq!(
+                io.raw_os_error(),
+                None,
+                "{what}, {name}: a code alone would drop the name"
+            );
+            assert!(io.to_string().contains(name), "{what}, {name}: {io}");
+        }
+    }
+}
+
 /// A file removed when the test ends, however it ends.
 #[cfg(windows)]
 struct Planted(std::path::PathBuf);

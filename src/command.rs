@@ -362,6 +362,8 @@ impl Command {
     ///   resolves such a rooted name onto the directory's own volume.
     /// - [`std::io::ErrorKind::NotFound`] — the name was acceptable, and nothing is there: the search
     ///   above ran and nothing matched, or, on Linux and macOS, the OS found nothing at a name with a `/`.
+    ///   On Windows [`first_os_code`](crate::error::first_os_code) finds `ERROR_FILE_NOT_FOUND` in it;
+    ///   `raw_os_error()` of the top error is `None`.
     ///
     /// The dividing line is whether a different filesystem could make the name succeed: if
     /// no disk ever could, the refusal is a property of the string, and it is `InvalidInput`.

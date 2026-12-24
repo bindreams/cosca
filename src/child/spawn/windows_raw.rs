@@ -61,7 +61,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+use windows::Win32::Foundation::{SetHandleInformation, ERROR_FILE_NOT_FOUND, HANDLE, HANDLE_FLAG_INHERIT};
 use windows::Win32::System::Threading::{
     DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, UpdateProcThreadAttribute,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
@@ -491,9 +491,9 @@ fn search(
         &windows_system_dirs,
     )?
     .ok_or_else(|| {
-        Error::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
+        Error::Io(crate::error::io_context(
             format!("could not resolve executable: {}", program.display()),
+            std::io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND.0 as i32),
         ))
     })
 }
