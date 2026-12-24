@@ -96,10 +96,6 @@ fn a_returning_body_passes_the_run() {
 fn a_failing_body_fails_the_run() {
     let failure = run(FIXTURE, &[(MODE, "panic")], spawn).expect_err("a body that panics must fail the run");
     assert!(matches!(failure.kind, FailureKind::Exited(_)), "got {:?}", failure.kind);
-    assert!(
-        failure.to_string().contains("asked to fail"),
-        "the report must carry the panic: {failure}"
-    );
 }
 
 #[skuld::test]

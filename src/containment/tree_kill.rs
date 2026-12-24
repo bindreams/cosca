@@ -364,7 +364,7 @@ impl<'a> UnrootedWait<'a> {
     }
 
     /// The wait for the members named by their identity; see [`TreeKill::split`].
-    fn without_root(self) -> KillWait<'a> {
+    pub(crate) fn without_root(self) -> KillWait<'a> {
         let UnrootedWait { members, mut wait } = self;
         for name in members {
             match name {
@@ -413,6 +413,16 @@ impl<'a> KillWait<'a> {
     #[cfg(test)]
     pub(crate) fn members(&self) -> Vec<MemberName> {
         self.members.iter().map(Awaited::name).collect()
+    }
+
+    /// Whether every member reached has exited by `until`: `false` only for a member still running at
+    /// the final look at `until`, `true` for any look that cannot read (the unbounded
+    /// [`wait`](Self::wait) meets that again).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn members_exited_by(&self, until: Instant) -> bool {
+        self.members
+            .iter()
+            .all(|&member| !matches!(wait_for(self.kernel, member, Some(until)), Ok(false)))
     }
 
     /// The members the kill reached whose exit cannot be observed, for a row that states what a

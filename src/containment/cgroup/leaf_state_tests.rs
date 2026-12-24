@@ -268,32 +268,8 @@ fn fixture_state_overmount() {
     assert_eq!(proc_state(&HostKernel, handle_of(pid, &pidfd_of(pid))), None);
 }
 
-/// A closed descriptor breaks the owned-fd contract of the poll, which debug builds assert (release
-/// builds answer an error, which [`a_pidfd_that_polls_in_error_gives_no_state`] covers).
-///
-/// Mutant: the poll's `POLLNVAL` debug assertion is removed.
-#[cfg(debug_assertions)]
-#[skuld::test]
-#[should_panic(expected = "POLLNVAL")]
-fn a_closed_pidfd_breaks_the_polls_contract() {
-    use std::os::fd::{AsRawFd, BorrowedFd};
-
-    let file = std::fs::File::open("/dev/null").expect("open /dev/null");
-    let closed = file.as_raw_fd();
-    drop(file);
-    // SAFETY: `closed` is no longer open, and the borrow lives only for the poll, which reports
-    // that (`POLLNVAL`) and reads nothing.
-    let pidfd = unsafe { BorrowedFd::borrow_raw(closed) };
-    let child = crate::containment::ChildHandle {
-        pid: std::process::id(),
-        pidfd,
-    };
-    _ = proc_state(&HostKernel, child);
-}
-
 /// A pidfd that cannot be polled says nothing about the child: no state, not "exited". Here the poll
-/// reports `POLLERR` (a pipe's write end whose reader is closed), which is an error in every
-/// profile and below the debug assertion.
+/// reports `POLLERR` (a pipe's write end whose reader is closed).
 ///
 /// Mutant: any ready poll reads as exit (`POLLERR` included).
 #[skuld::test]

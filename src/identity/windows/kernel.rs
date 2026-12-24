@@ -20,9 +20,8 @@ pub(crate) trait Kernel: Sync {
     fn terminate(&self, handle: HANDLE, exit_code: u32) -> windows::core::Result<()>;
 
     /// How far the process `handle` names has got in starting ([`StartupRead`]), read once through the handle
-    /// (needs `PROCESS_QUERY_LIMITED_INFORMATION` and `PROCESS_VM_READ`). A child not native to the host is
-    /// `ErrorKind::Unsupported`; on an ARM64 build the read needs Windows 11. The caller decides what the
-    /// state means.
+    /// (needs `PROCESS_QUERY_LIMITED_INFORMATION` and `PROCESS_VM_READ`). A child whose layout was not
+    /// measured is `ErrorKind::Unsupported`. The caller decides what the state means.
     fn start_state(&self, handle: HANDLE) -> std::io::Result<StartupRead>;
 
     /// Every process the system lists now, in the order it lists them (`NtQuerySystemInformation`). The
