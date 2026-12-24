@@ -8,7 +8,7 @@ use crate::error::SessionErrorKind;
 /// Every platform's form, on every host.
 ///
 /// Mutants: a field is renamed; the two boot fields are swapped; a namespace is written as a string; an absent field is
-/// written as `null`; the derived `Serialize`, which compact MessagePack writes without field names.
+/// left out, which compact MessagePack, with no field names, cannot read back.
 #[skuld::test]
 fn each_platforms_session_has_its_stored_form() {
     let macos = Session {
@@ -28,17 +28,20 @@ fn each_platforms_session_has_its_stored_form() {
     let rows = [
         (
             linux_session(),
-            r#"{"v":4,"platform":"linux","boot":"36c39237-f06e-4e88-a74d-ea99d42b817c","pid_ns":4026531836,"time_ns":4026531834}"#,
+            r#"{"v":4,"platform":"linux","boot":"36c39237-f06e-4e88-a74d-ea99d42b817c","mounted_boot":null,"pid_ns":4026531836,"time_ns":4026531834}"#,
         ),
         (
             mounted("6edd7c2b-1b9f-4c1a-8a0e-0d3f7a2c9b51"),
-            r#"{"v":4,"platform":"linux","mounted_boot":"6edd7c2b-1b9f-4c1a-8a0e-0d3f7a2c9b51","pid_ns":4026531836,"time_ns":4026531834}"#,
+            r#"{"v":4,"platform":"linux","boot":null,"mounted_boot":"6edd7c2b-1b9f-4c1a-8a0e-0d3f7a2c9b51","pid_ns":4026531836,"time_ns":4026531834}"#,
         ),
         (
             macos,
-            r#"{"v":4,"platform":"macos","boot":"8C4F2A51-3E0B-4D6A-9F27-6B1E0C5D7A93"}"#,
+            r#"{"v":4,"platform":"macos","boot":"8C4F2A51-3E0B-4D6A-9F27-6B1E0C5D7A93","mounted_boot":null,"pid_ns":null,"time_ns":null}"#,
         ),
-        (windows, r#"{"v":4,"platform":"windows","boot":"17"}"#),
+        (
+            windows,
+            r#"{"v":4,"platform":"windows","boot":"17","mounted_boot":null,"pid_ns":null,"time_ns":null}"#,
+        ),
     ];
     for (session, stored) in rows {
         assert_eq!(serde_json::to_string(&session).expect("serialize"), stored);

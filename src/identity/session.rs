@@ -41,9 +41,10 @@ pub(super) const SESSION_VERSION: u32 = 4;
 /// process here only if one has both its pid and its creation time, which Windows gives in units of 100 ns.
 ///
 /// With the `serde` feature a `Session` is `Serialize` and `Deserialize`, for self-describing formats such as
-/// JSON. It is written as a map, without the fields its platform does not have.
+/// JSON. A field its platform does not have is written as none, `null` in JSON: leaving it out would shift
+/// the later ones in a format that writes no field names.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Session {
     #[cfg_attr(feature = "serde", serde(rename = "v"))]
     pub(super) version: u32,
@@ -57,42 +58,6 @@ pub struct Session {
     pub(super) pid_ns: Option<u64>,
     /// `None` on a kernel without time namespaces too.
     pub(super) time_ns: Option<u64>,
-}
-
-/// A map, also in a format that writes a struct without its field names: a field that is left out would shift the
-/// ones after it.
-#[cfg(feature = "serde")]
-impl serde::Serialize for Session {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap as _;
-
-        let Session {
-            version,
-            platform,
-            boot,
-            mounted_boot,
-            pid_ns,
-            time_ns,
-        } = self;
-        let boots = [("boot", boot), ("mounted_boot", mounted_boot)];
-        let namespaces = [("pid_ns", pid_ns), ("time_ns", time_ns)];
-        let held = boots.iter().filter(|(_, id)| id.is_some()).count()
-            + namespaces.iter().filter(|(_, inode)| inode.is_some()).count();
-        let mut map = serializer.serialize_map(Some(2 + held))?;
-        map.serialize_entry("v", version)?;
-        map.serialize_entry("platform", platform)?;
-        for (name, id) in boots {
-            if let Some(id) = id {
-                map.serialize_entry(name, id)?;
-            }
-        }
-        for (name, inode) in namespaces {
-            if let Some(inode) = inode {
-                map.serialize_entry(name, inode)?;
-            }
-        }
-        map.end()
-    }
 }
 
 impl Session {
