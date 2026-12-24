@@ -43,7 +43,7 @@ impl ZombieLeaderRoot {
 /// `/proc/self` shows the leader thread, whose namespaces go as it exits, so a session read through it loses its
 /// time namespace although the process runs on.
 ///
-/// Mutants: a namespace is read from `/proc/self`.
+/// Mutants: the time namespace is read from `/proc/self`.
 #[skuld::test]
 fn a_session_read_after_the_leader_thread_exited_is_the_one_read_before() {
     let mut root = ZombieLeaderRoot::spawn();
