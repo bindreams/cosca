@@ -569,6 +569,10 @@ gets exactly two promises, both checked against a monotonic clock:
   kqueue wait ([#240]) has no seam: what it does after a `kevent` that returned no event is a pure
   function with a value table, and real-clock tests cover the rest.
 
+  A send to a tree is not cut. A timeout never stops a tree kill ([#1076]), and a kill or a tree walk's
+  stop that comes while another call is sending to the same tree waits for its turn: those sends are
+  finite and wait for no exit.
+
 cosca promises no upper bound on how late after the deadline it actually reports the outcome —
 scheduler, load, a suspended process, or a waiting primitive's own rounding below its API can delay
 that by any amount. No test may assert one, including a "returns promptly" check: an assertion of
@@ -595,3 +599,4 @@ stacked fix PR that resolves it.
 [#210]: https://github.com/bindreams/cosca/pull/210
 [#240]: https://github.com/bindreams/cosca/pull/240
 [#242]: https://github.com/bindreams/cosca/issues/242
+[#1076]: https://github.com/bindreams/cosca/issues/1076

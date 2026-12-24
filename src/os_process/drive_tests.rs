@@ -608,9 +608,9 @@ impl OsProcess for OwnWait {
         self.process.exited()
     }
 
-    fn exit_wait(&self) -> Result<crate::os_process::ExitWait<'_>, Error> {
+    fn exit_wait(&self) -> crate::os_process::ExitWait<'_> {
         self.made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(Box::new(AfterRechecks(self.rechecks)))
+        Box::new(AfterRechecks(self.rechecks))
     }
 
     #[cfg(any(target_os = "linux", windows))]
@@ -633,7 +633,7 @@ fn exited_until_loops_on_the_wait_the_process_makes() {
 
 /// A deadline that has passed makes one look and no wait of the process's own: nothing is armed.
 ///
-/// Mutant: the zero-grace probe makes the process's wait first, which on macOS arms a kqueue.
+/// Mutant: the zero-grace probe makes the process's own wait, whose first look on macOS arms a kqueue.
 #[skuld::test]
 fn exited_until_at_a_passed_deadline_looks_once_and_makes_no_wait() {
     let p = OwnWait::new(0, fake([Answer::Running]));
