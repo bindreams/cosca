@@ -3,6 +3,7 @@
 // (`unix_kill_tree_reaps_the_grandchild` in `tests/spawn_io.rs`).
 
 use super::{kill_group, term_group};
+use crate::identity::HostKernel;
 use crate::test_child::blocker_with;
 use crate::test_groups::{stray_signal, Group};
 use crate::test_support::stated_root::StatedRoot;
@@ -50,8 +51,13 @@ fn await_zombie(pid: u32) {
 #[skuld::test]
 fn kill_group_and_term_group_reject_non_positive_pgid(#[fixture(stray_signal)] _stray: &Group) {
     for pgid in [0, -1, i32::MIN] {
-        let kill_err = kill_group(pgid, Some(&StatedRoot::unreaped()), &mut super::KillReach::default())
-            .expect_err("kill_group(non-positive) must be Err");
+        let kill_err = kill_group(
+            &HostKernel,
+            pgid,
+            Some(&StatedRoot::unreaped()),
+            &mut super::KillReach::default(),
+        )
+        .expect_err("kill_group(non-positive) must be Err");
         assert!(
             matches!(kill_err, crate::error::Error::Unassessable { .. }),
             "got {kill_err:?}"
@@ -100,6 +106,7 @@ fn kill_group_on_owned_group_succeeds() {
     let pgid = child.id() as i32;
     assert!(
         kill_group(
+            &HostKernel,
             pgid,
             Some(&StatedRoot::unreaped_leading(child.id())),
             &mut super::KillReach::default()
@@ -193,6 +200,7 @@ fn kill_group_dooms_the_group_before_it_is_listed() {
         *record.borrow_mut() = Some(line);
     });
     kill_group(
+        &HostKernel,
         pgid,
         Some(&StatedRoot::unreaped_leading(child.id())),
         &mut super::KillReach::default(),
@@ -267,6 +275,7 @@ fn kill_group_on_an_all_zombie_group_is_ok() {
 
     assert!(
         kill_group(
+            &HostKernel,
             pid as i32,
             Some(&StatedRoot::unreaped_leading(pid)),
             &mut super::KillReach::default()
@@ -911,86 +920,140 @@ fn a_refused_macos_group_listing_says_what_the_send_reached() {
     }
 }
 
-/// What two passes of one kill find of a member makes one outcome, whatever pair it is: a pass that could not assess
-/// the member changes nothing an earlier one told, any other tells what holds now, and a delivered kill and an exit
-/// are final: the wait looks for the exit after a delivered kill, and an exit cannot be undone. The error of the pass
-/// that gives way is one debug line, which names the member; a row with no such error logs nothing.
+/// What a kill's record allows of one process, by its entry: how often it is looked at for an exit and sent to, and the
+/// entry after. A send tried is final but for an exit seen later; an entry of nothing tried gives way to a send. It
+/// holds for a member and for the root. An error that gives way is one debug line naming the pid.
 ///
-/// Mutants: a later "not assessed" overwrites each of the others; a later outcome never replaces "not assessed"; a
-/// member found ended after its kill was delivered is not waited for; a refusal, or a delivered kill, replaces an exit;
-/// the dropped error is not logged; the kept one is logged.
+/// Mutants: a refuser, or a process whose send failed, is sent to again; an exited one keeps its failure; one that was
+/// reached is looked at, or sent to, again; a process not tried is never sent to; a process with no entry is looked at
+/// before its send; a send that found the process outside the tree clears, or makes, an entry; the error that gives way
+/// is not logged.
 #[skuld::test]
-fn two_passes_make_one_outcome_of_a_member() {
-    use super::MemberOutcome::{self, Delivered, Ended, NotAssessed, Refused};
+fn a_process_is_sent_to_once_and_a_send_tried_is_final_but_for_an_exit() {
+    use super::MemberOutcome::{self, Delivered, Ended, NotAssessed, NotTried, Refused};
+    use std::cell::Cell;
 
     crate::log_capture::install();
     let own = std::process::id();
-    let name = crate::identity::ProcessId::of(own)
-        .found()
-        .expect("this process resolves")
-        .into();
-    let refused = |code| Refused(member_cause(code).into());
-    let unassessed = |code| NotAssessed(member_cause(code).into());
-    // The error's code tells the first pass's refusal from the second's.
-    let kind = |outcome: &MemberOutcome| match outcome {
-        Delivered => ("delivered", None),
-        Ended => ("ended", None),
-        Refused(why) => ("refused", crate::error::first_os_code(why)),
-        NotAssessed(why) => ("not assessed", crate::error::first_os_code(why)),
+    let id = crate::identity::ProcessId::of(own).found();
+    let name = id.expect("this process resolves").into();
+    let refused = |code| Some(Refused(member_cause(code).into()));
+    let unassessed = |code| Some(NotAssessed(member_cause(code).into()));
+    let untried = |code| Some(NotTried(member_cause(code).into()));
+    // The error's code tells the entry before the send from what the send answers.
+    let kind = |outcome: &Option<MemberOutcome>| match outcome {
+        None => ("none", None),
+        Some(Delivered) => ("delivered", None),
+        Some(Ended) => ("ended", None),
+        Some(Refused(why)) => ("refused", crate::error::first_os_code(why)),
+        Some(NotAssessed(why)) => ("not assessed", crate::error::first_os_code(why)),
+        Some(NotTried(why)) => ("not tried", crate::error::first_os_code(why)),
     };
-    let (first, second) = (Some(1), Some(2));
-    // The last column: the code of the error that gives way.
-    let rows = [
-        (Delivered, Delivered, ("delivered", None), None),
-        (Delivered, Ended, ("delivered", None), None),
-        (Delivered, refused(2), ("delivered", None), second),
-        (Delivered, unassessed(2), ("delivered", None), second),
-        (Ended, Delivered, ("ended", None), None),
-        (Ended, Ended, ("ended", None), None),
-        (Ended, refused(2), ("ended", None), second),
-        (Ended, unassessed(2), ("ended", None), second),
-        (refused(1), Delivered, ("delivered", None), first),
-        (refused(1), Ended, ("ended", None), first),
-        (refused(1), refused(2), ("refused", second), first),
-        (refused(1), unassessed(2), ("refused", first), second),
-        (unassessed(1), Delivered, ("delivered", None), first),
-        (unassessed(1), Ended, ("ended", None), first),
-        (unassessed(1), refused(2), ("refused", second), first),
-        (unassessed(1), unassessed(2), ("not assessed", second), first),
-    ];
-    for (earlier, later, expected, gave_way) in rows {
-        let row = format!("{earlier:?}, then {later:?}");
+    struct Row {
+        earlier: Option<MemberOutcome>,
+        exited: bool,
+        send: Option<MemberOutcome>,
+        looks: u32,
+        sends: u32,
+        after: (&'static str, Option<i32>),
+    }
+    let row = |earlier, exited, send, looks, sends, after| Row {
+        earlier,
+        exited,
+        send,
+        looks,
+        sends,
+        after,
+    };
+    let rows = || {
+        [
+            row(None, true, Some(Delivered), 0, 1, ("delivered", None)),
+            row(None, true, Some(Ended), 0, 1, ("ended", None)),
+            row(None, true, refused(2), 0, 1, ("refused", Some(2))),
+            row(None, true, unassessed(2), 0, 1, ("not assessed", Some(2))),
+            row(None, true, untried(2), 0, 1, ("not tried", Some(2))),
+            row(None, true, None, 0, 1, ("none", None)),
+            row(untried(1), true, Some(Delivered), 0, 1, ("delivered", None)),
+            row(untried(1), true, refused(2), 0, 1, ("refused", Some(2))),
+            row(untried(1), true, untried(2), 0, 1, ("not tried", Some(2))),
+            row(untried(1), true, None, 0, 1, ("not tried", Some(1))),
+            row(refused(1), false, Some(Delivered), 1, 0, ("refused", Some(1))),
+            row(refused(1), true, Some(Delivered), 1, 0, ("ended", None)),
+            row(unassessed(1), false, Some(Delivered), 1, 0, ("not assessed", Some(1))),
+            row(unassessed(1), true, Some(Delivered), 1, 0, ("ended", None)),
+            row(Some(Delivered), true, refused(2), 0, 0, ("delivered", None)),
+            row(Some(Ended), true, refused(2), 0, 0, ("ended", None)),
+        ]
+    };
+    for (number, is_root) in (0..rows().len()).flat_map(|number| [(number, false), (number, true)]) {
+        let row = rows().into_iter().nth(number).expect("a row");
+        let said = format!("{:?}, exited: {}, root: {is_root}", row.earlier, row.exited);
+        let gives_way = kind(&row.earlier).1.filter(|_| kind(&row.earlier) != row.after);
         let mut killed = super::KillReach::default();
+        if is_root {
+            killed.root = row.earlier.map(|outcome| (own, outcome));
+        } else {
+            *killed.entry(name) = row.earlier;
+        }
+        let (looks, sends) = (Cell::new(0), Cell::new(0));
+        let look = || {
+            looks.set(looks.get() + 1);
+            row.exited
+        };
+        let send = || {
+            sends.set(sends.get() + 1);
+            row.send
+        };
         let mark = crate::log_capture::mark();
-        killed.record(name, earlier);
-        killed.record(name, later);
 
+        let found = if is_root {
+            killed.send_to_root(own, look, send)
+        } else {
+            killed.send_to(name, look, send)
+        };
+
+        assert_eq!((looks.get(), sends.get()), (row.looks, row.sends), "{said}");
         let lines = crate::log_capture::records_since_on_current_thread(mark, "");
-        match gave_way {
-            None => assert!(lines.is_empty(), "{row}: {lines:?}"),
+        match gives_way {
+            None => assert!(lines.is_empty(), "{said}: {lines:?}"),
             Some(code) => {
-                let said = std::io::Error::from_raw_os_error(code).to_string();
+                let error = std::io::Error::from_raw_os_error(code).to_string();
                 assert!(
                     matches!(lines.as_slice(), [(log::Level::Debug, line)]
-                        if line.contains(&format!("pid {own} ")) && line.contains(&said)),
-                    "{row}: {lines:?}"
+                        if line.contains(&format!("pid {own} ")) && line.contains(&error)),
+                    "{said}: {lines:?}"
                 );
             }
         }
-
-        let found: Vec<_> = killed.outcomes.iter().map(|(_, outcome)| kind(outcome)).collect();
-        assert_eq!(found, [expected], "{row}");
-        assert_eq!(killed.members().len(), usize::from(expected.0 == "delivered"), "{row}");
+        let entry = if is_root {
+            assert_eq!(killed.members(), [], "{said}: the root is no member");
+            killed.root.map(|(_, outcome)| outcome)
+        } else {
+            assert_eq!(
+                killed.members().len(),
+                usize::from(row.after.0 == "delivered"),
+                "{said}"
+            );
+            killed.entry(name).clone()
+        };
+        assert_eq!(kind(&entry), row.after, "{said}");
+        // A send that found the process outside the tree says nothing of it, whatever its entry holds.
+        let told = if row.sends == 1 && matches!(kind(&found).0, "none") {
+            matches!(row.after.0, "none" | "not tried")
+        } else {
+            kind(&found) == row.after
+        };
+        assert!(told, "{said}: {found:?}");
     }
 }
 
-/// Each member has an outcome of its own: what a later pass finds of one is not taken for another's, and the kill's
+/// Each member has an entry of its own: what a later pass finds of one is not taken for another's, and the kill's
 /// wait waits for every member that was reached, in the order they were first seen.
 ///
 /// Mutant: every name shares the first entry (the second member is not waited for).
 #[skuld::test]
-fn two_members_of_two_passes_keep_an_outcome_each() {
-    use super::MemberOutcome::{Delivered, Ended, NotAssessed};
+fn two_members_of_two_passes_keep_an_entry_each() {
+    use super::MemberOutcome::{Delivered, NotTried};
     use crate::containment::MemberName;
 
     let child = crate::test_child::StdChild::spawn(&mut crate::test_child::member_command(0));
@@ -998,56 +1061,116 @@ fn two_members_of_two_passes_keep_an_outcome_each() {
         let id = crate::identity::ProcessId::of(pid).found();
         id.expect("a live process resolves").into()
     });
+    let untried = || NotTried(member_cause(libc::EIO).into());
     let mut killed = super::KillReach::default();
-    killed.record(first, Delivered);
-    killed.record(second, NotAssessed(member_cause(libc::EIO).into()));
-    killed.record(first, Ended);
-    killed.record(second, Delivered);
+    for (name, outcome) in [
+        (first, untried()),
+        (second, untried()),
+        (first, Delivered),
+        (second, Delivered),
+    ] {
+        killed.send_to(name, || false, || Some(outcome));
+    }
 
     assert_eq!(killed.members(), [first, second], "{killed:?}");
 }
 
-/// What the passes of a kill found of its root makes one outcome, as for a member, and that is the kill's answer: a root
-/// reached is in no error, and one not reached is one error beside the mechanism's own failure, a refusal first. The
-/// root is no member of the kill's wait.
+/// A later pass of a kill sends the group no second signal: it sends one `SIGKILL` by identity to a member that joined
+/// the group after the first pass, which dies of it, and nothing to one that the record already has.
 ///
-/// Mutants: each look leaves an error of its own; a later "not assessed" replaces a refusal; a refusal, or a failed
-/// look, outlives the send that reached the root; the root's error is dropped; the mechanism's failure is answered
-/// before the refusal; the root is a member of the kill's wait.
+/// Mutants: a later pass sends the group its `SIGKILL` again; a later pass sends nothing; it lists the group without the
+/// root's check.
 #[skuld::test]
-fn what_a_kill_left_of_its_root_is_in_its_answer_until_a_send_reaches_the_root() {
-    use super::MemberOutcome::{self, Delivered, Ended, NotAssessed, Refused};
+fn a_later_pass_of_a_kill_sends_the_group_nothing_and_a_new_member_one_kill() {
+    use crate::send_log::{Capture, GroupStep};
+    use crate::test_child::{await_member_ready, member_command, StdChild};
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let mut leader = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut leader);
+    let pgid = leader.id() as i32;
+    let root = StatedRoot::unreaped_leading(leader.id());
+    let mut killed = super::KillReach::default();
+    let sends = Capture::start();
+    kill_group(&HostKernel, pgid, Some(&root), &mut killed).expect("the first pass");
+    // Unreaped, the leader keeps its group's number.
+    await_zombie(leader.id());
+    let mut joined = StdChild::spawn(&mut member_command(pgid));
+    await_member_ready(&mut joined);
+
+    for pass in ["the second pass", "the third pass"] {
+        kill_group(&HostKernel, pgid, Some(&root), &mut killed).expect(pass);
+    }
+
+    // A pass whose root's check fails does not trust the number, for the listing either.
+    let reaped = StatedRoot::with_state(leader.id(), || crate::signal::RootState::Reaped);
+    let unchecked = kill_group(&HostKernel, pgid, Some(&reaped), &mut killed).expect_err("the check failed");
+    assert!(unchecked.to_string().contains("was reaped elsewhere"), "{unchecked}");
+    let steps = sends.group_steps();
+    let to_the_group = |step: &&GroupStep| matches!(step, GroupStep::Group(_, libc::SIGKILL));
+    assert_eq!(steps.iter().filter(to_the_group).count(), 1, "{steps:?}");
+    assert_eq!(sends.killed_pids(), [joined.id()]);
+    let member = crate::identity::ProcessId::of(joined.id()).found();
+    assert_eq!(killed.members(), [member.expect("unreaped, so it resolves").into()]);
+    let status = joined.wait().expect("reap the member");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+}
+
+/// What the passes of a kill found of its root makes one entry, and that is the kill's answer: a root reached is in no
+/// error, and one not reached is one error beside the mechanism's own failure, a refusal first. The root is no member
+/// of the kill's wait. A pass here is a look for the root's exit and the answer of a send, which the entry may not allow.
+///
+/// Mutants: each pass leaves an error of its own; a send after a refusal replaces it; a root not tried, or one that
+/// refused and then exited, stays an error; the root's error is dropped; a root not tried is reached; the mechanism's
+/// failure is answered before the refusal; the root is a member of the kill's wait.
+#[skuld::test]
+fn what_a_kill_left_of_its_root_is_in_its_answer_once() {
+    use super::MemberOutcome::{self, Delivered, Ended, NotAssessed, NotTried, Refused};
     use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
     use crate::containment::RootReach::{self, NotReached, Reached, Unknown};
     use crate::error::{first_os_code, Error};
     use libc::{EACCES, EINVAL, EIO, EMFILE, EPERM};
 
-    let refused = |code| Refused(member_cause(code).into());
-    let unread = |code| NotAssessed(member_cause(code).into());
-    // What was found of the root in order, whether the mechanism failed (`EMFILE`), the reach, and the codes of the
-    // answer, its own first.
-    let rows: Vec<(Vec<MemberOutcome>, bool, RootReach, &[i32])> = vec![
+    let refused = |code| (false, Refused(member_cause(code).into()));
+    let unread = |code| (false, NotAssessed(member_cause(code).into()));
+    let untried = |code| (false, NotTried(member_cause(code).into()));
+    let exited = || (true, Refused(member_cause(EACCES).into()));
+    // The passes, whether the mechanism failed (`EMFILE`), the reach, and the codes of the answer, its own first.
+    type Passes = Vec<(bool, MemberOutcome)>;
+    let rows: Vec<(Passes, bool, RootReach, &[i32])> = vec![
         (vec![], false, NotReached, &[]),
         (vec![refused(EPERM)], true, NotReached, &[EPERM, EMFILE]),
         (vec![unread(EIO)], false, Unknown, &[EIO]),
         (vec![unread(EIO)], true, Unknown, &[EMFILE, EIO]),
-        (vec![refused(EPERM), refused(EACCES)], false, NotReached, &[EACCES]),
-        (vec![unread(EIO), refused(EPERM)], false, NotReached, &[EPERM]),
-        (vec![refused(EPERM), unread(EIO)], false, NotReached, &[EPERM]),
-        (vec![unread(EIO), unread(EINVAL)], false, Unknown, &[EINVAL]),
-        (vec![unread(EIO), Delivered], false, Reached, &[]),
-        (vec![unread(EIO), Ended], false, Reached, &[]),
-        (vec![refused(EPERM), Delivered], false, Reached, &[]),
-        (vec![refused(EPERM), Ended], false, Reached, &[]),
-        (vec![Delivered, refused(EPERM)], false, Reached, &[]),
-        (vec![Ended, refused(EPERM)], false, Reached, &[]),
-        (vec![unread(EIO), Delivered], true, Reached, &[EMFILE]),
+        (vec![untried(EIO)], false, Unknown, &[EIO]),
+        (vec![untried(EIO), untried(EINVAL)], false, Unknown, &[EINVAL]),
+        (vec![refused(EPERM), refused(EACCES)], false, NotReached, &[EPERM]),
+        (
+            vec![untried(EIO), refused(EPERM), refused(EACCES)],
+            false,
+            NotReached,
+            &[EPERM],
+        ),
+        (
+            vec![refused(EPERM), untried(EIO), refused(EACCES)],
+            false,
+            NotReached,
+            &[EPERM],
+        ),
+        (vec![unread(EIO), refused(EPERM)], false, Unknown, &[EIO]),
+        (vec![untried(EIO), (false, Delivered)], false, Reached, &[]),
+        (vec![untried(EIO), (false, Ended)], false, Reached, &[]),
+        (vec![refused(EPERM), exited()], false, Reached, &[]),
+        (vec![unread(EIO), exited()], false, Reached, &[]),
+        (vec![(false, Delivered), refused(EPERM)], false, Reached, &[]),
+        (vec![(false, Ended), refused(EPERM)], false, Reached, &[]),
+        (vec![untried(EIO), (false, Delivered)], true, Reached, &[EMFILE]),
     ];
-    for (found, failed, reach, codes) in rows {
-        let row = format!("{found:?}, the mechanism failed: {failed}");
+    for (passes, failed, reach, codes) in rows {
+        let row = format!("{passes:?}, the mechanism failed: {failed}");
         let mut killed = super::KillReach::default();
-        for outcome in found {
-            killed.record_root(7, outcome);
+        for (exited, outcome) in passes {
+            killed.send_to_root(7, || exited, || Some(outcome));
         }
         assert_eq!(killed.members(), [], "{row}");
         let ran = if failed {
@@ -1058,9 +1181,7 @@ fn what_a_kill_left_of_its_root_is_in_its_answer_until_a_send_reaches_the_root()
         } else {
             Ok(())
         };
-        let (report, wait) = killed
-            .tree_kill(TreeKillOutcome::Ran(ran), &crate::identity::HostKernel)
-            .split();
+        let (report, wait) = killed.tree_kill(TreeKillOutcome::Ran(ran), &HostKernel).split();
 
         assert_eq!(wait.root_reach(), reach, "{row}");
         let TreeKillOutcome::Ran(answer) = report.outcome else {
@@ -1085,5 +1206,54 @@ fn what_a_kill_left_of_its_root_is_in_its_answer_until_a_send_reaches_the_root()
             let text = std::io::Error::from_raw_os_error(code).to_string();
             assert_eq!(said.contains(&text), codes.contains(&code), "{row}: {said}");
         }
+    }
+}
+
+/// A kill that skipped what the root's number names, and whose holders' sweep found the root, has the root's failure in
+/// that sweep's error, once, a refusal before the sweep's own failure.
+///
+/// Mutants: the root's error is dropped; it is answered after the sweep's own.
+#[skuld::test]
+fn a_root_that_a_holders_sweep_left_is_in_the_sweeps_error() {
+    use super::MemberOutcome::{NotAssessed, Refused};
+    use crate::containment::dispatch::TreeKillOutcome;
+    use crate::containment::{Skip, Why};
+    use crate::error::{first_os_code, Error};
+    use libc::{EIO, EMFILE, EPERM};
+
+    let own_failure = || Error::Unassessable {
+        detail: "the sweep failed".to_owned(),
+        source: Some(std::sync::Arc::new(member_cause(EMFILE))),
+    };
+    for (left, swept, first) in [
+        (Refused(member_cause(EPERM).into()), Ok(()), EPERM),
+        (Refused(member_cause(EPERM).into()), Err(own_failure()), EPERM),
+        (NotAssessed(member_cause(EIO).into()), Ok(()), EIO),
+    ] {
+        let row = format!("{left:?}, {swept:?}");
+        let sweep_failed = swept.is_err();
+        let mut killed = super::KillReach::default();
+        killed.send_to_root(7, || false, || Some(left));
+        let skip = Skip {
+            action: "kill its process group (pgid 7)".to_owned(),
+            why: Why::untrusted(&crate::signal::RootState::Unpinned),
+            root_alone: false,
+            holders: Some(swept),
+            no_holder_reached: false,
+        };
+
+        let (report, _) = killed.tree_kill(TreeKillOutcome::Skipped(skip), &HostKernel).split();
+
+        let TreeKillOutcome::Skipped(Skip {
+            holders: Some(Err(error)),
+            ..
+        }) = report.outcome
+        else {
+            panic!("{row}: {report:?}");
+        };
+        assert_eq!(first_os_code(&error), Some(first), "{row}: {error:?}");
+        let said = crate::error::Report(&error).to_string();
+        assert_eq!(said.matches("pid 7:").count(), 1, "{row}: {said}");
+        assert_eq!(said.contains("the sweep failed"), sweep_failed, "{row}: {said}");
     }
 }

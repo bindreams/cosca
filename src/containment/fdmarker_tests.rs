@@ -808,12 +808,10 @@ fn high_fd_shell() -> std::process::Command {
     std::process::Command::new("/bin/bash")
 }
 
-/// Item 1's central regression test: `sweep_pass`'s group-signal gate must re-fire on a LATER
-/// pass when THAT pass's own holder scan just confirmed a fresh, live, `getpgid`-verified member
-/// of `self.pgid` — closing the "a process joins the group strictly between passes" gap
-/// `sweep_pass`'s own doc names — and the "skipping this pass's group signal" log line, the
-/// probe an earlier review round used to catch this gap missing entirely, must NOT appear on
-/// that pass.
+/// A LATER pass whose own holder scan just confirmed a fresh, live, `getpgid`-verified member of
+/// `self.pgid` lists the group again, and sends its one `SIGKILL` by identity to each process that
+/// joined it strictly between passes. The group itself is sent nothing more, and the "not listing
+/// the group this pass" log line must NOT appear on that pass.
 ///
 /// `sweep_pass` is called directly, twice, bypassing `hard_kill`'s automatic loop — the only way
 /// to get a deterministic injection point *between* two passes with no sleep and no race:
@@ -837,10 +835,13 @@ fn high_fd_shell() -> std::process::Command {
 ///   `debug_assert!`-panics if a holder scan ever finds ITS OWN caller holding the marker it is
 ///   sweeping — so `marker`'s `install()` must not be called until immediately before spawning
 ///   T, with no `sweep_pass` call in between.
-/// - **Q** ("protected target") holds no marker and is never named as `root`, so `killpg` on
-///   `self.pgid` is the ONLY channel that can reach it. Q's death is therefore unambiguous proof
-///   that pass 2's group signal actually fired, not a side effect of the marker or ppid-walk
-///   channels. Also not spawned until between the two passes, for reason (a) above.
+/// - **Q** ("protected target") holds no marker and is never named as `root`, so the listing of
+///   `self.pgid` is the ONLY channel that can find it. Q's death is therefore unambiguous proof
+///   that pass 2 listed the group and sent to its members, not a side effect of the marker or
+///   ppid-walk channels. Also not spawned until between the two passes, for reason (a) above.
+///
+/// Mutants: a later pass does not list the group (Q lives); it sends the group a second `SIGKILL`; T, which both the
+/// group and the marker find, is sent two.
 ///
 /// T and Q join `pgid` directly at their own spawn (`.process_group(pgid)`, a `setpgid(0, pgid)`
 /// on THEMSELVES before their own `exec`, always POSIX-legal) rather than via a `setpgid` issued
@@ -853,7 +854,7 @@ fn high_fd_shell() -> std::process::Command {
 /// already relies on, applied here to keep `pgid` allocated across the gap instead of to query
 /// it.
 #[skuld::test]
-fn sweep_pass_refires_the_group_signal_on_a_later_pass_that_confirms_a_new_live_member() {
+fn a_later_pass_that_confirms_a_new_live_member_kills_each_new_member_of_the_group_once() {
     let _serialize = crate::spawn_lock();
     crate::log_capture::install();
 
@@ -922,13 +923,14 @@ fn sweep_pass_refires_the_group_signal_on_a_later_pass_that_confirms_a_new_live_
     // refuses as a write-end handle, so it is provably not `handle` and provably not any live
     // marker's — the decoy cannot become the contamination it stands in for.
     log::debug!(
-        "fd marker {:#x}: skipping this pass's group signal — no live member confirmed this \
+        "fd marker {:#x}: not listing the group this pass — no live member confirmed this \
          pass's pgid, so it may have been recycled",
         0u64
     );
 
     // Pass 2: T's own holder scan on THIS pass confirms a live member of `pgid` (T itself), so
-    // the gate must open and the group signal must re-fire, reaching Q via killpg.
+    // the gate must open and the group must be listed, which finds Q.
+    let sends = crate::send_log::Capture::start();
     marker.sweep_pass(
         crate::signal::Sig::Kill,
         &mut state,
@@ -936,29 +938,40 @@ fn sweep_pass_refires_the_group_signal_on_a_later_pass_that_confirms_a_new_live_
         super::Scope::Full(Some(&crate::test_support::stated_root::StatedRoot::unreaped())),
     );
 
+    let steps = sends.group_steps();
+    assert!(
+        !steps
+            .iter()
+            .any(|step| matches!(step, crate::send_log::GroupStep::Group(..))),
+        "a later pass sends the group nothing: {steps:?}"
+    );
+    let mut killed = sends.killed_pids();
+    drop(sends);
+    killed.sort_unstable();
+    let mut joined = [t_child.id(), q_child.id()];
+    joined.sort_unstable();
+    assert_eq!(killed, joined, "each new member is sent one kill");
+
     // Keyed on THIS marker's handle, per the module docs' rule: the bare sentence is emitted by
     // every other marker's sweep too, so an unscoped probe reads a concurrent sibling's teardown
     // as this pass's own skip. `handle` names a pipe object that cannot be reissued while this
     // test holds the read end, so no simultaneously-live marker can share it.
     assert!(
-        !crate::log_capture::contains_since(
-            mark,
-            &format!("fd marker {handle:#x}: skipping this pass's group signal")
-        ),
-        "pass 2 must not skip the group signal: a live, getpgid-confirmed member (T) was just \
+        !crate::log_capture::contains_since(mark, &format!("fd marker {handle:#x}: not listing the group this pass")),
+        "pass 2 must not skip the group: a live, getpgid-confirmed member (T) was just \
          found in this pass's own holder scan"
     );
 
     // The proof: Q holds no marker and was never named `root`, so a SIGKILL on Q can only have
-    // come from `killpg(pgid)`. It must be the signal that ended Q, not `wait()`'s own stdin
-    // close: a gate that stopped re-firing would leave Q alive to read that EOF and exit 1,
+    // come from the group's listing. It must be the signal that ended Q, not `wait()`'s own stdin
+    // close: a gate that stayed shut would leave Q alive to read that EOF and exit 1,
     // which `signal()` reports as `None`.
     use std::os::unix::process::ExitStatusExt;
     let status = q_child.wait().expect("reap Q");
     assert_eq!(
         status.signal(),
         Some(libc::SIGKILL),
-        "Q must have died from the pass-2 group signal (killpg on pgid), the only channel that \
+        "Q must have died from pass 2's send to each listed member of pgid, the only channel that \
          reaches it; got {status:?}"
     );
 
@@ -1086,7 +1099,7 @@ fn kill_holder_leaves_a_denied_pid_unsignalled_and_reports_incomplete() {
     let mark = crate::log_capture::mark();
     let outcome = marker.kill_holder(id, crate::signal::Sig::Kill);
     assert!(
-        matches!(outcome, Some(crate::containment::treewalk::KillOutcome::NotOpened(_))),
+        matches!(outcome, Some(Err(_))),
         "a Denied re-check on a supposedly-known holder must be a kill not attempted (which the sweep \
          folds into `incomplete`), not silently succeed: {outcome:?}"
     );
@@ -1099,11 +1112,10 @@ fn kill_holder_leaves_a_denied_pid_unsignalled_and_reports_incomplete() {
     );
 }
 
-/// A later pass that re-fires the group signal after an earlier pass's group signal failed folds both
-/// failures together: neither erases the other. A live holder in the group (P, which carries the
-/// marker) is what opens the gate for the re-fire.
+/// A later pass whose step for the group fails after an earlier pass's failed folds both failures together: neither
+/// erases the other. A live holder in the group (P, which carries the marker) is what opens the gate.
 #[skuld::test]
-fn a_refired_group_signal_that_fails_again_keeps_both_failures() {
+fn a_later_pass_whose_group_step_fails_again_keeps_both_failures() {
     let _serialize = crate::spawn_lock();
     let mut p_cmd = member_command(0); // pgid == P's own pid.
     let prepared = install_on(&mut p_cmd, &[]).expect("install marker on P");
@@ -1133,7 +1145,7 @@ fn a_refired_group_signal_that_fails_again_keeps_both_failures() {
     assert_eq!(
         sends.killed(),
         [pgid],
-        "the later pass must re-fire the group signal, or the row proves nothing"
+        "the later pass must take the group's step, or the row proves nothing"
     );
     let said = crate::error::said(state.group_result.as_ref().expect_err("both passes failed"));
     assert!(
@@ -1623,7 +1635,10 @@ fn a_holders_kill_reads_its_identity_through_the_markers_kernel() {
     let outcome = marker.kill_holder(id, crate::signal::Sig::Kill);
 
     assert!(
-        matches!(outcome, Some(crate::containment::treewalk::KillOutcome::NotOpened(_))),
+        matches!(
+            outcome,
+            Some(Ok(crate::containment::treewalk::KillOutcome::NotOpened(_)))
+        ),
         "{outcome:?}"
     );
     assert!(
@@ -1862,7 +1877,7 @@ fn a_holders_only_terminate_that_finds_no_holder_sent_nothing() {
     );
 }
 
-/// A member or holder whose exit had begun took no signal: the sweep does not count it as one delivered,
+/// A member or holder whose exit had begun took no signal: a cooperative sweep does not count it as one delivered,
 /// but a kill still waits for it.
 ///
 /// Mutant: an exit under way counts as a delivered signal (the pass reads `Sent`), or a kill does not wait
@@ -1881,22 +1896,29 @@ fn a_member_whose_exit_had_begun_is_waited_for_but_is_no_signal_delivered() {
             false,
             false,
         ),
-        (KillOutcome::Terminated, Sig::Kill, true, true),
+        (
+            KillOutcome::Terminated,
+            Sig::Graceful(crate::signal::Signal::Term),
+            true,
+            false,
+        ),
+        (KillOutcome::Terminated, Sig::Kill, false, true),
     ] {
         let mut reached = crate::containment::unix::KillReach::default();
         let mut state = super::SweepState::new(&mut reached);
-        state.record(id, signal, &outcome, false);
-        assert_eq!(state.delivered, delivered, "{outcome:?} {signal}");
-        assert_eq!(!reached.members().is_empty(), waited, "{outcome:?} {signal}");
+        let row = format!("{outcome:?} {signal}");
+        state.reach(id, signal, false, || false, || Some(Ok(outcome)));
+        assert_eq!(state.delivered, delivered, "{row}");
+        assert_eq!(!reached.members().is_empty(), waited, "{row}");
     }
 }
 
 /// The root's own kill by identity records it as the root, whom its owner waits for, and as no member, whether or not
 /// it still holds the marker: delivered when the signal went out or its exit was under way, ended when it was already
-/// gone. One the OS refused records nothing.
+/// gone, and refused, or not tried, with a sweep that is `incomplete`.
 ///
 /// Mutants: the root is recorded for every kill, or never; a root found already gone is not recorded; the root is a
-/// member of the kill's wait.
+/// member of the kill's wait; a root that refused, or was not tried, leaves the sweep complete.
 #[skuld::test]
 fn the_roots_own_kill_records_the_root_and_names_no_member() {
     use super::KillOutcome;
@@ -1904,53 +1926,140 @@ fn the_roots_own_kill_records_the_root_and_names_no_member() {
     use crate::signal::Sig;
 
     let id = crate::identity::ProcessId::from_parts_for_test(4242, crate::identity::Key::for_test(1));
-    let refused = || KillOutcome::Refused(crate::error::Error::Io(std::io::Error::from_raw_os_error(libc::EPERM)));
-    for (outcome, expected) in [
-        (KillOutcome::Terminated, Some("delivered")),
-        (KillOutcome::Exited, Some("delivered")),
-        (KillOutcome::AlreadyGone, Some("ended")),
-        (refused(), None),
+    let eperm = || crate::error::Error::Io(std::io::Error::from_raw_os_error(libc::EPERM));
+    for (outcome, expected, incomplete) in [
+        (Ok(KillOutcome::Terminated), "delivered", false),
+        (Ok(KillOutcome::Exited), "delivered", false),
+        (Ok(KillOutcome::AlreadyGone), "ended", false),
+        (Ok(KillOutcome::Refused(eperm())), "refused", true),
+        (Err(eperm()), "not tried", true),
     ] {
+        let row = format!("{outcome:?}");
         let mut reached = crate::containment::unix::KillReach::default();
         let mut state = super::SweepState::new(&mut reached);
-        state.record(id, Sig::Kill, &outcome, true);
+        state.reach(id, Sig::Kill, true, || false, || Some(outcome));
+        assert_eq!(state.incomplete, incomplete, "{row}");
         drop(state);
-        let found = reached.root.as_ref().map(|(pid, found)| {
-            assert_eq!(*pid, 4242, "{outcome:?}");
-            match found {
-                MemberOutcome::Delivered => "delivered",
-                MemberOutcome::Ended => "ended",
-                other => panic!("{outcome:?}: {other:?}"),
-            }
-        });
-        assert_eq!(found, expected, "{outcome:?}");
-        assert!(reached.members().is_empty(), "the root is no member: {outcome:?}");
+        let (pid, found) = reached.root.as_ref().expect("the root has an entry");
+        assert_eq!(*pid, 4242, "{row}");
+        let found = match found {
+            MemberOutcome::Delivered => "delivered",
+            MemberOutcome::Ended => "ended",
+            MemberOutcome::Refused(_) => "refused",
+            MemberOutcome::NotAssessed(_) => "not assessed",
+            MemberOutcome::NotTried(_) => "not tried",
+        };
+        assert_eq!(found, expected, "{row}");
+        assert!(reached.members().is_empty(), "the root is no member: {row}");
     }
 }
 
-/// A root whose resend in the group's step is refused, and which the same sweep's kill by identity then reaches, is
-/// in no error of the call: here the group's own send is refused too, so the root runs until that kill.
+/// A root that refuses its kill in the group's step is sent no second one by its identity in the same sweep, and is one
+/// refusal in the call's error: here the group's own send is refused too, and a second send would have ended it.
 ///
-/// Mutant: the group's step keeps the refusal in its own answer.
+/// Mutants: the sweep kills the root by its identity whatever its entry says (the root dies); the root's refusal is not
+/// in the answer, or is in it twice.
 #[skuld::test]
-fn a_root_the_group_step_could_not_kill_and_the_identity_kill_reached_is_no_error() {
-    use crate::containment::dispatch::TreeKillOutcome;
+fn a_root_that_refused_the_groups_step_is_sent_no_second_kill_and_is_one_error() {
+    use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
     use crate::os_process::fake::failed_signal;
 
     let (mut child, stdin) = crate::test_child::held_contained_blocker_without_cgroup(crate::Stdio::null());
+    let pid = child.pid();
     assert_eq!(child.containment(), crate::Containment::FdMarker);
     let fake = child.proc.script_over(|f| f.signals([failed_signal(libc::EPERM)]));
-    let root = child.proc.hold(child.pid());
+    let root = child.proc.hold(pid);
     let refusing = crate::containment::unix::fault::refuse_group_sends();
+    let sends = crate::send_log::Capture::start();
 
     let (report, wait) = child.tree.kill_unsettled(Some(&root)).split();
 
     drop(refusing);
-    assert_eq!(fake.signal_calls().len(), 1, "the group's step resent to the root once");
-    assert!(matches!(report.outcome, TreeKillOutcome::Ran(Ok(()))), "{report:?}");
-    assert_eq!(wait.root_reach(), crate::containment::RootReach::Reached);
+    assert_eq!(fake.signal_calls().len(), 1, "the group's step sent to the root once");
+    assert_eq!(sends.entries(), [], "nothing was sent to it by its identity");
+    drop(sends);
+    let TreeKillOutcome::Ran(Err(unkilled)) = report.outcome else {
+        panic!("the root refused: {report:?}");
+    };
+    let error = Unkilled::into_error(unkilled);
+    assert!(matches!(error, crate::error::Error::Containment { .. }), "{error:?}");
+    assert_eq!(crate::error::first_os_code(&error), Some(libc::EPERM), "{error:?}");
+    let said = crate::error::Report(&error).to_string();
+    assert_eq!(said.matches(&format!("pid {pid}:")).count(), 1, "{said}");
+    assert_eq!(wait.root_reach(), crate::containment::RootReach::NotReached);
     drop(stdin);
-    crate::test_child::assert_killed("the root", child.wait().expect("reap the root"));
+    assert!(
+        child.wait().expect("the root exits on EOF").success(),
+        "nothing killed it"
+    );
+}
+
+/// A marker holder in the tree's group is sent one kill in the whole sweep, by the group's step, whether it takes it or
+/// refuses it. Here the group's own send reaches no one.
+///
+/// Mutants: the marker's kill of a holder does not go by the kill's record; a later pass sends to the refuser again.
+#[skuld::test]
+fn a_holder_that_the_groups_step_sent_to_is_sent_no_second_kill() {
+    let _serialize = crate::spawn_lock();
+    for refuses in [false, true] {
+        let (mut holder, prepared) = held_child();
+        let pid = holder.id();
+        let marker = super::Marker::new(prepared, inert_root(), Some(pid as i32));
+        let root = crate::test_support::stated_root::StatedRoot::unreaped();
+        let sends = crate::send_log::Capture::start();
+        let group = crate::containment::unix::fault::refuse_group_sends();
+        let kills = refuses.then(crate::signal::seams::refuse_kills);
+
+        let answer = marker.kill_tree(Some(&root)).outcome().into_result();
+
+        drop((group, kills));
+        assert_eq!(sends.killed_pids(), [pid], "refuses: {refuses}");
+        drop(sends);
+        assert_eq!(answer.is_err(), refuses, "{answer:?}");
+        if refuses {
+            holder.kill().expect("end the holder");
+        }
+        holder.wait().expect("reap the holder");
+    }
+}
+
+/// A root that this process cannot read the state of, and that a holders-only sweep finds by its marker, refuses its
+/// kill: that is in the error of the sweep, once, and the root is not reached.
+///
+/// Mutants: the root's error is dropped, or fails the kill's debug check; the root is sent a second kill.
+#[skuld::test]
+fn a_root_that_refuses_a_holders_only_sweep_is_in_the_sweeps_error() {
+    use crate::containment::dispatch::TreeKillOutcome;
+    use crate::signal::RootState;
+
+    let _serialize = crate::spawn_lock();
+    let (mut child, prepared) = held_child();
+    let pid = child.id();
+    let id = crate::identity::ProcessId::of(pid).found();
+    let marker = super::Marker::new(prepared, id.expect("the live child resolves"), None);
+    let unread = || RootState::Unknown(std::sync::Arc::new(std::io::Error::other("forced peek failure")));
+    let root = crate::test_support::stated_root::StatedRoot::with_state(pid, unread);
+    let sends = crate::send_log::Capture::start();
+    let refusing = crate::signal::seams::refuse_kills();
+
+    let (report, wait) = marker.kill_tree(Some(&root)).split();
+
+    drop(refusing);
+    assert_eq!(sends.killed_pids(), [pid]);
+    drop(sends);
+    let TreeKillOutcome::Skipped(crate::containment::Skip {
+        holders: Some(Err(error)),
+        ..
+    }) = report.outcome
+    else {
+        panic!("the root refused the sweep: {report:?}");
+    };
+    assert!(matches!(error, crate::error::Error::Containment { .. }), "{error:?}");
+    let said = crate::error::Report(&error).to_string();
+    assert_eq!(said.matches(&format!("pid {pid}:")).count(), 1, "{said}");
+    assert_eq!(wait.root_reach(), crate::containment::RootReach::NotReached);
+    child.kill().expect("end the child");
+    child.wait().expect("reap the child");
 }
 
 /// A kill skipped because the root was reaped elsewhere names what the marker would have done by the

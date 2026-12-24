@@ -79,12 +79,13 @@ pub enum Containment {
     /// verify the target's identity before signalling; the process group (when one was
     /// created) is signalled by `killpg(pgid)` with no additional re-verification beyond what
     /// the process-group mechanism already does — the same pgid-reuse caveat documented in
-    /// `src/containment/unix.rs` applies to the FIRST group signal exactly as it does today.
+    /// `src/containment/unix.rs` applies to it.
     /// `kill_tree` (SIGKILL) re-snapshots the host and repeats until a pass finds nothing or the
     /// new-identity count stops falling (no fixed pass count). `Err` can then also mean the tree
     /// was still forking: a process forked during the last pass may be left running. A LATER pass
-    /// re-signals the group too (closing a gap the single-shot `ProcessGroup` mechanism does not
-    /// need to close: a process joining the group strictly between passes), but ONLY when that pass's own
+    /// sends the group no second signal: it lists the group again and kills by its identity each member the kill has
+    /// not sent to (closing a gap the single-shot `ProcessGroup` mechanism does not need to close: a
+    /// process joining the group strictly between passes), but ONLY when that pass's own
     /// marker-holder scan just confirmed a live, `getpgid`-verified member of the group — proof
     /// the pgid had not yet been recycled at that instant — so a later pass never adds a NEW,
     /// unconditional instance of the reuse risk beyond pass 1's existing one (see
