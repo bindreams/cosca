@@ -8,7 +8,7 @@ use crate::error::SessionErrorKind;
 /// Every platform's form, on every host.
 ///
 /// Mutants: a field is renamed; the two boot fields are swapped; a namespace is written as a string; an absent field is
-/// written as `null`.
+/// written as `null`; the derived `Serialize`, which compact MessagePack writes without field names.
 #[skuld::test]
 fn each_platforms_session_has_its_stored_form() {
     let macos = Session {
@@ -43,6 +43,11 @@ fn each_platforms_session_has_its_stored_form() {
     for (session, stored) in rows {
         assert_eq!(serde_json::to_string(&session).expect("serialize"), stored);
         assert_eq!(serde_json::from_str::<Session>(stored).expect("deserialize"), session);
+        let compact = rmp_serde::to_vec(&session).expect("serialize to MessagePack");
+        assert_eq!(
+            rmp_serde::from_slice::<Session>(&compact).expect("deserialize from MessagePack"),
+            session
+        );
     }
 }
 
