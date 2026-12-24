@@ -686,9 +686,7 @@ use crate::containment::root::NumberLook;
 use crate::containment::sweep_passes::run_passes;
 use crate::containment::treewalk::{KillOutcome, Listing};
 use crate::containment::unix::{KillReach, MemberOutcome};
-use crate::containment::{
-    Containment, Root, RootReach, SendAnswer, Skip, TerminateOutcome, TreeKill, TreeStop, UnsentKind, Why,
-};
+use crate::containment::{Containment, Root, SendAnswer, Skip, TerminateOutcome, TreeKill, TreeStop, UnsentKind, Why};
 use crate::error::Error;
 use crate::identity::{ProcessId, Resolved};
 use crate::signal::Sig;
@@ -751,13 +749,15 @@ impl<'k> SweepState<'k> {
                 // A member whose exit had begun took no signal, but a kill waits for its exit.
                 self.delivered |= matches!(outcome, KillOutcome::Terminated);
                 match (signal == Sig::Kill, root) {
-                    (true, true) => self.killed.found_root(RootReach::Reached, None),
+                    (true, true) => self.killed.record_root(id.pid(), MemberOutcome::Delivered),
                     (true, false) => self.killed.record(id.into(), MemberOutcome::Delivered),
                     (false, _) => {}
                 }
             }
             KillOutcome::NotAttempted(_) => self.incomplete = true,
-            KillOutcome::AlreadyGone if root && signal == Sig::Kill => self.killed.found_root(RootReach::Reached, None),
+            KillOutcome::AlreadyGone if root && signal == Sig::Kill => {
+                self.killed.record_root(id.pid(), MemberOutcome::Ended);
+            }
             KillOutcome::AlreadyGone => {}
         }
     }

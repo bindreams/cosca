@@ -53,8 +53,7 @@ impl Handle<'_> {
         match self {
             Handle::Listed(id) => resend_sigkill(pass.kernel, *id, pass.root),
             Handle::Numbered { pid, os } => resend_through(&**os, *pid, pass.root),
-            // `settle_root`'s: a `SIGKILL` pass judges no root.
-            Handle::Root { .. } => None,
+            Handle::Root { .. } => unreachable!("a SIGKILL pass judges no root: settle_root sends to it"),
         }
     }
 

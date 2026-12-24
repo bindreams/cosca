@@ -967,43 +967,49 @@ fn two_passes_make_one_outcome_of_a_member() {
     }
 }
 
-/// What each look at the root and each send to it found is folded into the kill's one answer: a root reached by a
-/// later send leaves no error of an earlier one, a root not reached is in the answer beside the mechanism's own
-/// failure, and a refusal goes first.
+/// What the passes of a kill found of its root makes one outcome, as for a member, and that is the kill's answer: a root
+/// reached is in no error, and one not reached is one error beside the mechanism's own failure, a refusal first. The
+/// root is no member of the kill's wait.
 ///
-/// Mutants: a stored refusal, or a stored failed read, outlives the send that reached the root; the root's error is
-/// dropped; the mechanism's failure is answered before the refusal.
+/// Mutants: each look leaves an error of its own; a later "not assessed" replaces a refusal; a refusal, or a failed
+/// look, outlives the send that reached the root; the root's error is dropped; the mechanism's failure is answered
+/// before the refusal; the root is a member of the kill's wait.
 #[skuld::test]
 fn what_a_kill_left_of_its_root_is_in_its_answer_until_a_send_reaches_the_root() {
+    use super::MemberOutcome::{self, Delivered, Ended, NotAssessed, Refused};
     use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
     use crate::containment::RootReach::{self, NotReached, Reached, Unknown};
     use crate::error::{first_os_code, Error};
+    use libc::{EACCES, EINVAL, EIO, EMFILE, EPERM};
 
-    type Found = (RootReach, Option<i32>);
-    let left = |reach, code| Error::of_member(7, "left", member_cause(code), reach == Unknown);
-    let (unread, refused, reached): (Found, Found, Found) = (
-        (Unknown, Some(libc::EIO)),
-        (NotReached, Some(libc::EPERM)),
-        (Reached, None),
-    );
+    let refused = |code| Refused(member_cause(code).into());
+    let unread = |code| NotAssessed(member_cause(code).into());
     // What was found of the root in order, whether the mechanism failed (`EMFILE`), the reach, and the codes of the
     // answer, its own first.
-    let rows: [(&[Found], bool, RootReach, &[i32]); 8] = [
-        (&[], false, NotReached, &[]),
-        (&[unread, reached], false, Reached, &[]),
-        (&[refused, reached], false, Reached, &[]),
-        (&[reached, refused], false, Reached, &[]),
-        (&[unread, reached], true, Reached, &[libc::EMFILE]),
-        (&[unread], false, Unknown, &[libc::EIO]),
-        (&[unread], true, Unknown, &[libc::EMFILE, libc::EIO]),
-        (&[refused], true, NotReached, &[libc::EPERM, libc::EMFILE]),
+    let rows: Vec<(Vec<MemberOutcome>, bool, RootReach, &[i32])> = vec![
+        (vec![], false, NotReached, &[]),
+        (vec![refused(EPERM)], true, NotReached, &[EPERM, EMFILE]),
+        (vec![unread(EIO)], false, Unknown, &[EIO]),
+        (vec![unread(EIO)], true, Unknown, &[EMFILE, EIO]),
+        (vec![refused(EPERM), refused(EACCES)], false, NotReached, &[EACCES]),
+        (vec![unread(EIO), refused(EPERM)], false, NotReached, &[EPERM]),
+        (vec![refused(EPERM), unread(EIO)], false, NotReached, &[EPERM]),
+        (vec![unread(EIO), unread(EINVAL)], false, Unknown, &[EINVAL]),
+        (vec![unread(EIO), Delivered], false, Reached, &[]),
+        (vec![unread(EIO), Ended], false, Reached, &[]),
+        (vec![refused(EPERM), Delivered], false, Reached, &[]),
+        (vec![refused(EPERM), Ended], false, Reached, &[]),
+        (vec![Delivered, refused(EPERM)], false, Reached, &[]),
+        (vec![Ended, refused(EPERM)], false, Reached, &[]),
+        (vec![unread(EIO), Delivered], true, Reached, &[EMFILE]),
     ];
     for (found, failed, reach, codes) in rows {
-        let row = (found, failed);
+        let row = format!("{found:?}, the mechanism failed: {failed}");
         let mut killed = super::KillReach::default();
-        for &(reach, code) in found {
-            killed.found_root(reach, code.map(|code| left(reach, code)));
+        for outcome in found {
+            killed.record_root(7, outcome);
         }
+        assert_eq!(killed.members(), [], "{row}");
         let ran = if failed {
             Err(Unkilled::from(Error::Unassessable {
                 detail: "the mechanism failed".to_owned(),
@@ -1016,23 +1022,28 @@ fn what_a_kill_left_of_its_root_is_in_its_answer_until_a_send_reaches_the_root()
             .tree_kill(TreeKillOutcome::Ran(ran), &crate::identity::HostKernel)
             .split();
 
-        assert_eq!(wait.root_reach(), reach, "{row:?}");
+        assert_eq!(wait.root_reach(), reach, "{row}");
         let TreeKillOutcome::Ran(answer) = report.outcome else {
-            panic!("{row:?}: {report:?}");
+            panic!("{row}: {report:?}");
         };
         let answer = answer.map_err(Unkilled::into_error);
-        assert_eq!(answer.is_ok(), codes.is_empty(), "{row:?}: {answer:?}");
+        assert_eq!(answer.is_ok(), codes.is_empty(), "{row}: {answer:?}");
         let Err(error) = answer else { continue };
-        assert_eq!(first_os_code(&error), codes.first().copied(), "{row:?}: {error:?}");
+        assert_eq!(first_os_code(&error), codes.first().copied(), "{row}: {error:?}");
         assert_eq!(
             matches!(error, Error::Containment { .. }),
-            codes.contains(&libc::EPERM),
-            "{row:?}: {error:?}"
+            reach == NotReached,
+            "{row}: {error:?}"
         );
         let said = crate::error::Report(&error).to_string();
-        for code in [libc::EIO, libc::EPERM, libc::EMFILE] {
+        assert_eq!(
+            said.matches("pid 7:").count(),
+            usize::from(reach != Reached),
+            "{row}: {said}"
+        );
+        for code in [EIO, EINVAL, EPERM, EACCES, EMFILE] {
             let text = std::io::Error::from_raw_os_error(code).to_string();
-            assert_eq!(said.contains(&text), codes.contains(&code), "{row:?}: {said}");
+            assert_eq!(said.contains(&text), codes.contains(&code), "{row}: {said}");
         }
     }
 }

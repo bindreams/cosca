@@ -563,8 +563,7 @@ fn root_place(kernel: &dyn Kernel, pgid: i32, root: &dyn Root) -> RootPlace {
 /// kill reached it. One that has exited was reached. One in another group is outside the tree: not reached, and
 /// sent nothing. A root already reached is not read again.
 fn settle_root(kernel: &dyn Kernel, pgid: i32, root: &dyn Root, killed: &mut super::KillReach) {
-    use super::RootReach;
-    if killed.root == RootReach::Reached {
+    if let Some((_, MemberOutcome::Delivered | MemberOutcome::Ended)) = killed.root {
         return;
     }
     let pid = root.pid();
@@ -577,18 +576,7 @@ fn settle_root(kernel: &dyn Kernel, pgid: i32, root: &dyn Root, killed: &mut sup
             return;
         }
     };
-    let (reach, left) = match outcome {
-        MemberOutcome::Delivered | MemberOutcome::Ended => (RootReach::Reached, None),
-        MemberOutcome::Refused(cause) => (
-            RootReach::NotReached,
-            Some(Error::of_member(pid, "refused the signal", cause, false)),
-        ),
-        MemberOutcome::NotAssessed(cause) => (
-            RootReach::Unknown,
-            Some(Error::of_member(pid, "could not be assessed", cause, true)),
-        ),
-    };
-    killed.found_root(reach, left);
+    killed.record_root(pid, outcome);
 }
 
 /// What the second look at a named refuser found.

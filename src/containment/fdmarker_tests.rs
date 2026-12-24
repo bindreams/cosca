@@ -1565,6 +1565,8 @@ fn a_sweeps_kill_of_a_walked_member_reads_its_identity_through_the_markers_kerne
 /// Mutant: the root is killed by its identity though its exit was seen (the refusal makes the sweep `incomplete`).
 #[skuld::test]
 fn a_sweep_sends_nothing_to_a_root_whose_exit_was_seen() {
+    use crate::containment::unix::MemberOutcome;
+
     let _serialize = crate::spawn_lock();
     let (member, prepared) = held_child();
     let pid = member.id();
@@ -1588,7 +1590,10 @@ fn a_sweep_sends_nothing_to_a_root_whose_exit_was_seen() {
 
     assert!(!state.incomplete, "a root that has exited is no gap in the sweep");
     drop(state);
-    assert_eq!(reached.root, crate::containment::RootReach::Reached);
+    assert!(
+        matches!(reached.root, Some((of, MemberOutcome::Delivered)) if of == pid),
+        "{reached:?}"
+    );
     crate::child::spawn::identity_macos_tests::end_unsignalled_and_reap(pid);
 }
 
@@ -1890,33 +1895,39 @@ fn a_member_whose_exit_had_begun_is_waited_for_but_is_no_signal_delivered() {
     }
 }
 
-/// The root's own kill by identity, delivered, under way or finding the root already gone, reports the root
-/// reached, which its owner waits for, whether or not it still holds the marker; one the OS refused does not.
+/// The root's own kill by identity records it as the root, whom its owner waits for, and as no member, whether or not
+/// it still holds the marker: delivered when the signal went out or its exit was under way, ended when it was already
+/// gone. One the OS refused records nothing.
 ///
-/// Mutants: the marker reports the root reached for every kill that completed, or never; a root found
-/// already gone is not reached.
+/// Mutants: the root is recorded for every kill, or never; a root found already gone is not recorded; the root is a
+/// member of the kill's wait.
 #[skuld::test]
-fn the_roots_own_kill_reports_the_root_reached_and_names_no_member() {
+fn the_roots_own_kill_records_the_root_and_names_no_member() {
     use super::KillOutcome;
+    use crate::containment::unix::MemberOutcome;
     use crate::signal::Sig;
 
     let id = crate::identity::ProcessId::from_parts_for_test(4242, crate::identity::Key::for_test(1));
     let refused = || KillOutcome::NotAttempted(crate::error::Error::Io(std::io::Error::from_raw_os_error(libc::EPERM)));
-    for (outcome, reached_root) in [
-        (KillOutcome::Terminated, true),
-        (KillOutcome::Exited, true),
-        (KillOutcome::AlreadyGone, true),
-        (refused(), false),
+    for (outcome, expected) in [
+        (KillOutcome::Terminated, Some("delivered")),
+        (KillOutcome::Exited, Some("delivered")),
+        (KillOutcome::AlreadyGone, Some("ended")),
+        (refused(), None),
     ] {
         let mut reached = crate::containment::unix::KillReach::default();
         let mut state = super::SweepState::new(&mut reached);
         state.record(id, Sig::Kill, &outcome, true);
         drop(state);
-        assert_eq!(
-            reached.root == crate::containment::RootReach::Reached,
-            reached_root,
-            "{outcome:?}"
-        );
+        let found = reached.root.as_ref().map(|(pid, found)| {
+            assert_eq!(*pid, 4242, "{outcome:?}");
+            match found {
+                MemberOutcome::Delivered => "delivered",
+                MemberOutcome::Ended => "ended",
+                other => panic!("{outcome:?}: {other:?}"),
+            }
+        });
+        assert_eq!(found, expected, "{outcome:?}");
         assert!(reached.members().is_empty(), "the root is no member: {outcome:?}");
     }
 }

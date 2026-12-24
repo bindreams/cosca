@@ -194,20 +194,12 @@ pub(crate) enum RootReach {
     /// A send that names the root, or one the root was found to have taken, reached it; or it had exited.
     Reached,
     /// Nothing shows it either way: the root's state or its place could not be read after the kill, or its own
-    /// send failed with an error that is no refusal.
+    /// send failed with an error that is no refusal. Only a Unix kill answers this.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "only a Unix kill reads the root after its send")
+    )]
     Unknown,
-}
-
-impl RootReach {
-    /// The reach once `found` is known too: a reach shown wins over one not known, and that over none.
-    #[cfg_attr(not(unix), allow(dead_code, reason = "only a Unix kill learns its reach in steps"))]
-    pub(crate) fn and(self, found: RootReach) -> RootReach {
-        match (self, found) {
-            (RootReach::Reached, _) | (_, RootReach::Reached) => RootReach::Reached,
-            (RootReach::Unknown, _) | (_, RootReach::Unknown) => RootReach::Unknown,
-            (RootReach::NotReached, RootReach::NotReached) => RootReach::NotReached,
-        }
-    }
 }
 
 /// What a [`KillWait`] does about the root, which its owner holds.
