@@ -6,7 +6,7 @@ use super::fork_spawn_tests::start_ordinary;
 #[cfg(target_os = "macos")]
 use super::macos_tests::start_ordinary;
 use super::platform::Started;
-use crate::child::spawn::fork_exec::signal_tests::{catch, fork_raising, ran_in_a_child};
+use crate::child::spawn::fork_exec::signal_tests::{catch, fork_raising, ran_in_a_child, set_action};
 use crate::child::spawn::in_child::exit_code;
 use crate::child::spawn::program::Program;
 use crate::os_process::fork::ForkFn;
@@ -16,6 +16,9 @@ use crate::test_own_process::{own_process, test_path};
 #[cfg(target_os = "linux")]
 #[path = "signal_tests/linux.rs"]
 mod linux;
+#[cfg(target_os = "macos")]
+#[path = "signal_tests/macos.rs"]
+mod macos;
 
 /// Each stop signal a process can catch, with the clone whose child raises it before the reset.
 const RAISED_STOPS: [(libc::c_int, ForkFn); 3] = [
@@ -23,6 +26,13 @@ const RAISED_STOPS: [(libc::c_int, ForkFn); 3] = [
     (libc::SIGTTIN, fork_raising::<{ libc::SIGTTIN }>),
     (libc::SIGTTOU, fork_raising::<{ libc::SIGTTOU }>),
 ];
+
+/// Leaves `signal` at its default in this process. The pipe is one no handler writes to.
+fn at_its_default(signal: libc::c_int) -> std::io::PipeReader {
+    let caught = catch(signal);
+    set_action(signal, libc::SIG_DFL);
+    caught
+}
 
 /// Waits until a child of this process has stopped or ended, and continues one that stopped. Returns
 /// whether it stopped. Reaps nothing, and needs a child nobody has reaped.
