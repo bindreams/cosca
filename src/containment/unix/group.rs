@@ -91,7 +91,7 @@ pub(crate) struct Listing {
 /// is [`ListingFailure::Failed`]; macOS has no refusal table.
 #[cfg(target_os = "macos")]
 pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result<Listing, ListingFailure> {
-    use crate::identity::GroupRead;
+    use crate::identity::{Candidate, GroupRead};
 
     let pids = kernel.group_pids(pgid).map_err(|e| {
         failed_listing(
@@ -103,7 +103,7 @@ pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result
     for pid in pids {
         debug_assert!(pid > 0, "the kernel listed pid {pid} in process group {pgid}");
         let pid = pid as RawPid;
-        match crate::identity::group_member(kernel, pid, pgid as RawPid) {
+        match crate::identity::group_member(kernel, Candidate::HolderOf(pid), pgid as RawPid) {
             GroupRead::Member { id, system } => out.members.push(Member { id, system }),
             GroupRead::Elsewhere => {
                 log::debug!("containment::unix::group::members: pid {pid} is no longer in pgid {pgid}; excluding it");
@@ -142,7 +142,7 @@ fn unread(pid: RawPid, cause: crate::identity::UnknownCause) -> Error {
 pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result<Listing, ListingFailure> {
     use crate::identity::pid_file::{self, ReadOutcome};
     use crate::identity::stat_parse::parse_pgrp;
-    use crate::identity::GroupRead;
+    use crate::identity::{Candidate, GroupRead};
 
     let proc_dir = crate::identity::proc_view_with(kernel)
         .into_dir()
@@ -200,7 +200,7 @@ pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result
         if g != pgid as u32 {
             continue;
         }
-        match crate::identity::group_member(kernel, pid, pgid as RawPid) {
+        match crate::identity::group_member(kernel, Candidate::HolderOf(pid), pgid as RawPid) {
             GroupRead::Member { id, system } => out.members.push(Member { id, system }),
             GroupRead::Elsewhere => {
                 log::debug!("containment::unix::group::members: pid {pid} is no longer in pgid {pgid}; excluding it");
@@ -997,9 +997,9 @@ fn root_group(_: &dyn crate::identity::Kernel, pgid: i32, root: &dyn Root) -> Ro
 /// `ESRCH` for a zombie on macOS.
 #[cfg(target_os = "macos")]
 fn root_group(kernel: &dyn crate::identity::Kernel, pgid: i32, root: &dyn Root) -> RootPlace {
-    use crate::identity::{GroupRead, Liveness};
+    use crate::identity::{Candidate, GroupRead, Liveness};
     let pid = root.pid();
-    match crate::identity::group_member(kernel, pid, pgid as RawPid) {
+    match crate::identity::group_member(kernel, Candidate::HolderOf(pid), pgid as RawPid) {
         GroupRead::Member { id, .. } if id.is_alive_with(kernel) == Liveness::Dead => RootPlace::Exited,
         GroupRead::Member { .. } => RootPlace::Inside,
         GroupRead::Elsewhere => RootPlace::Elsewhere,
@@ -1056,11 +1056,11 @@ enum SecondLook {
 /// The second look at the member listed as `id` in group `pgid`: its group, then whether it runs. On Linux a member
 /// whose `stat` cannot be read is asked for its group by its number.
 fn second_look(kernel: &dyn crate::identity::Kernel, id: ProcessId, pgid: i32) -> SecondLook {
-    use crate::identity::GroupRead;
+    use crate::identity::{Candidate, GroupRead};
     let pid = id.pid();
-    match crate::identity::group_member(kernel, pid, pgid as RawPid) {
-        GroupRead::Member { id: held, .. } if held == id => SecondLook::Member(id.is_alive_with(kernel)),
-        GroupRead::Member { .. } | GroupRead::Elsewhere | GroupRead::Gone => SecondLook::Outside,
+    match crate::identity::group_member(kernel, Candidate::Process(id), pgid as RawPid) {
+        GroupRead::Member { .. } => SecondLook::Member(id.is_alive_with(kernel)),
+        GroupRead::Elsewhere | GroupRead::Gone => SecondLook::Outside,
         GroupRead::Unknown(cause) => {
             let why = cause.into_error(&format!("pid {pid}"));
             log::debug!(
