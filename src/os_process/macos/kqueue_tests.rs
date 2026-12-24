@@ -3,8 +3,56 @@
 use std::os::fd::AsRawFd as _;
 
 use super::{Event, Kqueue, Subscription, WaitOutcome};
-use crate::identity::ProcessId;
+use crate::identity::{HostKernel, ProcessId};
+use crate::os_process::child::{OsChild as _, TryObserveOutcome};
+use crate::os_process::macos::child::MacosChild;
+use crate::os_process::{Exit, OsProcess as _, WaitFor};
 use crate::test_child::blocker;
+use crate::wait::exit_only::macos_tests::unique_of;
+
+const STDIO_CLOSED_MARKER: &str = "COSCA_TESTCFG_CHILD_KQUEUES_STDIO_CLOSED";
+const STDIO_CLOSED_CASE: &str = "COSCA_TESTCFG_CHILD_KQUEUES_STDIO_CLOSED_CASE";
+
+/// With the stdio slots free, neither of a child box's kqueues stays in one, where another thread's
+/// `dup2` would replace it. Runs re-exec'd: it closes this process's stdio.
+///
+/// Mutant: either kqueue is made by `Kqueue::new`.
+#[skuld::test]
+fn a_child_box_made_with_stdio_closed_has_no_kqueue_in_a_stdio_slot() {
+    if !crate::test_child::is_marked_fixture_reexec(STDIO_CLOSED_MARKER) {
+        return crate::test_child::run_fixture_case(
+            crate::test_child::fixture_path!(a_child_box_made_with_stdio_closed_has_no_kqueue_in_a_stdio_slot),
+            STDIO_CLOSED_MARKER,
+            STDIO_CLOSED_CASE,
+            "",
+        );
+    }
+    let child = blocker();
+    let (pid, unique) = (child.id(), unique_of(child.id()));
+    let saved = crate::test_child::close_stdio_keeping_a_copy();
+    // The box is dropped before stdio comes back: a kqueue in a slot would be replaced there.
+    let numbers = MacosChild::new(HostKernel, pid, unique).map(|os| {
+        let exit = match os.exited() {
+            Ok(Exit::Running(WaitFor::Readable(fd))) => Some(fd.as_raw_fd()),
+            _ => None,
+        };
+        let reap = match os.try_observe() {
+            Ok(TryObserveOutcome::Running(WaitFor::Readable(fd))) => Some(fd.as_raw_fd()),
+            _ => None,
+        };
+        (exit, reap)
+    });
+    drop(saved);
+    let (exit, reap) = numbers.expect("the child's box");
+    assert!(
+        exit.is_some_and(|fd| fd >= 3),
+        "the exit kqueue of a running child: {exit:?}"
+    );
+    assert!(
+        reap.is_some_and(|fd| fd >= 3),
+        "the reap kqueue of a running child: {reap:?}"
+    );
+}
 
 #[skuld::test]
 fn poll_reports_nothing_while_the_process_lives() {

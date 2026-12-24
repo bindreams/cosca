@@ -128,6 +128,21 @@ impl Prepared {
         }
     }
 
+    /// macOS: the marker, when the child is a contained root with one, as a tree that names its members
+    /// by the marker pipe alone: its holders, not its process group nor the processes its root's pid
+    /// parents. The tree of a root that is not shown ours, or has no box.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn marker_holders(self) -> Option<crate::containment::Tree> {
+        if self.mode.is_none() || !self.is_root {
+            return None;
+        }
+        self.marker.map(|marker| {
+            crate::containment::Tree::contained(crate::containment::Mechanism::Marker(
+                crate::containment::fdmarker::Marker::without_root(marker),
+            ))
+        })
+    }
+
     /// Linux: the cgroup leaf this spawn made, if it made one, for the spawn to record the child's
     /// placement report on.
     #[cfg(target_os = "linux")]
@@ -1539,7 +1554,7 @@ pub(crate) enum UnixSetup {
     /// Add the `setsid` step to the spawn's in-child hook (ContainMode::Session). Must NOT be
     /// combined with ProcessGroup on the same Command (EPERM on a session leader).
     Session,
-    /// Apply `process_group(0)` (ContainMode::Strongest or default).
+    /// Add the process group step to the spawn's in-child steps (ContainMode::Strongest or default).
     ProcessGroup,
     /// Apply NO pre-spawn grouping (ContainMode::TreeWalk). TreeWalk's whole
     /// point is to catch children that `setsid`/`setpgid` out of a process group,
@@ -1652,7 +1667,7 @@ pub(crate) fn child_marker_op(req: &ContainRequest, marker_present: bool) -> Mar
     reason = "each Unix platform reads its own subset of the arguments"
 )]
 pub(crate) fn prepare(
-    #[cfg(not(target_os = "linux"))] std_cmd: &mut std::process::Command,
+    #[cfg(windows)] std_cmd: &mut std::process::Command,
     #[cfg(unix)] steps: &mut crate::child::spawn::in_child::InChild,
     req: &ContainRequest,
     marker_present: bool,
@@ -1810,12 +1825,12 @@ pub(crate) fn prepare(
 
     // Non-Linux Unix: process group or session (mutually exclusive).
     // Mechanism selection via `unix_setup_for`: Session → setsid only;
-    // Strongest (= ProcessGroup on macOS) → process_group(0).
+    // Strongest (= ProcessGroup on macOS) → the process group step.
     #[cfg(all(unix, not(target_os = "linux")))]
     if is_root && mode.is_some() {
         match unix_setup_for(mode) {
             UnixSetup::Session => crate::containment::unix::set_session(steps),
-            UnixSetup::ProcessGroup => crate::containment::unix::set_process_group(std_cmd),
+            UnixSetup::ProcessGroup => steps.process_group(),
             UnixSetup::None => {} // TreeWalk: no pre-spawn grouping (identity teardown)
         }
     }
@@ -2116,7 +2131,7 @@ fn attach_tree(
     // For Session: setsid was called pre-spawn (not process_group(0)); the child
     // is a session leader with pgid == pid. Teardown via killpg is identical —
     // the group mechanism is reused since the pgroup == session leader's pid.
-    // For Strongest (= ProcessGroup on macOS): process_group(0) was called pre-spawn.
+    // For Strongest (= ProcessGroup on macOS): the child's process group step ran before exec.
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         if prepared.mode.is_some() {

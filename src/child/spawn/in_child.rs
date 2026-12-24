@@ -3,51 +3,46 @@
 //! Each module that needs a step adds it here instead of registering a hook of its own. The steps run
 //! in a fixed order, whatever order they were added in:
 //!
-//! 1. Linux: the `dup2`s of stdio (0 to 2);
-//! 2. enter the child's directory (`raw_executable()`; see `child::spawn::enter_in_child`; on Linux
+//! 1. macOS, a start-suspended spawn only: the move of the status channel, which reads the child's unique id
+//!    and sends both over the gate (`fork_spawn`'s `MoveStep`), before any `dup2` can replace the gate;
+//! 2. on the fork-exec core: the `dup2`s of stdio (0 to 2);
+//! 3. enter the child's directory (`raw_executable()`; see `child::spawn::enter_in_child`; on the core
 //!    the directory of `current_dir` too);
-//! 3. Linux: the new process group (`setpgid`), then `SIGPIPE` back to its default, in std's order;
-//! 4. `setsid` (session containment);
-//! 5. cgroup self-placement (Linux), whose `cgroup.procs` descriptor a later `dup2` could replace: the
+//! 4. the new process group (`setpgid`), then, on the core, `SIGPIPE` back to its default, in std's order;
+//! 5. `setsid` (session containment);
+//! 6. cgroup self-placement (Linux), whose `cgroup.procs` descriptor a later `dup2` could replace: the
 //!    write would then miss, silently downgrading `CgroupV2` to a process group, or put a stray "0"
 //!    into the caller's descriptor;
-//! 6. `Command::close_fds`: every descriptor from 3 up close-on-exec, none closed (`FdListing`). The
+//! 7. `Command::close_fds`: every descriptor from 3 up close-on-exec, none closed (`FdListing`). The
 //!    steps after it clear the flag on exactly what the child keeps (a `dup2` of a descriptor onto its
 //!    own number would leave it set);
-//! 7. keep the fd marker open across `exec` (macOS);
-//! 8. the fd map's `dup2`s, so they cannot replace a descriptor an earlier step still needs;
-//! 9. macOS, a start-suspended spawn only: the exec, last (`SuspendedExec`);
+//! 8. keep the fd marker open across `exec` (macOS);
+//! 9. the fd map's `dup2`s, so they cannot replace a descriptor an earlier step still needs;
 //! 10. Linux, a held spawn only: the hold, last (`child::spawn::hold`). It closes the close-on-exec
 //!     descriptors the `execve` would, so it runs after every step that uses one, and waits for the
 //!     release.
 //!
-//! On Linux the first step that fails is a record on the core's status channel, whose write end is on
-//! none of the numbers the fd map `dup2`s onto (`InChild::mapped_fds`); cgroup self-placement reports
-//! its outcome as a record on the same channel (see `containment::cgroup::placement_step`).
-//! On macOS the steps are one `pre_exec` hook of std's, and a failure goes through std's error channel.
-//!
-//! On macOS a command with no step gets no hook, so std is free to take its `posix_spawn` route.
+//! On the fork-exec core ([`run`](InChild::run)) the first step that fails is a record on the core's status
+//! channel, whose write end is on none of the numbers the fd map `dup2`s onto (`InChild::mapped_fds`);
+//! cgroup self-placement reports its outcome as a record on the same channel (see
+//! `containment::cgroup::placement_step`). On macOS's std route the steps are one `pre_exec` hook of std's
+//! (`InChild::register`), and a failure goes through std's error channel; there std does stdio
+//! itself, and a command with no step gets no hook, so std is free to take its `posix_spawn` route.
 
-#[cfg(target_os = "macos")]
-use std::collections::BTreeMap;
 use std::ffi::CString;
-#[cfg(target_os = "macos")]
-use std::ffi::OsStr;
 use std::io;
 #[cfg(target_os = "macos")]
 use std::os::fd::OwnedFd;
-#[cfg(target_os = "linux")]
 use std::os::fd::RawFd;
 #[cfg(not(target_os = "linux"))]
 use std::os::unix::process::CommandExt;
 
 use super::fd_map;
-#[cfg(target_os = "linux")]
 use super::fork_exec::Reporter;
+#[cfg(target_os = "macos")]
+use super::fork_spawn::{MoveStep, StartCall};
 #[cfg(target_os = "linux")]
 use super::hold::HoldStep;
-#[cfg(target_os = "macos")]
-use super::program::Program;
 #[cfg(target_os = "linux")]
 use crate::os_process::linux::fd_walk::SpawnProc;
 #[cfg(target_os = "linux")]
@@ -59,15 +54,15 @@ pub(crate) use crate::os_process::macos::fd_walk::{FdListing, MarkFailure};
 /// nothing.
 #[derive(Default)]
 pub(crate) struct InChild {
-    /// Linux: the `dup2`s that put the child's stdio on 0 to 2.
-    #[cfg(target_os = "linux")]
+    /// macOS: the move of the status channel, first.
+    #[cfg(target_os = "macos")]
+    moved: Option<MoveStep>,
+    /// On the core: the `dup2`s that put the child's stdio on 0 to 2.
     stdio: Option<fd_map::Plan>,
     enter: Option<CString>,
-    /// Linux: `setpgid(0, 0)`.
-    #[cfg(target_os = "linux")]
+    /// `setpgid(0, 0)`.
     process_group: bool,
-    /// Linux: `SIGPIPE` back to its default.
-    #[cfg(target_os = "linux")]
+    /// On the core: `SIGPIPE` back to its default.
     sigpipe_default: bool,
     session: bool,
     /// Linux: the `cgroup.procs` descriptor, and whether a failed write ends the child.
@@ -77,8 +72,6 @@ pub(crate) struct InChild {
     #[cfg(target_os = "macos")]
     preserved: Vec<OwnedFd>,
     fd_map: Option<fd_map::Plan>,
-    #[cfg(target_os = "macos")]
-    exec: Option<SuspendedExec>,
     /// Linux: the hold before the `execve`, which owns the child's ends of its descriptors.
     #[cfg(target_os = "linux")]
     hold: Option<HoldStep>,
@@ -87,12 +80,12 @@ pub(crate) struct InChild {
 /// The step of [`InChild::run`] that failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
-    #[cfg(target_os = "linux")]
+    /// The move of the status channel, in this call.
+    #[cfg(target_os = "macos")]
+    Move(StartCall),
     Stdio,
     Enter,
-    #[cfg(target_os = "linux")]
     ProcessGroup,
-    #[cfg(target_os = "linux")]
     SigpipeDefault,
     Session,
     #[cfg(target_os = "linux")]
@@ -108,8 +101,6 @@ pub(crate) enum Step {
     #[cfg(target_os = "macos")]
     Preserve,
     FdMap,
-    #[cfg(target_os = "macos")]
-    ExecSuspended,
     /// The hold, in this call.
     #[cfg(target_os = "linux")]
     Hold(super::hold::Call),
@@ -125,33 +116,33 @@ impl Step {
 /// The failure of a step of [`InChild::run`]: the step, and its error.
 #[derive(Debug)]
 pub(crate) struct StepError {
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "only the Linux spawn reports which step failed")
-    )]
     pub(super) step: Step,
     pub(super) error: io::Error,
 }
 
 impl InChild {
-    /// Linux: put the child's stdio on 0 to 2 by `plan` (a mapping per slot), and set `SIGPIPE` back to its
-    /// default after it, as std does unless the binary was built with `-Zon-broken-pipe`.
-    #[cfg(target_os = "linux")]
+    /// macOS: move the status channel first, as `step` says.
+    #[cfg(target_os = "macos")]
+    pub(super) fn move_channel(&mut self, step: MoveStep) {
+        debug_assert!(self.moved.is_none(), "a spawn moves its channel once");
+        self.moved = Some(step);
+    }
+
+    /// On the core: put the child's stdio on 0 to 2 by `plan` (a mapping per slot), and set `SIGPIPE` back
+    /// to its default after it, as std does unless the binary was built with `-Zon-broken-pipe`.
     pub(super) fn map_stdio(&mut self, plan: fd_map::Plan) {
         debug_assert!(self.stdio.is_none(), "a spawn has one stdio plan");
         self.stdio = Some(plan);
         self.sigpipe_default = true;
     }
 
-    /// Linux: the child leads a new process group.
-    #[cfg(target_os = "linux")]
+    /// The child leads a new process group.
     pub(crate) fn process_group(&mut self) {
         debug_assert!(!self.process_group, "a spawn asks for its process group once");
         self.process_group = true;
     }
 
     /// The descriptor numbers the fd map `dup2`s onto, in the child, ascending.
-    #[cfg(target_os = "linux")]
     pub(crate) fn mapped_fds(&self) -> Vec<RawFd> {
         self.fd_map
             .as_ref()
@@ -212,13 +203,6 @@ impl InChild {
         self.fd_map = Some(plan);
     }
 
-    /// macOS: end the steps with this exec, in place of std's `execvp`.
-    #[cfg(target_os = "macos")]
-    pub(super) fn exec_suspended(&mut self, exec: SuspendedExec) {
-        debug_assert!(self.exec.is_none(), "a spawn execs once");
-        self.exec = Some(exec);
-    }
-
     /// Linux: hold the child before its `execve` until the release, as the last step.
     #[cfg(target_os = "linux")]
     pub(super) fn hold(&mut self, step: HoldStep) {
@@ -227,43 +211,74 @@ impl InChild {
     }
 
     /// Register the hook on `cmd`, unless there is no step. The hook owns every descriptor the steps
-    /// hold, so they stay open for as long as `cmd` does. Not the Linux spawn's way: that runs
-    /// [`run`](Self::run) in the child of `child::spawn::fork_exec`.
+    /// hold, so they stay open for as long as `cmd` does. Not the core's way: that runs [`run`](Self::run)
+    /// in the child of `child::spawn::fork_exec`. The hook has no status channel to move.
     #[cfg(not(target_os = "linux"))]
     pub(crate) fn register(self, cmd: &mut std::process::Command) {
+        #[cfg(target_os = "macos")]
+        debug_assert!(self.moved.is_none(), "a std hook has no status channel to move");
         if self.is_empty() {
             return;
         }
         let mut steps = self;
         // SAFETY: every step makes only raw syscalls on values made before the fork, and allocates
         // nothing; see `run`.
-        unsafe { cmd.pre_exec(move || steps.run().map_err(|failed| failed.error)) };
+        unsafe { cmd.pre_exec(move || steps.run_in_hook().map_err(|failed| failed.error)) };
     }
 
     #[cfg(not(target_os = "linux"))]
     fn is_empty(&self) -> bool {
         let Self {
+            #[cfg(target_os = "macos")]
+            moved,
+            stdio,
             enter,
+            process_group,
+            sigpipe_default,
             session,
             close_inherited,
             #[cfg(target_os = "macos")]
             preserved,
             fd_map,
-            #[cfg(target_os = "macos")]
-            exec,
         } = self;
         #[cfg(target_os = "macos")]
-        let other = preserved.is_empty() && exec.is_none();
+        let other = moved.is_none() && preserved.is_empty();
         #[cfg(not(target_os = "macos"))]
         let other = true;
-        enter.is_none() && !session && close_inherited.is_none() && other && fd_map.is_none()
+        stdio.is_none()
+            && enter.is_none()
+            && !process_group
+            && !sigpipe_default
+            && !session
+            && close_inherited.is_none()
+            && other
+            && fd_map.is_none()
     }
 
-    /// Runs in the forked child: every step in the module's order, stopping at the first failure, which
-    /// names its step. Bound by the child's contract in `child::spawn::fork_exec` on Linux, where the steps
+    /// Runs in the forked child of the core: every step in the module's order, stopping at the first
+    /// failure, which names its step. Bound by the child's contract in `child::spawn::fork_exec`; the steps
     /// report on the core's channel through `reporter`.
-    pub(super) fn run(&mut self, #[cfg(target_os = "linux")] reporter: Reporter) -> Result<(), StepError> {
-        #[cfg(target_os = "linux")]
+    pub(super) fn run(&mut self, reporter: Reporter) -> Result<(), StepError> {
+        #[cfg(target_os = "macos")]
+        if let Some(step) = &self.moved {
+            // SAFETY: this is the forked child, first of all its steps.
+            unsafe { step.run(reporter) }
+                .map_err(|(call, errno)| Step::Move(call).failed(io::Error::from_raw_os_error(errno)))?;
+        }
+        self.steps(
+            #[cfg(target_os = "linux")]
+            reporter,
+        )
+    }
+
+    /// Runs in the child of std's spawn, as its `pre_exec` hook: [`run`](Self::run)'s steps after the move.
+    #[cfg(not(target_os = "linux"))]
+    fn run_in_hook(&mut self) -> Result<(), StepError> {
+        self.steps()
+    }
+
+    /// Every step after the move, in the module's order.
+    fn steps(&mut self, #[cfg(target_os = "linux")] reporter: Reporter) -> Result<(), StepError> {
         if let Some(plan) = &mut self.stdio {
             plan.apply().map_err(|error| Step::Stdio.failed(error))?;
         }
@@ -281,11 +296,9 @@ impl InChild {
         }
         // std's own order: the process group, then `SIGPIPE`.
         // SAFETY: `setpgid` is async-signal-safe.
-        #[cfg(target_os = "linux")]
         if self.process_group && unsafe { libc::setpgid(0, 0) } == -1 {
             return Err(Step::ProcessGroup.failed(io::Error::last_os_error()));
         }
-        #[cfg(target_os = "linux")]
         if self.sigpipe_default {
             // SAFETY: `signal` of a disposition that is not a handler is async-signal-safe.
             if unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) } == libc::SIG_ERR {
@@ -313,11 +326,6 @@ impl InChild {
         if let Some(plan) = &mut self.fd_map {
             plan.apply().map_err(|error| Step::FdMap.failed(error))?;
         }
-        #[cfg(target_os = "macos")]
-        if let Some(exec) = &self.exec {
-            // SAFETY: this is the forked child, after every other step.
-            return Err(Step::ExecSuspended.failed(unsafe { exec.run() }));
-        }
         #[cfg(target_os = "linux")]
         if let Some(step) = &self.hold {
             // SAFETY: this is the forked child, after every other step.
@@ -325,131 +333,6 @@ impl InChild {
                 .map_err(|failed| Step::Hold(failed.call).failed(io::Error::from_raw_os_error(failed.errno)))?;
         }
         Ok(())
-    }
-}
-
-/// macOS: the exec of a start-suspended spawn. `posix_spawn` with `POSIX_SPAWN_SETEXEC |
-/// POSIX_SPAWN_START_SUSPENDED` replaces the child's image with the program, stopped before its
-/// first instruction, as `execve` replaces it: the same descriptors close, and the signal mask and
-/// dispositions carry over. It execs the one file the parent's search found, and a file the exec
-/// refuses with `ENOEXEC` runs through `/bin/sh`, as std's `execvp` runs it. Everything the calls are
-/// given is made in the parent, and the attributes are destroyed there.
-#[cfg(target_os = "macos")]
-pub(crate) struct SuspendedExec {
-    program: Program,
-    /// The `ENOEXEC` retry ([`Program::shell_run`]).
-    shell: Program,
-    attributes: SpawnAttributes,
-}
-
-#[cfg(target_os = "macos")]
-impl SuspendedExec {
-    /// A start-suspended child execs the found file itself, as its last in-child step: `exec`'s
-    /// program, with its argv and exactly the environment `env` names. `InvalidInput` if any of them
-    /// holds a NUL.
-    pub(crate) fn of(
-        exec: &super::program::Exec,
-        env: &BTreeMap<&OsStr, &OsStr>,
-    ) -> Result<SuspendedExec, crate::error::Error> {
-        let pairs = || env.iter().map(|(&key, &value)| (key.to_owned(), value.to_owned()));
-        Ok(SuspendedExec {
-            program: Program::of(exec, pairs())?,
-            shell: Program::shell_run(exec, pairs())?,
-            attributes: SpawnAttributes::start_suspended().map_err(crate::error::Error::Io)?,
-        })
-    }
-
-    /// The exec; returns only if it failed, with its error.
-    ///
-    /// # Safety
-    ///
-    /// Called only in the forked child: on success it replaces the image.
-    unsafe fn run(&self) -> io::Error {
-        let SuspendedExec {
-            program,
-            shell,
-            attributes,
-        } = self;
-        // SAFETY: the caller's contract; the attributes and programs were made before the fork.
-        let errno = unsafe {
-            match attributes.exec(program) {
-                // `execvp`'s retry.
-                libc::ENOEXEC => attributes.exec(shell),
-                errno => errno,
-            }
-        };
-        io::Error::from_raw_os_error(errno)
-    }
-}
-
-/// A `posix_spawnattr_t` with `POSIX_SPAWN_SETEXEC | POSIX_SPAWN_START_SUSPENDED` and nothing else
-/// set, destroyed on drop.
-#[cfg(target_os = "macos")]
-struct SpawnAttributes(libc::posix_spawnattr_t);
-
-// SAFETY: the object is written only by `start_suspended` and `drop`, which own it, and read only by
-// a forked child, through its own copy of the memory.
-#[cfg(target_os = "macos")]
-unsafe impl Send for SpawnAttributes {}
-// SAFETY: as for `Send`: nothing writes it through a shared reference.
-#[cfg(target_os = "macos")]
-unsafe impl Sync for SpawnAttributes {}
-
-#[cfg(target_os = "macos")]
-impl SpawnAttributes {
-    fn start_suspended() -> io::Result<SpawnAttributes> {
-        let mut attributes: libc::posix_spawnattr_t = std::ptr::null_mut();
-        // SAFETY: `attributes` is a valid place for the object's pointer.
-        let errno = unsafe { libc::posix_spawnattr_init(&mut attributes) };
-        if errno != 0 {
-            return Err(io::Error::from_raw_os_error(errno));
-        }
-        // Destroyed from here on, if setting the flags fails too.
-        let mut attributes = SpawnAttributes(attributes);
-        let flags = libc::POSIX_SPAWN_SETEXEC | libc::POSIX_SPAWN_START_SUSPENDED;
-        let flags = libc::c_short::try_from(flags).expect("the posix_spawn flags fit a short");
-        // SAFETY: an initialised attributes object.
-        let errno = unsafe { libc::posix_spawnattr_setflags(&mut attributes.0, flags) };
-        if errno != 0 {
-            return Err(io::Error::from_raw_os_error(errno));
-        }
-        Ok(attributes)
-    }
-
-    /// `posix_spawn` of `program` and these attributes: returns only if it failed, with its errno.
-    ///
-    /// It is safe between fork and exec. `posix_spawn` in `libsyscall/wrappers/spawn/posix_spawn.c`,
-    /// xnu-12377.121.6, given attributes and no file actions, fills a descriptor on its stack from the
-    /// attributes' fields and calls `__posix_spawn`: it takes no lock and allocates nothing. Its one
-    /// hook, `posix_spawn_with_filter`, is "Always NULL on customer installs". The only allocation is
-    /// `posix_spawnattr_init`'s, which [`start_suspended`](Self::start_suspended) makes before the
-    /// fork.
-    ///
-    /// # Safety
-    ///
-    /// Called only in the forked child.
-    unsafe fn exec(&self, program: &Program) -> libc::c_int {
-        // SAFETY: the pointers are into `program`'s strings and this object, all made before the
-        // fork and alive for the call; `argv` and `envp` are null-terminated.
-        unsafe {
-            libc::posix_spawn(
-                std::ptr::null_mut(),
-                program.path,
-                std::ptr::null(),
-                &self.0,
-                program.argv.as_ptr().cast(),
-                program.envp.as_ptr().cast(),
-            )
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for SpawnAttributes {
-    fn drop(&mut self) {
-        // SAFETY: an initialised attributes object, destroyed once.
-        let errno = unsafe { libc::posix_spawnattr_destroy(&mut self.0) };
-        debug_assert_eq!(errno, 0, "posix_spawnattr_destroy");
     }
 }
 

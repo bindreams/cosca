@@ -878,6 +878,36 @@ fn a_drain_edge_that_has_not_fired_is_a_timeout_naming_no_member() {
 // test ends from a sibling task. The runtime is the test's current-thread one, so a wait that blocks
 // its thread never lets the sibling run, and the test does not finish.
 
+/// macOS: the bounded look a teardown's warning makes before its wait says `false` only for a member
+/// still running at its look: a live member whose `until` has passed. A zombie has exited, a reaped
+/// member is gone, and a member that cannot be opened is left to the unbounded wait. The look borrows,
+/// so the wait still follows it.
+///
+/// Mutants: the look answers `true` always; it answers `false` for the refused open.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn members_exited_by_is_false_only_for_a_member_still_running() {
+    let (member, writer, id) = live_member();
+    let passed = std::time::Instant::now();
+
+    let wait = KillWait::after_earlier_kill(None, vec![id], &HostKernel);
+    assert!(!wait.members_exited_by(passed), "a live member at a passed `until`");
+    let refused = crate::identity::unreadable_opened(id.pid());
+    assert!(
+        KillWait::after_earlier_kill(None, vec![id], &refused).members_exited_by(passed),
+        "a member whose open is refused is left to the wait"
+    );
+
+    member.kill().expect("kill the member");
+    drop(writer);
+    // A zombie: `wait` observes the exit and leaves it unreaped while `member` lives.
+    member.wait().expect("the killed member exits");
+    assert!(wait.members_exited_by(passed), "a zombie has exited");
+    drop(member);
+    assert!(wait.members_exited_by(passed), "a reaped member is gone");
+    wait.wait(None).expect("the wait follows the look");
+}
+
 #[cfg(feature = "tokio")]
 mod awaited {
     use std::future::Future as _;

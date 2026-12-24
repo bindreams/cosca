@@ -36,7 +36,7 @@ fn another_users_process_reads_its_key_parent_and_liveness_from_flavors_17_and_1
         ProcessId::of_with(&kernel, PID).0,
         Resolved::Found(ProcessId::from_parts(PID, 100))
     );
-    assert_eq!(super::ppid_of(&kernel, PID), Resolved::Found(7));
+    assert_eq!(super::ppid_of(&kernel, PID).0, Resolved::Found(7));
     assert_eq!(ProcessId::from_parts(PID, 100).is_alive_with(&kernel), Liveness::Alive);
     assert!(kernel.all_rows_taken());
 }
@@ -55,7 +55,7 @@ fn launchd_another_users_process_reads_with_no_creation_time() {
         "root reads every process's flavor 3, so this test means something only without it"
     );
     let id = ProcessId::of(1).found().expect("launchd has an identity");
-    assert_eq!(super::ppid_of(&HostKernel, 1), Resolved::Found(0));
+    assert_eq!(super::ppid_of(&HostKernel, 1).0, Resolved::Found(0));
     assert_eq!(id.is_alive(), Liveness::Alive);
     assert_eq!(id.created_at(), None);
 }
@@ -111,7 +111,7 @@ fn a_read_for_no_process_in_particular_answers_for_the_holder_after_a_reuse() {
     );
 
     let parent = reused(FakeKernel::new(), 100, 200).on_record(PID, 200, short_info(9, libc::SRUN));
-    assert_eq!(super::ppid_of(&parent, PID), Resolved::Found(9));
+    assert_eq!(super::ppid_of(&parent, PID).0, Resolved::Found(9));
     assert!(parent.all_rows_taken());
 
     let vanished = reused(FakeKernel::new(), 100, 200).on_unique_info(PID, UniqRead::Gone);
@@ -198,6 +198,55 @@ fn created_at_is_the_flavor_3_start_time_of_the_same_process() {
     assert!(kernel.all_rows_taken());
 }
 
+/// A partial record, of the unique id or of flavor 13, is in the error of the read with its two sizes, and
+/// nothing warns of it. An answer that has no place for a cause (`Unknown`) logs it at `debug`, once.
+///
+/// Mutants: a partial record is an `EIO` without its sizes; the read also warns; the `Unknown` answers log
+/// nothing, or log it twice.
+#[skuld::test]
+fn a_partial_record_is_reported_once_with_its_sizes() {
+    const SIZES: &str = "24 of 56 bytes";
+    crate::log_capture::install();
+    let partial_id = || {
+        FakeKernel::new().on_unique_info(
+            PID,
+            UniqRead::Partial {
+                wrote: 24,
+                expected: 56,
+            },
+        )
+    };
+    let partial_record = || {
+        FakeKernel::new()
+            .on_unique_info(PID, unique(100))
+            .on_short_bsd(
+                PID,
+                Err(ReadErr::Partial {
+                    wrote: 24,
+                    expected: 56,
+                }),
+            )
+            .on_unique_info(PID, unique(100))
+    };
+    let id = ProcessId::from_parts(PID, 100);
+    let reports = |mark| crate::log_capture::records_since_on_current_thread(mark, SIZES);
+    for stated in [partial_id, partial_record] {
+        let mark = crate::log_capture::mark();
+        let (read, cause) = id.exit_begun_with(&stated());
+        assert_eq!(read, Resolved::Unknown);
+        let error = cause
+            .into_error("the process")
+            .expect("the partial record is the cause");
+        assert!(crate::error::said(&error).contains(SIZES), "{error:?}");
+        assert_eq!(reports(mark), [], "the error is the one report");
+
+        let mark = crate::log_capture::mark();
+        assert_eq!(id.is_alive_with(&stated()), Liveness::Unknown);
+        let logged = reports(mark);
+        assert!(matches!(logged.as_slice(), [(log::Level::Debug, _)]), "{logged:?}");
+    }
+}
+
 /// A flavor-3 read refused for another cause than another user's process (`EPERM`) answers no time,
 /// and says so at debug; the `EPERM` is the designed answer and logs nothing.
 ///
@@ -247,7 +296,7 @@ fn the_kernel_process_alone_is_a_system_process_in_its_flavor_13_record() {
 /// Mutant: `UniqRead::Refused` reads as `Gone`.
 #[skuld::test]
 fn macos_a_live_process_a_sandbox_hides_is_unknown() {
-    let Some(done) = crate::test_own_process::own_process(
+    let Some(_done) = crate::test_own_process::own_process(
         crate::test_own_process::test_path!(macos_a_live_process_a_sandbox_hides_is_unknown),
         crate::test_spawn::spawn,
     ) else {
@@ -257,7 +306,7 @@ fn macos_a_live_process_a_sandbox_hides_is_unknown() {
     let pid = child.id();
     let id = ProcessId::of(pid).found().expect("the child has an identity");
 
-    crate::test_child::seatbelt::deny_process_info(&done);
+    crate::test_support::deny_process_info();
     // SAFETY: all-zero is a valid `ProcUniqIdentifierInfo`.
     let mut info: super::ProcUniqIdentifierInfo = unsafe { std::mem::zeroed() };
     // SAFETY: proc_pidinfo writes up to the size given into `info`.

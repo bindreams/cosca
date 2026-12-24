@@ -1,0 +1,337 @@
+//! macOS's start on the fork-exec core ([`fork_exec`](crate::child::spawn::fork_exec)): the start-suspended
+//! spawn.
+//!
+//! The child is forked [`CloneKind::Plain`] by libc's `fork`, so it runs beside this process, which may hold
+//! no `spawn_lock` while it waits for it. Its first step ([`MoveStep`]) reads its own unique id and sends it
+//! over the gate, then moves the status channel onto a pipe only it can write to and sends the new read end,
+//! with one more byte. The parent, once [`clone_child`] has released the lock, waits for that message or the
+//! child's exit ([`await_move`]), and then for the moved channel's end, which only the exec (a
+//! `posix_spawn(SETEXEC | START_SUSPENDED)`, [`Program::exec`]) or the child's exit closes ([`ExecWait`]).
+//!
+//! The id is in hand once the message's first eight bytes are, whatever the child did after it sent them. A
+//! child whose id came is in a box ([`ArmedChild::adopt`]) and torn down through it; if its program may have
+//! started, its marker's holders are killed too. One whose id never came is
+//! given up ([`leave_child_without_id`]): nothing shows that its pid still names it.
+//!
+//! The kqueues of the box and the gate are made before the fork, and this process reads its own unique id
+//! ([`own_id`]): a refusal of any of them fails the spawn with no child. The wait for the message tells the
+//! child from a process that took its pid by that id ([`ArmedChild::look`], which states the limit).
+
+use std::io;
+use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+use std::sync::Arc;
+
+use super::{clone_child, died_before_exec, failed, may_have_started, not_started, tear_down_started, KIND_STEP};
+use crate::child::owned::OwnedChild;
+use crate::child::spawn::fork_exec::{CloneOptions, Handlers, MoveFailure, Progress, Reporter, SpawnError, Spawned};
+use crate::child::spawn::in_child::{InChild, Step};
+use crate::child::spawn::moved_channel::{
+    await_move, gate_pair, send_part, ArmedEdge, ExecWait, Execed, GateReader, MoveFailed, MoveOutcome,
+};
+use crate::child::spawn::policy::SpawnPolicy;
+use crate::child::spawn::program::Program;
+use crate::child::spawn::unique_report::refused_error;
+use crate::child::spawn::{
+    leave_child_without_id, note_group_left_running, sweep_marker_holders, Diagnosis, MarkerSweep, SpawnFailure,
+    SpawnLockGuard, Unidentified,
+};
+use crate::containment::Prepared;
+use crate::error::{io_context, Error, Failures};
+use crate::identity::{Kernel, RawPid, SpawnKernel};
+use crate::os_process::fork::{CloneKind, ForkFn};
+use crate::os_process::macos::child::{ArmedChild, ChildKqueues};
+use crate::os_process::macos::fork::fork_libc;
+
+/// A call of the child's first step ([`MoveStep`]) that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartCall {
+    /// The read of the child's own unique id (`proc_pidinfo`).
+    UniqueId,
+    /// The moved channel's pipe.
+    Pipe,
+    /// The send of its read end over the gate.
+    Sendmsg,
+    /// The move of its write end onto the channel's number, after the send.
+    Dup2,
+    /// The send of the unique id over the gate, before the pipe is made.
+    SendId,
+}
+
+impl StartCall {
+    const ALL: [StartCall; 5] = [
+        StartCall::UniqueId,
+        StartCall::Pipe,
+        StartCall::Sendmsg,
+        StartCall::Dup2,
+        StartCall::SendId,
+    ];
+
+    /// The kind of the failure record of this call: one per call, after the core's own step kind.
+    pub(crate) const fn kind(self) -> u8 {
+        match self {
+            StartCall::UniqueId => 3,
+            StartCall::Pipe => 4,
+            StartCall::Sendmsg => 5,
+            StartCall::Dup2 => 6,
+            StartCall::SendId => 7,
+        }
+    }
+
+    /// The spawn's error for this call failing in the child with `errno`.
+    pub(crate) fn error(self, errno: i32) -> Error {
+        let call = match self {
+            StartCall::UniqueId => return refused_error(errno),
+            StartCall::Pipe => "pipe",
+            StartCall::Sendmsg => "sendmsg of its status channel",
+            StartCall::Dup2 => "dup2",
+            StartCall::SendId => "sendmsg of its unique id",
+        };
+        Error::Io(io_context(
+            format!("the child's {call}"),
+            io::Error::from_raw_os_error(errno),
+        ))
+    }
+}
+
+/// The child's first step: it reads its own unique id and sends it over the gate, then moves its status
+/// channel and sends the new read end with one more byte. The id goes first, so the parent has it whichever
+/// later call fails. Owns the child's end of the gate, which is close-on-exec: no later step uses its number,
+/// so the fd map may take it.
+pub(crate) struct MoveStep {
+    gate: OwnedFd,
+}
+
+impl MoveStep {
+    /// The step. A failure before the channel is sent is written on the old one, as any step's; one after
+    /// that, on the moved channel ([`Reporter::move_channel`]).
+    ///
+    /// # Safety
+    ///
+    /// Called only in the child of the fork, which the core's contract binds.
+    pub(crate) unsafe fn run(&self, reporter: Reporter) -> Result<(), (StartCall, i32)> {
+        let id = crate::identity::own_unique_id().map_err(|errno| (StartCall::UniqueId, errno))?;
+        let gate = self.gate.as_raw_fd();
+        // SAFETY: the gate is open in the child, and the send allocates nothing.
+        unsafe { send_part(gate, &id.to_ne_bytes(), None) }.map_err(|errno| (StartCall::SendId, errno))?;
+        // SAFETY: the caller's contract, and as above.
+        unsafe { reporter.move_channel(StartCall::Dup2.kind(), &mut |read| send_part(gate, &[0], Some(read))) }.map_err(
+            |failed| match failed {
+                MoveFailure::Pipe(errno) => (StartCall::Pipe, errno),
+                MoveFailure::Send(errno) => (StartCall::Sendmsg, errno),
+            },
+        )
+    }
+}
+
+/// The length of the gate's message: the child's unique id, and the byte its channel comes with.
+const MESSAGE_LEN: usize = std::mem::size_of::<u64>() + 1;
+
+/// This process's unique id, which its child's `p_puniqueid` is until the child's exec. A refusal fails the
+/// start: the child, which has this process's credentials and sandbox, would be refused its own id too, and a
+/// child with no id cannot be reaped.
+pub(in crate::child::spawn) fn own_id(kernel: &dyn Kernel) -> Result<u64, Error> {
+    let cause = match kernel.unique_info(std::process::id() as RawPid).read() {
+        Ok(Some(info)) => return Ok(info.unique_id),
+        Ok(None) => io::Error::from_raw_os_error(libc::ESRCH),
+        Err(failure) => failure.into(),
+    };
+    Err(Error::Unassessable {
+        detail: "this process could not read its own unique id, which a start-suspended child must do; no child was \
+                 started"
+            .into(),
+        source: Some(Error::io_cause(cause)),
+    })
+}
+
+/// A spawned child, in the box its unique id built.
+pub(in crate::child::spawn) struct Started {
+    pub(in crate::child::spawn) pid: u32,
+    pub(in crate::child::spawn) owned: OwnedChild,
+    pub(in crate::child::spawn) unique: u64,
+}
+
+/// Spawns `program`, which must be start-suspended ([`Program::start_suspended`]), after `steps`, under `lock`
+/// ([`clone_child`] releases it). Returns once the child has reached its exec, stopped there, with `prepared`
+/// back. The box owns `kernel`. A failed spawn consumes `prepared`: a child that may have started its program,
+/// with or without its id, has its marker's holders swept. `own` is this process's unique id ([`own_id`]).
+pub(in crate::child::spawn) fn start_suspended(
+    program: &Program,
+    steps: InChild,
+    prepared: Prepared,
+    kernel: SpawnKernel,
+    own: u64,
+    policy: SpawnPolicy,
+    lock: SpawnLockGuard,
+) -> Result<(Started, Prepared), SpawnFailure> {
+    start_suspended_via(fork_libc, program, steps, prepared, kernel, own, policy, lock)
+}
+
+/// [`start_suspended`] with the fork `fork`, which a test replaces.
+#[allow(clippy::too_many_arguments, reason = "what `start_suspended` takes, and the fork")]
+pub(in crate::child::spawn) fn start_suspended_via(
+    fork: ForkFn,
+    program: &Program,
+    mut steps: InChild,
+    prepared: Prepared,
+    kernel: SpawnKernel,
+    own: u64,
+    policy: SpawnPolicy,
+    lock: SpawnLockGuard,
+) -> Result<(Started, Prepared), SpawnFailure> {
+    let made = ChildKqueues::new(&*kernel).and_then(|kqueues| Ok((kqueues, gate_pair().map_err(Error::Io)?)));
+    let (kqueues, gate) = match made {
+        Ok((kqueues, (gate, childs_gate))) => {
+            steps.move_channel(MoveStep { gate: childs_gate });
+            (kqueues, gate)
+        }
+        Err(e) => {
+            // As `clone_child` closes them: under the lock.
+            drop(steps);
+            drop(lock);
+            return Err(SpawnFailure::NotStarted(e));
+        }
+    };
+    let options = CloneOptions {
+        kind: CloneKind::Plain,
+        handlers: Handlers::Kept,
+        parent_end: Some(gate.as_raw_fd()),
+    };
+    let Spawned { child, mut status } = clone_child(fork, options, program, steps, lock)?;
+    let pid = child.pid.unsigned_abs();
+    let armed = match kqueues.arm(kernel, pid) {
+        Ok(armed) => armed,
+        // A broken contract of `arm`, which has asserted.
+        Err(e) => {
+            let left = Unidentified::MayHaveStarted {
+                holders: prepared.marker_holders(),
+            };
+            return Err(leave_child_without_id(pid, e, left, policy));
+        }
+    };
+    let mut reader = GateReader::new(gate.as_fd(), MESSAGE_LEN);
+    let outcome = await_move(&mut reader, &mut status, &mut ArmedEdge { armed: &armed, own });
+    debug_assert!(status.reported().is_none(), "no macOS step writes a report");
+    let unique = reader.data().first_chunk().copied().map(u64::from_ne_bytes);
+    debug_assert!(
+        unique.is_some() || !matches!(outcome, MoveOutcome::Moved | MoveOutcome::Failed(MoveFailed::Truncated)),
+        "the child's id comes before its channel"
+    );
+    let why = match (outcome, unique) {
+        (MoveOutcome::Moved, Some(unique)) => {
+            let owned = adopt(armed, unique);
+            return match crate::os_process::drive::run_until_done(&mut ExecWait::new(status, pid)) {
+                Ok(Ok(Execed::Started)) => Ok((Started { pid, owned, unique }, prepared)),
+                Ok(Err(cause)) => Err(not_started(owned, cause, policy)),
+                Ok(Ok(Execed::Garbled(e))) => Err(swept_and_torn_down(
+                    owned,
+                    pid,
+                    Error::Io(io_context(GARBLED, e)),
+                    prepared,
+                    policy,
+                )),
+                Err(e) => Err(swept_and_torn_down(owned, pid, e, prepared, policy)),
+            };
+        }
+        (outcome @ (MoveOutcome::Settled | MoveOutcome::ExitedUnmoved), unique) => {
+            // The ready record comes after the move, so a channel that settled before it shows no exec ran.
+            // After `ExitedUnmoved` it is not asked: a fork's copy of the old channel leaves it pending.
+            debug_assert!(
+                !matches!(outcome, MoveOutcome::Settled)
+                    || !matches!(status.progress(), Ok(progress) if progress.could_have_started(status.kind())),
+                "a child that settled before its move could have started"
+            );
+            let cause = ended(pid, status.progress());
+            if let Some(unique) = unique {
+                let owned = adopt(armed, unique);
+                return Err(not_started(owned, cause, policy));
+            }
+            return Err(leave_child_without_id(pid, cause, Unidentified::NeverStarted, policy));
+        }
+        (MoveOutcome::Failed(why), Some(unique)) => {
+            let owned = adopt(armed, unique);
+            return Err(swept_and_torn_down(owned, pid, why.error(), prepared, policy));
+        }
+        (MoveOutcome::Failed(why), None) => why,
+        // Asserted above.
+        (MoveOutcome::Moved, None) => MoveFailed::Unknown(io::Error::other("it came without the child's unique id")),
+    };
+    let left = Unidentified::MayHaveStarted {
+        holders: prepared.marker_holders(),
+    };
+    Err(leave_child_without_id(pid, why.error(), left, policy))
+}
+
+/// The box of the child `armed` watches, whose unique id is `unique`.
+fn adopt(armed: ArmedChild<SpawnKernel>, unique: u64) -> OwnedChild {
+    OwnedChild::new(Box::new(armed.adopt(unique)), None)
+}
+
+/// The failed start of the child `pid`, in `owned`, for `cause`, after which its program may be running: the
+/// holders of its marker, if it is a contained root with one, are killed, the child is ended through its box,
+/// and then the holders are waited for ([`sweep_marker_holders`]). What failed of the sweep is in the
+/// failure's `cleanup`, before what failed of the child's teardown.
+fn swept_and_torn_down(
+    owned: OwnedChild,
+    pid: u32,
+    cause: Error,
+    prepared: Prepared,
+    policy: SpawnPolicy,
+) -> SpawnFailure {
+    let mut why = Diagnosis::default();
+    note_group_left_running(&prepared, pid, &mut why);
+    let end = || tear_down_started(owned, policy, &mut why);
+    let Some(holders) = prepared.marker_holders() else {
+        return may_have_started(cause, None, end());
+    };
+    let MarkerSweep {
+        answer,
+        waited,
+        among: _,
+        between: torn_down,
+    } = sweep_marker_holders(&holders, pid, policy, end);
+    let swept = [answer.err(), waited.err()].into_iter().flatten().map(Arc::new);
+    may_have_started(cause, Failures::collect(swept), torn_down)
+}
+
+/// The error of the child `pid`, which ended before its move, from what its channel says (`progress`). A
+/// channel that cannot be read may hold why it ended, so the read's failure is the error.
+pub(super) fn ended(pid: u32, progress: io::Result<Progress>) -> Error {
+    match progress {
+        Ok(Progress::Failed(failure)) => failed(pid, failure, NoContext),
+        Ok(_) => died_before_exec(pid),
+        Err(e) => MoveFailed::Unknown(e).error(),
+    }
+}
+
+/// What failed for a child whose moved channel turned unreadable ([`Execed::Garbled`]).
+pub(super) const GARBLED: &str = "reading the start-suspended child's moved status channel";
+
+/// The kind of the failure record of a failed `step`: each of the move's calls has its own.
+pub(super) fn step_kind(step: Step) -> u8 {
+    match step {
+        Step::Move(call) => call.kind(),
+        _ => KIND_STEP,
+    }
+}
+
+/// What the macOS spawn tells [`failed`] beside the record: nothing.
+#[derive(Debug, Default, Clone, Copy)]
+pub(in crate::child::spawn) struct NoContext;
+
+/// [`NoContext`], as the shared code names the platform's context.
+pub(in crate::child::spawn) type FailureContext<'a> = NoContext;
+
+/// The error for a step failure of a `kind` macOS owns: one of the move's calls, [`StartCall::error`]'s.
+/// `None` for any other kind.
+pub(super) fn failed_kind(_pid: u32, kind: u8, value: u16, _context: FailureContext<'_>) -> Option<Error> {
+    StartCall::ALL
+        .into_iter()
+        .find(|&call| call.kind() == kind)
+        .map(|call| call.error(i32::from(value)))
+}
+
+pub(super) fn not_spawned(error: SpawnError) -> Error {
+    match error {
+        SpawnError::Fork(errno) | SpawnError::Pipe(errno) => Error::Io(io::Error::from_raw_os_error(errno)),
+    }
+}

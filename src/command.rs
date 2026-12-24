@@ -330,7 +330,8 @@ impl Command {
     ///   [`std::io::ErrorKind::PermissionDenied`]), and no later candidate is tried in its place. That
     ///   holds for a script whose interpreter is missing (`ENOENT`: the script exists). A file that is
     ///   no executable format and has no `#!` line fails with `ENOEXEC` on Linux, and is not handed to
-    ///   `/bin/sh`. (On macOS std's own launch still hands it to `/bin/sh`.) A file removed after the
+    ///   `/bin/sh`. (On macOS [`spawn`](Self::spawn) still hands it to `/bin/sh`, through std;
+    ///   [`spawn_suspended_with`](Self::spawn_suspended_with) does not.) A file removed after the
     ///   search fails the spawn with `ENOENT`, after the child exists.
     /// - Under the default [`on_lookup_error`](Self::on_lookup_error), a candidate that cannot be
     ///   examined (`EACCES` on a `PATH` directory, `ELOOP`, an I/O error) ends the search with an error

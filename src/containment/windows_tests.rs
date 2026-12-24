@@ -545,6 +545,45 @@ async fn an_awaited_drain_fails_when_the_snapshot_for_an_empty_listing_cannot_be
     assert_the_list_was_refused(verdict);
 }
 
+/// The async drain's snapshot is a read of a job that lives on, so one that fails after the drain's future was
+/// dropped is warned of by no one.
+///
+/// Mutant: the hop takes the snapshot's failure for one to warn of.
+#[cfg(feature = "tokio")]
+#[skuld::test]
+fn a_failed_snapshot_of_a_dropped_drain_is_not_warned_of() {
+    use std::sync::Arc;
+
+    use crate::tokio::test_runtime::{drop_unread, Unread};
+
+    crate::log_capture::install();
+    let (_child, mut job) = spawn_job_member();
+
+    for when in [Unread::BeforeTheTask, Unread::AfterTheTask] {
+        // One empty listing for each drain: it sends the drain to the snapshot.
+        let forced = super::fault::force_job_pid_list(Vec::new());
+        let kernel = Arc::new(crate::identity::refusing_the_process_list());
+        job.kernel = crate::identity::spawn_kernel(Arc::clone(&kernel));
+        let mark = crate::log_capture::mark();
+
+        drop_unread(when, || async {
+            crate::containment::drain_edge::DrainEdge::Job(&job)
+                .wait_async(None)
+                .await
+        });
+        drop(forced);
+
+        assert!(kernel.all_rows_taken(), "{when:?}: the snapshot was not taken");
+        assert_eq!(
+            crate::log_capture::records_since(mark, "after its future was dropped"),
+            Vec::<String>::new(),
+            "{when:?}"
+        );
+    }
+
+    job.hard_kill().expect("end the member");
+}
+
 fn assert_the_list_was_refused(verdict: Result<crate::containment::TreeDrain, crate::error::Error>) {
     let error = verdict.expect_err("an empty listing with no snapshot is not a drain");
     assert!(
@@ -1124,7 +1163,8 @@ fn wait_drained_raw_names_a_member_it_may_not_wait_on_when_the_listing_is_empty(
 /// job still LISTS: the round's open for its wait is refused, and the answer names its pid with the OS
 /// error as the cause, as the confirmation's does.
 ///
-/// Mutant: the round that is refused the only listed member drops its pid from the error.
+/// Mutants: the round that is refused the only listed member drops its pid from the error; it warns of the
+/// refusal the error holds.
 #[skuld::test]
 fn wait_drained_raw_names_a_member_it_may_not_wait_on_while_the_job_lists_it() {
     use std::error::Error as _;
@@ -1140,9 +1180,12 @@ fn wait_drained_raw_names_a_member_it_may_not_wait_on_while_the_job_lists_it() {
     let job = super::JobHandle::create_empty_for_test();
     job.assign_for_test(member.handle().0)
         .expect("assign the restricted member to the job");
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
 
     let verdict = super::wait_drained_raw(&job, None);
 
+    assert_eq!(crate::log_capture::warns_since(mark, ""), Vec::<String>::new());
     let error = verdict.expect_err("a member whose exit cannot be observed is not a drain");
     assert!(
         matches!(&error, crate::error::Error::Unassessable { detail, source: Some(_) }
@@ -1154,6 +1197,84 @@ fn wait_drained_raw_names_a_member_it_may_not_wait_on_while_the_job_lists_it() {
         Some(ERROR_ACCESS_DENIED.0 as i32),
         "{error:?}"
     );
+}
+
+/// Every listed member that refuses the wait is in the round's error, each with its own cause, and so is a
+/// listed pid whose membership the round could not establish. The round logs none of them above `debug`.
+///
+/// Mutants: the error holds the last refused member alone; the unproved pid is left out; the round also warns
+/// of what the error holds.
+#[skuld::test]
+fn wait_drained_raw_names_every_listed_member_it_may_not_wait_on() {
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    let Some(done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(wait_drained_raw_names_every_listed_member_it_may_not_wait_on),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let unproved = crate::identity::windows_fixture::spawn_unkillable(&done);
+    let job = super::JobHandle::create_empty_for_test();
+    // The OS refuses to put a second restricted process in the job, so both are born in it: this process is
+    // the test's own, and joins the job first.
+    // SAFETY: the pseudo handle of this process is always valid.
+    let me = unsafe { windows::Win32::System::Threading::GetCurrentProcess() };
+    job.assign_for_test(me.0).expect("assign this process to the job");
+    let first = crate::identity::windows_fixture::spawn_query_only_without_console(&done);
+    let second = crate::identity::windows_fixture::spawn_query_only_without_console(&done);
+    let listed = [first.pid(), second.pid(), unproved.pid()];
+    let forced = super::fault::force_job_pid_list(listed.to_vec());
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
+
+    let verdict = super::wait_drained_raw(&job, None);
+
+    drop(forced);
+    assert_eq!(crate::log_capture::warns_since(mark, ""), Vec::<String>::new());
+    let error = verdict.expect_err("members whose exit cannot be observed are not a drain");
+    assert_names_each_once(&error, &listed);
+    let report = crate::error::Report(&error).to_string();
+    let refusal = std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.0 as i32).to_string();
+    assert_eq!(report.matches(&refusal).count(), 3, "one cause for each pid: {report}");
+}
+
+/// Two pids listed twice in a row and unprovable both times are both in the error, on a last round as on any
+/// other.
+///
+/// Mutant: the settling look answers at the first of them.
+#[skuld::test]
+fn wait_drained_raw_names_every_pid_listed_twice_that_cannot_be_proved_a_member() {
+    let Some(done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(
+            wait_drained_raw_names_every_pid_listed_twice_that_cannot_be_proved_a_member
+        ),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let first = crate::identity::windows_fixture::spawn_unkillable(&done);
+    let second = crate::identity::windows_fixture::spawn_unkillable(&done);
+    let job = super::JobHandle::create_empty_for_test();
+    let listed = vec![first.pid(), second.pid()];
+    for deadline in [None, Some(std::time::Instant::now())] {
+        let forced = super::fault::force_job_pid_lists([listed.clone(), listed.clone()]);
+
+        let verdict = super::wait_drained_raw(&job, deadline);
+
+        drop(forced);
+        let error = verdict.expect_err("pids that stay unproved are not a drained tree");
+        assert_names_each_once(&error, &listed);
+    }
+}
+
+/// `error`'s report names each of `pids` as a pid, once.
+#[track_caller]
+fn assert_names_each_once(error: &crate::error::Error, pids: &[u32]) {
+    let report = crate::error::Report(error).to_string();
+    for pid in pids {
+        assert_eq!(report.matches(&format!("pid {pid},")).count(), 1, "pid {pid}: {report}");
+    }
 }
 
 /// A listed pid nothing lets the caller open (a deleted member's, reused by the fixture with an empty
@@ -1994,7 +2115,7 @@ fn caller_has_console_is_true_under_cargo_test() {
 
 /// The `Err` arm's production, via the fault seam — a live `GetConsoleProcessList` cannot be
 /// made to fail. This exercises the fault-injection scaffolding, not a real API failure; the
-/// consumption side is covered by `invalid_handle_with_a_failed_probe_stays_io`.
+/// consumption side is covered by `a_failed_probe_keeps_the_sends_code_and_is_warned_of_alone`.
 #[skuld::test]
 fn console_probe_error_surfaces() {
     super::fault::set_force_console_probe_error(true);
@@ -2026,11 +2147,25 @@ fn invalid_handle_with_no_console_is_typed_no_console() {
     );
 }
 
+/// The probe contradicts the code: never claim a cause we just measured to be false. The error is the
+/// bare code, and what it cannot hold, that a console is attached, is said at `debug`.
+///
+/// Mutants: the returned failure is warned of; the attached console is not said.
 #[skuld::test]
 fn invalid_handle_with_a_console_attached_stays_io() {
-    // The probe contradicts the code: never claim a cause we just measured to be false.
-    let e = super::classify_ctrl_event_failure(1, io_err(ERROR_INVALID_HANDLE), Ok(true));
-    assert!(matches!(e, crate::error::Error::Io(_)), "got {e:?}");
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
+    let e = super::classify_ctrl_event_failure(4242, io_err(ERROR_INVALID_HANDLE), Ok(true));
+    assert!(
+        matches!(&e, crate::error::Error::Io(e) if e.raw_os_error() == Some(ERROR_INVALID_HANDLE)),
+        "got {e:?}"
+    );
+    let records = crate::log_capture::records_since_on_current_thread(mark, "");
+    assert!(
+        matches!(records.as_slice(), [(log::Level::Debug, text)]
+            if text.contains("4242") && text.contains("a console is attached")),
+        "{records:?}"
+    );
 }
 
 /// The error `GenerateConsoleCtrlEvent` returns when the caller has no console: what the `windows`
@@ -2055,21 +2190,44 @@ fn terminate_classifies_a_real_no_console_failure() {
     assert!(matches!(e, crate::error::Error::NoConsole { .. }), "got {e:?}");
 }
 
+/// A probe that fails leaves the send's failure as it is, whatever its code. The error returned is the send's, so
+/// only the probe's failure is logged, once.
+///
+/// Mutants: the warn repeats the send's failure; the probe's failure is dropped.
 #[skuld::test]
-fn invalid_handle_with_a_failed_probe_stays_io() {
-    let probe = Err(std::io::Error::from_raw_os_error(87)); // ERROR_INVALID_PARAMETER
-    let e = super::classify_ctrl_event_failure(1, io_err(ERROR_INVALID_HANDLE), probe);
-    assert!(matches!(e, crate::error::Error::Io(_)), "got {e:?}");
+fn a_failed_probe_keeps_the_sends_code_and_is_warned_of_alone() {
+    const PROBE_FAILED: i32 = 87; // ERROR_INVALID_PARAMETER
+    crate::log_capture::install();
+    for sent in [ERROR_INVALID_HANDLE, ERROR_ACCESS_DENIED] {
+        let mark = crate::log_capture::mark();
+        let e = super::classify_ctrl_event_failure(4242, io_err(sent), Err(io_err(PROBE_FAILED)));
+        assert!(
+            matches!(&e, crate::error::Error::Io(e) if e.raw_os_error() == Some(sent)),
+            "{sent}: got {e:?}"
+        );
+        let records = crate::log_capture::records_since_on_current_thread(mark, "");
+        assert!(
+            matches!(records.as_slice(), [(log::Level::Warn, text)]
+                if text.contains("4242")
+                    && text.contains(&format!("os error {PROBE_FAILED}"))
+                    && text.contains("whether this process has a console")
+                    && !text.contains("CTRL_BREAK")),
+            "{sent}: {records:?}"
+        );
+    }
 }
 
+/// Mutant: a returned failure is warned of.
 #[skuld::test]
 fn a_different_failure_code_stays_io_whatever_the_probe_says() {
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
     for console in [Ok(true), Ok(false)] {
         let e = super::classify_ctrl_event_failure(1, io_err(ERROR_ACCESS_DENIED), console);
         assert!(matches!(e, crate::error::Error::Io(_)), "got {e:?}");
     }
-    let e = super::classify_ctrl_event_failure(1, io_err(ERROR_ACCESS_DENIED), Err(io_err(87)));
-    assert!(matches!(e, crate::error::Error::Io(_)), "got {e:?}");
+    let records = crate::log_capture::records_since_on_current_thread(mark, "");
+    assert!(records.is_empty(), "{records:?}");
 }
 
 // The console facts the creation-flag word settles, one test per row. Nine inputs, three distinct
@@ -2454,9 +2612,18 @@ fn windows_resume_initial_threads_treats_a_denied_query_open_as_stale() {
 
 /// Spawn with `step` forced to fail on the child's first thread; the spawn must fail with an
 /// error naming `call`, the thread and the pid.
+///
+/// Mutant: the walk warns of the failure the error holds.
 fn assert_forced_failure_fails_the_spawn(step: crate::containment::windows::fault::Step, code: u32, call: &str) {
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
     let _forced = crate::containment::windows::fault::force_next(step, code);
     let spawned = spawn_contained_blocker();
+    assert_eq!(
+        crate::log_capture::warns_since(mark, call),
+        Vec::<String>::new(),
+        "the error is the failure's one report"
+    );
     assert!(
         spawned.is_err(),
         "a failure on the child's own thread must fail the spawn"
@@ -2498,29 +2665,48 @@ fn windows_resume_initial_threads_fails_the_spawn_when_resume_thread_fails() {
     assert_forced_failure_fails_the_spawn(Step::Resume, ERROR_INVALID_HANDLE, "ResumeThread");
 }
 
-/// The walk keeps the FIRST failure: it is the root cause, and later ones only follow from it.
+/// The walk keeps the FIRST failure: it is the root cause, and later ones only follow from it. The error
+/// has no place for a later one, so each is warned of, once.
+///
+/// Mutants: the first failure is warned of too, where it is met or by the verdict; a later one is dropped.
 #[skuld::test]
-fn walk_verdict_returns_the_first_failure() {
+fn walk_verdict_returns_the_first_failure_and_each_later_one_is_warned_of_once() {
     use super::{walk_verdict, Walk};
+    use windows::core::{Error, HRESULT};
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
     let mut walk = Walk::default();
     walk.fail("ResumeThread", 1, 9, "first cause");
     walk.fail("ResumeThread", 2, 9, "second cause");
+    let denied = Error::from_hresult(HRESULT::from_win32(ERROR_ACCESS_DENIED as u32));
+    walk.fail_win32("ResumeThread", 3, 9, denied);
     let text = walk_verdict(9, walk).expect_err("a failure").to_string();
     assert!(text.contains("thread 1") && text.contains("first cause"), "{text}");
     assert!(
         !text.contains("second cause"),
         "the later failure replaced the first: {text}"
     );
+    let warns = crate::log_capture::warns_since(mark, "");
+    assert!(
+        matches!(warns.as_slice(), [second, third]
+            if second.contains("thread 2 of pid 9: second cause")
+                && third.contains("thread 3 of pid 9")
+                && third.contains(&io_err(ERROR_ACCESS_DENIED).to_string())),
+        "{warns:?}"
+    );
 }
 
 /// A failed Win32 call on a thread reaches the caller with its plain Win32 code and the kind it
 /// classifies to, and the message still names the call, the thread and the pid.
 ///
-/// Mutant: `fail_win32` builds `io::Error::other(msg)`, so the code is lost and the kind is `Other`.
+/// Mutants: `fail_win32` builds `io::Error::other(msg)`, so the code is lost and the kind is `Other`; it
+/// warns of the failure the error holds.
 #[skuld::test]
 fn fail_win32_keeps_the_win32_code_and_kind() {
     use super::{walk_verdict, Walk};
     use windows::core::{Error, HRESULT};
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
     let mut walk = Walk::default();
     let cause = Error::from_hresult(HRESULT::from_win32(ERROR_ACCESS_DENIED as u32));
     walk.fail_win32("ResumeThread", 1, 9, cause);
@@ -2529,6 +2715,7 @@ fn fail_win32_keeps_the_win32_code_and_kind() {
     assert_eq!(err.raw_os_error(), None, "{err:?}");
     assert_eq!(crate::error::first_os_code(&err), Some(ERROR_ACCESS_DENIED), "{err:?}");
     assert_eq!(err.to_string(), "ResumeThread failed for thread 1 of pid 9");
+    assert_eq!(crate::log_capture::warns_since(mark, ""), Vec::<String>::new());
 }
 
 /// A tie in creation times is cosca's finding, not a failed call: no OS code.
@@ -2559,10 +2746,14 @@ fn walk_verdict_with_only_skips_names_the_last_skip() {
     assert!(text.contains("listed no threads"), "{text}");
 }
 
-/// The tie error is one single-spaced sentence naming the pid and both threads.
+/// The tie error is one single-spaced sentence naming the pid and both threads, and its only report.
+///
+/// Mutant: `fail_unidentified` warns of it too.
 #[skuld::test]
 fn fail_unidentified_reports_the_whole_sentence() {
     use super::{walk_verdict, Walk};
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
     let mut walk = Walk::default();
     walk.fail_unidentified(7, 12, 34);
     let text = walk_verdict(7, walk).expect_err("a failure").to_string();
@@ -2570,6 +2761,7 @@ fn fail_unidentified_reports_the_whole_sentence() {
         text,
         "the initial thread of pid 7 cannot be identified: threads 12 and 34 have the same creation time"
     );
+    assert_eq!(crate::log_capture::warns_since(mark, ""), Vec::<String>::new());
 }
 
 /// Every thread the snapshot listed for the child reads back as gone: the identification finds no
@@ -2641,7 +2833,7 @@ fn resume_initial_threads_asserts_its_handle_contract_in_debug() {
     _ = super::resume_initial_threads(std::ptr::null_mut(), super::SuspendCount::Any);
 }
 
-/// Release builds return the error instead. Runs in the release lane.
+/// Release builds return the error instead. No CI lane runs this.
 #[cfg(not(debug_assertions))]
 #[skuld::test]
 fn resume_initial_threads_reports_a_broken_handle_contract_in_release() {

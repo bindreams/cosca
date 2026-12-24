@@ -73,9 +73,9 @@ impl Drop for Completion {
 
 /// Call first in a test that changes process-global state.
 ///
-/// In the parent this re-executes the test binary to run only this test, waits for it, and
-/// panics with its output unless it passed; it returns `None`. In the child it returns the
-/// [`Completion`] to hold for the whole body, which runs alone in its process.
+/// In the parent this re-executes the test binary to run only this test, waits for it, and panics
+/// unless it passed; it returns `None`. In the child it returns the [`Completion`] to hold for the
+/// whole body, which runs alone in its process.
 #[must_use = "`let Some(done) = own_process(..) else { return };`: without the witness the test is not isolated"]
 pub(crate) fn own_process(path: &str, spawn: Spawn) -> Option<Completion> {
     if let Some(done) = child_completion(path) {
@@ -191,9 +191,9 @@ pub(crate) fn run(test: &str, env: &[(&str, &str)], spawn: Spawn) -> Result<(), 
         .args(child_args(test))
         .env(ENV, env_value(&token_fd.to_string(), test))
         .envs(env.iter().copied())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        // The body writes to this test's own output, not to pipes read here: a process it leaves behind holds
+        // that output. A read to EOF would wait for it; nextest, where it captures, reports it as a leak.
+        .stdin(Stdio::null());
     // SAFETY: only `fcntl` runs between fork and exec, which is async-signal-safe. The pipe
     // is close-on-exec, so this clears the flag in the child alone.
     unsafe {
@@ -204,17 +204,12 @@ pub(crate) fn run(test: &str, env: &[(&str, &str)], spawn: Spawn) -> Result<(), 
         });
     }
     // `spawn` already holds `spawn_lock` across the fork; do not take it here.
-    let child = spawn(&mut command).expect("re-execute the test binary");
+    let mut child = spawn(&mut command).expect("re-execute the test binary");
     drop(token_write);
-    let output = child.wait_with_output().expect("wait for the isolated run");
+    let status = child.wait().expect("wait for the isolated run");
     let token = drain(&mut token_read).expect("read the completion pipe");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let (kind, why) = if !output.status.success() {
-        (
-            FailureKind::Exited(output.status),
-            format!("it exited with {:?}", output.status),
-        )
+    let (kind, why) = if !status.success() {
+        (FailureKind::Exited(status), format!("it exited with {status:?}"))
     } else if !token.starts_with(STARTED) {
         (FailureKind::NeverStarted, "the filter matched no test".to_string())
     } else if &token[STARTED.len()..] != RETURNED {
@@ -227,8 +222,6 @@ pub(crate) fn run(test: &str, env: &[(&str, &str)], spawn: Spawn) -> Result<(), 
     };
     Err(Failure {
         kind,
-        report: format!(
-            "test {test} did not pass in its own process: {why}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
-        ),
+        report: format!("test {test} did not pass in its own process: {why}"),
     })
 }

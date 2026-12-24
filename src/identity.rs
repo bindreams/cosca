@@ -871,10 +871,9 @@ pub(crate) struct UnknownCause {
     /// The `stat` read that failed, beyond absence and refusal, and left the read `Unknown`.
     #[cfg(target_os = "linux")]
     unreadable: Option<Box<backend::pid_file::Unreadable>>,
-    /// The errno of the failed `proc_pidinfo` read that left the read `Unknown` (`EIO` for a partial
-    /// record).
+    /// The failed `proc_pidinfo` read that left the read `Unknown`.
     #[cfg(target_os = "macos")]
-    pidinfo: Option<i32>,
+    pidinfo: Option<PidinfoFailure>,
     /// The parent whose proof left an ordered read `Unknown`, when that and not the read's own pid
     /// is why.
     parent: Option<RawPid>,
@@ -958,11 +957,11 @@ impl UnknownCause {
         }
     }
 
-    /// The cause of a read that a `proc_pidinfo` read failing with `errno` left `Unknown`.
+    /// The cause of a read that a `proc_pidinfo` read failing as `failure` left `Unknown`.
     #[cfg(target_os = "macos")]
-    pub(crate) fn of_pidinfo(errno: i32) -> UnknownCause {
+    pub(crate) fn of_pidinfo(failure: PidinfoFailure) -> UnknownCause {
         UnknownCause {
-            pidinfo: Some(errno),
+            pidinfo: Some(failure),
             ..UnknownCause::default()
         }
     }
@@ -1013,7 +1012,7 @@ impl UnknownCause {
     /// read of a held handle, with its Win32 error as the source, else the refused sequence-number
     /// query, else the refused creator-pid query, with the query's `NTSTATUS` as its source as a Win32
     /// error ([`nt_io_error`](crate::error::nt_io_error)); on macOS, `Error::Unassessable` with the
-    /// failed `proc_pidinfo` read's errno as its source. `None` when nothing is known: `hidepid`, a
+    /// failed `proc_pidinfo` read as its source. `None` when nothing is known: `hidepid`, a
     /// racing exit, an access denial.
     pub(crate) fn into_error(self, subject: &str) -> Option<crate::error::Error> {
         #[cfg(target_os = "linux")]
@@ -1050,9 +1049,9 @@ impl UnknownCause {
         {
             // `proc_pidinfo` finds the process before it applies its policy, so a refusal is of a
             // process that exists (`proc_pidinfo` in `proc_info.c`).
-            self.pidinfo.map(|errno| crate::error::Error::Unassessable {
+            self.pidinfo.map(|failure| crate::error::Error::Unassessable {
                 detail: format!("{subject} exists but could not be queried"),
-                source: Some(crate::error::Error::io_cause(std::io::Error::from_raw_os_error(errno))),
+                source: Some(crate::error::Error::io_cause(failure.into())),
             })
         }
         #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
@@ -1265,8 +1264,12 @@ pub(crate) fn unreadable_opened(pid: RawPid) -> FakeKernel<'static> {
 /// The assert-free identity reads every `exit_only` check uses.
 #[cfg(target_os = "macos")]
 pub(crate) use backend::{
-    held_by, link, origin, own_unique_id, ExitState, Held, Link, Origin, UniqInfo, UniqRead, LAUNCHD,
+    held_by, link, origin, own_unique_id, ExitState, Held, Link, Origin, PidinfoFailure, UniqInfo, LAUNCHD,
 };
+
+/// What a unique-id read answers, for the rows a test states.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use backend::UniqRead;
 
 /// What a `proc_pidinfo` read by pid answers when it fails, the error of a [`Kernel`]'s short and BSD
 /// info reads.

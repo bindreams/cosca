@@ -159,10 +159,12 @@ fn spawn_treewalk_blocker() -> (cosca::Child, std::net::TcpStream) {
 }
 
 /// `parent` says the refusal on its own read of the process, and every query that takes the process
-/// snapshot says it and warns of it: never "no parent", never "no children".
+/// snapshot says it: never "no parent", never "no children". The error is the only report.
+///
+/// Mutant: the snapshot warns of the refusal it returns.
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn a_seccomp_refused_openat2_makes_parent_and_children_unsupported_naming_openat2_and_warned() {
+fn a_seccomp_refused_openat2_makes_parent_and_children_unsupported_naming_openat2_and_not_warned() {
     use cosca::identity::Recursive;
 
     let me = ProcessId::current();
@@ -183,19 +185,11 @@ fn a_seccomp_refused_openat2_makes_parent_and_children_unsupported_naming_openat
             };
             assert_eq!(op, expected, "{call} under {name}");
         }
-        // Scoped to the snapshot's own emitter, so no other record carrying the text counts.
-        let warned = format!(
-            "enumerate::process_parents: listing the process table is not supported on linux: {}",
-            refused_detail(name)
-        );
-        let warns = common::levels_since(mark, &warned)
+        let loud: Vec<log::Level> = common::levels_since(mark, &refused_detail(name))
             .into_iter()
-            .filter(|level| *level == log::Level::Warn)
-            .count();
-        assert_eq!(
-            warns, 2,
-            "{name}: one warn each for children(No) and children(Yes), none for parent"
-        );
+            .filter(|level| *level <= log::Level::Info)
+            .collect();
+        assert!(loud.is_empty(), "{name}: {loud:?}: each call returned the refusal");
     }
 }
 

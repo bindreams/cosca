@@ -348,6 +348,8 @@ mod on_windows {
     use crate::error::{ChildFate, Error};
     use crate::test_child::Console;
     use crate::test_frozen::{limit_flags, InitialThread, Remote, ResumeOnDrop};
+    #[cfg(target_arch = "aarch64")]
+    use crate::test_groups::x64_emulation;
     use crate::test_groups::{ctrl_proxy, Group};
     use crate::Containment;
 
@@ -1199,6 +1201,76 @@ mod on_windows {
         end(child);
     }
 
+    /// A 32-bit child that has not run is read through its 32-bit PEB: `NotBegun`, and a stop whose attach found
+    /// no console is `NotYet`.
+    ///
+    /// Mutants: the child is refused, as one of a layout that was not measured; the pointers are read as 8 bytes
+    /// (the loader pointer's upper half is the parameters pointer, already set).
+    #[skuld::test]
+    fn a_32_bit_child_that_has_not_run_reads_not_begun_and_a_stop_is_not_yet() {
+        use crate::identity::{HostKernel, Kernel, StartupRead};
+        use crate::stop::proxy::protocol::{CtrlEvent, ProxyAnswer};
+        use crate::stop::proxy::proxy_tests::Fixture;
+        use crate::stop::SendOutcome;
+        use crate::test_child::ctrl_break::assert_proxy_answered;
+
+        let fixture = Fixture::answering(ProxyAnswer::TargetHasNoConsole.code());
+        let frozen = crate::test_child::x86::command()
+            .no_window()
+            .ctrl_proxy(fixture.setting())
+            .spawn_suspended()
+            .expect("spawn the 32-bit child suspended");
+
+        let state = HostKernel
+            .start_state(HANDLE(frozen.child.process_handle()))
+            .expect("read a 32-bit child");
+        let stopped = frozen.child.terminate().expect_err("the child has not run");
+
+        assert_eq!(state, StartupRead::NotBegun);
+        assert_eq!(stopped.outcome(), SendOutcome::NotYet, "{stopped:?}");
+        assert_proxy_answered(
+            frozen.child.pid(),
+            CtrlEvent::CtrlBreak,
+            ProxyAnswer::TargetHasNoConsole,
+        );
+    }
+
+    /// A 32-bit child held inside its start-up, by a debugger that does not continue its loader's breakpoint, reads
+    /// `Initializing`, and a stop whose attach found no console is `NotYet`.
+    ///
+    /// Mutant: the start-up bit is not asked of a 32-bit child (the held child reads `Finished`).
+    #[skuld::test]
+    fn a_32_bit_child_held_inside_its_start_up_reads_initializing_and_a_stop_is_not_yet() {
+        use crate::identity::{HostKernel, Kernel, StartupRead};
+        use crate::stop::proxy::protocol::{CtrlEvent, ProxyAnswer};
+        use crate::stop::proxy::proxy_tests::Fixture;
+        use crate::stop::SendOutcome;
+        use crate::test_child::ctrl_break::assert_proxy_answered;
+        use crate::test_child::x86;
+
+        let fixture = Fixture::answering(ProxyAnswer::TargetHasNoConsole.code());
+        let frozen = x86::command()
+            .no_window()
+            .ctrl_proxy(fixture.setting())
+            .spawn_suspended()
+            .expect("spawn the 32-bit child suspended");
+        let held = x86::HeldStart::of(&frozen.child);
+
+        let state = HostKernel
+            .start_state(HANDLE(frozen.child.process_handle()))
+            .expect("read a 32-bit child");
+        let stopped = frozen.child.terminate().expect_err("the child is inside its start-up");
+        drop(held);
+
+        assert_eq!(state, StartupRead::Initializing);
+        assert_eq!(stopped.outcome(), SendOutcome::NotYet, "{stopped:?}");
+        assert_proxy_answered(
+            frozen.child.pid(),
+            CtrlEvent::CtrlBreak,
+            ProxyAnswer::TargetHasNoConsole,
+        );
+    }
+
     /// One child, read at each phase of its start-up: a program that stays in its start-up until its stdin
     /// closes (`cosca_testbin_held_start`). Before the resume the loader has not begun (`NotBegun`: `Ldr`
     /// null). After it, the child's byte says it is inside its start-up, which holds until the test closes
@@ -1216,24 +1288,34 @@ mod on_windows {
     /// `Ldr` out of order, cannot be shown with a child that holds still.
     #[skuld::test]
     fn a_child_held_inside_its_start_up_reads_initializing_and_a_stop_whose_attach_found_no_console_is_not_yet() {
-        use std::io::{BufRead as _, Read as _};
+        assert_each_phase_of_a_held_start(crate::test_child::testbin("cosca_testbin_held_start"));
+    }
 
+    /// The same for an x64 child on an ARM64 host: its start-up state is where a native child's is.
+    ///
+    /// Mutant: such a child is refused, or read through the 32-bit PEB, which it does not have.
+    #[cfg(target_arch = "aarch64")]
+    #[skuld::test]
+    fn an_x64_child_on_arm64_reads_each_phase_of_its_start_up(#[fixture(x64_emulation)] _group: &Group) {
+        assert_each_phase_of_a_held_start(crate::test_child::held_start::x64_image());
+    }
+
+    /// Reads one child that runs `image`, a build of `cosca_testbin_held_start`, before its start-up, inside it and
+    /// after it.
+    fn assert_each_phase_of_a_held_start(image: std::path::PathBuf) {
         use crate::identity::{HostKernel, Kernel, StartupRead};
         use crate::stop::proxy::protocol::{CtrlEvent, ProxyAnswer};
         use crate::stop::proxy::proxy_tests::Fixture;
         use crate::stop::SendOutcome;
         use crate::test_child::ctrl_break::assert_proxy_answered;
+        use crate::test_child::held_start;
 
         let fixture = Fixture::answering(ProxyAnswer::TargetHasNoConsole.code());
-        let mut cmd = crate::test_child::command(Console::Hidden);
-        // `args` is the whole argv, program name included.
-        cmd.executable(crate::test_child::testbin("cosca_testbin_held_start"))
-            .args(["cosca_testbin_held_start"]);
-        cmd.contain().ctrl_proxy(fixture.setting());
-        cmd.stdin(crate::Stdio::pipe()).expect("stdin pipe");
-        cmd.stdout(crate::Stdio::pipe()).expect("stdout pipe");
-        cmd.stderr(crate::Stdio::null()).expect("stderr null");
-        let frozen = cmd.spawn_suspended().expect("spawn suspended");
+        let frozen = held_start::command(image)
+            .no_window()
+            .ctrl_proxy(fixture.setting())
+            .spawn_suspended()
+            .expect("spawn suspended");
         let at = |process: HANDLE| HostKernel.start_state(process).expect("read the child's start-up");
 
         assert_eq!(
@@ -1246,10 +1328,7 @@ mod on_windows {
         let mut child = frozen.resume().expect("resume");
         let stdin = child.stdin().expect("the held child's piped stdin");
         let mut stdout = child.stdout().expect("the held child's piped stdout");
-        let mut byte = [0u8; 1];
-        stdout
-            .read_exact(&mut byte)
-            .expect("the byte the child writes inside its start-up");
+        held_start::await_held(&mut stdout);
 
         assert_eq!(
             at(HANDLE(child.process_handle())),
@@ -1262,11 +1341,7 @@ mod on_windows {
         assert!(fixture.ran().is_some(), "the proxy was asked");
 
         drop(stdin);
-        let mut line = String::new();
-        std::io::BufReader::new(stdout)
-            .read_line(&mut line)
-            .expect("the first line of the child's main");
-        assert_eq!(line.trim_end(), "started");
+        held_start::await_started(stdout);
         let read = at(HANDLE(child.process_handle()));
         assert!(
             matches!(read, StartupRead::Finished { console_handle } if console_handle > 4),

@@ -34,7 +34,7 @@ fn blank() -> KEvent {
     KEvent::new(0, EventFilter::EVFILT_PROC, EvFlags::empty(), FilterFlag::empty(), 0, 0)
 }
 
-/// What [`register_exit_events`] subscribes for `pid`: its exit, its signals and its reap.
+/// What [`register_child`] subscribes for `pid`: its exit, its signals and its reap.
 pub(crate) fn reap_registration(pid: u32) -> Subscription {
     Subscription::Process {
         pid,
@@ -43,16 +43,26 @@ pub(crate) fn reap_registration(pid: u32) -> Subscription {
     }
 }
 
-/// Register on `kq` `EVFILT_SIGNAL` for `SIGCHLD` and `EVFILT_PROC` for `pid`. `Ok(true)` when the
-/// `EVFILT_PROC` receipt says `ESRCH` (the child is already past `P_REF_DEAD`), so no `NOTE_EXIT`
-/// or `NOTE_REAP` will come.
-pub(crate) fn register_exit_events(kernel: &dyn Kernel, kq: &Kqueue, pid: u32) -> io::Result<bool> {
-    kernel.subscribe(kq, Subscription::Signal(libc::SIGCHLD))?;
+/// Register on `kq` `EVFILT_SIGNAL` for `SIGCHLD`.
+pub(crate) fn register_signals(kernel: &dyn Kernel, kq: &Kqueue) -> io::Result<()> {
+    kernel.subscribe(kq, Subscription::Signal(libc::SIGCHLD))
+}
+
+/// Register on `kq` `EVFILT_PROC` for `pid`. `Ok(true)` when the receipt says `ESRCH` (the child is
+/// already past `P_REF_DEAD`), so no `NOTE_EXIT` or `NOTE_REAP` will come.
+pub(crate) fn register_child(kernel: &dyn Kernel, kq: &Kqueue, pid: u32) -> io::Result<bool> {
     match kernel.subscribe(kq, reap_registration(pid)) {
         Ok(()) => Ok(false),
         Err(e) if crate::error::first_os_code(&e) == Some(libc::ESRCH) => Ok(true),
         Err(e) => Err(e),
     }
+}
+
+/// [`register_signals`], then [`register_child`] and its answer, for a waiter that makes both at
+/// once.
+pub(crate) fn register_exit_events(kernel: &dyn Kernel, kq: &Kqueue, pid: u32) -> io::Result<bool> {
+    register_signals(kernel, kq)?;
+    register_child(kernel, kq, pid)
 }
 
 /// `(saw NOTE_REAP, saw NOTE_EXIT)` of the child `pid` in `events`. A signal, to the child or to a

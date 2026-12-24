@@ -15,22 +15,10 @@ use crate::os_process::child::{ExitRecord, Foreign};
 use crate::os_process::PIDLESS_CHILD;
 use crate::wait::teardown_warn::{wait_warning, Due};
 
-/// Whether a wait that finds the child's zombie held by launchd (macOS) says so.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Orphaned {
-    /// The wait reports it: the caller has nobody else to.
-    Warn,
-    /// The caller reports it itself, with the refusal it goes on to make, or has nothing to report.
-    Quiet,
-}
-
 /// A wait's `outcome` on the child `pid` as the status `Child` answers: `Some` for an exit, `None`
-/// for a deadline that passed.
-pub(super) fn status_of_outcome(
-    pid: Option<u32>,
-    outcome: ChildWaitOutcome,
-    orphaned: Orphaned,
-) -> Result<Option<ExitStatus>, Error> {
+/// for a deadline that passed. A foreign reap is the bare `ECHILD`. That launchd holds the zombie
+/// (macOS), which the errno cannot say, is logged at `debug`.
+pub(super) fn status_of_outcome(pid: Option<u32>, outcome: ChildWaitOutcome) -> Result<Option<ExitStatus>, Error> {
     match outcome {
         ChildWaitOutcome::Exited(ExitRecord::Status(status)) => Ok(Some(status)),
         ChildWaitOutcome::Exited(ExitRecord::Unreadable { si_code }) => Err(Error::Io(io::Error::new(
@@ -38,8 +26,8 @@ pub(super) fn status_of_outcome(
             unreadable_from_a_wait(si_code),
         ))),
         ChildWaitOutcome::Foreign(foreign) => {
-            if foreign == Foreign::Orphaned && orphaned == Orphaned::Warn {
-                log::warn!("{}", orphaned_note(pid));
+            if foreign == Foreign::Orphaned {
+                log::debug!("{}", orphaned_note(pid));
             }
             Err(Error::Io(echild()))
         }
@@ -252,19 +240,14 @@ pub(super) fn wait_to_exit_saying(
 }
 
 /// [`wait_to_exit`] with no threshold, as the status an unbounded blocking wait answers.
-pub(super) fn wait_for_status(proc: &OwnedChild, orphaned: Orphaned) -> Result<ExitStatus, Error> {
-    unbounded_status(proc.pid(), wait_to_exit(proc, None)?, orphaned)
+pub(super) fn wait_for_status(proc: &OwnedChild) -> Result<ExitStatus, Error> {
+    unbounded_status(proc.pid(), wait_to_exit(proc, None)?)
 }
 
 /// The status an unbounded wait's `outcome` on the child `pid` answers: a deadline that passed is
 /// an error, since there was none.
-pub(super) fn unbounded_status(
-    pid: Option<u32>,
-    outcome: ChildWaitOutcome,
-    orphaned: Orphaned,
-) -> Result<ExitStatus, Error> {
-    status_of_outcome(pid, outcome, orphaned)?
-        .ok_or_else(|| Error::Io(io::Error::other("an unbounded wait ended with no exit")))
+pub(super) fn unbounded_status(pid: Option<u32>, outcome: ChildWaitOutcome) -> Result<ExitStatus, Error> {
+    status_of_outcome(pid, outcome)?.ok_or_else(|| Error::Io(io::Error::other("an unbounded wait ended with no exit")))
 }
 
 /// What to say of an unreadable exit record that a wait handed back. A wait observes and consumes
@@ -315,7 +298,7 @@ impl Child {
         // `Instant + Duration` panics on overflow (e.g. Duration::MAX). Convert to a deadline
         // with a saturating checked_add: on overflow the timeout is effectively infinite, so
         // block until exit.
-        self.wait_root(crate::wait::now().checked_add(timeout), Orphaned::Warn)
+        self.wait_root(crate::wait::now().checked_add(timeout))
     }
 
     /// Like [`wait_timeout`](Child::wait_timeout) but against an absolute `deadline`
@@ -324,7 +307,7 @@ impl Child {
     /// Never returns `None` before the clock reaches `deadline`: `OwnedChild` decides expiry
     /// from the clock after every wake, never from a primitive's own "timed out".
     pub fn wait_deadline(&self, deadline: Instant) -> Result<Option<ExitStatus>, Error> {
-        self.wait_root(Some(deadline), Orphaned::Warn)
+        self.wait_root(Some(deadline))
     }
 
     /// [`wait`](Child::wait) awaited: the async `Child`'s wait, which registers the root with the
@@ -346,9 +329,9 @@ impl Child {
     }
 
     /// The status [`wait`](Child::wait) answers for the root's `outcome` ([`reap_outcome`](Child::reap_outcome)): a
-    /// zombie launchd holds is warned of, a root reaped elsewhere is `ECHILD`.
+    /// root reaped elsewhere, or whose zombie launchd holds, is `ECHILD`.
     pub(crate) fn status_of_reap(&self, outcome: ChildWaitOutcome) -> Result<ExitStatus, Error> {
-        unbounded_status(self.proc.pid(), outcome, Orphaned::Warn)
+        unbounded_status(self.proc.pid(), outcome)
     }
 
     /// [`wait`](Child::wait), which calls `warn` once, with the threshold, if the wait is still going
@@ -363,15 +346,15 @@ impl Child {
         deadline: Option<Instant>,
     ) -> Result<Option<ExitStatus>, Error> {
         let outcome = wait_to_exit_saying(&self.proc, Due::in_(Some(after)), warn, deadline)?;
-        status_of_outcome(self.proc.pid(), outcome, Orphaned::Warn)
+        status_of_outcome(self.proc.pid(), outcome)
     }
 
     /// One wait on the root through its handle, until `deadline` (`None`: for ever). `Ok(None)` is
     /// a deadline that passed with the root still running.
-    pub(super) fn wait_root(&self, deadline: Option<Instant>, orphaned: Orphaned) -> Result<Option<ExitStatus>, Error> {
+    pub(super) fn wait_root(&self, deadline: Option<Instant>) -> Result<Option<ExitStatus>, Error> {
         match deadline {
-            Some(deadline) => status_of_outcome(Some(self.pid()), self.proc.wait(Some(deadline))?, orphaned),
-            None => wait_for_status(&self.proc, orphaned).map(Some),
+            Some(deadline) => status_of_outcome(Some(self.pid()), self.proc.wait(Some(deadline))?),
+            None => wait_for_status(&self.proc).map(Some),
         }
     }
 

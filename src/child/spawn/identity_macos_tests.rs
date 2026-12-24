@@ -1096,3 +1096,250 @@ fn await_grandchild_before(tree: &Rc<RefCell<Option<super::late_report_tests::Tr
     let tree = Rc::clone(tree);
     move || tree.borrow_mut().as_mut().expect("the tree").await_grandchild()
 }
+
+// A child with no unique id =====
+
+/// A contained root started the std route's way: `prepare`'s steps over `kernel`, `fds` mapped, in one
+/// hook, so it holds a marker its `Prepared` names. `cmd` is built by the test.
+fn marked_std_child(
+    mut cmd: std::process::Command,
+    fds: std::collections::BTreeMap<i32, std::os::fd::OwnedFd>,
+    kernel: crate::identity::SpawnKernel,
+) -> (crate::test_child::StdChild, crate::containment::Prepared) {
+    use crate::containment::{ContainMode, ContainRequest, Nesting};
+
+    let reserved: Vec<i32> = fds.keys().copied().collect();
+    let mut steps = crate::child::spawn::in_child::InChild::default();
+    crate::child::spawn::fd_map::install(&mut steps, fds).expect("install the mapping");
+    let prepared = {
+        // The marker's pipe is made under the spawn lock, as every install is.
+        let _lock = crate::child::spawn::spawn_lock();
+        crate::containment::prepare(
+            &mut steps,
+            &ContainRequest {
+                mode: Some(ContainMode::Strongest),
+                nesting: Nesting::Mark,
+            },
+            false,
+            &crate::command::flags::FlagsRequest::default(),
+            &reserved,
+            false,
+            None,
+            &kernel,
+        )
+        .expect("prepare a contained root")
+    };
+    assert!(prepared.marker.is_some(), "a contained macOS root gets a marker");
+    steps.register(&mut cmd);
+    let child = crate::test_child::StdChild::spawn(&mut cmd);
+    (child, prepared)
+}
+
+/// A marked child that blocks on its stdin.
+fn marked_blocker(kernel: crate::identity::SpawnKernel) -> (crate::test_child::StdChild, crate::containment::Prepared) {
+    let mut cmd = std::process::Command::new(crate::test_child::BLOCKER_ARGV[0]);
+    cmd.args(&crate::test_child::BLOCKER_ARGV[1..])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null());
+    marked_std_child(cmd, std::collections::BTreeMap::new(), kernel)
+}
+
+/// The error a child with no unique id is left with in these tests.
+fn no_id() -> Error {
+    Error::Unassessable {
+        detail: "the child's unique id could not be read".to_owned(),
+        source: None,
+    }
+}
+
+/// What `leave_child_without_id` answered, and the one warn naming `pid` since `mark`, which must be the
+/// last warn: it is said after the sweep, whose own lines come first.
+fn left_without_id(failure: super::SpawnFailure, pid: u32, mark: usize) -> Refused {
+    let warns = crate::log_capture::warns_since(mark, &format!("child {pid}"));
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert_eq!(
+        crate::log_capture::warns_since(mark, "").last(),
+        warns.first(),
+        "the warn naming the child is said last"
+    );
+    Refused {
+        error: failure.into(),
+        warn: warns[0].clone(),
+    }
+}
+
+/// A contained child with no unique id, and a descendant, both holding its marker: the arm sweeps the
+/// marker's holders and waits for them, so neither runs once it returns, and the child, among them,
+/// is `Killed`. Every copy of the tree's `out` pipe is then closed, so its read end is readable at
+/// once; the root, unreaped, died of the sweep's `SIGKILL`.
+///
+/// Mutant: the holders are not swept.
+#[skuld::test]
+fn a_contained_child_with_no_id_is_killed_with_its_markers_holders() {
+    use std::io::Read;
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::unix::process::ExitStatusExt;
+
+    crate::log_capture::install();
+    let (mut ready, ready_w) = std::io::pipe().expect("pipe");
+    let (hold, hold_w) = std::io::pipe().expect("pipe");
+    let (out, out_w) = std::io::pipe().expect("pipe");
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args(["-c", "(printf r >&3; read x <&4) & wait"])
+        .stdin(std::process::Stdio::null());
+    let fds = std::collections::BTreeMap::from([
+        (3, OwnedFd::from(ready_w)),
+        (4, OwnedFd::from(hold)),
+        (5, OwnedFd::from(out_w)),
+    ]);
+    let (child, prepared) = marked_std_child(cmd, fds, crate::identity::spawn_kernel(HostKernel));
+    // The grandchild runs, so it holds the marker.
+    let mut byte = [0];
+    ready.read_exact(&mut byte).expect("the grandchild runs");
+    let pid = child.id();
+
+    let mark = crate::log_capture::mark();
+    let failure = super::leave_child_without_id(
+        pid,
+        no_id(),
+        super::Unidentified::MayHaveStarted {
+            holders: prepared.marker_holders(),
+        },
+        super::SpawnPolicy::SYNC,
+    );
+    let left = left_without_id(failure, pid, mark);
+
+    assert_eq!(left.fate(), crate::error::ChildFate::Killed);
+    assert_eq!(said_of(&left.cleanup()), Vec::<String>::new());
+    assert!(
+        crate::os_process::poll::look_readable(out.as_fd()).expect("look at the tree's pipe"),
+        "a holder of the marker still runs"
+    );
+    drop(hold_w);
+    let status = child.into_inner().wait().expect("reap the root");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+}
+
+/// A sweep can succeed without reaching the child: here the child holds no marker (it was spawned
+/// apart) and another process does. The holder is killed and waited for, the child still runs, and
+/// the fate says so: `Running`, with the warn saying the child was not among the holders.
+///
+/// Mutant: `Killed` after any successful sweep.
+#[skuld::test]
+fn a_sweep_that_succeeds_without_the_child_among_its_holders_leaves_the_fate_running() {
+    use std::os::unix::process::ExitStatusExt;
+
+    crate::log_capture::install();
+    let (holder, prepared) = marked_blocker(crate::identity::spawn_kernel(HostKernel));
+    let child = crate::test_child::blocker();
+    let pid = child.id();
+
+    let mark = crate::log_capture::mark();
+    let failure = super::leave_child_without_id(
+        pid,
+        no_id(),
+        super::Unidentified::MayHaveStarted {
+            holders: prepared.marker_holders(),
+        },
+        super::SpawnPolicy::SYNC,
+    );
+    let left = left_without_id(failure, pid, mark);
+
+    assert_eq!(left.fate(), crate::error::ChildFate::Running { id: None });
+    assert_eq!(said_of(&left.cleanup()), Vec::<String>::new());
+    assert!(
+        left.warn.contains("was not found among its marker's holders"),
+        "{}",
+        left.warn
+    );
+    let status = holder.into_inner().wait().expect("reap the holder");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "the holder was swept: {status:?}");
+    assert!(has_not_exited(pid), "the child was not swept");
+    drop(child);
+}
+
+/// A sweep whose pid listing fails cannot say it killed every holder: its failure is the one `cleanup`
+/// entry, the fate is `Running`, and the warn says the holders were not all killed.
+///
+/// Mutant: the failed sweep is answered as a clean one.
+#[skuld::test]
+fn a_failed_sweep_of_a_child_with_no_id_is_in_the_failures_cleanup() {
+    crate::log_capture::install();
+    let kernel = Arc::new(FakeKernel::over(&HostKernel));
+    let (child, prepared) = marked_blocker(crate::identity::spawn_kernel(Arc::clone(&kernel)));
+    let pid = child.id();
+    kernel.state_pids(Err(libc::EIO));
+
+    let mark = crate::log_capture::mark();
+    let failure = super::leave_child_without_id(
+        pid,
+        no_id(),
+        super::Unidentified::MayHaveStarted {
+            holders: prepared.marker_holders(),
+        },
+        super::SpawnPolicy::SYNC,
+    );
+    let left = left_without_id(failure, pid, mark);
+
+    assert!(kernel.all_rows_taken(), "the sweep made its listing");
+    assert_eq!(left.fate(), crate::error::ChildFate::Running { id: None });
+    let cleanup = said_of(&left.cleanup());
+    assert!(
+        cleanup.len() == 1 && cleanup[0].contains("unreadable on at least one pass"),
+        "the failed sweep is the one failure: {cleanup:?}"
+    );
+    assert!(
+        left.warn.contains("its marker's holders were not all killed"),
+        "{}",
+        left.warn
+    );
+    // Ended whatever the blind sweep did to it.
+    drop(child);
+}
+
+/// The sweep's wait past its threshold warns once, naming the child and its marker's killed holders,
+/// and goes on waiting: the holder, which nothing killed, is killed at the wait's first unbounded
+/// block, so the wait ends by its exit and answers `Ok`. The warn is there at that block.
+///
+/// Mutant: the wait runs without `wait_warning`, so no warn is there at the block.
+#[skuld::test]
+fn a_sweep_wait_that_is_still_waiting_at_the_threshold_warns_once_then_finishes() {
+    crate::log_capture::install();
+    let holder = crate::test_child::blocker();
+    let holder_pid = holder.id();
+    let crate::identity::Resolved::Found(id) = crate::identity::ProcessId::of(holder_pid) else {
+        panic!("the holder's identity must be readable")
+    };
+    // The child the holders were the marker's of: it names the warn, and nothing reads it.
+    let pid = 4242;
+
+    let mark = crate::log_capture::mark();
+    let at_block = Rc::new(RefCell::new(None));
+    let _hook = crate::wait::block_probe::on_each_block({
+        let at_block = Rc::clone(&at_block);
+        move |block| {
+            if block.armed.is_some() || at_block.borrow().is_some() {
+                return;
+            }
+            *at_block.borrow_mut() = Some(crate::log_capture::warns_since(mark, ""));
+            // SAFETY: `holder_pid` is this test's own unreaped child.
+            assert_eq!(unsafe { libc::kill(holder_pid as libc::pid_t, libc::SIGKILL) }, 0);
+        }
+    });
+    let wait = crate::containment::KillWait::after_earlier_kill(None, vec![id], &HostKernel);
+    super::wait_for_killed_holders(wait, pid, super::SpawnPolicy::WARNS_AT_ONCE).expect("the holder exited");
+
+    let warns = at_block.borrow_mut().take().expect("the wait blocked unbounded");
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert!(
+        warns[0].contains(&format!("child {pid}")) && warns[0].contains("killed holders"),
+        "{}",
+        warns[0]
+    );
+    assert_eq!(
+        crate::log_capture::warns_since(mark, ""),
+        warns,
+        "no other warn by the return"
+    );
+    drop(holder);
+}

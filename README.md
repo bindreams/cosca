@@ -168,6 +168,10 @@ pidfd, which needs Linux 6.13+. The library supports older kernels, which read i
 precondition asks the kernel, so on an older one the tests fail naming the switch; set
 `COSCA_TEST_PIDFD_GET_INFO=0` there to report them as ignored.
 
+`X64_EMULATION` (`COSCA_TEST_X64_EMULATION`, ARM64 Windows) holds the tests that run an x64 child. They need an x64
+build of `cosca_testbin_held_start`, named by `COSCA_TESTCFG_X64_HELD_START`, and fail without it; CI's Windows ARM64
+job builds one. Set `COSCA_TEST_X64_EMULATION=0` to skip them.
+
 ### Tests that need root
 
 Two test groups run only as root (principles 9 and 10 in `docs/principles.md`):
@@ -231,7 +235,7 @@ docker volume rm cosca-root-test-cargo-home cosca-root-test-target
 
 ## Checks
 
-CI verifies the code in two ways only: prek hooks and tests. The Lint job runs `prek run --all-files`, minus the platform-dependent hooks (`cargo-clippy`, `cargo-doc`: they check the host target); every Test lane runs `cargo-doc` for its own platform after its tests, and the three lanes marked `lint` in the matrix run `cargo-clippy` last. A new check is therefore a hook in `prek.toml` or a test, and runs on a developer's machine as it does in CI, so each hook has to be fast enough for that. `cargo-clippy` is a pre-push hook (`prek run --hook-stage pre-push cargo-clippy`); the rest run on commit. The `musl-check` hook needs `rustup target add x86_64-unknown-linux-musl`. The `actionlint` hook lints each workflow `run:` block with `shellcheck` only when it is on `PATH`; CI's runner has it, so install it locally to get the same findings.
+CI verifies the code in two ways only: prek hooks and tests. The Lint job runs `prek run --all-files`, minus the platform-dependent hooks (`cargo-clippy`, `cargo-doc`: they check the host target); every Test lane runs `cargo-doc` for its own platform after its tests, and the three lanes marked `lint` in the matrix run `cargo-clippy` last. A new check is therefore a hook in `prek.toml` or a test, and runs on a developer's machine as it does in CI, so each hook has to be fast enough for that. `cargo-clippy` is a pre-push hook (`prek run --hook-stage pre-push cargo-clippy`); `msrv-check`, which checks the workspace with its `rust-version` for each OS, runs in a CI job of its own and on request (`prek run --hook-stage manual msrv-check --all-files`); the rest run on commit. The `musl-check` hook needs `rustup target add x86_64-unknown-linux-musl`, and `msrv-check` needs that Rust version installed with the docs.rs targets `Cargo.toml` lists. The `actionlint` hook lints each workflow `run:` block with `shellcheck` only when it is on `PATH`; CI's runner has it, so install it locally to get the same findings.
 
 ## License
 

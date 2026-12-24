@@ -887,8 +887,8 @@ impl CgroupLeaf {
     /// makes the call an error (see [`terminate_tree`](crate::Child::terminate_tree)); `cgroup.kill`
     /// still reaches it.
     ///
-    /// A listed member that got no signal for any reason but its exit is logged at `warn`, naming
-    /// the leaf and the pid, and makes the call an error once every member was tried:
+    /// A listed member that got no signal for any reason but its exit makes the call an error, which names
+    /// the leaf and the pid, once every member was tried:
     /// [`Error::Containment`](crate::error::Error::Containment) if a send failed, otherwise
     /// [`Error::Unassessable`](crate::error::Error::Unassessable) for members that could not be
     /// pinned or placed, a listed pid `0` (a member in a pid namespace this process cannot see), or
@@ -1034,7 +1034,6 @@ impl CgroupLeaf {
         } else {
             Error::Unassessable { detail, source }
         };
-        log::warn!("cgroup terminate: {}", crate::error::Report(&error));
         answer(Err(error))
     }
 
@@ -1517,9 +1516,6 @@ impl CgroupLeaf {
         warn: &mut dyn TeardownWarn,
         kill_owed: bool,
     ) -> Option<std::sync::Arc<crate::error::Error>> {
-        // The pump the leaf owns stops and is joined before anything else: the teardown below
-        // uses the watch itself.
-        self.watch.stop_pump();
         self.procs_fd = None;
         // Before the verdict — a spawn that failed, maybe after its clone — abandon it. A spawn that
         // gave the leaf its child took the verdict already, so this is a spawn with none, or one whose

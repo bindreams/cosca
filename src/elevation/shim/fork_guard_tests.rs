@@ -59,14 +59,14 @@ fn a_guard_that_cannot_say_answers_unknown() {
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn macos_the_original_is_still_the_original_inside_a_sandbox() {
-    let Some(done) = crate::test_own_process::own_process(
+    let Some(_done) = crate::test_own_process::own_process(
         crate::test_own_process::test_path!(macos_the_original_is_still_the_original_inside_a_sandbox),
         crate::test_spawn::spawn,
     ) else {
         return;
     };
     let guard = ForkGuard::new().unwrap();
-    crate::test_child::seatbelt::deny_process_info(&done);
+    crate::test_support::deny_process_info();
     assert_eq!(guard.origin(), Origin::Original);
 }
 

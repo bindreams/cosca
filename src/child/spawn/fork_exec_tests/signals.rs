@@ -4,7 +4,8 @@
 use std::os::fd::{AsFd, AsRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 
-use super::super::{kernel_sigaction, set_thread_mask, CloneOptions, Failure, KernelSigAction, Progress, SpawnError};
+use super::super::platform::{kernel_sigaction, set_thread_mask, KernelSigAction};
+use super::super::{CloneOptions, Failure, Progress, SpawnError};
 use super::{
     held_until_released, kept, nonblocking_pipe, report_failed, reset, signal_mask, start_with, started_with,
     status_of_program, terminating_signal, tool, STEP_EXIT,

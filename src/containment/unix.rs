@@ -153,23 +153,14 @@ impl Contains for Group {
     }
 }
 
-/// Apply pre-spawn group setup to `std_cmd` (root spawns only). Linux asks its own steps for the same
-/// (`InChild::process_group`).
-/// Must not be combined with `set_session` on the same command.
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn set_process_group(std_cmd: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt;
-    std_cmd.process_group(0); // leader: pgid == pid
-}
-
 /// Apply pre-spawn session setup: a `setsid` step in the spawn's in-child hook (root spawns
 /// only, `ContainMode::Session`).
 ///
 /// `setsid` makes the child a session leader *and* process-group leader (pgid
 /// == sid == pid), detached from any controlling terminal. Because the child is
-/// already a process-group leader after `setsid`, calling `setpgid` or
-/// `process_group(0)` on it would return `EPERM` — do not call
-/// `set_process_group` on the same command.
+/// already a process-group leader after `setsid`, calling `setpgid` on it would
+/// return `EPERM` — do not add the process group step (`InChild::process_group`)
+/// to the same spawn.
 ///
 /// Failure of `setsid` aborts the spawn.
 pub(crate) fn set_session(steps: &mut crate::child::spawn::in_child::InChild) {
