@@ -103,7 +103,7 @@ pub(crate) fn child_reaching(root: &FakeProcess, members: &[ProcessId]) -> Child
 
 /// A child over `root` whose tree is `fake`.
 pub(crate) fn child_with(root: &FakeProcess, fake: FakeContains) -> Child {
-    in_tree(child_over(root), fake)
+    in_tree(child_over(root), Mechanism::Fake(fake))
 }
 
 /// [`child_with`], launched by `sudo`: the root is an elevation front.
@@ -114,11 +114,12 @@ pub(crate) fn front_with(root: &FakeProcess, fake: FakeContains) -> Child {
 /// [`child_with`], launched by `backend`.
 pub(crate) fn elevated_with(backend: crate::elevation::Backend, root: &FakeProcess, fake: FakeContains) -> Child {
     let report = crate::elevation::elevation_tests::report(crate::elevation::ElevatedVia::Wrapped(backend));
-    in_tree(child_reported(root, Some(report)), fake)
+    in_tree(child_reported(root, Some(report)), Mechanism::Fake(fake))
 }
 
-fn in_tree(mut child: Child, fake: FakeContains) -> Child {
-    child.tree = Tree::contained(Mechanism::Fake(fake));
+/// `child`, whose tree is `mechanism`'s.
+pub(crate) fn in_tree(mut child: Child, mechanism: Mechanism) -> Child {
+    child.tree = Tree::contained(mechanism);
     // The new tree is the one the root's handle writes to, as at a spawn.
     child.proc.link_tree(child.tree.root_ended_record());
     child

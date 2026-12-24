@@ -46,13 +46,10 @@ fn take_forced_sweep() -> Option<Error> {
 #[derive(Debug)]
 pub(crate) enum SignalTreeCooperativelyOutcome {
     /// The cooperative signal went out, and `result` is what the check after it found; the sweep says
-    /// `earlier` was sent before it. `walk`: the token of this call's own complete `SIGTERM` walk, which
-    /// its sweep may stand on; `None` when the walk was incomplete or did not run. `unsignalled`:
-    /// [`StopTarget::unsignalled`].
+    /// `earlier` was sent before it. `unsignalled`: [`StopTarget::unsignalled`].
     Sent {
         result: Result<(), Error>,
         earlier: Option<String>,
-        walk: Option<crate::containment::treewalk::WalkToken>,
         unsignalled: bool,
     },
     /// The call ends now, with this error: nothing was sent, or what the root's number names was
@@ -163,12 +160,12 @@ impl Child {
     /// **What the bound covers.** The waits cosca makes for an answer: the console-event proxy's answer (the
     /// default's route for a child outside this process's console on Windows, and
     /// `stop::send_console_event_via_proxy`), [`StopTarget::wait_exit`](crate::StopTarget::wait_exit), and on a
-    /// tree target the wait for a Linux cgroup tree's freeze (`stop::send_signal`). It
-    /// does not cover the proxy's start, nor what an action of the caller's own does on its own (a read of a
-    /// control pipe, a call to a service): the call returns by the timeout only when the action waits through
-    /// the waits above alone. A timeout that passes between the check that refuses one already past and the
-    /// proxy's start still starts the proxy: the wait after it is one look, so a proxy that has not answered by
-    /// then answers `TimedOut` with outcome `Unknown`.
+    /// tree target the wait for a Linux cgroup tree's freeze (`stop::send_signal`). It does not cover the
+    /// proxy's start, nor, on Unix, the wait for what another call is sending to a `TreeWalk` tree, nor what an
+    /// action of the caller's own does on its own (a read of a control pipe, a call to a service): the call
+    /// returns by the timeout only when the action waits through the waits above alone. A timeout that passes
+    /// between the check that refuses one already past and the proxy's start still starts the proxy: the wait
+    /// after it is one look, so a proxy that has not answered by then answers `TimedOut` with outcome `Unknown`.
     ///
     /// **`wait_exit`** waits for the shorter of its grace and what is left of the timeout. For a root still
     /// running at the timeout it answers [`Error::TimedOut`](crate::error::Error::TimedOut) naming the root,
@@ -438,20 +435,26 @@ impl Child {
     /// at its exit, so the sweep cannot walk to them from its pid. The `SIGTERM` walk, made while the
     /// root ran, is the call's listing of the tree: the sweep kills the members it listed that are
     /// still running by their identities and waits for them, and the call returns the root's real
-    /// status when every one is gone or killed. A root with no descendants is an empty listing. The
-    /// limit is [`kill_tree`](Child::kill_tree)'s: a process forked after the listing, here the
-    /// `SIGTERM` walk, is not seen. After a walk that met a process it could not read, the members are still
-    /// killed by identity, but the call is never `Ok`: it is the sweep's own error, or
+    /// status when every one is gone or killed. A root with no descendants is an empty listing. Members that an
+    /// earlier stop through this handle reached, and that this walk no longer finds under the root, belong to the
+    /// listing too. The limits are [`kill_tree`](Child::kill_tree)'s: a process forked after the listing, here the
+    /// `SIGTERM` walk, is not seen, nor is one already unlinked from the root
+    /// ([`TreeWalk`](crate::Containment::TreeWalk)), such as a child of a member that exited after an earlier stop.
+    /// The call is [`Error::Unassessable`](crate::error::Error::Unassessable) if its
+    /// sweep, or a [`kill_tree`](Child::kill_tree) from another thread, meets such a process under a root whose exit
+    /// has begun, or if that `kill_tree` ends members while the root may still run: others may be running. A
+    /// `kill_tree` after the root's exit is itself `Unassessable`, having listed nothing while the root ran, but does
+    /// not change this call's answer. After a walk that met a process it could not read, the members are still killed
+    /// by identity, but the call is never `Ok`: it is the sweep's own error, or
     /// [`Error::Unassessable`](crate::error::Error::Unassessable) when the sweep left nothing else, with the
-    /// `SIGTERM`'s error naming that process below it. A root already exited before the call sends
-    /// nothing and answers as `kill_tree` does. A root that outlives the grace is walked
-    /// and killed as usual, and the members reparented meanwhile are killed by identity too. A sweep
-    /// whose walk cannot be made (the process table cannot be read) kills nothing of its own, the root
-    /// included: the call is that walk's error. While the handle sees the root running, the members the
-    /// `SIGTERM` walk listed, and any other it holds, are kept for the retry (a later `kill_tree`, or
-    /// the drop), whose walk from the root reaches them and what they forked since, or whose kill by
-    /// identity reaches the ones reparented meanwhile. Once the handle sees the root exited no walk
-    /// reaches anything: the call kills them by identity and waits for them.
+    /// `SIGTERM`'s error naming that process below it. A root already exited before the call sends nothing and
+    /// answers as `kill_tree` does. A root that outlives the grace is walked and killed as usual, and the members
+    /// reparented meanwhile are killed by identity too. A sweep whose walk cannot be made (the process table cannot
+    /// be read) kills nothing of its own, the root included: the call is that walk's error. While the handle sees the
+    /// root running, the members the `SIGTERM` walk listed, and any other it holds, are kept for the retry (a later
+    /// `kill_tree`, or the drop), whose walk from the root reaches them and what they forked since, or whose kill by
+    /// identity reaches the ones reparented meanwhile. Once the handle sees the root exited no walk reaches anything:
+    /// the call kills them by identity and waits for them.
     ///
     /// **macOS, a root the handle cannot vouch for** is signalled as for
     /// [`terminate_tree`](Child::terminate_tree) and swept as for [`kill_tree`](Child::kill_tree). A
@@ -517,7 +520,9 @@ impl Child {
     ///
     /// **The timeout never stops the kill.** A timeout that runs out during the stop action or the grace cuts the grace
     /// short, to nothing if it has passed (the tree is looked at once), and the sweep is sent whatever is left. It then
-    /// looks once at each member, the root and the drain and waits no further.
+    /// looks once at each member, the root and the drain and waits no further. The timeout does not cut the kill's send
+    /// or, on Unix, a `TreeWalk` tree's stop, including the wait of either for what another call is sending to this
+    /// tree.
     ///
     /// **An action's error** after this timeout has cut one of its waits (a send's wait for the tree's freeze included)
     /// goes on to the sweep, whatever the action's last prepared send was; see
@@ -529,8 +534,7 @@ impl Child {
     ///
     /// **`Ok` promises what `graceful_shutdown_tree`'s `Ok` does:** the root's exit status, collected, with every
     /// member the call killed seen to exit (and the tree-walk row below). A root that exits within the grace on
-    /// a `TreeWalk` still answers its real status once the members the `SIGTERM` walk listed are gone: the call
-    /// keeps the walk's token as the untimed call does.
+    /// a `TreeWalk` still answers its real status once the members the `SIGTERM` walk listed are gone.
     ///
     /// **When the timeout runs out the answer is [`Error::TimedOut`](crate::error::Error::TimedOut)**:
     /// `members` are what the call's waits found running when the timeout ran out: the members its sweep
@@ -609,10 +613,9 @@ impl Child {
         let deadline_cut = target.deadline_cut();
         let unsignalled = target.unsignalled();
         match (target.into_tree_record(), acted) {
-            (Some(TreeRecord::Sent { earlier, walk, .. }), result) => SignalTreeCooperativelyOutcome::Sent {
+            (Some(TreeRecord::Sent { earlier, .. }), result) => SignalTreeCooperativelyOutcome::Sent {
                 result,
                 earlier,
-                walk,
                 unsignalled,
             },
             (Some(TreeRecord::Unfrozen { report }), Ok(())) => {
@@ -623,7 +626,6 @@ impl Child {
                 SignalTreeCooperativelyOutcome::Sent {
                     result: Ok(()),
                     earlier: None,
-                    walk: None,
                     unsignalled,
                 }
             }
@@ -641,7 +643,6 @@ impl Child {
                 SignalTreeCooperativelyOutcome::Sent {
                     result,
                     earlier: record.is_none().then(|| STOP_ACTION.to_owned()),
-                    walk: None,
                     unsignalled,
                 }
             }
@@ -864,7 +865,6 @@ pub(crate) mod fault {
             super::SignalTreeCooperativelyOutcome::Sent {
                 result: Err(error),
                 earlier: Some(default_stop().earlier()),
-                walk: None,
                 unsignalled: false,
             }
         })

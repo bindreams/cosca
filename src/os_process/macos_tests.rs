@@ -191,7 +191,7 @@ fn a_dead_child_a_tracer_holds_has_exited_for_the_spawns_look(#[fixture(tracer_g
 // MacosProcess =====
 
 /// A live `cat` blocker, held open by the child's own piped stdin, and its identity.
-fn blocker() -> (StdChild, ProcessId) {
+pub(super) fn blocker() -> (StdChild, ProcessId) {
     let child = crate::test_child::blocker();
     let id = ProcessId::of(child.id()).found().expect("identity of live child");
     (child, id)
@@ -1105,32 +1105,6 @@ fn a_pid_zero_identity_never_reaches_kill() {
     );
 }
 
-/// Two waiters on one open: the exit reaches both. Mutant: a wait reads the exit event from the
-/// kqueue, so the other wait blocks forever on an exited process.
-#[skuld::test]
-fn two_threads_waiting_on_one_process_both_return_after_it_exits() {
-    let (_child, id) = blocker();
-    let p = open(id).unwrap().expect("a live process opens");
-    let p: &dyn OsProcess = &*p;
-    std::thread::scope(|scope| {
-        let waiters = [
-            scope.spawn(|| exited_held(p, None)),
-            scope.spawn(|| exited_held(p, None)),
-        ];
-        assert_eq!(p.signal(Sig::Kill).unwrap(), Sent::Delivered);
-        for waiter in waiters {
-            assert!(
-                waiter.join().unwrap().unwrap(),
-                "every wait ends when the process exits"
-            );
-        }
-    });
-    assert!(
-        matches!(p.exited().unwrap(), Exit::Exited),
-        "and a later look says Exited"
-    );
-}
-
 // MacosChild =====
 
 /// A pid past registration at the exit watch's arming (`ESRCH`, a refusal row) is not a failure: the
@@ -1169,7 +1143,7 @@ fn esrch_at_registration_reads_as_exited_and_rechecks() {
 /// A running child, a [`MacosChild`] over the kernel `kernel` makes from the child's pid, and the
 /// identity. The rows' registrations are taken in order, the adoption's first, so a later row is
 /// the exit wait's.
-fn a_running_child_with_a_watch(
+pub(super) fn a_running_child_with_a_watch(
     kernel: impl FnOnce(u32) -> FakeKernel<'static>,
 ) -> (
     StdChild,
@@ -1189,56 +1163,6 @@ fn a_running_child_with_a_watch(
     let kernel = std::sync::Arc::new(kernel(id.pid()));
     let mac = MacosChild::new(std::sync::Arc::clone(&kernel), id.pid(), read.unique_id).expect("watch the child");
     (child, stdin, id, mac, kernel)
-}
-
-/// An exit wait whose registration found the pid past registration (`ESRCH`, a refusal row) has no
-/// event to come, so a look at a running child is a recheck, never a wait on its kqueue.
-///
-/// Mutant: `ChildExit::look` drops the `unarmed` branch, so the look is `Step::Wait` on a kqueue
-/// nothing will ever signal.
-#[skuld::test]
-fn an_exit_wait_that_found_no_registration_rechecks_instead_of_waiting() {
-    use crate::os_process::drive::Step;
-
-    // The adoption's reap registration is made (and never fires: nothing here reads that queue); the
-    // exit wait's, the second, is refused.
-    let (_child, stdin, _id, mac, kernel) = a_running_child_with_a_watch(|pid| {
-        FakeKernel::over(&HostKernel)
-            .on_subscribe(reap_registration(pid))
-            .on_subscribe_refused(reap_registration(pid), libc::ESRCH)
-    });
-    let mut wait = mac.exit_wait().expect("arm the wait");
-    assert!(
-        matches!(wait.look(), Ok(Step::Recheck)),
-        "no event will come: the look must not wait"
-    );
-    assert!(
-        kernel.all_rows_taken(),
-        "the adoption made its registration and the exit wait's was refused"
-    );
-    drop(wait);
-    drop(stdin);
-}
-
-/// A drain that read the child's `NOTE_EXIT` and `NOTE_REAP` (the child was reaped after the wait
-/// was armed) is read as the pid gone: the look is `Done`. The gone pid is what answers: the fired
-/// shared watch alone would be a `Recheck`.
-///
-/// Mutant: `ChildExit::look` answers `Recheck` for any drained `NOTE_EXIT` before it asks `exited`,
-/// so a reaped child is rechecked for ever.
-#[skuld::test]
-fn an_exit_wait_whose_drain_read_the_reap_is_done_because_the_pid_is_gone() {
-    use crate::os_process::drive::Step;
-
-    let (mut child, stdin, id, mac, _kernel) = a_running_child_with_a_watch(|_| FakeKernel::over(&HostKernel));
-    let mut wait = mac.exit_wait().expect("arm the wait");
-    drop(stdin);
-    wait_until_zombie(id.pid());
-    child.wait().unwrap();
-    assert!(
-        matches!(wait.look(), Ok(Step::Done(()))),
-        "NOTE_EXIT and NOTE_REAP were drained, and the pid is gone"
-    );
 }
 
 /// A pid past registration at the reap registration (`ESRCH`, a refusal row) is not a failure either,
@@ -1367,7 +1291,7 @@ fn adoption_fails_when_a_kqueue_cannot_be_made() {
 /// kqueue `exited` hands out: the one is drained by the look's holder, the other is never read.
 ///
 /// Mutant: the look waits on the exit kqueue, which its holder's drain would then empty for every
-/// other waiter.
+/// later look.
 #[skuld::test]
 fn try_observe_of_a_running_child_waits_on_the_reap_kqueue() {
     use std::os::fd::AsRawFd;

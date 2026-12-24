@@ -172,7 +172,7 @@ fn a_held_member_only_an_earlier_kill_reached_is_killed() {
         root.id().expect(IDENTITY_READ),
         crate::identity::HostKernel,
     )));
-    tree.killed.reached().record([id]);
+    tree.killed.remainder().record([id], &[]);
     tree.hold_walked(
         crate::containment::treewalk::Sighting::Listing(crate::test_child::over_fake::whole_listing(vec![id])),
         None,
@@ -315,7 +315,8 @@ fn killing_or_terminating_a_tree_that_holds_no_mechanism_panics() {
         );
         assert!(
             catch_unwind(AssertUnwindSafe(|| {
-                _ = tree.terminate(1, None, None, crate::child::graceful::fault::default_stop());
+                let how = crate::child::graceful::fault::default_stop();
+                _ = tree.terminate(1, None, None, how);
             }))
             .is_err(),
             "terminate did not panic"
@@ -402,7 +403,7 @@ fn terminate_sends_the_signal_it_is_given(mode: crate::ContainMode, gives: Conta
     assert_eq!(child.containment(), gives);
     {
         let root = child.proc.hold(child.pid());
-        let (outcome, _) = child
+        let outcome = child
             .tree
             .terminate(child.pid(), Some(&root), None, TreeStop::of(Signal::Usr1));
         let TerminateOutcome::Sent {

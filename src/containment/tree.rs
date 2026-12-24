@@ -3,15 +3,16 @@
 //! its tree goes through [`Tree`], which asks its mechanism only through [`Contains`].
 
 use crate::containment::dispatch::{
-    Keeping, KillClaim, KillReport, Settled, TreeKillOutcome, TreeKilled, TreeStatus, UnidentifiedKill,
+    ClaimOutcome, Keeping, KillReport, Settled, ShutdownCall, TreeKillOutcome, TreeKilled, TreeStatus, UnidentifiedKill,
 };
 use crate::containment::drain_edge::DrainEdge;
 #[cfg(unix)]
 use crate::containment::mechanism::Release;
 use crate::containment::mechanism::{Contains, Mechanism};
 use crate::containment::root::kill_root;
+use crate::containment::tree_kill::{Earlier, Placing};
 use crate::containment::treewalk::{Sighting, WalkToken};
-use crate::containment::{Containment, Root, TerminateOutcome, TreeStop, UnrootedWait};
+use crate::containment::{Containment, Root, RootReach, TerminateOutcome, TreeStop, UnrootedWait};
 use crate::error::Error;
 #[cfg(unix)]
 use crate::signal::Sig;
@@ -26,8 +27,8 @@ pub(crate) enum KillTree {
 /// The call a [`Tree::kill`] is a step of: what its settlement reads.
 #[derive(Clone, Copy)]
 pub(crate) struct Call<'a> {
-    /// The `graceful_shutdown_tree` call whose complete `SIGTERM` walk the kill may stand on
-    /// ([`TreeKillOutcome::in_call`]); `None` for every other caller.
+    /// The `graceful_shutdown_tree` call the kill is the sweep of, whose own `SIGTERM` walks it may stand
+    /// on ([`TreeKillOutcome::in_call`]); `None` for every other caller.
     pub(crate) walk: Option<&'a WalkToken>,
     /// Whether a walk from the root can follow this kill: asked only over a walk not made
     /// ([`Keeping`]) and a skip that leaves a root its handle pins ([`Skip::root_pinned`](crate::containment::Skip::root_pinned)).
@@ -190,18 +191,17 @@ impl Tree {
     }
 
     /// The one kill of this tree: the mechanism's, as it decides it from `root`, sent once and settled
-    /// into the tree's state in the same call. A caller that comes while another's kill runs waits for it
-    /// to settle. A tree already killed is sent nothing and answers `Ok`; its wait is for
-    /// the members the earlier kills reached that no wait has settled ([`TreeKilled::reached`](crate::containment::TreeKilled::reached)) and,
-    /// where it proves the tree empty ([`DrainEdge::proves_empty`]), for the drain edge. A waiting kill may kill it
-    /// again: see [`TreeKilled::claim`](crate::containment::TreeKilled::claim). A
-    /// kill that kills again waits for those recorded members too, besides what it reaches. `wait` says
-    /// whether the members the kill reaches are read for a wait. The wait is never for the root, which is its owner's
-    /// to wait for. The kill writes the tree's record that the root ended ([`root_ended`](Self::root_ended)) from
-    /// the reach the mechanism reports
-    /// ([`TreeKill::root_reach`](crate::containment::TreeKill::root_reach)), and a kill through `root`
-    /// at its own send ([`RootEnded`](crate::containment::dispatch::RootEnded)). A kill that failed, the
-    /// root's through `root` included, leaves the tree not `Killed`, so a later kill kills again.
+    /// into the tree's state in the same call. A caller that comes while another's kill runs, or a tree walk's
+    /// stop ([`terminate`](Self::terminate)), waits for it to end. A tree already killed is sent nothing and
+    /// answers `Ok`; its wait is for what the earlier kills left ([`earlier`](Self::earlier)) and, where it proves
+    /// the tree empty ([`DrainEdge::proves_empty`]), for the drain edge. A waiting kill may kill it again: see
+    /// [`TreeKilled::claim`](crate::containment::TreeKilled::claim). A kill that kills again waits for what they
+    /// left too, besides what it reaches. `wait` says whether the members the kill reaches are read for a wait. The
+    /// wait is never for the root, which is its owner's to wait for. The kill writes the tree's record that the root
+    /// ended ([`root_ended`](Self::root_ended)) from the reach the mechanism reports
+    /// ([`TreeKill::root_reach`](crate::containment::TreeKill::root_reach)), and a kill through `root` at its own
+    /// send ([`RootEnded`](crate::containment::dispatch::RootEnded)). A kill that failed, the root's through
+    /// `root` included, leaves the tree not `Killed`, so a later kill kills again.
     ///
     /// The root is killed through `root` where the mechanism names it by nothing else: a walk that found
     /// no root, a walk not made in a call no walk follows ([`Call::walk_follows`]), a skip that leaves
@@ -216,13 +216,14 @@ impl Tree {
         };
         debug_assert!(!self.released, "a send on a released tree");
         let claimed = match self.killed.claim(wait) {
-            KillClaim::Claimed(claimed) => claimed,
-            KillClaim::Killed => {
+            ClaimOutcome::Claimed(claimed) => claimed,
+            ClaimOutcome::Killed => {
                 let wait = match wait {
                     // The edge only where it proves the tree empty: the earlier kill did not wait on an advisory one.
                     KillTree::Waiting => UnrootedWait::after_earlier_kill(
                         mechanism.drain_edge().filter(DrainEdge::proves_empty),
-                        self.killed.reached(),
+                        self.earlier(mechanism, root),
+                        self.killed.remainder(),
                         mechanism.kernel(),
                     ),
                     KillTree::SendOnly => UnrootedWait::none(mechanism.kernel()),
@@ -236,11 +237,17 @@ impl Tree {
                 };
             }
         };
-        let (report, mut killed) = match wait {
+        let kill = match wait {
             KillTree::Waiting => mechanism.kill(root),
             KillTree::SendOnly => mechanism.send_kill(root),
-        }
-        .split_unrooted();
+        };
+        // Taken before this kill is recorded, so what it could not place is not placed again in the same call. The
+        // settlement reads what this kill handled from its report, never from the wait.
+        let earlier = match wait {
+            KillTree::Waiting => Some(self.earlier(mechanism, root)),
+            KillTree::SendOnly => None,
+        };
+        let (report, mut killed) = self.keep(kill).split_unrooted();
         if matches!(report.outcome, TreeKillOutcome::Ran(_)) {
             let unidentified = killed.members().iter().any(|member| member.identity().is_none());
             let record = unidentified.then(UnidentifiedKill::default);
@@ -249,18 +256,9 @@ impl Tree {
             }
             self.killed.record_unidentified(&claimed, record);
         }
-        // A later kill of the tree waits for what this one reached. One that kills again waits for what the earlier
-        // kills reached too, which joins the wait once this kill's own reach is recorded. The settlement reads what
-        // this kill handled from its report, never from the wait.
-        let earlier = match wait {
-            KillTree::Waiting => self.killed.reached().unsettled(),
-            KillTree::SendOnly => Vec::new(),
-        };
-        self.killed
-            .reached()
-            .record(killed.members().iter().filter_map(|member| member.identity()));
-        killed.reaching(earlier);
-        killed.settles_in(self.killed.reached());
+        if let Some(earlier) = earlier {
+            killed.joining(earlier);
+        }
         let report = report.in_call(call.walk);
         // A walk not made keeps what it would reach for a walk from the root, where one can follow.
         let unwalked = matches!(report.outcome, TreeKillOutcome::Unwalked(_));
@@ -269,7 +267,7 @@ impl Tree {
         } else {
             Keeping::Nothing
         };
-        let landed = killed.root_reach() == crate::containment::RootReach::Reached;
+        let landed = killed.root_reach() == RootReach::Reached;
         let send = |exit_seen| root.map(|root| (root.pid(), kill_root(root, exit_seen)));
         let root_kill = match &report.outcome {
             // A skip leaves the root to its handle where the handle reaches it exactly: always when the
@@ -286,10 +284,13 @@ impl Tree {
             }
             _ => None,
         };
-        // A kill the root's handle delivered is the handle's to record.
+        // A kill the root's handle delivered is the handle's to record. One that found the root gone is recorded
+        // by nobody: the root was seen gone, which does not make this handle's wait for it certain to end.
         if landed || matches!(root_kill, Some((_, Ok(crate::signal::Sent::Exited)))) {
             self.killed.record_root_ended();
         }
+        // Every answer of the root's own kill but an error shows that the root does not run.
+        let report = report.root_ended(landed || matches!(root_kill, Some((_, Ok(_)))));
         let root_killed = matches!(root_kill, Some((_, Ok(crate::signal::Sent::Delivered))));
         #[cfg(unix)]
         let mut skipped = None;
@@ -314,7 +315,7 @@ impl Tree {
                     Some(Error::MemberNotKilled { pid, source })
                 });
                 self.killed
-                    .settle_for_kill_tree(self.named_by(), report, landed, keeping, root_left)
+                    .settle_for_kill_tree(self.named_by(), report, keeping, root_left)
             }
         };
         let unwalked = (unwalked && keeping == Keeping::Nothing).then(|| UnwalkedKill {
@@ -329,6 +330,32 @@ impl Tree {
             skipped,
             unwalked,
         }
+    }
+
+    /// Records what `kill`, of this tree, left for a later call that waits
+    /// ([`TreeKill::recorded_in`](crate::containment::TreeKill::recorded_in)). Whatever makes a kill that a call can wait
+    /// after calls this before it hands the kill out, so before its settlement: a call that sees the tree `Killed` sees
+    /// what the kill left.
+    fn keep<'t>(&'t self, kill: crate::containment::TreeKill<'t>) -> crate::containment::TreeKill<'t> {
+        kill.recorded_in(self.killed.remainder())
+    }
+
+    /// What the earlier kills left for a call that waits. What they could not place is placed here, once, by the
+    /// mechanism, with the root through `root`: the wait places nothing.
+    fn earlier(&self, mechanism: &Mechanism, root: Option<&dyn Root>) -> Earlier {
+        let root_unplaced = self.killed.root_unplaced();
+        debug_assert!(
+            root.is_some() || !root_unplaced,
+            "a waiting kill of a tree whose root is not placed is given no root"
+        );
+        let root = root.filter(|_| root_unplaced);
+        let members = self.killed.remainder().unplaced();
+        let placing = if members.is_empty() && root.is_none() {
+            Placing::default()
+        } else {
+            mechanism.place(members, root)
+        };
+        self.killed.placed(placing)
     }
 
     /// What this handle knows of the tree now, without sending anything ([`TreeStatus`]).
@@ -365,46 +392,72 @@ impl Tree {
     }
 
     /// Records what a drain of the tree showed of the root, whatever kill came before it: `root_shown`, the root
-    /// was in the tree that drained, so it has exited too. That holds while no other process moves the
-    /// root across the leaf around the read of its place (a stated limit: see
-    /// [`Child::wait_tree`](crate::Child::wait_tree)). A drain kills nothing: the state stays as it
-    /// was ([`TreeStatus::NotKilled`] for a tree no kill settled).
+    /// was in the tree that drained, so it has exited too. That holds while no
+    /// other process moves the root across the leaf around the read of its place (a stated limit: see
+    /// [`Child::wait_tree`](crate::Child::wait_tree)). A root not shown is outside the tree now, which does not say
+    /// whether an earlier kill reached it: one that kill left to place stays so. A drain kills nothing: the state stays
+    /// as it was ([`TreeStatus::NotKilled`] for a tree no kill settled).
     pub(crate) fn drained(&self, root_shown: bool) {
         if root_shown {
             self.killed.record_root_ended();
         }
     }
 
-    /// The mechanism's kill as it decides it from `root`, unsettled: the [`TreeKill`](crate::containment::TreeKill) has what it
-    /// reached. For a caller that settles it by its own words; [`kill`](Self::kill) is the tree's one
-    /// kill. As for `kill`, the caller has checked [`require_contained`](Self::require_contained).
+    /// The mechanism's kill as it decides it from `root`, recorded and unsettled: the
+    /// [`TreeKill`](crate::containment::TreeKill) has what it reached. For a caller that settles it by its own words;
+    /// [`kill`](Self::kill) is the tree's one kill. As for `kill`, the caller has checked [`require_contained`](Self::require_contained).
     #[cfg(any(unix, test))]
     pub(crate) fn kill_unsettled(&self, root: Option<&dyn Root>) -> crate::containment::TreeKill<'_> {
         let Holder::Contained(mechanism) = &self.holder else {
             unreachable!("Tree::kill_unsettled on a tree that is not contained: the tree calls check require_contained at their public entry");
         };
         debug_assert!(!self.released, "a send on a released tree");
-        mechanism.kill(root)
+        self.keep(mechanism.kill(root))
     }
 
     /// Send the cooperative stop `how` to the tree (signal-only), as [`kill`](Self::kill) decides it
     /// from `root`: the outcome says what went out, or what was skipped and what the caller does about
-    /// it. Returns the walk's token for `call` ([`hold_walked`](Self::hold_walked)). As for
+    /// it. What its walk found is held for `call` ([`hold_walked`](Self::hold_walked)). As for
     /// [`kill`](Self::kill), the caller has checked [`require_contained`](Self::require_contained): a tree
     /// with no mechanism panics in every build, and a released tree is asserted in debug.
+    ///
+    /// A stop that walks the tree ([`Contains::stop_walks`]) holds the tree's claim
+    /// ([`TreeKilled::claim`](crate::containment::TreeKilled::claim)) from before the walk to the record of its list,
+    /// so no kill settles between the two. It waits for the claim as a kill does, and no deadline cuts that wait. On
+    /// a tree already killed it sends nothing: its root was killed or is gone, so a walk would meet only members
+    /// still dying, and one forked past the kill is that kill's own limit.
     pub(crate) fn terminate(
         &self,
         pid: u32,
         root: Option<&dyn Root>,
         call: Option<&WalkToken>,
         how: TreeStop,
-    ) -> (TerminateOutcome, Option<WalkToken>) {
+    ) -> TerminateOutcome {
         let Holder::Contained(mechanism) = &self.holder else {
             unreachable!("Tree::terminate on a tree that is not contained: the tree calls check require_contained at their public entry");
         };
         debug_assert!(!self.released, "a send on a released tree");
+        let claimed = if mechanism.stop_walks() {
+            // A stop only sends: it never kills a killed tree again.
+            match self.killed.claim(KillTree::SendOnly) {
+                ClaimOutcome::Claimed(claimed) => Some(claimed),
+                ClaimOutcome::Killed => return TerminateOutcome::NoneReached { result: Ok(()) },
+            }
+        } else {
+            None
+        };
         let (outcome, sighting) = mechanism.send_terminate(pid, root, how);
-        (outcome, self.hold_walked(sighting, call))
+        debug_assert!(
+            claimed.is_some()
+                || match &sighting {
+                    Sighting::Nothing => true,
+                    Sighting::ProcessUnread => false,
+                    Sighting::Listing(listing) => listing.members.is_empty() && !listing.unread,
+                },
+            "only a stop that walks the tree lists it"
+        );
+        self.hold_walked(sighting, call);
+        outcome
     }
 
     /// Windows: the members of the tree other than the root `root`, as its mechanism names them
@@ -426,15 +479,16 @@ impl Tree {
         Ok(members)
     }
 
-    /// Keeps what a cooperative walk saw. A listing is held ([`TreeKilled::hold`]), and `call`'s token is
-    /// returned if it is [`complete`](crate::containment::treewalk::Listing::complete).
-    pub(crate) fn hold_walked(&self, sighting: Sighting, call: Option<&WalkToken>) -> Option<WalkToken> {
+    /// A graceful shutdown of this tree, which its walks are held under until it drops.
+    pub(crate) fn shutdown_call(&self) -> ShutdownCall<'_> {
+        ShutdownCall(&self.killed, WalkToken::new())
+    }
+
+    /// Keeps what a cooperative walk of `call` saw: a listing is held ([`TreeKilled::hold`]).
+    pub(crate) fn hold_walked(&self, sighting: Sighting, call: Option<&WalkToken>) {
         match sighting {
-            Sighting::Nothing => None,
-            Sighting::ProcessUnread => {
-                self.killed.record_process_unread();
-                None
-            }
+            Sighting::Nothing => {}
+            Sighting::ProcessUnread => self.killed.record_process_unread(),
             Sighting::Listing(listing) => self.killed.hold(listing, call),
         }
     }
@@ -561,11 +615,11 @@ impl Tree {
         }
     }
 
-    /// What a tree kill's `outcome` comes to once the root's own handle has had its say
+    /// What a tree kill's `report` comes to once the root's own handle has had its say
     /// ([`TreeKilled::settle`]).
     #[cfg_attr(not(unix), allow(dead_code, reason = "only a Unix cleanup reads the answer itself"))]
-    pub(crate) fn settle(&self, outcome: impl Into<TreeKillOutcome>) -> Settled {
-        self.killed.settle(self.named_by(), outcome)
+    pub(crate) fn settle(&self, report: impl Into<KillReport>) -> Settled {
+        self.killed.settle(self.named_by(), report)
     }
 
     /// [`TreeKilled::settle_for_kill_tree`], for a kill this tree's own [`kill`](Self::kill) did not make: a
@@ -573,11 +627,9 @@ impl Tree {
     pub(crate) fn settle_for_kill_tree(
         &self,
         report: impl Into<KillReport>,
-        root_ended: bool,
         keeping: Keeping,
     ) -> Settled<Result<(), Error>> {
-        self.killed
-            .settle_for_kill_tree(self.named_by(), report, root_ended, keeping, None)
+        self.killed.settle_for_kill_tree(self.named_by(), report, keeping, None)
     }
 }
 

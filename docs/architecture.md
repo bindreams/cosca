@@ -138,8 +138,8 @@ What a child's cooperative stop sends is an action it stores, not a rule inside 
   `Process`, which has no stop action, takes the same `Deadline` in `kill_tree_timeout` and
   `graceful_shutdown_tree_timeout`: the untimed call's code with a deadline, the kill always sent, `TimedOut` at
   expiry, and nothing kept by the handle. `Child::kill_tree_timeout` is `kill_tree` with that `Deadline` on its
-  sweep's wait (`Swept::wait`). The send before it is not cut, including the wait for another call's kill of the
-  tree (`TreeKilled::claim`).
+  sweep's wait (`Swept::wait`). The sends are not cut, including the wait for another call's sends to the tree
+  (`TreeKilled::claim`).
 - **The proxy is a role, with one contract.** The console-event proxy is the host program, or the
   `cosca-ctrl-proxy` executable, started with the environment variable `__COSCA_HELPER=ctrl-proxy`. The
   variable, never the program's arguments, says a process is a helper: `cosca::init_helpers()`, first in
@@ -265,18 +265,24 @@ In order:
    in `Tree` or the drop teardown asks which mechanism it holds. The members a walk
    left stay in the settlement (`TreeKilled`, one lock), which asks the mechanism for the ones the
    call's own kill did not handle (`Contains::kill_left`: a walk kills them by identity, every other
-   mechanism hands the result back);
-   the cgroup leaf's awaitable steps go through `Contains::awaitable_release` from both the Linux
-   awaited drop teardown (`Tree::await_release_steps`) and `Release::wait_async`; every mechanism
-   answers it and only the leaf has steps. A mechanism's `Contains::kill` returns a `TreeKill`: its
+   mechanism hands the result back). It also keeps, for each running graceful shutdown, the list its
+   sweep may stand on. The cgroup leaf's awaitable steps go through `Contains::awaitable_release`
+   from both the Linux awaited drop teardown (`Tree::await_release_steps`) and `Release::wait_async`;
+   every mechanism answers it and only the leaf has steps. A mechanism's `Contains::kill` returns a `TreeKill`: its
    outcome with the members its own walk tried (`KillReport`, which the settlement takes whole, so it tries
    none of them again), and the identities of the members it reached, which `kill_tree` re-opens by identity, one
    at a time, to wait for each (then the root through its owner's handle, then the tree's own drain
    edge, where its kill landed on one). The member wait tells whether each process the kill reached has been
    reported exited; the edge, whether anything is left in the tree, a process forked after the listing included. A
-   `kill_tree` of a tree already killed waits for those of the same members that no wait has seen exit
-   (`ReachedMembers`, which the tree owns and each wait borrows), and for the edge where it proves the
-   tree empty. A member the kill identified whose later open shows only that some process holds its pid
+   `kill_tree` of a tree already killed answers for what the kills left (`KillRemainder`, which the tree owns
+   and each wait borrows), and for the edge where it proves the tree empty. The record holds the members reached
+   that no wait has seen exit, those a cgroup leaf could not place after its kill, what no later call can look
+   for, and whether the root could not be placed. `Tree::kill` and `Tree::kill_unsettled` record each kill
+   before they hand it out, so before its settlement, which adds the members it kills again. No send reads the
+   record. The mechanism places what is left to place, once in each call that waits
+   (`Contains::place`), before the wait; the wait places nothing. A kill's own call takes what it finds outside the
+   leaf to have left before the kill. A later call cannot, so there only an exit settles it.
+   A member the kill identified whose later open shows only that some process holds its pid
    (`OpenFailure::HolderHidden`) is left to such an edge: a drain settles it, and without one the refusal
    is in the answer. The async `kill_tree`s and the async `graceful_shutdown_tree`
    escalations await the same wait (`KillWait::wait_async`, which shares everything but the awaited calls

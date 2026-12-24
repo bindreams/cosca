@@ -56,7 +56,9 @@ impl Process {
 
     /// Resolve when the process exits. Death-watch: yields `()`, not an `ExitStatus`.
     /// Non-reaping and signal-free; `Err` only on a watch failure. Dropping the future cancels the
-    /// watch on every platform (the Windows registered wait is unregistered).
+    /// watch on every platform (the Windows registered wait is unregistered). On macOS its errors, and
+    /// when it sees the exit of a process that asked to be traced, are as for
+    /// [`Process::wait`](crate::Process::wait).
     ///
     /// # Runtime
     ///

@@ -6,6 +6,7 @@ use std::fmt;
 
 use crate::containment::dispatch::Unkilled;
 use crate::containment::drain_edge::DrainEdge;
+use crate::containment::tree_kill::{Listed, Placing};
 use crate::containment::treewalk::{Left, Sighting};
 #[cfg(target_os = "linux")]
 use crate::containment::TreeFreezer;
@@ -88,6 +89,18 @@ pub(crate) trait Contains: fmt::Debug {
         self.kill(root)
     }
 
+    /// Places `members`, which a kill of this mechanism that landed had listed, and `root` if it is given: each is
+    /// opened and asked where it is, once. For a call after the kill's own, which could not place them. One outside the
+    /// tree by then may have been moved out since the kill reached it, so it is placed only once it has exited. It sends
+    /// nothing and waits for nothing. Only a cgroup leaf has a place to read.
+    fn place(&self, members: Vec<Listed>, root: Option<&dyn Root>) -> Placing {
+        debug_assert!(
+            members.is_empty() && root.is_none(),
+            "only a cgroup leaf leaves something to place"
+        );
+        Placing::default()
+    }
+
     /// What a kill's `result` comes to once the held members it did not handle (`left`, which only a tree
     /// walk holds) are answered, the members it leaves now, and the ones of `left` it killed: the tree's
     /// settlement calls it for every kill, under its one lock
@@ -119,6 +132,12 @@ pub(crate) trait Contains: fmt::Debug {
     /// ([`Tree::terminate`](crate::containment::Tree::terminate)): [`Sighting::Nothing`] for a mechanism with
     /// no walk, and for the macOS fd marker, which walks but keeps nothing.
     fn send_terminate(&self, pid: u32, root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Sighting);
+
+    /// Whether its cooperative stop walks the tree and lists the members. The tree then holds its claim over the
+    /// walk, the sends and the record ([`Tree::terminate`](crate::containment::Tree::terminate)).
+    fn stop_walks(&self) -> bool {
+        false
+    }
 
     /// Windows: the members of the tree other than the root `root`, as the mechanism names them, for a
     /// send that must reach each member by itself (`WM_CLOSE` to its windows), and each member it could not
@@ -280,6 +299,22 @@ impl Contains for Mechanism {
         }
     }
 
+    fn place(&self, members: Vec<Listed>, root: Option<&dyn Root>) -> Placing {
+        match self {
+            #[cfg(target_os = "linux")]
+            Mechanism::Cgroup(m) => m.place(members, root),
+            #[cfg(windows)]
+            Mechanism::Job(m) => m.place(members, root),
+            #[cfg(unix)]
+            Mechanism::Group(m) => m.place(members, root),
+            #[cfg(target_os = "macos")]
+            Mechanism::Marker(m) => m.place(members, root),
+            Mechanism::Walk(m) => m.place(members, root),
+            #[cfg(test)]
+            Mechanism::Fake(m) => m.place(members, root),
+        }
+    }
+
     fn kill_left(&self, result: Result<(), Unkilled>, left: Vec<Left>) -> KillLeftOutcome {
         match self {
             #[cfg(target_os = "linux")]
@@ -325,6 +360,22 @@ impl Contains for Mechanism {
             Mechanism::Walk(m) => m.send_terminate(pid, root, how),
             #[cfg(test)]
             Mechanism::Fake(m) => m.send_terminate(pid, root, how),
+        }
+    }
+
+    fn stop_walks(&self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Mechanism::Cgroup(m) => m.stop_walks(),
+            #[cfg(windows)]
+            Mechanism::Job(m) => m.stop_walks(),
+            #[cfg(unix)]
+            Mechanism::Group(m) => m.stop_walks(),
+            #[cfg(target_os = "macos")]
+            Mechanism::Marker(m) => m.stop_walks(),
+            Mechanism::Walk(m) => m.stop_walks(),
+            #[cfg(test)]
+            Mechanism::Fake(m) => m.stop_walks(),
         }
     }
 
