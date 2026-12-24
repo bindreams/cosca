@@ -3,8 +3,9 @@
 //! The calls that differ between the two are in `fork_exec/{linux,macos}.rs`.
 //!
 //! The parent builds everything the child needs ([`Program`]: the path to execute, argv and the env
-//! block) and a status channel, and forks the child. The child runs the caller's `steps`, writes a
-//! ready record, and attempts the exec ([`Program`]'s: an `execve`, or on macOS the `posix_spawn` of a
+//! block) and a status channel, and forks the child. The child makes the caller's `first` step, if any,
+//! resets its signals (below, "Before the steps"), runs the caller's `steps`, writes a ready record, and
+//! attempts the exec ([`Program`]'s: an `execve`, or on macOS the `posix_spawn` of a
 //! start-suspended program, which stands for it below). A failed step is a record on the channel and an
 //! `_exit` with the caller's code; a failed `execve` is a record and an `_exit(127)`. The channel's
 //! write end is close-on-exec, so a successful `execve` closes it.
@@ -15,7 +16,7 @@
 //! another thread's fork-without-exec may hold a copy of the write end for as long as it lives. A
 //! channel the child moved (below, "The moved channel") is the exception.
 //!
-//! - A failure record means the program did not start: the reset of `Handlers::Reset` failed, a step
+//! - A failure record means the program did not start: the reset of [`Handlers::Reset`] failed, a step
 //!   failed, or the `execve` failed.
 //! - No ready record means the child ended before it got to the `execve`: not started. A child whose
 //!   ready record cannot be written ends too, with the step code, and does not exec; only a broken
@@ -43,52 +44,56 @@
 //! ([`Reporter::move_channel`]) onto a pipe the child makes after the clone and sends to the parent,
 //! which reads on from it ([`Status::move_to`]). Linux's held spawn does so in its last step, which holds
 //! the child before the `execve` until the parent releases it (`child::spawn::hold`). Every
-//! macOS spawn does so in its first step, which sends the child's unique id before it makes the
+//! macOS spawn does so in its `first` step, which sends the child's unique id before it makes the
 //! pipe (`fork_spawn`'s `MoveStep`). The child is single-threaded and never forks, so its copy is the new
 //! pipe's only write end: the end means its exec happened or it ended, and the parent may wait for it.
 //!
 //! # Before the steps
 //!
-//! The child first closes the channel's read end and the [`CloneOptions::parent_end`], if any.
+//! The child first closes the channel's read end and the [`CloneOptions::parent_end`], if any. Then it makes
+//! the `first` step, with every signal still blocked if its handlers are reset: until that step is done, only
+//! `SIGKILL` and `SIGSTOP` act on the child. macOS's step sends the child's unique id, without which the parent
+//! cannot reap it.
 //!
-//! With [`Handlers::Kept`], the only kind on macOS and the elevation shim's on Linux, the child keeps
-//! this process's handlers and mask until the `execve`. With Linux's `Handlers::Reset` no handler of this
-//! process runs in the child, and the program inherits the dispositions, mask and pending signals that a
-//! spawn with its handlers kept gives it. The parent blocks every signal on the calling thread across the
-//! clone, or fails with `SpawnError::Mask` before it, and then restores its mask (for a vfork clone, after
-//! the child's `execve` or exit: until then only `SIGKILL` ends a caller with no other thread to take a
-//! signal); the child, with every signal still blocked, leaves each signal's action as `execve` would
-//! (`SIG_DFL` for a caught one, ignored ones and `SIG_DFL` kept), and then restores the spawning thread's
-//! mask. A caught signal of `NOT_TERMINATING` gets a handler of the child's own that does nothing instead
-//! of `SIG_DFL`: the kernel discards a pending one of these, `SIGCONT` included, when its action is set to
+//! With Linux's `Handlers::Kept`, the elevation shim's, the child keeps this process's handlers and mask
+//! until the `execve`. With [`Handlers::Reset`] no handler of this process runs in the child, and the
+//! program inherits the dispositions, mask and pending signals that a spawn with its handlers kept gives
+//! it. The parent blocks every signal on the calling thread across the clone, or fails with
+//! [`SpawnError::Mask`] before it, and then restores its mask (for a vfork clone, after the child's
+//! `execve` or exit: until then only `SIGKILL` ends a caller with no other thread to take a signal); the
+//! child, with every signal still blocked, leaves each signal's action as `execve` would (`SIG_DFL` for
+//! a caught one, ignored ones and `SIG_DFL` kept), and then restores the spawning thread's mask. A
+//! caught signal of [`NOT_TERMINATING`] gets a handler of the child's own that does nothing instead of
+//! `SIG_DFL`: the kernel discards a pending one of these, `SIGCONT` included, when its action is set to
 //! `SIG_DFL`, and `execve` keeps it.
 //!
 //! A caught `SIGTSTP`, `SIGTTIN` or `SIGTTOU` gets that handler too: at `SIG_DFL` it would stop the child
-//! while this process, which handles the signal, runs on and waits for it. With `CloneKind::Vfork` the
-//! three get it at `SIG_DFL` as well: a stopped vfork child holds the parent in a wait that cannot stop,
+//! while this process, which handles the signal, runs on and waits for it. With Linux's `CloneKind::Vfork`
+//! the three get it at `SIG_DFL` as well: a stopped vfork child holds the parent in a wait that cannot stop,
 //! with `spawn_lock`, until something continues the child. The parent of a plain child stops and
 //! continues with it.
 //!
 //! `execve` resets the handler. A signal sent to the child from then on acts as it would on the program at
 //! its first instruction, except a stop signal with that handler, which does nothing, and one whose action
 //! a step still changes: a `SIGPIPE` this process ignores is dropped until the caller's step sets its
-//! default. A call of the reset that fails (one a seccomp filter refuses) is a [`Failure::Reset`] record,
+//! default. A call of the reset that fails (on Linux, one a seccomp filter refuses) is a [`Failure::Reset`] record,
 //! and the child exits with the step code before its steps.
 //!
 //! # The child's contract
 //!
-//! On Linux the child comes from a raw clone: no atfork handler ran, and a lock any other thread held
-//! at the clone, `malloc`'s included, is held for ever in the child. On macOS libc's `fork` ran the
-//! atfork handlers; a lock no handler resets is held for ever there too. From the fork to the `execve`
-//! the child makes raw system calls and async-signal-safe libc wrappers only: no allocation, no
-//! formatting, no panic and no `debug_assert!` (both format), no `getenv`, no std I/O, nothing that
-//! reads libc's cached thread id (`raise`, `abort`, `pthread_*`). `steps` is bound by this too, and so
-//! is every function it calls. On Linux the core's own child code makes only `close`, `write`,
+//! On Linux the child comes from a raw clone: no atfork handler ran, and a lock any other thread held at
+//! the clone, `malloc`'s included, is held for ever in the child. On macOS libc's `fork` ran the atfork
+//! handlers; a lock no handler resets is held for ever there too. From the fork to the `execve` the
+//! child makes raw system calls and async-signal-safe libc wrappers only: no allocation, no formatting,
+//! no panic and no `debug_assert!` (both format), no `getenv`, no std I/O, nothing that reads libc's
+//! cached thread id (`raise`, `abort`, `pthread_*`). `first` and `steps` are bound by this too, and so
+//! is every function they call. On Linux the core's own child code makes only `close`, `write`,
 //! `rt_sigprocmask`, `rt_sigpending`, `rt_sigtimedwait`, `rt_sigaction`, libc's `sigaction`, `execve`
 //! and `_exit`, and calls `steps`; [`Reporter::move_channel`], when a step calls it, adds `pipe2` and
-//! `dup3`. On macOS it makes only `close`, `write`, `execve` or `posix_spawn`, and `_exit`;
-//! `move_channel` adds `pipe`, `fcntl` and `dup2`. The steps of a macOS child add `sendmsg`, `getpid`,
-//! `proc_pidinfo`, `signal`, `setpgid`, `setsid`, `chdir`, and the close-inherited step's calls.
+//! `dup3`. On macOS it makes only `close`, `write`, `sigaction`, `sigprocmask`, `execve` or
+//! `posix_spawn`, and `_exit`; `move_channel` adds `pipe`, `fcntl` and `dup2`. The steps of a macOS
+//! child add `sendmsg`, `getpid`, `proc_pidinfo`, `signal`, `setpgid`, `setsid`, `chdir`, and the
+//! close-inherited step's calls.
 //!
 //! The program is not searched for in the child (libc's `execvp` is not async-signal-safe: it calls
 //! `getenv`, and an older glibc's allocates past its stack cutoff, so a lock another thread held at the
@@ -123,6 +128,7 @@ use platform::{write_record, SignalPlan};
 use super::program::Program;
 use crate::above_stdio::{above_stdio, above_stdio_avoiding};
 use crate::os_process::fork::{CloneKind, Fork, ForkFn, NewChild};
+use crate::signal::{NOT_TERMINATING, STOPS};
 
 #[cfg_attr(target_os = "linux", path = "fork_exec/linux.rs")]
 #[cfg_attr(target_os = "macos", path = "fork_exec/macos.rs")]
@@ -140,7 +146,7 @@ pub(crate) struct StepFailure {
 /// Why the child ended before the program started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Failure {
-    /// Linux: the reset of `Handlers::Reset` failed with this errno.
+    /// The reset of [`Handlers::Reset`] failed with this errno.
     Reset(i32),
     /// A step failed.
     Step(StepFailure),
@@ -380,8 +386,7 @@ pub(crate) enum SpawnError {
     Fork(i32),
     /// The status channel could not be made, with this errno.
     Pipe(i32),
-    /// Linux: the calling thread's signal mask could not be blocked across the clone, with this errno.
-    #[cfg(target_os = "linux")]
+    /// The calling thread's signal mask could not be blocked across the clone, with this errno.
     Mask(i32),
 }
 
@@ -397,13 +402,57 @@ pub(crate) struct CloneOptions {
 /// What the child does with the signal handlers it inherits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Handlers {
-    /// The child runs with this process's handlers until its `execve`.
+    /// Linux: the child runs with this process's handlers until its `execve`.
+    #[cfg(target_os = "linux")]
     Kept,
-    /// Linux: before its steps, the child leaves every signal's action as `execve` would, except where that
+    /// Before its steps, the child leaves every signal's action as `execve` would, except where that
     /// would lose a pending signal or let one stop the child. Whether a stop signal at its default may stop
     /// the child is the clone kind's (module docs, "Before the steps").
-    #[cfg(target_os = "linux")]
     Reset,
+}
+
+/// What a signal this process catches gets in a reset child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaughtAction {
+    /// `SIG_DFL`: the signal acts as it would on the program.
+    Default,
+    /// [`ignore_in_child`].
+    DoNothing,
+}
+
+/// The action of a caught `signal` in a reset child. At `SIG_DFL`, one of [`NOT_TERMINATING`] would lose a pending
+/// signal, which `execve` keeps for the program, and one of [`STOPS`] would stop the child while the parent, which
+/// handles the signal, runs on and waits for it.
+fn caught_action(signal: libc::c_int) -> CaughtAction {
+    if NOT_TERMINATING.contains(&signal) || STOPS.contains(&signal) {
+        CaughtAction::DoNothing
+    } else {
+        CaughtAction::Default
+    }
+}
+
+/// The child's own handler, which the reset gives some signals. `execve` resets it to `SIG_DFL` as it does every
+/// caught one.
+extern "C" fn ignore_in_child(_: libc::c_int) {}
+
+/// Sets `signal`'s action to [`ignore_in_child`], by libc's `sigaction`, which adds what a return from a handler
+/// needs (on x86_64 Linux the restorer, on macOS the trampoline). `Err` is the errno.
+///
+/// # Safety
+///
+/// Called only in the child of the clone, with a signal libc's `sigaction` accepts.
+unsafe fn set_ignore_in_child(signal: libc::c_int) -> Result<(), i32> {
+    // SAFETY: an all-zero `sigaction` is valid: an empty mask.
+    let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
+    ignore.sa_sigaction = ignore_in_child as *const () as libc::sighandler_t;
+    ignore.sa_flags = libc::SA_RESTART;
+    // SAFETY: async-signal-safe, on a valid record; the calling thread's errno.
+    unsafe {
+        match libc::sigaction(signal, &ignore, std::ptr::null_mut()) {
+            0 => Ok(()),
+            _ => Err(platform::errno()),
+        }
+    }
 }
 
 /// Why [`Reporter::move_channel`] failed before its send: the old channel is intact.
@@ -446,6 +495,19 @@ impl Reporter {
     pub(crate) unsafe fn end_step(self) -> ! {
         // SAFETY: the caller's contract; `_exit` is async-signal-safe.
         unsafe { libc::_exit(self.step_exit) }
+    }
+
+    /// Ends this child as [`end_step`](Self::end_step) does, with `record`, which is lost if it cannot be written.
+    ///
+    /// # Safety
+    ///
+    /// Called only in the child of the clone.
+    unsafe fn fail(self, record: Record) -> ! {
+        // SAFETY: the caller's contract; `fd` is the child's open write end until its `execve`.
+        unsafe {
+            write_record(self.fd, record).unwrap_or(());
+            self.end_step()
+        }
     }
 
     /// Moves the channel onto a pipe this child makes, so that this child's is the only write end and the
@@ -502,24 +564,28 @@ impl Reporter {
     }
 }
 
-/// Forks a child by `fork` (the platform's, or a stand-in) as `options` say, which runs `steps` and
-/// then `program` (module docs, "Before the steps"). A child whose step fails, or whose ready record
-/// cannot be written (a broken pipe aside), exits with `step_exit`, distinct from the 127 of a failed
-/// `execve`. The channel's write end is on none of the numbers in `keep_off`: the descriptor numbers
-/// `steps` may `dup2` onto. `steps` is given the child's [`Reporter`].
+/// Steps of the child, bound by its contract (the module docs) and given its [`Reporter`].
+pub(crate) type ChildStep<'a> = &'a mut dyn FnMut(Reporter) -> Result<(), StepFailure>;
+
+/// Forks a child by `fork` (the platform's, or a stand-in) as `options` say, which runs `first`, `steps`
+/// and then `program` (module docs, "Before the steps"). A child whose step fails, `first` among them,
+/// or whose ready record cannot be written (a broken pipe aside), exits with `step_exit`, distinct from
+/// the 127 of a failed `execve`. The channel's write end is on none of the numbers in `keep_off`: the
+/// descriptor numbers `steps` may `dup2` onto.
 ///
 /// # Safety
 ///
-/// The caller holds `spawn_lock`. `steps` is bound by the child's contract (the module docs): raw
-/// system calls and async-signal-safe libc wrappers only. When it returns `Err` the child writes the
-/// failure and exits; it may also end the process itself. With Linux's `CloneKind::Vfork` it never waits on
+/// The caller holds `spawn_lock`. `first` and `steps` are bound by the child's contract (the module docs): raw
+/// system calls and async-signal-safe libc wrappers only. When one returns `Err` the child writes the
+/// failure and exits; it may also end the process itself. With Linux's `CloneKind::Vfork` neither waits on
 /// the parent.
 pub(crate) unsafe fn spawn(
     options: CloneOptions,
     fork: ForkFn,
     program: &Program,
     keep_off: &[RawFd],
-    steps: &mut dyn FnMut(Reporter) -> Result<(), StepFailure>,
+    first: Option<ChildStep<'_>>,
+    steps: ChildStep<'_>,
     step_exit: libc::c_int,
 ) -> Result<Spawned, SpawnError> {
     let CloneOptions {
@@ -536,7 +602,7 @@ pub(crate) unsafe fn spawn(
             signals.in_parent();
             Err(platform::fork_error(errno))
         }
-        // SAFETY: this is the child, and the contract of `spawn` binds `steps`.
+        // SAFETY: this is the child, and the contract of `spawn` binds `first` and `steps`.
         Ok(Fork::Child) => unsafe {
             run_child(
                 status.read.as_raw_fd(),
@@ -544,6 +610,7 @@ pub(crate) unsafe fn spawn(
                 parent_end,
                 signals,
                 program,
+                first,
                 steps,
                 step_exit,
             )
@@ -556,21 +623,27 @@ pub(crate) unsafe fn spawn(
     }
 }
 
-/// Everything between the fork and the end of the child: the reset, the steps, the ready record, the
-/// exec.
+/// Everything between the fork and the end of the child: the first step, the reset, the steps, the ready
+/// record, the exec.
 ///
 /// # Safety
 ///
 /// Called only in the child of the clone, bound by the module's contract.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "what `spawn` was given, and what it made of it"
+)]
 unsafe fn run_child(
     read: RawFd,
     write: RawFd,
     parent_end: Option<RawFd>,
     signals: SignalPlan,
     program: &Program,
-    steps: &mut dyn FnMut(Reporter) -> Result<(), StepFailure>,
+    first: Option<ChildStep<'_>>,
+    steps: ChildStep<'_>,
     step_exit: libc::c_int,
 ) -> ! {
+    let reporter = Reporter { fd: write, step_exit };
     // SAFETY: raw system calls and async-signal-safe libc wrappers on valid arguments; nothing
     // allocates.
     unsafe {
@@ -578,15 +651,15 @@ unsafe fn run_child(
         if let Some(fd) = parent_end {
             libc::close(fd);
         }
-        if let Err(errno) = signals.in_child() {
-            // A record that cannot be written is lost; the child ends either way.
-            write_record(write, Record::Reset(errno as u16)).unwrap_or(());
-            libc::_exit(step_exit)
+        // Before the reset lets a signal end the child.
+        if let Some(Err(failure)) = first.map(|first| first(reporter)) {
+            reporter.fail(Record::Step(failure))
         }
-        if let Err(failure) = steps(Reporter { fd: write, step_exit }) {
-            // A record that cannot be written is lost; the child ends either way.
-            write_record(write, Record::Step(failure)).unwrap_or(());
-            libc::_exit(step_exit)
+        if let Err(errno) = signals.in_child() {
+            reporter.fail(Record::Reset(errno as u16))
+        }
+        if let Err(failure) = steps(reporter) {
+            reporter.fail(Record::Step(failure))
         }
         // A broken pipe means nobody reads the records: the program runs, and its parent learns of it
         // by its wait. Any other failure leaves no ready record, which reads as "not started", so the
@@ -600,6 +673,14 @@ unsafe fn run_child(
         libc::_exit(127)
     }
 }
+
+#[cfg(test)]
+#[path = "fork_exec_tests/support.rs"]
+mod test_support;
+
+#[cfg(test)]
+#[path = "fork_exec_tests/signals.rs"]
+pub(crate) mod signal_tests;
 
 #[cfg(all(test, target_os = "macos"))]
 #[path = "fork_exec/macos_tests.rs"]

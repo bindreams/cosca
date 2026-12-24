@@ -11,12 +11,23 @@ mod public;
 #[cfg(unix)]
 pub use public::Signal;
 
-/// The signals whose default action neither terminates nor stops: ignore, or continue (`SIGCONT`).
-#[cfg(target_os = "linux")]
-pub(crate) const NOT_TERMINATING: [libc::c_int; 4] = [libc::SIGCHLD, libc::SIGURG, libc::SIGWINCH, libc::SIGCONT];
+/// The signals whose default action neither terminates nor stops: ignore, or continue (`SIGCONT`). Both kernels
+/// discard a pending one, `SIGCONT` included, when its action is set to `SIG_DFL`, and keep a blocked one pending
+/// across an exec.
+#[cfg(unix)]
+pub(crate) const NOT_TERMINATING: &[libc::c_int] = &[
+    libc::SIGCHLD,
+    libc::SIGURG,
+    libc::SIGWINCH,
+    libc::SIGCONT,
+    #[cfg(target_os = "macos")]
+    libc::SIGIO,
+    #[cfg(target_os = "macos")]
+    libc::SIGINFO,
+];
 
 /// The signals whose default action stops the process, `SIGSTOP` aside, which cannot be caught.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) const STOPS: [libc::c_int; 3] = [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU];
 
 /// A signal cosca sends to an owned process.

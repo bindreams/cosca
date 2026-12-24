@@ -117,6 +117,7 @@ pub(in crate::elevation::shim) fn spawn(
             fork,
             program,
             &[],
+            None,
             &mut |_| steps(prepared),
             crate::elevation::shim::codes::NOT_EXECUTED,
         )

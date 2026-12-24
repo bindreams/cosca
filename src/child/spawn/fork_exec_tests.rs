@@ -1,29 +1,17 @@
 use std::ffi::{CStr, CString};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 
-use rustix::process::{waitid, WaitId, WaitIdOptions};
-
-use super::{
-    channel, spawn, CloneOptions, Failure, Handlers, Progress, Record, RefusalKind, Reporter, SpawnError, Spawned,
-    Status, StepFailure,
-};
+use super::test_support::{held_until_released, nonblocking_pipe, reset, start_with, ReporterSteps, STEP_EXIT};
+use super::{channel, Failure, Progress, Record, RefusalKind, Reporter, SpawnError, Spawned, Status, StepFailure};
 use crate::child::spawn::program::Program;
-use crate::child::spawn::spawn_lock;
-use crate::os_process::linux::fork::{fails_with, fork_with_pidfd, CloneKind, ForkFn, NewChild};
+use crate::os_process::linux::fork::{fails_with, fork_with_pidfd, CloneKind, ForkFn};
+pub(crate) use crate::test_child::signal_state::signal_mask;
 use crate::test_support::fork_holder::{holder_then_fork, Holder};
-use crate::test_support::{close_every_descriptor_above_stdio, exit_status, settled};
+use crate::test_support::{close_every_descriptor_above_stdio, exit_status, settled, terminating_signal};
 pub(crate) use crate::test_support::{program_at as program, tool};
 use crate::Command;
 
-#[path = "fork_exec_tests/signals.rs"]
-pub(crate) mod signals;
-
 type Steps<'a> = &'a dyn Fn() -> Result<(), StepFailure>;
-type ReportingSteps<'a> = &'a dyn Fn(Reporter) -> Result<(), StepFailure>;
-
-/// The exit code of a child whose step failed, as these tests give it to `spawn`: not the 127 of a
-/// failed `execve`.
-const STEP_EXIT: i32 = 117;
 
 /// A spawn of `program` through `fork`, under `spawn_lock`.
 fn start(kind: CloneKind, fork: ForkFn, program: &Program, steps: Steps<'_>) -> Result<Spawned, SpawnError> {
@@ -35,31 +23,9 @@ fn start_reporting(
     kind: CloneKind,
     fork: ForkFn,
     program: &Program,
-    steps: ReportingSteps<'_>,
+    steps: ReporterSteps<'_>,
 ) -> Result<Spawned, SpawnError> {
     start_with(reset(kind), fork, program, steps)
-}
-
-/// [`start_reporting`] with the clone's `options`.
-fn start_with(
-    options: CloneOptions,
-    fork: ForkFn,
-    program: &Program,
-    steps: ReportingSteps<'_>,
-) -> Result<Spawned, SpawnError> {
-    let _lock = spawn_lock();
-    // SAFETY: this thread holds `spawn_lock`, and every `steps` of these tests makes raw system calls
-    // only.
-    unsafe { spawn(options, fork, program, &[], &mut |reporter| steps(reporter), STEP_EXIT) }
-}
-
-/// The ordinary spawn's clone (`Vfork`), and the held spawn's (`Plain`) without its gate.
-fn reset(kind: CloneKind) -> CloneOptions {
-    CloneOptions {
-        kind,
-        handlers: Handlers::Reset,
-        parent_end: None,
-    }
 }
 
 fn started(kind: CloneKind, program: &Program, steps: Steps<'_>) -> Spawned {
@@ -67,22 +33,9 @@ fn started(kind: CloneKind, program: &Program, steps: Steps<'_>) -> Spawned {
         .unwrap_or_else(|e| panic!("the spawn of a {kind:?} child failed: {e:?}"))
 }
 
-fn started_reporting(kind: CloneKind, program: &Program, steps: ReportingSteps<'_>) -> Spawned {
+fn started_reporting(kind: CloneKind, program: &Program, steps: ReporterSteps<'_>) -> Spawned {
     start_reporting(kind, fork_with_pidfd, program, steps)
         .unwrap_or_else(|e| panic!("the spawn of a {kind:?} child failed: {e:?}"))
-}
-
-fn started_with(options: CloneOptions, program: &Program, steps: ReportingSteps<'_>) -> Spawned {
-    start_with(options, fork_with_pidfd, program, steps)
-        .unwrap_or_else(|e| panic!("the spawn of a {options:?} child failed: {e:?}"))
-}
-
-/// The signal the child died of, reaped through its pidfd.
-fn terminating_signal(child: &NewChild) -> Option<i32> {
-    let done = waitid(WaitId::PidFd(child.pidfd.as_fd()), WaitIdOptions::EXITED)
-        .expect("waitid on the pidfd")
-        .expect("a blocking wait returns a status");
-    done.terminating_signal()
 }
 
 // Status ---------------------------------------------------------------------------------------
@@ -374,14 +327,6 @@ fn the_vfork_kind_returns_only_after_the_child_ran_its_steps() {
     assert_eq!(rustix::io::read(&witness_read, &mut byte), Ok(1));
 }
 
-/// A pipe whose read end does not block.
-fn nonblocking_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
-    let (read, write) = std::io::pipe().unwrap();
-    let flags = rustix::fs::fcntl_getfl(&read).unwrap() | rustix::fs::OFlags::NONBLOCK;
-    rustix::fs::fcntl_setfl(&read, flags).unwrap();
-    (read, write)
-}
-
 /// A copy of the status pipe's write end in a process that never execs keeps the pipe from ending, so
 /// the spawn does not wait for the end: it reads what is there, without blocking. The ready record is
 /// there, and that is "started".
@@ -486,33 +431,6 @@ fn a_program_killed_after_its_exec_is_started_and_not_failed() {
     assert_eq!(terminating_signal(&spawned.child), Some(libc::SIGKILL));
 }
 
-/// The step failure kind of a hold whose `read` failed: a handler without `SA_RESTART` interrupted it.
-const HOLD_FAILED: u8 = 8;
-
-/// A plain-cloned child holds at a read of `release` until the test drops the write end: its steps
-/// close their copy of the write end first, so the drop is the end of the pipe. A `read` that fails
-/// fails the step with [`HOLD_FAILED`] and the errno, so a hold that ends early shows.
-fn held_until_released(
-    release_read: &std::io::PipeReader,
-    release_write: &std::io::PipeWriter,
-) -> impl Fn() -> Result<(), StepFailure> {
-    let (r, w) = (release_read.as_raw_fd(), release_write.as_raw_fd());
-    move || {
-        // SAFETY: `close`, a one-byte `read` into a valid buffer, and the calling thread's errno.
-        unsafe {
-            libc::close(w);
-            let mut byte = 0u8;
-            if libc::read(r, (&mut byte as *mut u8).cast(), 1) == -1 {
-                return Err(StepFailure {
-                    kind: HOLD_FAILED,
-                    value: *libc::__errno_location() as u16,
-                });
-            }
-        }
-        Ok(())
-    }
-}
-
 /// After a plain clone the child runs beside the parent, so a channel with nothing in it shows nothing
 /// yet: the program could still start, and "not started" would be wrong. After a vfork clone the same
 /// channel is "not started" (`a_child_that_dies_before_ready_is_not_started`).
@@ -549,15 +467,6 @@ fn status_dump() -> Program {
     program("/bin/sh", &["sh", "-c", STATUS_DUMP_SCRIPT], &[])
 }
 
-/// The mask `field` (such as `SigBlk:`) of a `/proc/<pid>/status` dump.
-pub(crate) fn signal_mask(dump: &str, field: &str) -> u64 {
-    let hex = dump
-        .lines()
-        .find_map(|line| line.strip_prefix(field))
-        .unwrap_or_else(|| panic!("no {field} line in the program's status"));
-    u64::from_str_radix(hex.trim(), 16).expect("a hexadecimal mask")
-}
-
 /// Runs a plain-cloned child through `steps` and then the record writes with the status read end
 /// already dropped (the write of each record is a broken pipe), and returns the program's
 /// `/proc/<pid>/status`. The child holds before its record writes until the read end is gone.
@@ -588,20 +497,6 @@ fn redirect_stdout(path: &CStr) {
         libc::dup2(file, 1);
         libc::close(file);
     }
-}
-
-/// The `/proc/<pid>/status` of [`status_dump`]'s program, spawned with `options` by `fork`.
-fn status_of_program(options: CloneOptions, fork: ForkFn) -> String {
-    let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("status");
-    let out_c = CString::new(out.to_str().unwrap()).unwrap();
-    let spawned = start_with(options, fork, &status_dump(), &|_| {
-        redirect_stdout(&out_c);
-        Ok(())
-    })
-    .unwrap_or_else(|e| panic!("the spawn of a {options:?} child failed: {e:?}"));
-    assert_eq!(exit_status(&spawned.child), 0);
-    std::fs::read_to_string(out).unwrap()
 }
 
 /// A child step that sets `SIGPIPE` to its default disposition, as a host that did not ignore it (Rust's
@@ -705,7 +600,7 @@ fn a_ready_record_that_cannot_be_written_stops_the_child_before_its_exec() {
 // Reports ---------------------------------------------------------------------------------------
 
 /// A step's report as a failure of that step, for the steps below that report and go on.
-fn report_failed(errno: i32) -> StepFailure {
+pub(super) fn report_failed(errno: i32) -> StepFailure {
     StepFailure {
         kind: 6,
         value: errno as u16,

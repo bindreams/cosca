@@ -1,27 +1,24 @@
 //! The steps cosca runs in a POSIX child between `fork` and `exec`.
 //!
-//! Each module that needs a step adds it here. The steps run in a fixed order, whatever order they were
-//! added in:
+//! Each module that needs a step adds it here. The steps run once the core has reset the child's signals
+//! (`fork_exec`, "Before the steps"), which on macOS follows the move of the status channel (`fork_spawn`'s
+//! `MoveStep`), so a `dup2` may replace the gate. They run in a fixed order, whatever order they were added in:
 //!
-//! 1. macOS: the move of the status channel, which reads the child's unique id and
-//!    sends both over the gate (`fork_spawn`'s `MoveStep`), before any `dup2` can replace the gate. Nothing may
-//!    exec before it: until the id has come, the parent tells the child from a
-//!    stranger with its pid by the id of the process that forked it, which an exec takes again;
-//! 2. the `dup2`s of stdio (0 to 2);
-//! 3. enter the child's directory (`child::spawn::enter_in_child`);
-//! 4. the new process group (`setpgid`), then `SIGPIPE` back to its default, in std's order;
-//! 5. `setsid` (session containment);
-//! 6. cgroup self-placement (Linux), whose `cgroup.procs` descriptor a later `dup2` could replace: the
+//! 1. the `dup2`s of stdio (0 to 2);
+//! 2. enter the child's directory (`child::spawn::enter_in_child`);
+//! 3. the new process group (`setpgid`), then `SIGPIPE` back to its default, in std's order;
+//! 4. `setsid` (session containment);
+//! 5. cgroup self-placement (Linux), whose `cgroup.procs` descriptor a later `dup2` could replace: the
 //!    write would then miss, silently downgrading `CgroupV2` to a process group, or put a stray "0"
 //!    into the caller's descriptor;
-//! 7. `Command::close_fds`: every descriptor from 3 up close-on-exec, none closed (`FdListing`). The
+//! 6. `Command::close_fds`: every descriptor from 3 up close-on-exec, none closed (`FdListing`). The
 //!    steps after it clear the flag on exactly what the child keeps (a `dup2` of a descriptor onto its
 //!    own number would leave it set);
-//! 8. keep the fd marker open across `exec` (macOS);
-//! 9. the fd map's `dup2`s, so they cannot replace a descriptor an earlier step still needs;
-//! 10. Linux, a held spawn only: the hold, last (`child::spawn::hold`). It closes the close-on-exec
-//!     descriptors the `execve` would, so it runs after every step that uses one, and waits for the
-//!     release.
+//! 7. keep the fd marker open across `exec` (macOS);
+//! 8. the fd map's `dup2`s, so they cannot replace a descriptor an earlier step still needs;
+//! 9. Linux, a held spawn only: the hold, last (`child::spawn::hold`). It closes the close-on-exec
+//!    descriptors the `execve` would, so it runs after every step that uses one, and waits for the
+//!    release.
 //!
 //! The first step that fails ([`run`](InChild::run)) is a record on the fork-exec core's status
 //! channel, whose write end is on none of the numbers the fd map `dup2`s onto (`InChild::mapped_fds`);
@@ -38,8 +35,6 @@ use std::os::unix::process::CommandExt;
 
 use super::fd_map;
 use super::fork_exec::Reporter;
-#[cfg(target_os = "macos")]
-use super::fork_spawn::{MoveStep, StartCall};
 #[cfg(target_os = "linux")]
 use super::hold::HoldStep;
 #[cfg(target_os = "linux")]
@@ -53,9 +48,6 @@ pub(crate) use crate::os_process::macos::fd_walk::{FdListing, MarkFailure};
 /// nothing.
 #[derive(Default)]
 pub(crate) struct InChild {
-    /// macOS: the move of the status channel, first.
-    #[cfg(target_os = "macos")]
-    moved: Option<MoveStep>,
     /// The `dup2`s that put the child's stdio on 0 to 2.
     stdio: Option<fd_map::Plan>,
     enter: Option<CString>,
@@ -79,9 +71,6 @@ pub(crate) struct InChild {
 /// The step of [`InChild::run`] that failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// The move of the status channel, in this call.
-    #[cfg(target_os = "macos")]
-    Move(StartCall),
     Stdio,
     Enter,
     ProcessGroup,
@@ -120,13 +109,6 @@ pub(crate) struct StepError {
 }
 
 impl InChild {
-    /// macOS: move the status channel first, as `step` says.
-    #[cfg(target_os = "macos")]
-    pub(super) fn move_channel(&mut self, step: MoveStep) {
-        debug_assert!(self.moved.is_none(), "a spawn moves its channel once");
-        self.moved = Some(step);
-    }
-
     /// Put the child's stdio on 0 to 2 by `plan` (a mapping per slot), and set `SIGPIPE` back
     /// to its default after it, as std does unless the binary was built with `-Zon-broken-pipe`.
     pub(crate) fn map_stdio(&mut self, plan: fd_map::Plan) {
@@ -212,20 +194,21 @@ impl InChild {
     /// Runs in the forked child of the core: every step in the module's order, stopping at the first
     /// failure, which names its step. Bound by the child's contract in `child::spawn::fork_exec`; the steps
     /// report on the core's channel through `reporter`.
-    pub(super) fn run(&mut self, reporter: Reporter) -> Result<(), StepError> {
-        #[cfg(target_os = "macos")]
-        if let Some(step) = &self.moved {
-            // SAFETY: this is the forked child, first of all its steps.
-            unsafe { step.run(reporter) }
-                .map_err(|(call, errno)| Step::Move(call).failed(io::Error::from_raw_os_error(errno)))?;
-        }
+    pub(super) fn run(
+        &mut self,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            allow(unused_variables, reason = "only Linux's steps report")
+        )]
+        reporter: Reporter,
+    ) -> Result<(), StepError> {
         self.steps(
             #[cfg(target_os = "linux")]
             reporter,
         )
     }
 
-    /// Every step after the move, in the module's order.
+    /// [`run`](Self::run), without the reporter where no step reports.
     fn steps(&mut self, #[cfg(target_os = "linux")] reporter: Reporter) -> Result<(), StepError> {
         if let Some(plan) = &mut self.stdio {
             plan.apply().map_err(|error| Step::Stdio.failed(error))?;
@@ -289,7 +272,6 @@ impl InChild {
 /// they stay open for as long as `cmd` does.
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) fn register_alone(cmd: &mut std::process::Command, mut steps: InChild) {
-    debug_assert!(steps.moved.is_none(), "a std hook has no status channel to move");
     // SAFETY: every step makes only raw system calls on values made before the fork, and allocates nothing.
     unsafe { cmd.pre_exec(move || steps.steps().map_err(|failed| failed.error)) };
 }
