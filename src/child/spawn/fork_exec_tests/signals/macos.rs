@@ -100,7 +100,6 @@ fn spawn_while_signalled() -> libc::pthread_t {
     handled_on
 }
 
-/// Runs `role`, the command of a role, which must pass.
 #[track_caller]
 fn assert_passes(mut role: std::process::Command) {
     let status = crate::test_spawn::status(&mut role).expect("run the role");
@@ -125,9 +124,9 @@ fn a_signal_sent_while_the_only_thread_spawns_is_handled_on_it() {
     assert_passes(ON_MAIN.command(&[]));
 }
 
-/// A signal that the companion was given before it ends is handled there, and it ends with every signal blocked, so that
-/// it is given no other. Its life is run on the test's own thread, which `pthread_kill` gives the signal while it is
-/// blocked.
+/// A signal that the companion was given before it ends is handled there, and it ends with every signal blocked, so
+/// that it is given no other. Its life is run on the test's own thread, which `pthread_kill` gives the signal while it
+/// is blocked.
 ///
 /// Mutant: the companion ends without looking for a signal.
 #[skuld::test]

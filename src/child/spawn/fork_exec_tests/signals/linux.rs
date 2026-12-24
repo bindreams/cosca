@@ -20,8 +20,8 @@ pub(super) const KINDS: &[CloneKind] = &[CloneKind::Vfork, CloneKind::Plain];
 /// A program that does nothing and exits 0.
 pub(super) const TRUE: &str = "/bin/true";
 
-/// Raises `signal` on the calling thread, by a raw `tgkill`, which the child of a clone may call. A refused one ends the
-/// child with [`RAISE_FAILED`].
+/// Raises `signal` on the calling thread, by a raw `tgkill`, which the child of a clone may call. A refused one ends
+/// the child with [`RAISE_FAILED`].
 pub(super) fn raise(signal: libc::c_int) {
     // SAFETY: raw system calls.
     unsafe {
