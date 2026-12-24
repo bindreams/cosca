@@ -60,8 +60,9 @@ impl Command {
 
     /// Each variable [`env`](Self::env) or [`envs`](Self::envs) set, with its value, and each that
     /// [`env_remove`](Self::env_remove) removed, with `None`, since the last [`env_clear`](Self::env_clear):
-    /// one item per call, in order, so the last of a name is the one that holds. What the child inherits is
-    /// not listed; [`get_env_clear`](Self::get_env_clear) says whether it is inherited at all.
+    /// one item per variable set or removed, in call order, so the last of a name is the one that holds. What
+    /// the child inherits is not listed; [`get_env_clear`](Self::get_env_clear) says whether it is inherited at
+    /// all.
     pub fn get_envs(&self) -> impl Iterator<Item = (&OsStr, Option<&OsStr>)> + '_ {
         let since_clear = self
             .env_ops

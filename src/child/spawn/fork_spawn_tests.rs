@@ -810,7 +810,7 @@ fn a_nul_in_an_argument_or_the_environment_is_invalid_input() {
     }
 }
 
-// The environment is `std`'s ---------------------------------------------------------------------
+// The environment against `std`'s ----------------------------------------------------------------
 
 /// The environment a program started through cosca's `Command` and through `std::process::Command` sees is
 /// the same for the same ops: none (this process's, as it is), a removal, and a clear with two variables
