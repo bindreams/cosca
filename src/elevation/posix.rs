@@ -13,7 +13,6 @@ use super::pkexec::{Pkexec, PkexecVersion};
 use super::plan::{launches_pkexec, BackendSet, FrontState, Host, Os, PosixFront, RequestFacts, Transition};
 use super::shim::protocol::ShimArgs;
 use super::{Auth, Backend, ElevatedStdio, ElevatedVia, ElevationReport, Launch, Privilege};
-use crate::child::spawn::program;
 use crate::command::{Arguments, Command, EnvOp};
 use crate::error::{ElevationErrorKind, Error};
 use crate::lookup::ErrorPolicy;
@@ -759,26 +758,11 @@ pub(crate) fn rewrite(cmd: &mut Command, path_var: Option<&OsStr>) -> Result<Pos
 /// root, so the same request would be accepted as root and rejected as a normal user.
 fn structural_launch(cmd: &Command, os: Os) -> Result<Launch, Error> {
     let (backend, auth) = (cmd.get_elevation_backend(), cmd.elevation_auth_with_secret());
-    let launch = if super::plan::is_macos_gui_auto(os, backend, auth) {
-        super::macos::gui_structural_launch(cmd)?
+    if super::plan::is_macos_gui_auto(os, backend, auth) {
+        super::macos::gui_structural_launch(cmd)
     } else {
-        posix_structural_launch(cmd, backend, auth)?
-    };
-    refuse_nul(&launch, cmd.get_current_dir())?;
-    Ok(launch)
-}
-
-/// Refuses a NUL in what the caller wrote, by the caller's own name for the place: the tool's command line
-/// shifts every argument, and writes the program and the directory into words of its own.
-fn refuse_nul(launch: &Launch, cwd: Option<&Path>) -> Result<(), Error> {
-    crate::lookup::refuse_nul(&launch.program)?;
-    for (index, arg) in (1..).zip(&launch.args) {
-        program::argument(index, arg)?;
+        posix_structural_launch(cmd, backend, auth)
     }
-    if let Some(dir) = cwd {
-        program::current_dir(dir)?;
-    }
-    Ok(())
 }
 
 /// Gate, detect, plan, and build a DERIVED command. A request refused for its shape on `os` is

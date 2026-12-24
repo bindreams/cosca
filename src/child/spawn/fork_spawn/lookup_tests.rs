@@ -435,7 +435,7 @@ fn a_file_removed_after_the_search_fails_the_spawn_with_enoent() {
         found,
         "precondition: the search found the first file"
     );
-    let program = Program::of(&exec, &env).expect("no NUL");
+    let program = Program::of(&exec, &env);
     std::fs::remove_file(&found).expect("remove the file the search found");
     let started = start_uncontained(&program, InChild::default());
     let failure = match started {
