@@ -191,17 +191,17 @@ impl Child {
     }
 
     /// How the lone shutdown proceeds after the action answered `stopped`. `Err` ends the call.
-    /// `Ok(Some)` is the action's `TimedOut` from running into the call's deadline
-    /// ([`StopTarget::ran_into_deadline`]) and `Ok(None)` is success; both go on to the grace and kill.
+    /// `Ok(Some)` is the action's error after the call's deadline cut one of its waits
+    /// ([`StopTarget::deadline_cut`]) and `Ok(None)` is success; both go on to the grace and kill.
     /// A refused last send is logged at `debug`.
     pub(crate) fn after_root_stop(
         &self,
         target: StopTarget<'_>,
         stopped: Result<(), Error>,
     ) -> Result<Option<Error>, Error> {
-        let deadline_timeout = match stopped {
+        let stop_error = match stopped {
             Ok(()) => None,
-            Err(error) if target.ran_into_deadline(&error) => Some(error),
+            Err(error) if target.deadline_cut() => Some(error),
             Err(error) => return Err(error),
         };
         if let Some(RootRecord::NotSent(Some(report), _)) = target.into_root_record() {
@@ -210,7 +210,7 @@ impl Child {
                 self.pid()
             );
         }
-        Ok(deadline_timeout)
+        Ok(stop_error)
     }
 
     /// Cooperative-then-forced lone shutdown: [`terminate`](Child::terminate), wait up to
@@ -287,15 +287,13 @@ impl Child {
     /// timeout is the caller's own: cosca picks none, and one too large for the clock is no bound, as for
     /// [`wait_timeout`](Child::wait_timeout).
     ///
-    /// **The kill is always sent.** A timeout that runs out during the stop action or the grace cuts the grace
-    /// short, to nothing if it has passed (the root is looked at once), and the root is killed unless it has
-    /// exited.
+    /// **The timeout never stops the kill.** A timeout that runs out during the stop action or the grace cuts the grace
+    /// short, to nothing if it has passed (the root is looked at once), and the root is killed unless it has exited.
     ///
-    /// **An action's [`Error::TimedOut`] ends the call, as any error of the action does for `graceful_shutdown`,
-    /// unless this timeout has cut one of the action's waits** (its `wait_exit` or its console-event proxy send; see
-    /// [`terminate_timeout`](Child::terminate_timeout)). After such a cut the call is out of time: any `TimedOut`
-    /// the action then answers, one from a call it gave a timeout of its own included, goes on to the kill, as when
-    /// the grace is over.
+    /// **An action's error ends the call, as for `graceful_shutdown`, unless this timeout has cut one of the
+    /// action's waits** (its `wait_exit` or its console-event proxy send; see
+    /// [`terminate_timeout`](Child::terminate_timeout)). After such a cut the call is out of time: any error of the
+    /// action goes on to the kill, as when the grace is over.
     ///
     /// Pass `timeout` equal to `grace` to send the kill and return: the kill follows the grace, then the reap looks
     /// once.
@@ -517,19 +515,19 @@ impl Child {
     /// picks none, and one too large for the clock is no bound, as for
     /// [`wait_tree_timeout`](Child::wait_tree_timeout).
     ///
-    /// **The kill is always sent.** A timeout that runs out during the stop action or the grace cuts the grace
-    /// short, to nothing if it has passed (the tree is looked at once), and the sweep is sent whatever is left.
-    /// It then looks once at each member, the root and the drain and waits no further. The timeout does not cut the
-    /// kill's send, including its wait for what another call is sending to this tree.
+    /// **The timeout never stops the kill.** A timeout that runs out during the stop action or the grace cuts the grace
+    /// short, to nothing if it has passed (the tree is looked at once), and the sweep is sent whatever is left. It then
+    /// looks once at each member, the root and the drain and waits no further. The timeout does not cut the kill's send,
+    /// including its wait for what another call is sending to this tree.
     ///
     /// **On Unix, a `TreeWalk` tree that another call is still sending to** when the timeout runs out is sent no stop,
     /// only the kill, so this call has listed no member. A root that has exited by then, with no kill having ended the
     /// tree, is answered [`Error::Unassessable`], as [`kill_tree`](Child::kill_tree) answers it.
     ///
-    /// **An action's [`Error::TimedOut`]** is answered as for
-    /// [`graceful_shutdown_timeout`](Child::graceful_shutdown_timeout): once this timeout has cut one of the action's
-    /// waits it goes on to the grace and the sweep, whatever the action's last prepared send was. Any other error of
-    /// the action ends the call as it does for `graceful_shutdown_tree`.
+    /// **An action's error** after this timeout has cut one of its waits (a send's wait for the tree's freeze included)
+    /// goes on to the sweep, whatever the action's last prepared send was; see
+    /// [`graceful_shutdown_timeout`](Child::graceful_shutdown_timeout). With no such cut, it is answered as for
+    /// `graceful_shutdown_tree`.
     ///
     /// Pass `timeout` equal to `grace` to send the kill and return: the kill is sent when the grace is over, and the
     /// call then looks once for what it killed and answers `Ok` if it is all gone, or the [`Error::TimedOut`] below.
@@ -604,8 +602,8 @@ impl Child {
     /// (`StopTarget::note_unfrozen`), whatever the sends between the two did, so the call waits the grace that
     /// send is owed.
     ///
-    /// An action's error from a row that ends the call goes on instead when it is a `TimedOut` and the call's
-    /// deadline has cut one of the action's waits ([`StopTarget::ran_into_deadline`], with the rule of
+    /// An action's error from a row that ends the call goes on instead when the call's deadline has cut one of the
+    /// action's waits ([`StopTarget::deadline_cut`], with the rule of
     /// [`graceful_shutdown_timeout`](Child::graceful_shutdown_timeout)). The call then goes to the grace and the
     /// sweep with that error as the cooperative error, assuming sent what the other rows of that kind assume.
     pub(crate) fn after_tree_stop(
@@ -613,10 +611,7 @@ impl Child {
         target: StopTarget<'_>,
         acted: Result<(), Error>,
     ) -> SignalTreeCooperativelyOutcome {
-        let ran_into_deadline = acted
-            .as_ref()
-            .err()
-            .is_some_and(|error| target.ran_into_deadline(error));
+        let deadline_cut = target.deadline_cut();
         let unsignalled = target.unsignalled();
         match (target.into_tree_record(), acted) {
             (Some(TreeRecord::Sent { earlier, .. }), result) => SignalTreeCooperativelyOutcome::Sent {
@@ -638,9 +633,7 @@ impl Child {
             (Some(TreeRecord::Unfrozen { .. }), Err(error)) => {
                 SignalTreeCooperativelyOutcome::Unfrozen { error, unsignalled }
             }
-            (None | Some(TreeRecord::NotSent(..)), Err(e)) if !ran_into_deadline => {
-                SignalTreeCooperativelyOutcome::End(e)
-            }
+            (None | Some(TreeRecord::NotSent(..)), Err(e)) if !deadline_cut => SignalTreeCooperativelyOutcome::End(e),
             (record @ (None | Some(TreeRecord::NotSent(..))), result) => {
                 if let Some(TreeRecord::NotSent(report, _)) = &record {
                     log::debug!(

@@ -43,8 +43,8 @@ tests pass a `FakeKernel` of stated answers). The trait exists on every platform
 takes `&dyn Kernel` with no `#[cfg]`; Linux's and macOS's have the methods, and Windows's has
 `terminate` (`TerminateProcess`), `creation_token` (`GetProcessTimes` of a handle the caller holds),
 `start_state` (how far a process has got in starting, read through a handle the caller holds; see
-`identity/windows/peb.rs`) and `processes` (the system's process list, the one the tree walk and the
-Job's drain both read). Linux's has three for the file-holder query: `descriptors` (the numbers in a thread's `/proc`
+`identity/windows/peb.rs`), `processes` (the system's process list, the one the tree walk and the
+Job's drain both read) and `in_job` (whether a process is in a given Job Object). Linux's has three for the file-holder query: `descriptors` (the numbers in a thread's `/proc`
 descriptor table), `descriptor_file` (which file a descriptor is of) and `share_descriptors` (whether two threads
 use one table). A method enters with its first caller. A read that a test answers takes `&dyn Kernel`; code
 that runs between fork and exec never does, and stays raw. What the Linux kernel has, a fact no call changes, is a
@@ -70,7 +70,8 @@ leaf, the placement probe's box, the macOS fd marker, the tree walk (`Walker`), 
 (`Group`) and the Job Object (`JobHandle`) each own a clone of the `Arc`: a tree outlives the box.
 A mechanism's `TreeKill` is built over its kernel, so the wait for the members it reached re-opens
 them through that kernel. The Job's drain takes the process list through its kernel, and the Group's
-kill its listing. The Group's terminate, the Job's listing and the drain's other reads still read the host. The
+kill its listing; the Job asks it whether each process it looks at is a member. The Group's terminate, the
+Job's pid list and the drain's other reads still read the host. The
 spawn's own reads ask it as `&dyn Kernel`. A foreign
 `Process`'s graceful call makes one kernel for the call and every read of it goes through that. A
 borrow, a `Box` and an `Arc` of a kernel are kernels, so the walks, which open one process per
@@ -129,12 +130,12 @@ What a child's cooperative stop sends is an action it stores, not a rule inside 
   (`wait_proxy`, `wait_exit`) end by it, and so does a Unix tree walk's stop's wait for the tree's claim
   (`TreeKilled::claim`); per-wait behavior is in their docs. `graceful_shutdown_timeout` /
   `graceful_shutdown_tree_timeout` are the graceful shutdowns with one `Deadline` for the whole call: the same
-  `shutdown_lone` / `shutdown_tree` take it (`None`: no bound) and every wait ends by it. The kill is always sent;
-  a wait that runs out answers `Error::TimedOut`, and what was not seen to exit stays with the handle. An
-  action's `Error::TimedOut` ends the call unless the deadline has cut one of the action's waits
-  (`StopTarget::timed_out`, the one maker of a deadline's `TimedOut` in an action, records the cut); after a
-  cut, any `TimedOut` the action answers goes on to the kill. Any other action error ends a lone shutdown; for a
-  tree shutdown the table of `Child::after_tree_stop` (`src/child/graceful.rs`) says whether it does. A foreign
+  `shutdown_lone` / `shutdown_tree` take it (`None`: no bound) and every wait ends by it. The timeout never stops
+  the kill; a wait that runs out answers `Error::TimedOut`, and what was not seen to exit stays with the handle.
+  Once the deadline has cut one of the action's waits (`StopTarget::timed_out`, the one maker of a deadline's
+  `TimedOut` in an action, records the cut), the call goes on to the kill whatever error the action answers.
+  Without a cut, an action's error ends a lone shutdown; for a tree shutdown the table of `Child::after_tree_stop`
+  (`src/child/graceful.rs`) says whether it does. A foreign
   `Process`, which has no stop action, takes the same `Deadline` in `kill_tree_timeout` and
   `graceful_shutdown_tree_timeout`: the untimed call's code with a deadline, the kill always sent, `TimedOut` at
   expiry, and nothing kept by the handle. `Child::kill_tree_timeout` is `kill_tree` with that `Deadline` on its
@@ -203,13 +204,17 @@ In order:
      macOS the identity and attach arms tear down through `held_teardown` as Linux's do (a refused
      kill, or a front still running, comes back as an `Unreaped`), and so does every failure of a
      start-suspended child in its box (`fork_spawn`'s `not_started` and `may_have_started`). One that
-     may have started its program first has its marker's holders killed, if it is a contained root
-     with an fd marker, and they are waited for once the child is reaped. On Windows `held_teardown::tear_down_failed_spawn`
+     may have started its program first has its tree killed, unless it is a group's or session's root
+     with no marker, and what was killed is waited for once the child is reaped; the same goes for a
+     child that fails its identity check (`fork_spawn`'s `swept_and_torn_down` for both).
+     `Prepared::tree_to_kill` chooses that tree: the marker's holders if there is a marker, else a walk
+     from the child's unique id for a tree walk's root. A front has no marker and is sent nothing.
+     On Windows `held_teardown::tear_down_failed_spawn`
      ends every failure of the std and raw spawns after their identity read; a refused kill comes back
      in the spawn's failure as an `Unreaped`, and so does a UAC child whose pid cannot be read (ended by the same
-     teardown and waited for: a `Child` has a pid). An identity read the OS refuses fails no spawn,
-     a UAC launch's included: the child is kept with no identity, `id()` is `None`, and only a
-     containment that needs one fails the attach. A Windows spawn reads the identity of the handle
+     teardown and waited for: a `Child` has a pid). An identity read the OS refuses fails a spawn,
+     a UAC launch's included, only if its containment needs the identity; otherwise the child is kept
+     with none, and `id()` is `None`. A Windows spawn reads the identity of the handle
      its box holds, through the one `resolve_identity` and `Kernel::creation_token` (the UAC launch
      too, which a by-pid open could not read, as an elevated child's can be refused); that read
      finds the child or cannot say, so no Windows spawn fails on it. For a

@@ -4,7 +4,8 @@ use std::io;
 use std::os::fd::{OwnedFd, RawFd};
 
 use super::{Handlers, Record, SpawnError};
-use crate::signal::NOT_TERMINATING;
+use crate::os_process::linux::fork::CloneKind;
+use crate::signal::{NOT_TERMINATING, STOPS};
 
 /// The errno of the calling thread.
 ///
@@ -88,24 +89,28 @@ pub(super) unsafe fn put_on(write: RawFd, fd: RawFd) -> Result<(), i32> {
     }
 }
 
-/// What the clone does about signals: with [`Handlers::Reset`], the mask to put back in the parent and in
-/// the child, every signal being blocked across the clone.
+/// What a clone of `kind` does about signals: with [`Handlers::Reset`], `mask` is the one to put back in the
+/// parent and in the child, every signal being blocked across the clone.
 #[derive(Clone, Copy)]
-pub(super) struct SignalPlan(Option<KernelSigSet>);
+pub(super) struct SignalPlan {
+    kind: CloneKind,
+    mask: Option<KernelSigSet>,
+}
 
 impl SignalPlan {
     /// Blocks every signal across the clone for [`Handlers::Reset`], so none is delivered to the child before
     /// its reset. By `SIG_SETMASK`, the call the restore makes.
-    pub(super) fn before_fork(handlers: Handlers) -> Result<SignalPlan, SpawnError> {
-        Ok(SignalPlan(match handlers {
+    pub(super) fn before_fork(kind: CloneKind, handlers: Handlers) -> Result<SignalPlan, SpawnError> {
+        let mask = match handlers {
             Handlers::Kept => None,
             Handlers::Reset => Some(set_thread_mask(libc::SIG_SETMASK, KernelSigSet::MAX).map_err(SpawnError::Mask)?),
-        }))
+        };
+        Ok(SignalPlan { kind, mask })
     }
 
     /// Puts the spawning thread's mask back, in the parent.
     pub(super) fn in_parent(self) {
-        if let Some(mask) = self.0 {
+        if let Some(mask) = self.mask {
             // Cannot fail: the block's call succeeded, and a seccomp filter cannot read the set behind the
             // pointer.
             let restored = set_thread_mask(libc::SIG_SETMASK, mask);
@@ -119,9 +124,9 @@ impl SignalPlan {
     ///
     /// Called only in the child of the clone.
     pub(super) unsafe fn in_child(self) -> Result<(), i32> {
-        let Some(mask) = self.0 else { return Ok(()) };
+        let Some(mask) = self.mask else { return Ok(()) };
         // SAFETY: the caller's contract.
-        unsafe { reset_handlers() }.and_then(|()| set_thread_mask(libc::SIG_SETMASK, mask).map(|_| ()))
+        unsafe { reset_handlers(self.kind) }.and_then(|()| set_thread_mask(libc::SIG_SETMASK, mask).map(|_| ()))
     }
 }
 
@@ -204,23 +209,28 @@ const KERNEL_SIGNALS: libc::c_int = KernelSigSet::BITS as libc::c_int;
 /// architecture the raw clone supports; all zeros is `SIG_DFL` with no flags and an empty mask.
 pub(super) type KernelSigAction = [u64; 4];
 
-/// The child's own handler for a caught signal of [`NOT_TERMINATING`]. `execve` resets it to `SIG_DFL`
-/// as it does every caught one.
+/// The child's own handler, which [`reset_handlers`] gives some signals. `execve` resets it to `SIG_DFL` as
+/// it does every caught one.
 extern "C" fn ignore_in_child(_: libc::c_int) {}
 
 /// Leaves every signal's action as `execve` would: a caught signal gets `SIG_DFL`, and an ignored one or
-/// one at `SIG_DFL` stays. A caught signal in [`NOT_TERMINATING`] gets [`ignore_in_child`] instead,
-/// because setting its `SIG_DFL` discards a pending one, which `execve` keeps for the program.
+/// one at `SIG_DFL` stays. These get [`ignore_in_child`] instead:
+/// - a caught one in [`NOT_TERMINATING`], because setting its `SIG_DFL` discards a pending one, which
+///   `execve` keeps for the program;
+/// - a caught one in [`STOPS`], because at `SIG_DFL` it would stop the child while the parent, which handles
+///   the signal, runs on and waits for it;
+/// - one in [`STOPS`] at `SIG_DFL`, in a [`CloneKind::Vfork`] child, because a stopped vfork child holds the
+///   parent in a wait that cannot stop, with `spawn_lock`, until something continues the child. The parent
+///   of a plain child stops and continues with it.
 ///
 /// Reads and `SIG_DFL` are raw `rt_sigaction`s, which reach the signals libc's `sigaction` refuses
-/// (glibc's 32 and 33). The handler is set by libc's `sigaction`, which adds the restorer the kernel
-/// needs to return from it on x86_64. Runs with every signal blocked. `Err` is the errno of the first
-/// call that failed (one a seccomp filter refuses), with the actions after it left as they were.
+/// (glibc's 32 and 33). Runs with every signal blocked. `Err` is the errno of the first call that failed
+/// (one a seccomp filter refuses), with the actions after it left as they were.
 ///
 /// # Safety
 ///
-/// Called only in the child of the clone.
-unsafe fn reset_handlers() -> Result<(), i32> {
+/// Called only in the child of a clone of `kind`.
+unsafe fn reset_handlers(kind: CloneKind) -> Result<(), i32> {
     for signal in 1..=KERNEL_SIGNALS {
         if signal == libc::SIGKILL || signal == libc::SIGSTOP {
             continue;
@@ -229,27 +239,46 @@ unsafe fn reset_handlers() -> Result<(), i32> {
         // SAFETY: a record of the kernel's size, or larger.
         unsafe { kernel_sigaction(signal, std::ptr::null(), &mut action) }?;
         let handler = action[0] as libc::sighandler_t;
-        if handler == libc::SIG_DFL || handler == libc::SIG_IGN {
+        if handler == libc::SIG_IGN {
             continue;
         }
-        if NOT_TERMINATING.contains(&signal) {
-            // SAFETY: an all-zero `sigaction` is valid: an empty mask.
-            let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
-            ignore.sa_sigaction = ignore_in_child as *const () as libc::sighandler_t;
-            ignore.sa_flags = libc::SA_RESTART;
-            // SAFETY: async-signal-safe, on a valid record of a signal libc accepts; the calling
-            // thread's errno.
-            unsafe {
-                if libc::sigaction(signal, &ignore, std::ptr::null_mut()) != 0 {
-                    return Err(*libc::__errno_location());
-                }
+        if handler == libc::SIG_DFL {
+            if kind == CloneKind::Vfork && STOPS.contains(&signal) {
+                // SAFETY: the caller's contract, with a signal libc accepts.
+                unsafe { set_ignore_in_child(signal) }?;
             }
+            continue;
+        }
+        // Caught.
+        if NOT_TERMINATING.contains(&signal) || STOPS.contains(&signal) {
+            // SAFETY: the caller's contract, with a signal libc accepts.
+            unsafe { set_ignore_in_child(signal) }?;
         } else {
             // SAFETY: an all-zero record is `SIG_DFL`, which needs no restorer.
             unsafe { kernel_sigaction(signal, &[0; 4], std::ptr::null_mut()) }?;
         }
     }
     Ok(())
+}
+
+/// Sets `signal`'s action to [`ignore_in_child`], by libc's `sigaction`, which adds the restorer the kernel
+/// needs to return from it on x86_64. `Err` is the errno.
+///
+/// # Safety
+///
+/// Called only in the child of the clone, with a signal libc's `sigaction` accepts.
+unsafe fn set_ignore_in_child(signal: libc::c_int) -> Result<(), i32> {
+    // SAFETY: an all-zero `sigaction` is valid: an empty mask.
+    let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
+    ignore.sa_sigaction = ignore_in_child as *const () as libc::sighandler_t;
+    ignore.sa_flags = libc::SA_RESTART;
+    // SAFETY: async-signal-safe, on a valid record; the calling thread's errno.
+    unsafe {
+        match libc::sigaction(signal, &ignore, std::ptr::null_mut()) {
+            0 => Ok(()),
+            _ => Err(errno()),
+        }
+    }
 }
 
 /// One raw `rt_sigaction`. `Err` is the errno.

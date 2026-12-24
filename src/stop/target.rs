@@ -451,7 +451,7 @@ impl<'a> StopTarget<'a> {
 
     /// The [`Error::TimedOut`] of a wait of the action that the call's deadline cut, with no source; the target
     /// keeps that the deadline cut it, for a graceful shutdown to go on to the kill
-    /// ([`ran_into_deadline`](Self::ran_into_deadline)).
+    /// ([`deadline_cut`](Self::deadline_cut)).
     pub(crate) fn timed_out(&self, detail: String, members: Vec<ProcessId>) -> Error {
         self.deadline_cut.store(true, Ordering::Relaxed);
         Error::TimedOut {
@@ -461,12 +461,9 @@ impl<'a> StopTarget<'a> {
         }
     }
 
-    /// Whether `error`, which the action answered, is the action running into the call's deadline: an
-    /// [`Error::TimedOut`] once the deadline has cut one of the action's waits ([`timed_out`](Self::timed_out)),
-    /// whichever call of the action made it. The rule is
-    /// [`graceful_shutdown_timeout`](Child::graceful_shutdown_timeout)'s.
-    pub(crate) fn ran_into_deadline(&self, error: &Error) -> bool {
-        matches!(error, Error::TimedOut { .. }) && self.deadline_cut.load(Ordering::Relaxed)
+    /// Whether the call's deadline has cut one of the action's waits ([`timed_out`](Self::timed_out)).
+    pub(crate) fn deadline_cut(&self) -> bool {
+        self.deadline_cut.load(Ordering::Relaxed)
     }
 
     /// `wait_exit`'s answer for a wait that `bound` ended; [`wait_exit_with`] is its only caller.

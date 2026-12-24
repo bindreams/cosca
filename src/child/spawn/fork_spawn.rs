@@ -12,7 +12,7 @@ use super::{held_teardown, Diagnosis, SpawnFailure, SpawnLockGuard};
 use crate::child::drop_teardown::Torn;
 use crate::child::owned::teardown::Disposition;
 use crate::child::owned::OwnedChild;
-use crate::error::{Error, Failures};
+use crate::error::{io_context, Error, Failures};
 use crate::os_process::fork::ForkFn;
 
 #[cfg_attr(target_os = "linux", path = "fork_spawn/linux.rs")]
@@ -21,6 +21,7 @@ mod platform;
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use platform::hold_kind;
+pub(super) use platform::keep_or_tear_down;
 #[cfg(target_os = "linux")]
 pub(crate) use platform::warn_garbled;
 #[cfg(target_os = "macos")]
@@ -75,8 +76,8 @@ fn step_failure(failed: StepError) -> StepFailure {
 }
 
 /// The error of the child `pid`, which ended before the program started, from its record: a step failure
-/// of a kind the platform owns is `platform::failed_kind`'s, which `context` goes to; any other is the
-/// errno.
+/// of a kind the platform owns is `platform::failed_kind`'s, which `context` goes to; a failed reset names
+/// itself; any other is the errno.
 pub(super) fn failed(pid: u32, failure: Failure, context: platform::FailureContext<'_>) -> Error {
     if let Failure::Step(StepFailure { kind, value }) = failure {
         if let Some(error) = platform::failed_kind(pid, kind, value, context) {
@@ -84,7 +85,13 @@ pub(super) fn failed(pid: u32, failure: Failure, context: platform::FailureConte
         }
     }
     let errno = match failure {
-        Failure::Exec(errno) | Failure::Reset(errno) => errno,
+        Failure::Exec(errno) => errno,
+        Failure::Reset(errno) => {
+            return Error::Io(io_context(
+                "resetting the child's signal actions and mask before its program starts",
+                io::Error::from_raw_os_error(errno),
+            ))
+        }
         Failure::Step(StepFailure { kind: KIND_STEP, value }) => i32::from(value),
         Failure::Step(other) => {
             debug_assert!(
@@ -155,6 +162,10 @@ mod fork_spawn_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "fork_spawn/lookup_tests.rs"]
 mod lookup_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "fork_spawn/signal_tests.rs"]
+mod signal_tests;
 
 #[cfg(all(test, target_os = "linux", feature = "tokio"))]
 #[path = "fork_spawn/slow_teardown_tests.rs"]

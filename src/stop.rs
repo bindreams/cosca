@@ -778,7 +778,8 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 ///
 /// On a tree target, an error whose outcome is [`Unknown`](SendOutcome::Unknown) still goes on to the grace
 /// and sweep, with that error as the cooperative error; every other error, `Unsupported` included, ends the
-/// call as a refused send.
+/// call as a refused send, unless the call's timeout has cut one of the action's waits (see
+/// [`graceful_shutdown_tree_timeout`](crate::Child::graceful_shutdown_tree_timeout)).
 ///
 /// # A child that has exited
 ///

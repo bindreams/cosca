@@ -15,6 +15,10 @@ pub use public::Signal;
 #[cfg(target_os = "linux")]
 pub(crate) const NOT_TERMINATING: [libc::c_int; 4] = [libc::SIGCHLD, libc::SIGURG, libc::SIGWINCH, libc::SIGCONT];
 
+/// The signals whose default action stops the process, `SIGSTOP` aside, which cannot be caught.
+#[cfg(target_os = "linux")]
+pub(crate) const STOPS: [libc::c_int; 3] = [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU];
+
 /// A signal cosca sends to an owned process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Sig {

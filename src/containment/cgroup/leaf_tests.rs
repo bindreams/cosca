@@ -3146,7 +3146,7 @@ fn run_placement_step(procs_fd: std::os::fd::RawFd, refusing: bool) -> crate::ch
         spawn(
             CloneOptions {
                 kind: CloneKind::Vfork,
-                handlers: Handlers::Kept,
+                handlers: Handlers::Reset,
                 parent_end: None,
             },
             fork_with_pidfd,
