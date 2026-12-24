@@ -196,15 +196,19 @@ fn sockets() -> Vec<RawFd> {
         .collect()
 }
 
-/// Finds the child's end of the start's gate, for [`send_from_child`]: the one socket of this process that
-/// raises no `SIGPIPE`. Only for a test that runs in a process of its own.
+/// Finds the child's end of the start's gate, for [`send_from_child`]: the one socket this process made that
+/// raises no `SIGPIPE`. Only for a test that runs in a process of its own: what that process inherited, such
+/// as a CI runner's sockets, came through its exec, so it is not close-on-exec.
 fn note_childs_gate() {
     let ends: Vec<RawFd> = sockets()
         .into_iter()
         .filter(|&fd| {
             // SAFETY: open: it was just listed, and this process has no other thread that closes it.
             let socket = unsafe { BorrowedFd::borrow_raw(fd) };
-            rustix::net::sockopt::socket_nosigpipe(socket).expect("read SO_NOSIGPIPE")
+            rustix::io::fcntl_getfd(socket)
+                .expect("read FD_CLOEXEC")
+                .contains(rustix::io::FdFlags::CLOEXEC)
+                && rustix::net::sockopt::socket_nosigpipe(socket).expect("read SO_NOSIGPIPE")
         })
         .collect();
     let [end] = ends[..] else {
