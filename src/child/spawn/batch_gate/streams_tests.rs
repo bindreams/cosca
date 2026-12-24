@@ -66,9 +66,7 @@ fn is_batch_by_shell_follows_the_last_dot_anywhere_in_the_name() {
     }
 }
 
-/// THE WINDOWS DECISION, exercised from every host: `is_batch_program` is pure string logic, so
-/// it runs everywhere rather than on the two Windows lanes alone — the same reason
-/// [`super::reject_batch_path_on`] takes its platform as a parameter.
+/// THE WINDOWS DECISION, exercised from every host: `is_batch_program` is pure string logic.
 ///
 /// Every probe here is grouped by the piece of `ntfs_stream_names` it depends on. That is the
 /// only reading left — see `the_stream_reading_subsumes_the_shell_reading` for why a second one

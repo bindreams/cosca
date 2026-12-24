@@ -299,7 +299,7 @@ fn judge(tally: &mut Tally, path: &[(&str, Comp)], sep: &str) {
     }
     let path = std::path::Path::new(&probe);
     let want = oracle_refuses(&kinds);
-    let got = super::reject_batch_path_on(path, true).is_err();
+    let got = super::reject_batch_path(path).is_err();
     tally.probes += 1;
     if !got && the_extension_rule_this_replaced(path) {
         tally.newly_accepted.push(probe.clone());
@@ -308,7 +308,7 @@ fn judge(tally: &mut Tally, path: &[(&str, Comp)], sep: &str) {
     // exactly what it substitutes cmd.exe for.
     let verbatim = format!(r"\\?\{probe}");
     let verbatim_path = std::path::Path::new(&verbatim);
-    let verbatim_got = super::reject_batch_path_on(verbatim_path, true).is_err();
+    let verbatim_got = super::reject_batch_path(verbatim_path).is_err();
     if !verbatim_got && ends_in_batch_suffix(&verbatim) {
         tally.verbatim_holes.push(verbatim.clone());
     }
