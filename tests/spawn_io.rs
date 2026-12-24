@@ -103,6 +103,58 @@ fn kill_terminates_running_child() {
     common::assert_killed("tee-both", child.wait().expect("wait after kill"));
 }
 
+/// The child that `spawn` makes starts with the spawning thread's signal mask, which blocks `SIGINT` and
+/// `SIGTERM` beside what it blocked before.
+#[cfg(target_os = "macos")]
+#[track_caller]
+fn assert_the_childs_mask_is_the_spawning_threads(
+    spawn: fn(&mut cosca::Command) -> Result<cosca::Child, cosca::error::Error>,
+) {
+    use nix::sys::signal::{SigSet, SigmaskHow, Signal};
+
+    let mut cmd = common::command(common::Console::Hidden);
+    cmd.executable(testbin()).args(["cosca_testbin", "signal-mask"]);
+    cmd.stdout(Stdio::pipe()).expect("stdout");
+    let mut blocked = SigSet::empty();
+    blocked.add(Signal::SIGINT);
+    blocked.add(Signal::SIGTERM);
+    let before = blocked
+        .thread_swap_mask(SigmaskHow::SIG_BLOCK)
+        .expect("block two signals");
+    let mask = SigSet::thread_get_mask().expect("read the mask");
+    let spawned = spawn(&mut cmd);
+    before.thread_set_mask().expect("put the mask back");
+    let out = spawned.expect("spawn").communicate(None).expect("communicate");
+    assert!(out.status.success(), "{:?}", out.status);
+    let expected: String = mask.iter().map(|signal| format!("{signal}\n")).collect();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        expected,
+        "the signals the child blocks"
+    );
+}
+
+/// An ordinary child starts with the spawning thread's signal mask, as `std` leaves it.
+///
+/// Mutant: the child clears its mask before its exec.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_childs_signal_mask_is_the_spawning_threads() {
+    assert_the_childs_mask_is_the_spawning_threads(|cmd| cmd.spawn());
+}
+
+/// The same for a start-suspended program, whose exec is another call.
+///
+/// Mutant: the child clears its mask before its exec.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_start_suspended_programs_signal_mask_is_the_spawning_threads() {
+    assert_the_childs_mask_is_the_spawning_threads(|cmd| {
+        cmd.spawn_suspended_with(cosca::SuspendMode::StartSuspended)
+            .and_then(|frozen| frozen.resume())
+    });
+}
+
 // Pipe I/O =====
 
 #[skuld::test]

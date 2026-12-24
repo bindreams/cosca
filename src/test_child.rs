@@ -123,7 +123,7 @@ pub(crate) fn marking_command(marker: &std::path::Path) -> crate::tokio::Command
 /// The path of the package's `[[bin]]` target `name`. A lib test has no `CARGO_BIN_EXE_*`, so it is
 /// read from beside the test binary's own `deps` directory, where cargo puts them (a `--lib`-only
 /// build does not make them).
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 pub(crate) fn testbin(name: &str) -> std::path::PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
     let path = exe

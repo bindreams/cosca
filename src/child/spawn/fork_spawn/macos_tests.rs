@@ -1453,54 +1453,6 @@ fn a_start_suspended_program_has_sigpipe_at_its_default() {
     assert_eq!(status.signal(), Some(libc::SIGPIPE), "{status:?}");
 }
 
-/// The child that `spawn` makes starts with the spawning thread's signal mask, which blocks `SIGINT` and
-/// `SIGTERM` beside what it blocked before.
-#[track_caller]
-fn assert_the_childs_mask_is_the_spawning_threads(spawn: fn(&mut crate::Command) -> Result<crate::Child, Error>) {
-    use nix::sys::signal::{SigSet, SigmaskHow, Signal};
-
-    let mut cmd = crate::Command::new();
-    let testbin = crate::test_child::testbin("cosca_testbin");
-    cmd.args([testbin.as_os_str(), "signal-mask".as_ref()]);
-    cmd.stdout(crate::Stdio::pipe()).expect("stdout");
-    let mut blocked = SigSet::empty();
-    blocked.add(Signal::SIGINT);
-    blocked.add(Signal::SIGTERM);
-    let before = blocked
-        .thread_swap_mask(SigmaskHow::SIG_BLOCK)
-        .expect("block two signals");
-    let mask = SigSet::thread_get_mask().expect("read the mask");
-    let spawned = spawn(&mut cmd);
-    before.thread_set_mask().expect("put the mask back");
-    let out = spawned.expect("spawn").communicate(None).expect("communicate");
-    assert!(out.status.success(), "{:?}", out.status);
-    let expected: String = mask.iter().map(|signal| format!("{signal}\n")).collect();
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        expected,
-        "the signals the child blocks"
-    );
-}
-
-/// An ordinary child starts with the spawning thread's signal mask, as `std` leaves it.
-///
-/// Mutant: the child clears its mask before its exec.
-#[skuld::test]
-fn a_childs_signal_mask_is_the_spawning_threads() {
-    assert_the_childs_mask_is_the_spawning_threads(|cmd| cmd.spawn());
-}
-
-/// The same for a start-suspended program, whose exec is another call.
-///
-/// Mutant: the child clears its mask before its exec.
-#[skuld::test]
-fn a_start_suspended_programs_signal_mask_is_the_spawning_threads() {
-    assert_the_childs_mask_is_the_spawning_threads(|cmd| {
-        cmd.spawn_suspended_with(crate::SuspendMode::StartSuspended)
-            .and_then(|frozen| frozen.resume())
-    });
-}
-
 /// A start whose marker could not be installed warns of it with `spawn_lock` released, and starts.
 ///
 /// Mutant: the warn is made under the lock.
