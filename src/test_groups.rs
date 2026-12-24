@@ -250,9 +250,44 @@ fn own_pidfd() -> std::io::Result<std::os::fd::OwnedFd> {
     )?)
 }
 
-/// The `PIDFD_GROUP_SIGNAL` group's precondition: the kernel takes `PIDFD_SIGNAL_PROCESS_GROUP`
-/// (Linux 6.9+). Asked by a signal-0 send through this process's own pidfd, which signals nothing; a
-/// kernel before 6.9 refuses the flag with `EINVAL`.
+/// Whether the running kernel takes `PIDFD_SIGNAL_PROCESS_GROUP`.
+#[cfg(target_os = "linux")]
+pub(crate) enum GroupFlag {
+    Taken,
+    /// A kernel before 6.9, with the `EINVAL` it answered.
+    Refused(std::io::Error),
+}
+
+/// Asks the running kernel for its [`GroupFlag`] by a signal-0 send through this process's own pidfd, which signals
+/// nothing. `Err` says why it could not be asked, such as a seccomp or LSM refusal.
+#[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "a root that includes this file may have no test in the group")]
+pub(crate) fn probe_group_flag() -> Result<GroupFlag, String> {
+    use std::os::fd::AsRawFd as _;
+    let pidfd = own_pidfd().map_err(|e| format!("pidfd_open failed: {e}"))?;
+    // SAFETY: `pidfd` is open, and a null `siginfo_t` asks for the defaults.
+    let sent = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            0,
+            std::ptr::null::<libc::siginfo_t>(),
+            libc::PIDFD_SIGNAL_PROCESS_GROUP,
+        )
+    };
+    if sent >= 0 {
+        return Ok(GroupFlag::Taken);
+    }
+    let errno = std::io::Error::last_os_error();
+    match errno.raw_os_error() {
+        Some(libc::EINVAL) => Ok(GroupFlag::Refused(errno)),
+        // This process leads no group: the answer of a kernel that took the flag.
+        Some(libc::ESRCH) => Ok(GroupFlag::Taken),
+        _ => Err(format!("the send failed: {errno}")),
+    }
+}
+
+/// The `PIDFD_GROUP_SIGNAL` group's precondition: [`probe_group_flag`] answers that the flag is taken (Linux 6.9+).
 #[allow(dead_code, reason = "a root that includes this file may have no test in the group")]
 fn kernel_signals_groups_through_pidfds(enabled_var: &str) -> Result<(), String> {
     let lacks = |why: String| {
@@ -262,36 +297,13 @@ fn kernel_signals_groups_through_pidfds(enabled_var: &str) -> Result<(), String>
         )
     };
     #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd as _;
-        // Other failures (seccomp/LSM refusal, `ENOSYS`) are the probe's own.
-        let probe_failed = |what: String| {
-            format!(
-                "the PIDFD_GROUP_SIGNAL group could not ask the kernel whether it takes PIDFD_SIGNAL_PROCESS_GROUP \
-                 ({what}); set {enabled_var}=0 to turn it off"
-            )
-        };
-        let pidfd = own_pidfd().map_err(|e| probe_failed(format!("pidfd_open failed: {e}")))?;
-        // SAFETY: `pidfd` is open, and a null `siginfo_t` asks for the defaults.
-        let sent = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                pidfd.as_raw_fd(),
-                0,
-                std::ptr::null::<libc::siginfo_t>(),
-                libc::PIDFD_SIGNAL_PROCESS_GROUP,
-            )
-        };
-        if sent < 0 {
-            let errno = std::io::Error::last_os_error();
-            return match errno.raw_os_error() {
-                Some(libc::EINVAL) => Err(lacks(format!("this kernel refused the flag ({errno})"))),
-                // This process leads no group: the answer of a kernel that took the flag.
-                Some(libc::ESRCH) => Ok(()),
-                _ => Err(probe_failed(format!("the send failed: {errno}"))),
-            };
-        }
-        Ok(())
+    match probe_group_flag() {
+        Ok(GroupFlag::Taken) => Ok(()),
+        Ok(GroupFlag::Refused(errno)) => Err(lacks(format!("this kernel refused the flag ({errno})"))),
+        Err(what) => Err(format!(
+            "the PIDFD_GROUP_SIGNAL group could not ask the kernel whether it takes PIDFD_SIGNAL_PROCESS_GROUP \
+             ({what}); set {enabled_var}=0 to turn it off"
+        )),
     }
     #[cfg(not(target_os = "linux"))]
     Err(lacks("this host is not Linux".to_owned()))

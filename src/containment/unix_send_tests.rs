@@ -173,32 +173,56 @@ fn a_terminate_whose_check_fails_says_nothing_was_sent() {
     assert!(status.success(), "nothing signalled the leader: {status:?}");
 }
 
-/// Linux 6.9+: the group's send goes through the root's pidfd, which names the group exactly, and
-/// nothing goes by its number. Mutant: "always `killpg`".
+/// Over the host's kernel, the group's send takes the route that kernel has. Where it takes the flag (Linux 6.9+), the
+/// send goes through the root's pidfd, which names the group exactly, and nothing goes by the number. Where it refuses
+/// the flag, that refused send is followed by a check and the send by the group's number.
+///
+/// Mutants: "always `killpg`" (6.9+); "the refusal of the flag is the send's answer" (before 6.9).
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn kill_group_signals_through_the_root_pidfd(#[fixture(pidfd_group_signal)] _group: &Group) {
+fn kill_group_signals_by_the_route_the_running_kernel_has() {
+    use crate::test_groups::{probe_group_flag, GroupFlag};
     use std::os::fd::AsFd as _;
+
+    let flag = probe_group_flag().expect("ask the kernel whether it takes the group flag");
     let (mut child, stdin, _) = group_of_three();
     let pidfd = crate::containment::cgroup::test_support::pidfd_of(child.id());
     let root = StatedRoot::with_state(child.id(), || crate::signal::RootState::Unreaped)
         .with_pidfd(pidfd.as_fd(), &crate::identity::HostKernel);
     let capture = crate::send_log::Capture::start();
-    kill_group(child.id() as i32, Some(&root), &mut super::KillReach::default()).expect("kill_group on an owned group");
+    let killed = kill_group(child.id() as i32, Some(&root), &mut super::KillReach::default());
     let steps = capture.group_steps();
     drop(stdin);
 
-    assert_eq!(
-        steps.first(),
-        Some(&GroupStep::Group(Route::Pidfd, libc::SIGKILL)),
-        "the group's send went through the pidfd on this kernel ({}): {steps:?}",
-        kernel_release()
-    );
-    assert!(
-        !steps.iter().any(|s| matches!(s, GroupStep::Group(Route::Number, _))),
-        "nothing went by the group's number on this kernel ({}): {steps:?}",
-        kernel_release()
-    );
+    let release = kernel_release();
+    match flag {
+        GroupFlag::Taken => {
+            assert_eq!(
+                steps.first(),
+                Some(&GroupStep::Group(Route::Pidfd, libc::SIGKILL)),
+                "kernel {release} takes the flag, so the group's send goes through the pidfd: {steps:?}"
+            );
+            assert!(
+                !steps.iter().any(|s| matches!(s, GroupStep::Group(Route::Number, _))),
+                "kernel {release} takes the flag, so nothing goes by the group's number: {steps:?}"
+            );
+        }
+        GroupFlag::Refused(errno) => {
+            assert_eq!(
+                steps.get(..3),
+                Some(
+                    &[
+                        GroupStep::Group(Route::Pidfd, libc::SIGKILL),
+                        GroupStep::Check,
+                        GroupStep::Group(Route::Number, libc::SIGKILL)
+                    ][..]
+                ),
+                "kernel {release} refuses the flag ({errno}), so the group's send goes by its number: {steps:?}"
+            );
+            assert_each_send_by_number_follows_its_check(&steps);
+        }
+    }
+    killed.expect("kill_group on an owned group");
     let status = child.wait().expect("reap the leader");
     assert_eq!(status.signal(), Some(libc::SIGKILL), "got {status:?}");
 }
