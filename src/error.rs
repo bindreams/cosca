@@ -97,8 +97,9 @@ pub enum ElevationErrorKind {
     CommandTooLong,
 }
 
-/// Why the current [`Session`](crate::identity::Session) could not be read, or an id stored with another one
-/// ([`UncheckedProcessId::check`](crate::identity::UncheckedProcessId::check)) means nothing here.
+/// Why the current [`Session`](crate::identity::Session) could not be read, or what was stored with another one
+/// is refused: the session by [`Session::check`](crate::identity::Session::check), an id by
+/// [`UncheckedProcessId::check`](crate::identity::UncheckedProcessId::check).
 ///
 /// No variant says whether the process runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -119,7 +120,8 @@ pub enum SessionErrorKind {
     #[error("stored in another pid namespace")]
     ForeignPidNamespace,
     /// Linux before 6.9: the ids were stored in another time namespace, where the same process has another start
-    /// time, or only one of the two sessions names one.
+    /// time, or only one of the two sessions names one. Only from
+    /// [`UncheckedProcessId::check`](crate::identity::UncheckedProcessId::check).
     #[error("stored in another time namespace")]
     ForeignTimeNamespace,
     /// This host's own session could not be read, which says nothing of the stored one. The file or call that

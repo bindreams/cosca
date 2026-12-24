@@ -1,7 +1,7 @@
 //! Which stored sessions the current one admits, and what the current one is read from.
 
 use super::{Session, SESSION_VERSION};
-use crate::error::SessionErrorKind;
+use crate::error::{Error, SessionErrorKind};
 use crate::identity::Key;
 #[cfg(target_os = "linux")]
 use crate::test_groups::{namespaces, Group};
@@ -24,12 +24,28 @@ fn but(change: impl FnOnce(&mut Session)) -> Session {
     session
 }
 
+/// The kind `stored.check()` refuses with while `live` is current. Its error names both sessions.
+pub(in crate::identity) fn refused_kind(stored: &Session, live: &Session) -> SessionErrorKind {
+    let e = stored.check_against(Ok(live.clone())).expect_err("the sessions differ");
+    let Error::Session {
+        kind,
+        detail,
+        source: None,
+    } = &e
+    else {
+        panic!("got {e:?}");
+    };
+    assert!(detail.contains(&format!("{stored:?}")), "the stored one: {detail}");
+    assert!(detail.contains(&format!("{live:?}")), "the current one: {detail}");
+    *kind
+}
+
 #[skuld::test]
 fn an_equal_session_is_admitted() {
     assert_eq!(linux_session().admits(&linux_session(), Key::for_test(1)), Ok(()));
 }
 
-/// Mutants: a field is not compared; a stored session that lacks a field is admitted.
+/// Mutants: `admits` or `check` does not compare a field; a stored session that lacks a field is admitted.
 #[skuld::test]
 fn a_session_that_differs_in_one_field_or_lacks_it_is_refused_for_that_field() {
     let rows = [
@@ -57,7 +73,33 @@ fn a_session_that_differs_in_one_field_or_lacks_it_is_refused_for_that_field() {
             Err(kind),
             "{stored:?}"
         );
+        assert_eq!(refused_kind(&stored, &linux_session()), kind, "{stored:?}");
     }
+}
+
+/// A time namespace shifts only start times, so it is each id's `check` that compares it.
+///
+/// Mutant: `Session::check` compares the time namespace.
+#[skuld::test]
+fn a_session_of_another_time_namespace_passes_check() {
+    for stored in [but(|s| s.time_ns = Some(4_026_532_500)), but(|s| s.time_ns = None)] {
+        let answer = stored.check_against(Ok(linux_session()));
+        assert!(answer.is_ok(), "{stored:?}: got {answer:?}");
+    }
+}
+
+/// Mutant: a stored session passes while the current one cannot be read.
+#[skuld::test]
+fn check_returns_why_the_current_session_cannot_be_read() {
+    let unreadable = super::unreadable("a file", std::io::ErrorKind::PermissionDenied.into());
+    let answer = linux_session().check_against(Err(unreadable));
+    assert!(
+        matches!(
+            &answer,
+            Err(Error::Session { kind: SessionErrorKind::Unreadable, detail, source: Some(_) }) if detail.contains("a file")
+        ),
+        "got {answer:?}"
+    );
 }
 
 /// Another format may give any other field another meaning, and the platform says which fields there are.
@@ -148,6 +190,13 @@ fn the_current_session_is_this_hosts() {
     }
 }
 
+/// Mutant: `check` always refuses.
+#[skuld::test]
+fn the_current_session_passes_its_own_check() {
+    let session = Session::current().expect("this session");
+    session.check().expect("it was just read here");
+}
+
 #[skuld::test]
 fn two_reads_of_the_current_session_are_equal() {
     assert_eq!(
@@ -163,7 +212,6 @@ fn two_reads_of_the_current_session_are_equal() {
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_session_with_an_unreadable_file_names_the_file_and_the_cause() {
-    use crate::error::Error;
     use crate::identity::backend::{session_at, BOOT_ID_PATH, PID_NS_PATH, TIME_NS_PATH};
     use std::io::ErrorKind;
     use std::path::Path;
@@ -215,10 +263,10 @@ fn a_session_without_a_time_namespace_file_has_none() {
 const OUTER_SESSION: &str = "COSCA_TESTCFG_OUTER_SESSION";
 
 /// A process in a new time namespace has the boot and the pid namespace of its parent, so only the time
-/// namespace tells its session apart. The parent, which unshared the namespace for its children, stays in its
-/// own.
+/// namespace tells its session apart, and only for ids keyed by start time. The parent, which unshared the
+/// namespace for its children, stays in its own.
 ///
-/// Mutant: the session reads `ns/time_for_children`.
+/// Mutants: the session reads `ns/time_for_children`; `Session::check` compares the time namespace.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn namespaces_a_child_in_a_new_time_namespace_has_another_session(#[fixture(namespaces)] _group: &Group) {
@@ -272,6 +320,7 @@ fn fixture_new_time_ns_inner() {
     let live = Session::current().expect("this session");
     assert_eq!((&live.boot, live.pid_ns), (&outer.boot, outer.pid_ns));
     assert_ne!(live.time_ns, outer.time_ns);
+    outer.check().expect("a time namespace is for an id's check to refuse");
     assert_eq!(
         outer.admits(&live, Key::Ticks(7)),
         Err(SessionErrorKind::ForeignTimeNamespace)

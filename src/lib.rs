@@ -84,6 +84,7 @@
 //! ```no_run
 //! # #[cfg(feature = "serde")]
 //! # mod example {
+//! use cosca::error::{Error as CoscaError, SessionErrorKind};
 //! use cosca::identity::{ProcessId, Session, UncheckedProcessId};
 //! use cosca::Process;
 //! use std::error::Error;
@@ -103,12 +104,19 @@
 //!
 //! fn load(json: &str) -> Result<Vec<ProcessId>, Box<dyn Error>> {
 //!     let Header { session } = serde_json::from_str(json)?;
-//!     if session != Session::current()? {
-//!         // As after a reboot: the ids mean nothing here.
-//!         return Ok(Vec::new());
+//!     match session.check() {
+//!         Ok(()) => {}
+//!         // Another boot: none of these processes runs here.
+//!         Err(CoscaError::Session {
+//!             kind: SessionErrorKind::ForeignBootSession,
+//!             ..
+//!         }) => return Ok(Vec::new()),
+//!         // They may still run, so the caller must not replace the file.
+//!         Err(e) => return Err(e.into()),
 //!     }
 //!     let stored: Stored<UncheckedProcessId> = serde_json::from_str(json)?;
-//!     Ok(stored.ids.iter().map(|id| id.assume_current_session()).collect())
+//!     let ids: Result<Vec<_>, _> = stored.ids.iter().map(|id| id.check(&session)).collect();
+//!     Ok(ids?)
 //! }
 //!
 //! // What to write in place of `json`, atomically: a temporary file renamed over the old one.

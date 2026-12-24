@@ -1,10 +1,9 @@
 //! The stored form of a session. The literals are the format, written by hand: a file written by an earlier
 //! release holds them.
 
-use super::session_tests::linux_session;
+use super::session_tests::{linux_session, refused_kind};
 use super::Session;
 use crate::error::SessionErrorKind;
-use crate::identity::Key;
 
 /// Every platform's form, on every host.
 ///
@@ -61,8 +60,8 @@ fn a_record_of_an_earlier_release_is_a_session_of_an_unknown_version() {
             ..linux_session()
         };
         assert_eq!(
-            stored.admits(&live, Key::for_test(1)),
-            Err(SessionErrorKind::UnknownVersion),
+            refused_kind(&stored, &live),
+            SessionErrorKind::UnknownVersion,
             "{record}"
         );
     }
@@ -75,7 +74,7 @@ fn a_record_of_an_earlier_release_is_a_session_of_an_unknown_version() {
 fn an_unknown_platform_and_an_unknown_field_decode() {
     let stored: Session = serde_json::from_str(r#"{"v":4,"platform":"freebsd","jail":7}"#).expect("decodes");
     assert_eq!(
-        stored.admits(&linux_session(), Key::for_test(1)),
-        Err(SessionErrorKind::ForeignPlatform)
+        refused_kind(&stored, &linux_session()),
+        SessionErrorKind::ForeignPlatform
     );
 }

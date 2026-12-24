@@ -12,9 +12,10 @@ pub(super) const SESSION_VERSION: u32 = 4;
 /// pid and time namespaces. Store one beside a batch of ids, read by the process that read the ids. The caller
 /// writes the file, atomically.
 ///
-/// If the stored session equals [`Session::current()`], every id stored with it can be taken with
-/// [`assume_current_session`](super::UncheckedProcessId::assume_current_session). If not,
-/// [`check`](super::UncheckedProcessId::check) answers for each id.
+/// Decode it before the ids and [`check`](Self::check) it: a file of another version or platform may hold ids
+/// this build cannot decode. Then [`check`](super::UncheckedProcessId::check) each id. If the stored session equals
+/// [`Session::current()`], [`assume_current_session`](super::UncheckedProcessId::assume_current_session) is enough
+/// for every id.
 ///
 /// | Platform | Boot | Namespaces |
 /// |---|---|---|
@@ -58,6 +59,34 @@ impl Session {
         backend::session()
     }
 
+    /// Whether ids stored with this session can mean anything in the current one. It needs no id, so it also
+    /// answers for a file whose ids this build cannot decode. `Ok` does not admit an id:
+    /// [`UncheckedProcessId::check`](super::UncheckedProcessId::check) does, and on Linux before 6.9 it also refuses
+    /// ids of another time namespace. Reads the current session on each call.
+    ///
+    /// # Errors
+    /// [`Error::Session`]. With [`ForeignBootSession`](SessionErrorKind::ForeignBootSession) the ids name no
+    /// process that runs here. With [`Unreadable`](SessionErrorKind::Unreadable) nothing is known of the stored
+    /// session. With any other kind the processes may still run: keep the file.
+    pub fn check(&self) -> Result<(), Error> {
+        self.check_against(Session::current())
+    }
+
+    fn check_against(&self, live: Result<Session, Error>) -> Result<(), Error> {
+        let live = live?;
+        self.admits_any(&live).map_err(|kind| self.refused(&live, kind, ""))
+    }
+
+    /// The error of this stored session, or of an id stored with it, that `live` refuses as `kind`. `subject`
+    /// starts its detail.
+    pub(super) fn refused(&self, live: &Session, kind: SessionErrorKind, subject: impl std::fmt::Display) -> Error {
+        Error::Session {
+            kind,
+            detail: format!("{subject}stored with {self:?}, not {live:?}"),
+            source: None,
+        }
+    }
+
     /// This build's version and platform. A backend adds what its platform has.
     pub(super) fn unscoped() -> Session {
         Session {
@@ -69,10 +98,20 @@ impl Session {
         }
     }
 
-    /// Whether an id of this `key`, stored with this session, means the same in `live`. The version comes first,
-    /// since another format may give the other fields another meaning, and the platform second, since it says which
-    /// fields there are. A field that only one side has differs.
+    /// Whether an id of this `key`, stored with this session, means the same in `live`.
     pub(super) fn admits(&self, live: &Session, key: Key) -> Result<(), SessionErrorKind> {
+        self.admits_any(live)?;
+        if key.depends_on_time_ns() && self.time_ns != live.time_ns {
+            Err(SessionErrorKind::ForeignTimeNamespace)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The comparisons that hold for an id of any key. The version comes first, since another format may give the
+    /// other fields another meaning, and the platform second, since it says which fields there are. A field that
+    /// only one side has differs.
+    pub(super) fn admits_any(&self, live: &Session) -> Result<(), SessionErrorKind> {
         if self.version != live.version {
             Err(SessionErrorKind::UnknownVersion)
         } else if self.platform != live.platform {
@@ -81,8 +120,6 @@ impl Session {
             Err(SessionErrorKind::ForeignBootSession)
         } else if self.pid_ns != live.pid_ns {
             Err(SessionErrorKind::ForeignPidNamespace)
-        } else if key.depends_on_time_ns() && self.time_ns != live.time_ns {
-            Err(SessionErrorKind::ForeignTimeNamespace)
         } else {
             Ok(())
         }

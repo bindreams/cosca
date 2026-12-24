@@ -10,7 +10,8 @@ use crate::error::Error;
 ///
 /// With the `serde` feature a `ProcessId` is `Serialize` and this type is `Deserialize`, in one form: the pid and
 /// its key. The key says what its number is; that is part of the key, not of the session. Decode the [`Session`]
-/// first: a file of another version or platform may hold ids this build cannot decode.
+/// first, and [`check`](Session::check) it: a file of another version or platform may hold ids this build cannot
+/// decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(try_from = "StoredId"))]
 pub struct UncheckedProcessId(ProcessId);
@@ -75,11 +76,9 @@ impl UncheckedProcessId {
 
     fn check_against(&self, written_with: &Session, live: Result<Session, Error>) -> Result<ProcessId, Error> {
         let live = live?;
-        written_with.admits(&live, self.0.key).map_err(|kind| Error::Session {
-            kind,
-            detail: format!("pid {} was stored with {written_with:?}, not {live:?}", self.0.pid),
-            source: None,
-        })?;
+        written_with
+            .admits(&live, self.0.key)
+            .map_err(|kind| written_with.refused(&live, kind, format_args!("pid {} was ", self.0.pid)))?;
         Ok(self.0)
     }
 
