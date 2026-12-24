@@ -5,37 +5,23 @@ use std::os::fd::{AsFd as _, AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 
 use super::platform::errno;
-use super::{spawn, CloneOptions, Failure, Handlers, MoveFailure, Progress, Reporter, Spawned, StepFailure};
+use super::test_support::{reset, start_with, ReporterSteps, STEP_EXIT};
+use super::{Failure, MoveFailure, Progress, Reporter, Spawned, StepFailure};
 use crate::child::spawn::moved_channel::{send_part, GateReader, Received};
 use crate::child::spawn::program::Program;
-use crate::child::spawn::spawn_lock;
 use crate::os_process::fork::{CloneKind, ForkFn};
 use crate::os_process::macos::fork::fork_libc;
 use crate::test_support::fork_holder::{holder_then_fork, Holder};
 use crate::test_support::{exit_status, program_at, settled, tool};
 use crate::Command;
-
-/// The exit code of a child whose step failed: not the 127 of a failed exec.
-const STEP_EXIT: i32 = 117;
 /// The step failure kind of a step whose own system call failed.
 const STEP_CALL: u8 = 1;
 /// The step failure kind of a failed move.
 const MOVE: u8 = 2;
 
-type Steps<'a> = &'a dyn Fn(Reporter) -> Result<(), StepFailure>;
-
-/// A spawn of `program` through `fork`, under `spawn_lock`.
-fn started(fork: ForkFn, program: &Program, steps: Steps<'_>) -> Spawned {
-    let options = CloneOptions {
-        kind: CloneKind::Plain,
-        handlers: Handlers::Kept,
-        parent_end: None,
-    };
-    let _lock = spawn_lock();
-    // SAFETY: this thread holds `spawn_lock`, and every `steps` of these tests makes raw system calls
-    // only.
-    unsafe { spawn(options, fork, program, &[], &mut |reporter| steps(reporter), STEP_EXIT) }
-        .unwrap_or_else(|e| panic!("the spawn failed: {e:?}"))
+/// A spawn of `program` through `fork`, which must make the child.
+fn started(fork: ForkFn, program: &Program, steps: ReporterSteps<'_>) -> Spawned {
+    start_with(reset(CloneKind::Plain), fork, program, steps).unwrap_or_else(|e| panic!("the spawn failed: {e:?}"))
 }
 
 /// A step's failure with this thread's errno.

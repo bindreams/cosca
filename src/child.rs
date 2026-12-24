@@ -1314,15 +1314,18 @@ impl Command {
     /// the program starts, the spawn fails with an error that says the program never ran. In the last moment
     /// before that start it can instead succeed, and the child's wait reports the signal.
     ///
-    /// # Linux
-    ///
     /// No signal handler of this process runs in the child. A signal that reaches the child before the
     /// program starts acts as it would on the program, with two exceptions, for signals the calling thread
     /// does not block:
     ///
-    /// - `SIGTSTP`, `SIGTTIN` and `SIGTTOU` do nothing, because a stopped child would hold up this process.
-    ///   After a Ctrl-Z in that moment this process stops as usual, and the program starts and runs on.
+    /// - `SIGTSTP`, `SIGTTIN` and `SIGTTOU` do nothing if this process catches them, because a stopped child
+    ///   would hold up this process, which runs on. On Linux they do nothing at their default either.
     /// - `SIGPIPE` may do nothing if this process ignores it, as a Rust program does by default.
+    ///
+    /// # Linux
+    ///
+    /// After a Ctrl-Z before the program starts, this process stops as usual, and the program starts and runs
+    /// on.
     ///
     /// A child held up before the program starts, by a `SIGSTOP` or by a directory on a network mount that
     /// does not answer, holds up this call and every other spawn of this process. The calling thread takes no
@@ -1331,11 +1334,9 @@ impl Command {
     ///
     /// # macOS
     ///
-    /// Until the program starts, the child has this process's signal handlers and the calling thread's signal
-    /// mask. A signal that this process catches and the mask does not block runs that handler in the child,
-    /// and the program does not see it. A stop signal at its default stops the child. A child held up before
-    /// the program starts, by a stop or by a directory on a network mount that does not answer, holds up this
-    /// call and no other spawn.
+    /// A stop signal at its default stops the child: after a Ctrl-Z it stops and continues with this process. A
+    /// child held up before the program starts, by a stop or by a directory on a network mount that does not
+    /// answer, holds up this call and no other spawn.
     ///
     /// # Errors
     ///

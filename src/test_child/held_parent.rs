@@ -67,6 +67,7 @@ fn run(args: &[OsString]) -> ! {
             fork,
             &program,
             &[],
+            None,
             &mut |reporter| {
                 let mut byte = 0u8;
                 // Its stdin to its end: the test closes it once this process is dead.

@@ -52,6 +52,8 @@ static ROLES: &[&FixtureRole] = &[
     #[cfg(unix)]
     &super::blocked_tree_root::ROLE,
     #[cfg(unix)]
+    &super::signal_state::ROLE,
+    #[cfg(unix)]
     &super::signal_tree::ROOT,
     #[cfg(unix)]
     &super::signal_tree::LEAF,

@@ -4459,6 +4459,7 @@ fn run_placement_step(procs_fd: std::os::fd::RawFd, refusing: bool) -> crate::ch
             fork_with_pidfd,
             &program,
             &[],
+            None,
             // This closure is the child's step: it runs only in the child of the clone.
             &mut |reporter| {
                 crate::containment::cgroup::placement_step(procs_fd, refusing, reporter).map_err(|e| StepFailure {
@@ -4632,6 +4633,7 @@ fn a_placement_whose_report_cannot_be_written_ends_the_child() {
                 fork_with_pidfd,
                 &ran,
                 &[],
+                None,
                 &mut |reporter| {
                     // A guess that is not the channel's write end ends the child with 99, not the step's code.
                     if libc::fcntl(channel_fd, libc::F_GETPIPE_SZ) < 0

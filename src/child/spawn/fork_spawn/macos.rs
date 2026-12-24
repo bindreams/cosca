@@ -1,7 +1,8 @@
 //! macOS's start on the fork-exec core ([`fork_exec`](crate::child::spawn::fork_exec)), of any [`Program`].
 //!
 //! The child is forked [`CloneKind::Plain`] by libc's `fork`, so it runs beside this process, which may hold
-//! no `spawn_lock` while it waits for it. Its first step ([`MoveStep`]) reads its own unique id and sends it
+//! no `spawn_lock` while it waits for it. No handler of this process runs in the child ([`Handlers::Reset`]). Its
+//! first step ([`MoveStep`]), made with every signal still blocked, reads its own unique id and sends it
 //! over the gate, then moves the status channel onto a pipe only it can write to and sends the new read end,
 //! with one more byte. The parent, once [`clone_child`] has released the lock, waits for that message or the
 //! child's exit ([`await_move`]), and then for the moved channel's end, which only the exec or the child's exit
@@ -24,11 +25,13 @@ use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::sync::Arc;
 
-use super::{clone_child, died_before_exec, failed, not_started, KIND_STEP};
+use super::{clone_child, died_before_exec, failed, mask_not_blocked, not_started, KIND_STEP};
 use crate::child::owned::teardown::Disposition;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::failure::failed_after_steps;
-use crate::child::spawn::fork_exec::{CloneOptions, Handlers, MoveFailure, Progress, Reporter, SpawnError, Spawned};
+use crate::child::spawn::fork_exec::{
+    CloneOptions, Handlers, MoveFailure, Progress, Reporter, SpawnError, Spawned, StepFailure,
+};
 use crate::child::spawn::held_teardown::{tear_down_held, HeldTeardown};
 use crate::child::spawn::in_child::{InChild, Step};
 use crate::child::spawn::moved_channel::{
@@ -111,10 +114,12 @@ fn refused_error(errno: i32) -> Error {
     }
 }
 
-/// The child's first step: it reads its own unique id and sends it over the gate, then moves its status
-/// channel and sends the new read end with one more byte. The id goes first, so the parent has it whichever
-/// later call fails. Owns the child's end of the gate, which is close-on-exec: no later step uses its number,
-/// so the fd map may take it.
+/// The child's first step: it reads its own unique id and sends it over the gate, then moves its status channel and
+/// sends the new read end with one more byte. The id goes first, so the parent has it whichever later call fails, or
+/// signal ends the child once its signals are reset. Nothing may exec before this step: until the id has come, the
+/// parent tells the child from a stranger with its pid by the id of the process that forked it, which an exec takes
+/// again. Owns the child's end of the gate, which is close-on-exec: no later step uses its number, so the fd map may
+/// take it.
 pub(crate) struct MoveStep {
     gate: OwnedFd,
 }
@@ -195,7 +200,7 @@ pub(in crate::child::spawn) fn start(
 pub(in crate::child::spawn) fn start_via(
     fork: ForkFn,
     program: &Program,
-    mut steps: InChild,
+    steps: InChild,
     prepared: Prepared,
     kernel: SpawnKernel,
     own: u64,
@@ -204,11 +209,8 @@ pub(in crate::child::spawn) fn start_via(
 ) -> Result<(Started, Prepared), SpawnFailure> {
     let OnFailure { policy, elevation } = on_failure;
     let made = ChildKqueues::new(&*kernel).and_then(|kqueues| Ok((kqueues, gate_pair().map_err(Error::Io)?)));
-    let (kqueues, gate) = match made {
-        Ok((kqueues, (gate, childs_gate))) => {
-            steps.move_channel(MoveStep { gate: childs_gate });
-            (kqueues, gate)
-        }
+    let (kqueues, gate, step) = match made {
+        Ok((kqueues, (gate, childs_gate))) => (kqueues, gate, MoveStep { gate: childs_gate }),
         Err(e) => {
             // As `clone_child` closes them: under the lock.
             drop(steps);
@@ -218,10 +220,17 @@ pub(in crate::child::spawn) fn start_via(
     };
     let options = CloneOptions {
         kind: CloneKind::Plain,
-        handlers: Handlers::Kept,
+        handlers: Handlers::Reset,
         parent_end: Some(gate.as_raw_fd()),
     };
-    let Spawned { child, mut status } = clone_child(fork, options, program, steps, lock)?;
+    let first = Box::new(move |reporter: Reporter| {
+        // SAFETY: `clone_child` runs it in the child of the fork alone.
+        unsafe { step.run(reporter) }.map_err(|(call, errno)| StepFailure {
+            kind: call.kind(),
+            value: errno as u16,
+        })
+    });
+    let Spawned { child, mut status } = clone_child(fork, options, program, Some(first), steps, lock)?;
     let pid = child.pid.unsigned_abs();
     let front = TrackedKind::of(elevation.as_ref()).front();
     // A child with no id that may have started its program.
@@ -387,12 +396,10 @@ pub(super) fn ended(pid: u32, progress: io::Result<Progress>) -> Error {
 /// What failed for a child whose moved channel turned unreadable ([`Execed::Garbled`]).
 pub(super) const GARBLED: &str = "reading the child's moved status channel";
 
-/// The kind of the failure record of a failed `step`: each of the move's calls has its own.
-pub(super) fn step_kind(step: Step) -> u8 {
-    match step {
-        Step::Move(call) => call.kind(),
-        _ => KIND_STEP,
-    }
+/// The kind of the failure record of a failed `step`, one for all of them. [`MoveStep`] is not among them: each of
+/// its calls has a kind of its own ([`StartCall::kind`]).
+pub(super) fn step_kind(_step: Step) -> u8 {
+    KIND_STEP
 }
 
 /// What the macOS spawn tells [`failed`] beside the record: nothing.
@@ -413,6 +420,7 @@ pub(super) fn failed_kind(_pid: u32, kind: u8, value: u16, _context: FailureCont
 
 pub(super) fn not_spawned(error: SpawnError) -> Error {
     match error {
+        SpawnError::Mask(errno) => mask_not_blocked(errno),
         SpawnError::Fork(errno) | SpawnError::Pipe(errno) => Error::Io(io::Error::from_raw_os_error(errno)),
     }
 }

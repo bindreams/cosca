@@ -49,6 +49,9 @@ pub(crate) mod held_start;
 pub(crate) mod blocked_tree_root;
 
 #[cfg(unix)]
+pub(crate) mod signal_state;
+
+#[cfg(unix)]
 pub(crate) mod signal_tree;
 
 #[cfg(target_os = "linux")]

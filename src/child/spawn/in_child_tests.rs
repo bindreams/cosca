@@ -207,6 +207,7 @@ fn a_held_child_runs_every_step_before_its_hold() {
             fork_with_pidfd,
             &program,
             &keep_off,
+            None,
             &mut |reporter| {
                 steps.run(reporter).map_err(|failed| StepFailure {
                     kind: 1,

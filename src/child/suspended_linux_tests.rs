@@ -7,9 +7,8 @@ use std::path::{Path, PathBuf};
 use rustix::process::{pidfd_open, waitid, Pid, PidfdFlags, WaitId, WaitIdOptions};
 
 use super::spawn_suspended_with_kernel;
-use crate::child::spawn::fork_exec::fork_exec_tests::signals::{
-    catch_in_children, install, ran_in_a_child, refusing, set_action,
-};
+use crate::child::spawn::fork_exec::signal_tests::platform::{catch_in_children, install, refusing};
+use crate::child::spawn::fork_exec::signal_tests::{ran_in_a_child, set_action};
 use crate::child::spawn::hold::hold_tests::{require_syscall_readable, until, POLLS};
 use crate::error::{Error, Report};
 use crate::identity::{FakeKernel, HostKernel};

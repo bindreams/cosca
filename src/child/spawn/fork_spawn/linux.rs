@@ -37,7 +37,7 @@ use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
-use super::{clone_child, died_before_exec, failed, not_started, KIND_STEP};
+use super::{clone_child, died_before_exec, failed, mask_not_blocked, not_started, KIND_STEP};
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::fork_exec::{CloneOptions, Handlers, Progress, SpawnError, Spawned, Status};
 use crate::child::spawn::held_teardown::tear_down_after_containment;
@@ -135,7 +135,7 @@ pub(in crate::child::spawn) fn start_via(
         parent_end: None,
     };
     let unlistable = steps.unlistable().cloned();
-    let Spawned { child, status } = clone_child(fork, options, program, steps, lock)?;
+    let Spawned { child, status } = clone_child(fork, options, program, None, steps, lock)?;
     let (started, _status) = conclude(child, status, None, unlistable.as_ref(), kernel, on_failure)?;
     Ok(started)
 }
@@ -170,7 +170,7 @@ pub(in crate::child::spawn) fn start_held_via(
         parent_end: Some(gate.as_raw_fd()),
     };
     let unlistable = steps.unlistable().cloned();
-    let Spawned { child, status } = clone_child(fork, options, program, steps, lock)?;
+    let Spawned { child, status } = clone_child(fork, options, program, None, steps, lock)?;
     let (started, status) = conclude(
         child,
         status,
@@ -258,10 +258,7 @@ pub(super) fn not_spawned(error: SpawnError) -> Error {
                 refusal.errno(),
             )))),
         },
-        SpawnError::Mask(errno) => Error::Io(io_context(
-            "blocking the calling thread's signals while the child is made",
-            io::Error::from_raw_os_error(errno),
-        )),
+        SpawnError::Mask(errno) => mask_not_blocked(errno),
         SpawnError::Fork(errno) | SpawnError::Pipe(errno) => Error::Io(io::Error::from_raw_os_error(errno)),
     }
 }

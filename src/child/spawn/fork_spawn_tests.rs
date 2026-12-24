@@ -11,7 +11,7 @@ use std::os::fd::{AsRawFd, IntoRawFd as _, RawFd};
 use super::channel_number_tests::MISSING;
 use super::platform::conclude;
 use super::{prepare_hold, start, start_held_via, start_via, OnFailure, Started};
-use crate::child::spawn::fork_exec::fork_exec_tests::signals::{install, refusing};
+use crate::child::spawn::fork_exec::signal_tests::platform::{install, refusing};
 use crate::child::spawn::in_child::InChild;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
@@ -174,6 +174,11 @@ pub(super) fn start_of(fork: ForkFn, program: &Program, contained: &mut Prepared
         },
         lock,
     )
+}
+
+/// Starts `program` as an ordinary spawn does, through `fork`.
+pub(super) fn start_ordinary(fork: ForkFn, program: &Program) -> Result<Started, SpawnFailure> {
+    start_of(fork, program, &mut prepared(None, None))
 }
 
 /// Makes the stand-in clone hand over a child that has already ended, as one that ended before its

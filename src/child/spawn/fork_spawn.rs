@@ -4,7 +4,7 @@
 
 use std::io;
 
-use super::fork_exec::{self, CloneOptions, Failure, Spawned, StepFailure};
+use super::fork_exec::{self, ChildStep, CloneOptions, Failure, Reporter, Spawned, StepFailure};
 use super::in_child::{InChild, StepError};
 use super::policy::SpawnPolicy;
 use super::program::Program;
@@ -20,14 +20,14 @@ mod platform;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use platform::hold_kind;
 pub(super) use platform::keep_or_tear_down;
+#[cfg(target_os = "macos")]
+pub(super) use platform::own_id;
 #[cfg(target_os = "linux")]
 pub(crate) use platform::warn_garbled;
 #[cfg(target_os = "linux")]
 pub(super) use platform::Held;
 #[cfg(any(test, target_os = "linux"))]
 pub(super) use platform::Started;
-#[cfg(target_os = "macos")]
-pub(super) use platform::{own_id, MoveStep, StartCall};
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use platform::{prepare_hold, start_held_via, start_via};
 pub(super) use platform::{start, OnFailure};
@@ -38,30 +38,36 @@ pub(crate) const KIND_STEP: u8 = 1;
 /// The exit status of a child whose step failed: not the 127 of a failed `execve`.
 pub(crate) const STEP_EXIT: i32 = 126;
 
-/// Clones the child of `program`, which runs `steps`, under `lock`. The child's ends of its descriptors
-/// (`steps`) are closed under the lock, since a fork without exec on another thread would hold a copy of
-/// one. The lock is then released, whether or not there is a child: what follows waits for the child and
-/// logs, and neither may happen under the lock.
+/// A step the child makes before its signals are reset. It owns the child's ends of the descriptors it uses.
+type FirstStep = Box<dyn FnMut(Reporter) -> Result<(), StepFailure>>;
+
+/// Clones the child of `program`, which runs `first` and then `steps`, under `lock`. The child's ends of its
+/// descriptors (in `first` and `steps`) are closed under the lock, since a fork without exec on another thread would
+/// hold a copy of one. The lock is then released, whether or not there is a child: what follows waits for the child
+/// and logs, and neither may happen under the lock.
 fn clone_child(
     fork: ForkFn,
     options: CloneOptions,
     program: &Program,
+    mut first: Option<FirstStep>,
     mut steps: InChild,
     lock: SpawnLockGuard,
 ) -> Result<Spawned, SpawnFailure> {
     let keep_off = steps.mapped_fds();
-    // SAFETY: this holds `spawn_lock` (`lock`), and `InChild::run` makes raw system calls only and never
-    // waits on the parent.
+    // SAFETY: this holds `spawn_lock` (`lock`), and `first` and `InChild::run` make raw system calls only and
+    // never wait on the parent.
     let spawned = unsafe {
         fork_exec::spawn(
             options,
             fork,
             program,
             &keep_off,
+            first.as_mut().map(|first| &mut **first as ChildStep<'_>),
             &mut |reporter| steps.run(reporter).map_err(step_failure),
             STEP_EXIT,
         )
     };
+    drop(first);
     drop(steps);
     drop(lock);
     spawned.map_err(|error| SpawnFailure::NotStarted(platform::not_spawned(error)))
@@ -106,6 +112,14 @@ pub(super) fn failed(pid: u32, failure: Failure, context: platform::FailureConte
     Error::Io(io::Error::from_raw_os_error(errno))
 }
 
+/// The error of a spawn that could not block the calling thread's signals, with this errno. It made no child.
+fn mask_not_blocked(errno: i32) -> Error {
+    Error::Io(io_context(
+        "blocking the calling thread's signals while the child is made",
+        io::Error::from_raw_os_error(errno),
+    ))
+}
+
 /// What [`died_before_exec`]'s error says happened.
 pub(super) const DIED_BEFORE_EXEC: &str = "died before exec";
 
@@ -140,7 +154,7 @@ mod channel_number_tests;
 #[path = "fork_spawn/lookup_tests.rs"]
 mod lookup_tests;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 #[path = "fork_spawn/signal_tests.rs"]
 mod signal_tests;
 
