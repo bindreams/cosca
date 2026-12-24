@@ -991,6 +991,22 @@ impl Unkilled {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl Unkilled {
+    /// What is left for a caller that ends the root right after the walk, and reports it if it cannot: the
+    /// members, and in place of a root the walk left, that the tree cannot be vouched for
+    /// ([`UnvouchedKind::RootSeenRunning`]).
+    pub(crate) fn beside_the_roots_end(self) -> Result<(), Error> {
+        let root = self.root.map(|_| {
+            Box::new(Error::Unassessable {
+                detail: UnvouchedKind::RootSeenRunning.unvouched_text(),
+                source: None,
+            })
+        });
+        Unkilled { root, ..self }.unsettled(false)
+    }
+}
+
 impl From<Error> for Unkilled {
     fn from(error: Error) -> Unkilled {
         Unkilled {

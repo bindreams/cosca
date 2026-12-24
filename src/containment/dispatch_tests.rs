@@ -137,6 +137,45 @@ fn one_member_is_a_members_left_and_one_error_that_is_no_member_stays_as_it_is()
     assert!(matches!(refused, Error::Containment { .. }), "{refused:?}");
 }
 
+/// A walk's root that its caller ends is not named as left: in its place is that the tree cannot be vouched
+/// for, beside the members left, and alone when there are none. With no root left, nothing is added.
+///
+/// Mutant: the root the walk left is not told of.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_root_its_caller_ends_leaves_the_tree_unvouched_beside_the_members_left() {
+    use super::{Unkilled, UnvouchedKind};
+    use crate::error::Error;
+    let settled = |members: &[u32], root: bool| {
+        Unkilled {
+            members: members.iter().map(|&pid| left_by(pid, CODES[0]).into()).collect(),
+            root: root.then(|| Box::new(left_by(1, CODES[1]))),
+        }
+        .beside_the_roots_end()
+    };
+    let is_unvouched = |error: &Error| {
+        matches!(error, Error::Unassessable { detail, source: None }
+            if *detail == UnvouchedKind::RootSeenRunning.unvouched_text())
+    };
+
+    let left = settled(&[2], true).expect_err("a member and the tree are left");
+    assert_eq!(members_of(&left), [(2, Some(CODES[0]))]);
+    let Error::MembersLeft {
+        others: Some(others), ..
+    } = &left
+    else {
+        panic!("the unvouched tree is beside the member: {left:?}");
+    };
+    assert!(is_unvouched(others), "{others:?}");
+
+    let alone = settled(&[], true).expect_err("the tree is unvouched");
+    assert!(is_unvouched(&alone), "{alone:?}");
+
+    let member = settled(&[2], false).expect_err("a member is left");
+    assert!(matches!(member, Error::MembersLeft { others: None, .. }), "{member:?}");
+    assert!(settled(&[], false).is_ok());
+}
+
 /// The error of a walk that was not made, after an earlier kill left members, is the `others` of
 /// the `MembersLeft`, no member of it.
 #[skuld::test]
