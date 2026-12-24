@@ -228,6 +228,14 @@ fn not_started(started: Result<(Started, Prepared), SpawnFailure>) -> Error {
     }
 }
 
+/// `error` says the child died before its exec, with no OS code: no call of the spawn failed.
+#[track_caller]
+fn assert_died_before_exec(error: &Error) {
+    let said = crate::error::said(error);
+    assert!(said.contains(super::DIED_BEFORE_EXEC), "{said}");
+    assert_eq!(crate::error::first_os_code(error), None, "{error:?}");
+}
+
 /// This process's sockets.
 fn sockets() -> Vec<RawFd> {
     crate::test_support::descriptors_of(std::process::id() as libc::pid_t)
@@ -290,7 +298,8 @@ unsafe fn exits_before_sending(kind: CloneKind) -> Result<Fork, i32> {
 /// A child that exits before it sends its channel does not start, and the start returns at its exit,
 /// though a fork holds the old channel and the gate.
 ///
-/// Mutant: the wait for the move ignores the child's exit (it blocks, and the hook fails it).
+/// Mutants: the wait for the move ignores the child's exit (it blocks, and the hook fails it); the error of a
+/// child that left no record names an errno.
 #[skuld::test]
 fn a_child_that_exits_before_sending_is_not_started_at_its_exit() {
     let _holder = Holder;
@@ -304,7 +313,7 @@ fn a_child_that_exits_before_sending_is_not_started_at_its_exit() {
     );
     assert_eq!(*blocked.borrow(), Vec::<RawFd>::new(), "the start blocked");
     assert_holder_alive();
-    not_started(started);
+    assert_died_before_exec(&not_started(started));
     reap_by_pid(child_pid());
 }
 
@@ -328,7 +337,8 @@ unsafe fn killed_before_sending(kind: CloneKind) -> Result<Fork, i32> {
 
 /// A child killed before it sends its channel does not start, and the start returns at its death.
 ///
-/// Mutant: the wait for the move ignores the child's exit.
+/// Mutants: the wait for the move ignores the child's exit; the error of a child that left no record names an
+/// errno.
 #[skuld::test]
 fn a_child_killed_before_sending_is_not_started_at_its_exit() {
     let _holder = Holder;
@@ -342,7 +352,7 @@ fn a_child_killed_before_sending_is_not_started_at_its_exit() {
     );
     assert_eq!(*blocked.borrow(), Vec::<RawFd>::new(), "the start blocked");
     assert_holder_alive();
-    not_started(started);
+    assert_died_before_exec(&not_started(started));
     reap_by_pid(child_pid());
 }
 
@@ -781,7 +791,10 @@ fn a_process_refused_its_own_unique_id_starts_no_child() {
     }
 }
 
-/// Each call of the move is found by its kind, with its own error.
+/// Each call of the move is found by its kind, with its own error: a refused id read is unassessable, and any
+/// other call an IO error.
+///
+/// Mutant: the refused id read is an IO error with the same text.
 #[skuld::test]
 fn every_start_call_is_found_by_its_kind() {
     let rows = [
@@ -811,6 +824,13 @@ fn every_start_call_is_found_by_its_kind() {
             }),
             NoContext,
         );
+        let variant = match call {
+            StartCall::UniqueId => matches!(error, Error::Unassessable { .. }),
+            StartCall::Pipe | StartCall::Sendmsg | StartCall::Dup2 | StartCall::SendId => {
+                matches!(error, Error::Io(_))
+            }
+        };
+        assert!(variant, "{call:?}: {error:?}");
         assert_eq!(crate::error::first_os_code(&error), Some(errno), "{call:?}: {error:?}");
         let said = crate::error::said(&error);
         assert!(said.contains(text), "{call:?}: {said}");
@@ -1431,6 +1451,54 @@ fn a_start_suspended_program_has_sigpipe_at_its_default() {
         .and_then(|child| child.wait())
         .expect("spawn, resume and wait");
     assert_eq!(status.signal(), Some(libc::SIGPIPE), "{status:?}");
+}
+
+/// The child that `spawn` makes starts with the spawning thread's signal mask, which blocks `SIGINT` and
+/// `SIGTERM` beside what it blocked before.
+#[track_caller]
+fn assert_the_childs_mask_is_the_spawning_threads(spawn: fn(&mut crate::Command) -> Result<crate::Child, Error>) {
+    use nix::sys::signal::{SigSet, SigmaskHow, Signal};
+
+    let mut cmd = crate::Command::new();
+    let testbin = crate::test_child::testbin("cosca_testbin");
+    cmd.args([testbin.as_os_str(), "signal-mask".as_ref()]);
+    cmd.stdout(crate::Stdio::pipe()).expect("stdout");
+    let mut blocked = SigSet::empty();
+    blocked.add(Signal::SIGINT);
+    blocked.add(Signal::SIGTERM);
+    let before = blocked
+        .thread_swap_mask(SigmaskHow::SIG_BLOCK)
+        .expect("block two signals");
+    let mask = SigSet::thread_get_mask().expect("read the mask");
+    let spawned = spawn(&mut cmd);
+    before.thread_set_mask().expect("put the mask back");
+    let out = spawned.expect("spawn").communicate(None).expect("communicate");
+    assert!(out.status.success(), "{:?}", out.status);
+    let expected: String = mask.iter().map(|signal| format!("{signal}\n")).collect();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        expected,
+        "the signals the child blocks"
+    );
+}
+
+/// An ordinary child starts with the spawning thread's signal mask, as `std` leaves it.
+///
+/// Mutant: the child clears its mask before its exec.
+#[skuld::test]
+fn a_childs_signal_mask_is_the_spawning_threads() {
+    assert_the_childs_mask_is_the_spawning_threads(|cmd| cmd.spawn());
+}
+
+/// The same for a start-suspended program, whose exec is another call.
+///
+/// Mutant: the child clears its mask before its exec.
+#[skuld::test]
+fn a_start_suspended_programs_signal_mask_is_the_spawning_threads() {
+    assert_the_childs_mask_is_the_spawning_threads(|cmd| {
+        cmd.spawn_suspended_with(crate::SuspendMode::StartSuspended)
+            .and_then(|frozen| frozen.resume())
+    });
 }
 
 /// A start whose marker could not be installed warns of it with `spawn_lock` released, and starts.

@@ -1283,6 +1283,10 @@ impl Command {
     /// `-Zon-broken-pipe=error` or `=inherit` still gets that here, where std would pass the parent's
     /// disposition.
     ///
+    /// The call returns once the program has started or the child has ended.
+    ///
+    /// # Linux
+    ///
     /// No signal handler of this process runs in the child. A signal that reaches the child before the
     /// program starts acts as it would on the program, with two exceptions, for signals the calling thread
     /// does not block:
@@ -1294,10 +1298,18 @@ impl Command {
     /// If a signal ends the child, the spawn fails with an error that says the program never ran. In the
     /// last moment before the program starts it can instead succeed, and the child's wait reports the signal.
     ///
-    /// The call returns once the program has started or the child has ended. A child held up before that, by
-    /// a `SIGSTOP` or by a directory on a network mount that does not answer, holds up this call and every
-    /// other spawn of this process. The calling thread takes no signal meanwhile. In a program with no other
-    /// thread to take it, a `SIGTERM` acts only once the child has gone on or ended; `SIGKILL` works at once.
+    /// A child held up before the program starts, by a `SIGSTOP` or by a directory on a network mount that
+    /// does not answer, holds up this call and every other spawn of this process. The calling thread takes no
+    /// signal meanwhile. In a program with no other thread to take it, a `SIGTERM` acts only once the child
+    /// has gone on or ended; `SIGKILL` works at once.
+    ///
+    /// # macOS
+    ///
+    /// Until the program starts, the child has this process's signal handlers and the calling thread's signal
+    /// mask. A signal that this process catches and the mask does not block runs that handler in the child,
+    /// and the program does not see it. A stop signal at its default stops the child. A child held up before
+    /// the program starts, by a stop or by a directory on a network mount that does not answer, holds up this
+    /// call and no other spawn.
     ///
     /// # Errors
     ///

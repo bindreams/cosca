@@ -5,7 +5,8 @@
 //!
 //! 1. macOS: the move of the status channel, which reads the child's unique id and
 //!    sends both over the gate (`fork_spawn`'s `MoveStep`), before any `dup2` can replace the gate. Nothing may
-//!    exec before it: until the id has come, the parent knows the child by what an exec changes;
+//!    exec before it: until the id has come, the parent tells the child from a
+//!    stranger with its pid by the id of the process that forked it, which an exec takes again;
 //! 2. the `dup2`s of stdio (0 to 2);
 //! 3. enter the child's directory (`child::spawn::enter_in_child`);
 //! 4. the new process group (`setpgid`), then `SIGPIPE` back to its default, in std's order;
@@ -283,8 +284,8 @@ impl InChild {
     }
 }
 
-/// macOS: registers `steps` on `cmd` as a hook of std's, for a test that needs a process that holds a marker and
-/// itself holds `spawn_lock`, which the core's start takes. The hook owns every descriptor the steps hold, so
+/// macOS: registers `steps` on `cmd` as a std hook, for a test that holds `spawn_lock` while it spawns a marker
+/// holder, which the core's start (it takes the lock) cannot do. The hook owns every descriptor the steps hold, so
 /// they stay open for as long as `cmd` does.
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) fn register_alone(cmd: &mut std::process::Command, mut steps: InChild) {

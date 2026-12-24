@@ -5,8 +5,8 @@
 //! A failed search is the launch's error, before any clone or child.
 //!
 //! [`Exec`] is an invocation whose program is that file, and the only thing a [`Program`] is made from.
-//! Every launch takes one: the core's [`Program`] (every spawn) and the elevation shim's. [`Program`] is
-//! what the child's exec is given, built in the parent so that the child allocates nothing;
+//! Every launch takes one. [`Program`] is what the exec of the core's child is given, built in the parent so
+//! that the child allocates nothing;
 //! `Program::exec` is the exec, in `program/{linux,macos}.rs`. Neither retries an `ENOEXEC` through `/bin/sh`.
 
 use std::ffi::{CString, NulError, OsStr, OsString};

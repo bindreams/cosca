@@ -264,9 +264,9 @@ fn a_distant_high_target_does_not_inflate_every_other_temporary_past_a_tight_rli
 /// just closed its own fd 2 and the source is the next thing opened — must not be silently
 /// repointed to the stderr pipe the child's stdio plan `dup2`s onto fd 2. That plan runs before the
 /// fd map's, so without a parent-side relocation, the map's later `dup2(2, 3)` would duplicate the
-/// stderr pipe (now sitting at fd 2) instead of the mapping's actual source. Reproduces the bug
-/// measured on tokio: `close(2)`, `stderr(pipe())` + `fd(3, null)` delivered the stderr pipe's bytes
-/// through fd 3 instead of the mapping's real source.
+/// stderr pipe (now sitting at fd 2) instead of the mapping's actual source. With `close(2)`,
+/// `stderr(pipe())` + `fd(3, null)`, that delivers the stderr pipe's bytes through fd 3 instead of the
+/// mapping's real source.
 ///
 /// Mutant: the relocation above stdio is dropped.
 #[skuld::test]

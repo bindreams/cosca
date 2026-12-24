@@ -376,8 +376,8 @@ fn spawn_reported<S: Start>(
     // racing this one via a path outside cosca's own spawn functions) that no local code can close. It is
     // let go in between only for a spawn that has no marker.
     //
-    // macOS has one route: the start (`fork_spawn::start`) builds the child's box from the unique id the
-    // child sends before its moved channel.
+    // The macOS start (`fork_spawn::start`) builds the child's box from the unique id the child sends before
+    // its moved channel.
     #[cfg(target_os = "macos")]
     let (mut prepared, pid, owned, unique, parent_ends) = {
         debug_assert!(
@@ -410,8 +410,6 @@ fn spawn_reported<S: Start>(
         }
         let on_failure = fork_spawn::OnFailure { policy, elevation };
         let (child, prepared) = fork_spawn::start(&program, steps, prepared, kernel, own, on_failure, guard)?;
-        #[cfg(test)]
-        fault::run_at(fault::SpawnPoint::BeforeAdopt, child.pid);
         (prepared, child.pid, child.owned, child.unique, parent_ends)
     };
     // Linux clones the child with its pidfd and reads its status channel; see `fork_spawn`. The clone is
@@ -928,8 +926,8 @@ fn holders_swept(failed: Option<&Error>) -> String {
 ///
 /// # Waiting
 ///
-/// This blocks while a spawn on another thread holds the lock, which can last until that spawn's child has
-/// reached its `exec`. While you hold the guard, every cosca spawn in the process may wait for you, so do
+/// This blocks while a spawn on another thread holds the lock. On Linux that can last until that spawn's
+/// child has reached its `exec`. While you hold the guard, every cosca spawn in the process may wait for you, so do
 /// not wait for anything under it, above all not for a thread that spawns through cosca.
 ///
 /// In async code, take the guard and start the program in one `tokio::task::spawn_blocking` closure, and do
@@ -1987,8 +1985,6 @@ pub(crate) mod fault {
         static BEFORE_IDENTITY: crate::oneshot_hook::OneShotHook = const { crate::oneshot_hook::OneShotHook::new() };
         static BEFORE_ATTACH: crate::oneshot_hook::OneShotHook = const { crate::oneshot_hook::OneShotHook::new() };
         static AFTER_IDENTITY_READ: crate::oneshot_hook::OneShotHook = const { crate::oneshot_hook::OneShotHook::new() };
-        #[cfg(target_os = "macos")]
-        static BEFORE_ADOPT: crate::oneshot_hook::OneShotHook = const { crate::oneshot_hook::OneShotHook::new() };
         static TEARDOWN_REAPS: std::cell::RefCell<Option<Vec<TeardownReap>>> = const { std::cell::RefCell::new(None) };
     }
 
@@ -2087,9 +2083,6 @@ pub(crate) mod fault {
         /// Right after the spawn read the child's identity, before it checks the read against the
         /// child's handle.
         AfterIdentityRead,
-        /// macOS: right after the start returned the child, in the box its unique id built.
-        #[cfg(target_os = "macos")]
-        BeforeAdopt,
     }
 
     fn hook_at(point: SpawnPoint) -> &'static std::thread::LocalKey<crate::oneshot_hook::OneShotHook> {
@@ -2097,8 +2090,6 @@ pub(crate) mod fault {
             SpawnPoint::BeforeIdentity => &BEFORE_IDENTITY,
             SpawnPoint::BeforeAttach => &BEFORE_ATTACH,
             SpawnPoint::AfterIdentityRead => &AFTER_IDENTITY_READ,
-            #[cfg(target_os = "macos")]
-            SpawnPoint::BeforeAdopt => &BEFORE_ADOPT,
         }
     }
 

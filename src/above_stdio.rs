@@ -102,9 +102,8 @@ pub(crate) fn dup_avoiding(fd: RawFd, forbidden: &[RawFd]) -> io::Result<RawFd> 
         // `close` can also report `EINTR` for the same reason (the kernel maps a restarted signal
         // to `EINTR` after the slot is already cleared). `fd_map`'s `fd` is any caller-supplied
         // `Stdio::from_file`, so it can live on either. Treating that as fatal — worse, as a
-        // `debug_assert!`ed logic bug — would panic `fd_map`'s post-fork child on a `close` that
-        // did exactly what it was asked; std aborts a panicking child silently, so `spawn()` would
-        // then wrongly return `Ok` for a child that never reached `exec`.
+        // `debug_assert!`ed logic bug — would panic `fd_map`'s post-fork child, which may not
+        // panic, on a `close` that did exactly what it was asked.
         let _ = unsafe { libc::close(tmp) };
         min = tmp
             .checked_add(1)

@@ -73,7 +73,7 @@ use super::in_child::InChild;
 /// The vacated original number is deliberately NOT freed at this point: it stays open, owned by
 /// the `Plan` (see `Plan::_retired`), until `steps` drops, which the spawn does right after the fork.
 /// So nothing the spawn opens in between lands on that number, where the child's stdio `dup2`s would
-/// replace it. The core's status channel does not depend on this: it is moved above stdio itself.
+/// replace it.
 pub(crate) fn install(steps: &mut InChild, mut mappings: BTreeMap<RawFd, OwnedFd>) -> io::Result<()> {
     if mappings.is_empty() {
         return Ok(());

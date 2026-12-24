@@ -181,7 +181,7 @@ In order:
      read, kill and reap of the child goes through it, the identity check
      (`resolve_identity`) and the cgroup placement probe's child included. Linux: in
      `fork_spawn`, over the pidfd the clone gave it, for every arm. macOS:
-     from the unique id the child sends, once the wait for its moved status channel has ended
+     from the unique id the child sends, once the wait for the channel's move has ended
      (`fork_spawn/macos.rs`). Windows: right after the
      process is created, a UAC launch right after `ShellExecuteEx` returns. One look
      is by number alone, through `exit_only::Target`, before the unique id is known: that of the macOS
@@ -238,9 +238,7 @@ In order:
        pid, so it is not collected. A child sends its id before anything else, so it does not arrive
        when the child's `proc_pidinfo` is refused (after this process's own read, before the fork,
        was granted), when the child is killed before that send or the send fails, or when this
-       process cannot read the gate, or look at the child's exit, before it has the id. A refused
-       kqueue leaves no such child: the kqueues are made before the fork, so it fails the spawn with
-       no child.
+       process cannot read the gate, or look at the child's exit, before it has the id.
      - A child with no id that may have started, and is a contained root with an fd marker, has the
        marker's holders swept and waited for, the child among them when it held the marker. Its fate
        is `Killed` only if the sweep's kill and wait succeeded with the child among the holders;

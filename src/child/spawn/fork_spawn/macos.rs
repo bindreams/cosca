@@ -7,8 +7,8 @@
 //! child's exit ([`await_move`]), and then for the moved channel's end, which only the exec or the child's exit
 //! closes ([`ExecWait`]). The exec ([`Program::exec`]) is an `execve`, after which the program runs, or a
 //! start-suspended program's `posix_spawn(SETEXEC | START_SUSPENDED)`, which stops it before its first
-//! instruction. The start does not ask which: with the child's id in hand, a channel it cannot read through to
-//! its end fails the start of either as one that may have started, and the child is ended.
+//! instruction. With the child's id in hand, a channel that cannot be read to its end fails either start as one
+//! that may have started, and the child is ended.
 //!
 //! The id is in hand once the message's first eight bytes are, whatever the child did after it sent them. A
 //! child whose id came is in a box ([`ArmedChild::adopt`]) and torn down through it; if its program may have
@@ -241,31 +241,17 @@ pub(in crate::child::spawn) fn start_via(
         unique.is_some() || !matches!(outcome, MoveOutcome::Moved | MoveOutcome::Failed(MoveFailed::Truncated)),
         "the child's id comes before its channel"
     );
-    let why = match (outcome, unique) {
+    // Why the start cannot be followed, and the child's box and id if the id came.
+    let (cause, held) = match (outcome, unique) {
         (MoveOutcome::Moved, Some(unique)) => {
             let owned = adopt(armed, unique, elevation);
-            return match crate::os_process::drive::run_until_done(&mut ExecWait::new(status, pid)) {
-                Ok(Ok(Execed::Started)) => Ok((Started { pid, owned, unique }, prepared)),
-                Ok(Err(cause)) => Err(not_started(owned, cause, policy)),
-                Ok(Ok(Execed::Garbled(e))) => Err(swept_and_torn_down(
-                    owned,
-                    pid,
-                    unique,
-                    Error::Io(io_context(GARBLED, e)),
-                    prepared,
-                    policy,
-                    &mut Diagnosis::default(),
-                )),
-                Err(e) => Err(swept_and_torn_down(
-                    owned,
-                    pid,
-                    unique,
-                    e,
-                    prepared,
-                    policy,
-                    &mut Diagnosis::default(),
-                )),
+            let cause = match crate::os_process::drive::run_until_done(&mut ExecWait::new(status, pid)) {
+                Ok(Ok(Execed::Started)) => return Ok((Started { pid, owned, unique }, prepared)),
+                Ok(Err(cause)) => return Err(not_started(owned, cause, policy)),
+                Ok(Ok(Execed::Garbled(e))) => Error::Io(io_context(GARBLED, e)),
+                Err(e) => e,
             };
+            (cause, Some((owned, unique)))
         }
         (outcome @ (MoveOutcome::Settled | MoveOutcome::ExitedUnmoved), unique) => {
             // The ready record comes after the move, so a channel that settled before it shows no exec ran.
@@ -282,23 +268,23 @@ pub(in crate::child::spawn) fn start_via(
             }
             return Err(leave_child_without_id(pid, cause, Unidentified::NeverStarted, policy));
         }
-        (MoveOutcome::Failed(why), Some(unique)) => {
-            let owned = adopt(armed, unique, elevation);
-            return Err(swept_and_torn_down(
-                owned,
-                pid,
-                unique,
-                why.error(),
-                prepared,
-                policy,
-                &mut Diagnosis::default(),
-            ));
-        }
-        (MoveOutcome::Failed(why), None) => why,
+        (MoveOutcome::Failed(why), unique) => (
+            why.error(),
+            unique.map(|unique| (adopt(armed, unique, elevation), unique)),
+        ),
         // Asserted above.
-        (MoveOutcome::Moved, None) => MoveFailed::Unknown(io::Error::other("it came without the child's unique id")),
+        (MoveOutcome::Moved, None) => {
+            let why = MoveFailed::Unknown(io::Error::other("it came without the child's unique id"));
+            (why.error(), None)
+        }
     };
-    Err(leave_child_without_id(pid, why.error(), unidentified(prepared), policy))
+    let Some((owned, unique)) = held else {
+        return Err(leave_child_without_id(pid, cause, unidentified(prepared), policy));
+    };
+    let mut why = Diagnosis::default();
+    Err(swept_and_torn_down(
+        owned, pid, unique, cause, prepared, policy, &mut why,
+    ))
 }
 
 /// The box of the child `armed` watches, whose unique id is `unique`, launched as `elevation` says.

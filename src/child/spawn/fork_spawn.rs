@@ -163,6 +163,10 @@ mod macos_tests;
 mod fork_spawn_tests;
 
 #[cfg(all(test, unix))]
+#[path = "fork_spawn/channel_number_tests.rs"]
+mod channel_number_tests;
+
+#[cfg(all(test, unix))]
 #[path = "fork_spawn/lookup_tests.rs"]
 mod lookup_tests;
 
