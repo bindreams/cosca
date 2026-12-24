@@ -22,9 +22,10 @@ mod getters;
 /// # The child's environment
 ///
 /// A Unix child gets this process's environment, read once by the spawn, with the [`env`](Command::env)
-/// calls applied in order. An `environ` entry with no `=` is not passed on. Of a name this process carries
-/// twice, the child gets every entry, in order, when nothing changes the environment; when an `env` call or
-/// the [nesting](Command::nesting) marker changes it, the child gets one entry per name, the last.
+/// calls applied in order. An `environ` entry with no `=` after its first byte is not passed on. When
+/// nothing changes the environment, the child gets every entry in this process's order, those of a name
+/// carried twice included. When an `env` call or the [nesting](Command::nesting) marker changes it, the
+/// child gets it in name order, and only the last entry of such a name.
 ///
 /// # Programs started without cosca
 ///

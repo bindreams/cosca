@@ -99,7 +99,7 @@ fn every_decision_comes_from_the_environment_the_spawn_read() {
 }
 
 /// A child whose environment nothing changes gets the reading as it is: every entry of a name it carries
-/// twice, in the reading's order. `env` prints its environment entry by entry.
+/// twice, in the reading's order.
 ///
 /// Mutants: the child gets one entry per name; the list is sorted.
 #[skuld::test]

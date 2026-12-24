@@ -2,8 +2,7 @@
 //! environment the spawn makes (`vars_os`), changed by the command's ops. The program lookup
 //! ([`super::program`]) and the child share it, so the `PATH` that is searched is the `PATH` the child has.
 //!
-//! The reading drops an `environ` entry with no `=`, so no Unix child gets one. [`child_env_over`] says
-//! which entries of a duplicated name a child gets.
+//! The reading drops an `environ` entry with no `=` after its first byte, so no Unix child gets one.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};

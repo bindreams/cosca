@@ -85,9 +85,7 @@ fn spawn_over(
     let env = windows_raw::spawn_env(cmd).not_started()?;
     // A Unix spawn reads this process's environment once, here: the elevation backend's `PATH`, the
     // nesting marker, the `PATH` searched and the child's environment are all made from this reading,
-    // so another thread's `set_var` is either wholly in it or wholly absent. Of a name it carries twice,
-    // a child gets every entry when nothing changes the environment, and the last when an env op or the
-    // nesting marker changes it.
+    // so another thread's `set_var` is either wholly in it or wholly absent.
     #[cfg(unix)]
     let inherited: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
     // Elevation runs BEFORE spawn_unelevated's std::mem::take(cmd.fds_mut()), so the
