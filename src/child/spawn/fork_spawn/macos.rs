@@ -421,6 +421,10 @@ pub(super) fn failed_kind(_pid: u32, kind: u8, value: u16, _context: FailureCont
 pub(super) fn not_spawned(error: SpawnError) -> Error {
     match error {
         SpawnError::Mask(errno) => mask_not_blocked(errno),
+        SpawnError::Thread(error) => Error::Io(io_context(
+            "starting the thread that accepts signals while the child is forked",
+            error,
+        )),
         SpawnError::Fork(errno) | SpawnError::Pipe(errno) => Error::Io(io::Error::from_raw_os_error(errno)),
     }
 }

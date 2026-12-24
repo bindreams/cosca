@@ -3,9 +3,31 @@
 //! A write to a pipe nobody reads raises no `SIGPIPE`, because `F_SETNOSIGPIPE` is set on each write end
 //! before its first write, and no write touches the child's signal state. The flag is the open file's, so a
 //! `dup2` of the descriptor has it too.
+//!
+//! # The companion thread
+//!
+//! The calling thread forks, since the child is a copy of the thread that forks, and blocks every signal around the
+//! fork. XNU gives a process's signal that no thread accepts to the oldest thread, for good: one that only the calling
+//! thread accepts would be lost if it came during the block. So a short-lived thread, the [`Companion`], accepts
+//! signals meanwhile. It inherits the calling thread's mask, and it is in the process's list of threads once
+//! `pthread_create` returns, so it needs no handshake before the block. XNU offers a signal to the threads in the
+//! order of their creation, so the companion gets only one that no other thread accepts.
+//!
+//! The main thread gets no companion. It is the oldest thread, so a signal that no thread accepts waits for it, and
+//! its restore of the mask delivers it. The handlers of a program with one thread thus stay on that thread.
+//!
+//! In the parent the mask is restored first, and only then does the companion end: the other way round, a signal
+//! between the two would find no thread that accepts it.
+//!
+//! One caller is not covered: a GCD worker. XNU passes over a worker while any other thread accepts, so the companion
+//! gets the worker's signals from its start to its end, and one given to it in the instant it ends can be lost. A
+//! worker's mask is reset after each work item, so a program that relies on a worker to take a signal loses signals
+//! between items already.
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 
 use super::{caught_action, set_ignore_in_child, CaughtAction, Handlers, Record, SpawnError};
 use crate::os_process::fork::CloneKind;
@@ -21,16 +43,25 @@ pub(super) unsafe fn errno() -> i32 {
 }
 
 /// What the fork does about signals: `mask` is the one to put back in the parent and in the child, every signal
-/// being blocked across the fork.
-#[derive(Clone, Copy)]
+/// being blocked across the fork. The child must not drop this: ending the companion is the parent's.
 pub(super) struct SignalPlan {
     mask: libc::sigset_t,
+    /// `None` on the main thread (module docs).
+    companion: Option<Companion>,
 }
 
 impl SignalPlan {
-    /// Blocks every signal across the fork, so none is delivered to the child before its reset.
+    /// Blocks every signal across the fork, so none is delivered to the child before its reset. The companion starts
+    /// first: it inherits the mask of that moment.
     pub(super) fn before_fork(_kind: CloneKind, handlers: Handlers) -> Result<SignalPlan, SpawnError> {
         let Handlers::Reset = handlers;
+        // SAFETY: only asks which thread calls.
+        let on_main_thread = unsafe { libc::pthread_main_np() } == 1;
+        let companion = if on_main_thread {
+            None
+        } else {
+            Some(Companion::start().map_err(SpawnError::Thread)?)
+        };
         // SAFETY: an all-zero set is valid, and `sigfillset` fills it.
         let every = unsafe {
             let mut every: libc::sigset_t = std::mem::zeroed();
@@ -38,14 +69,17 @@ impl SignalPlan {
             every
         };
         let mask = set_thread_mask(&every).map_err(SpawnError::Mask)?;
-        Ok(SignalPlan { mask })
+        Ok(SignalPlan { mask, companion })
     }
 
-    /// Puts the spawning thread's mask back, in the parent.
+    /// Puts the spawning thread's mask back, in the parent, and then ends the companion.
     pub(super) fn in_parent(self) {
         // Cannot fail: the block's call, which differs in the set alone, succeeded.
         let restored = set_thread_mask(&self.mask);
         debug_assert_eq!(restored.err(), None, "pthread_sigmask(SIG_SETMASK)");
+        // Only now that this thread accepts signals again: one that came between an earlier end and the restore would
+        // be lost.
+        drop(self.companion);
     }
 
     /// The reset, in the child: the handlers, then the mask. `Err` is the errno of the call that failed.
@@ -53,7 +87,7 @@ impl SignalPlan {
     /// # Safety
     ///
     /// Called only in the child of the fork.
-    pub(super) unsafe fn in_child(self) -> Result<(), i32> {
+    pub(super) unsafe fn in_child(&self) -> Result<(), i32> {
         // SAFETY: the caller's contract; `sigprocmask` is async-signal-safe, on a valid set.
         unsafe {
             reset_handlers()?;
@@ -65,8 +99,41 @@ impl SignalPlan {
     }
 }
 
+/// A thread that only accepts the signals its creator does, while the creator blocks them. Its drop ends it and waits
+/// for that, so a handler that ran on it has returned.
+struct Companion {
+    /// Nothing is sent: the thread ends when this end is dropped. `None` only during the drop.
+    until: Option<mpsc::Sender<()>>,
+    /// `None` only during the drop.
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Companion {
+    fn start() -> io::Result<Companion> {
+        let (until, ended) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("cosca-signals".into())
+            .spawn(move || _ = ended.recv())?;
+        Ok(Companion {
+            until: Some(until),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Companion {
+    fn drop(&mut self) {
+        drop(self.until.take());
+        if let Some(thread) = self.thread.take() {
+            let joined = thread.join();
+            debug_assert!(joined.is_ok(), "the companion only waits");
+        }
+    }
+}
+
 /// Sets the calling thread's mask to `set` and returns the replaced one. For the parent alone: the child may not
-/// call `pthread_sigmask`. `Err` is the errno.
+/// call `pthread_sigmask`. The parent may not call `sigprocmask`, which on XNU sets the mask of every thread. `Err`
+/// is the errno.
 fn set_thread_mask(set: &libc::sigset_t) -> Result<libc::sigset_t, i32> {
     // SAFETY: valid pointers to two sets, of which an all-zero one is valid.
     unsafe {

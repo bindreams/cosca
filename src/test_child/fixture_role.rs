@@ -65,6 +65,10 @@ static ROLES: &[&FixtureRole] = &[
     &super::fuse_server::ROLE,
     #[cfg(target_os = "macos")]
     &super::traced_orphan::ROLE,
+    #[cfg(target_os = "macos")]
+    &crate::child::spawn::fork_exec::signal_tests::platform::BESIDE_MAIN,
+    #[cfg(target_os = "macos")]
+    &crate::child::spawn::fork_exec::signal_tests::platform::ON_MAIN,
     #[cfg(windows)]
     &super::wm_close_gui::ROLE,
     #[cfg(windows)]

@@ -1338,6 +1338,10 @@ impl Command {
     /// child held up before the program starts, by a stop or by a directory on a network mount that does not
     /// answer, holds up this call and no other spawn.
     ///
+    /// While the child is forked, a signal that no thread but the calling one accepts runs its handler on a
+    /// short-lived thread of cosca's, which has ended when this call returns. If the calling thread is the main one,
+    /// the handler runs there, after the fork.
+    ///
     /// # Errors
     ///
     /// Every error says whether the program could have started; see [`Error::MayHaveStarted`].
