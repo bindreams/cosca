@@ -38,7 +38,7 @@ pub(crate) async fn exited_held(p: &dyn OsProcess, timeout: Option<Duration>) ->
 /// names.
 pub(crate) async fn exited_until(p: &dyn OsProcess, deadline: Option<std::time::Instant>) -> Result<bool, Error> {
     enter()?;
-    let mut wait = exit_wait(p, remaining(deadline))?;
+    let mut wait = exit_wait(p, remaining(deadline));
     Ok(matches!(run(&mut *wait, deadline).await?, RunOutcome::Done(())))
 }
 
