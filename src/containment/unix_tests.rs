@@ -914,11 +914,11 @@ fn a_refused_macos_group_listing_says_what_the_send_reached() {
 }
 
 /// What two passes of one kill find of a member makes one outcome, whatever pair it is: a pass that could not assess
-/// the member changes nothing an earlier one told, any other tells what holds now, and a delivered kill stays the
-/// member's outcome, so that the wait looks for its exit.
+/// the member changes nothing an earlier one told, any other tells what holds now, and a delivered kill and an exit
+/// are final: the wait looks for the exit after a delivered kill, and an exit cannot be undone.
 ///
 /// Mutants: a later "not assessed" overwrites each of the others; a later outcome never replaces "not assessed"; a
-/// member found ended after its kill was delivered is not waited for.
+/// member found ended after its kill was delivered is not waited for; a refusal, or a delivered kill, replaces an exit.
 #[skuld::test]
 fn two_passes_make_one_outcome_of_a_member() {
     use super::MemberOutcome::{self, Delivered, Ended, NotAssessed, Refused};
@@ -942,8 +942,9 @@ fn two_passes_make_one_outcome_of_a_member() {
         (Delivered, Ended, ("delivered", None)),
         (Delivered, refused(2), ("delivered", None)),
         (Delivered, unassessed(2), ("delivered", None)),
-        (Ended, Delivered, ("delivered", None)),
+        (Ended, Delivered, ("ended", None)),
         (Ended, Ended, ("ended", None)),
+        (Ended, refused(2), ("ended", None)),
         (Ended, unassessed(2), ("ended", None)),
         (refused(1), Delivered, ("delivered", None)),
         (refused(1), Ended, ("ended", None)),

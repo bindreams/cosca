@@ -178,12 +178,13 @@ impl MemberOutcome {
         MemberOutcome::NotAssessed(Arc::new(cause))
     }
 
-    /// Takes in what a later look at the same process found. One that could not assess it says nothing against what an
-    /// earlier one found, and a delivered `SIGKILL` stays so: the kill's wait looks for the exit.
+    /// Takes in what a later look at the same process found. A delivered `SIGKILL` and an exit are final: the kill's
+    /// wait looks for the exit after the one, and nothing undoes the other. A look that could not assess the process
+    /// says nothing against an earlier refusal.
     pub(super) fn update(&mut self, later: MemberOutcome) {
         use MemberOutcome::{Delivered, Ended, NotAssessed, Refused};
         match (&*self, &later) {
-            (Delivered, _) | (Ended | Refused(_), NotAssessed(_)) => {}
+            (Delivered | Ended, _) | (Refused(_), NotAssessed(_)) => {}
             _ => *self = later,
         }
     }
