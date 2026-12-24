@@ -5,10 +5,10 @@
 //! returns 0 as soon as one `group_send_sig_info` succeeds (`kernel/signal.c`,
 //! `__kill_pgrp_info`), and xnu returns `nfound > 0 ? 0 : (posix ? EPERM : ESRCH)`
 //! (`bsd/kern/kern_sig.c`, `killpg1`). So a group holding one member we may signal and one we
-//! may not reports plain success while the second keeps running — measured on both
-//! (this file's Background in the plan). Darwin's undocumented third `kill` argument does not
-//! help: it only chooses which errno labels `nfound == 0`, returning `ESRCH` for a live
-//! unsignalable group exactly as it does for an all-zombie one (measured, macOS 26.5.2).
+//! may not reports plain success while the second keeps running — measured on both.
+//! Darwin's undocumented third `kill` argument does not help: it only chooses which errno labels
+//! `nfound == 0`, returning `ESRCH` for a live unsignalable group exactly as it does for an
+//! all-zombie one (measured, macOS 26.5.2).
 //!
 //! So the group's actual membership decides (see `converge` below), and this module owns the
 //! listing: `proc_listpids(PROC_PGRP_ONLY)` on macOS, `/proc` on Linux.
@@ -122,12 +122,10 @@ pub(crate) enum GroupState {
     /// listing saw, and were not reached — the tree is still up. `SIGKILL` delivered
     /// successfully is not itself proof of death (a member wedged in uninterruptible sleep on
     /// a hung mount can accept `SIGKILL` and still not have exited yet) — this is an inherent
-    /// limitation of any `kill(2)`-based mechanism, present before this fix and after it;
-    /// closing it needs a bounded wait with a caller-supplied timeout, a distinct API-shape
-    /// addition. `unassessable` carries any OTHER member whose state could not be determined
-    /// at all — never silently dropped just because a confirmed refuser already settles the
-    /// overall verdict; a caller reading the error should learn the group's true state may be
-    /// WORSE than `refused` alone says, not just that one member refused.
+    /// limitation of any `kill(2)`-based mechanism. `unassessable` carries any OTHER member whose
+    /// state could not be determined at all — never silently dropped just because a confirmed
+    /// refuser already settles the overall verdict; a caller reading the error should learn the
+    /// group's true state may be WORSE than `refused` alone says, not just that one member refused.
     Refused {
         refused: Vec<(RawPid, Arc<Error>)>,
         unassessable: Vec<(RawPid, Arc<Error>)>,
@@ -322,8 +320,7 @@ fn classify_member(liveness: Liveness, attempt: impl FnOnce() -> Option<MemberOu
 /// What signal 0 to the member `pid` by `sys` says of it, for the pass's signal.
 ///
 /// `EPERM` and only `EPERM` classifies as a confirmed refusal; every other unexpected errno is
-/// not assessed — conservative, and consistent with every other "not EPERM/ESRCH"
-/// disposition in this module.
+/// not assessed.
 ///
 /// **`SIGCONT`.** The kernel takes one from any process of the target's session, whoever owns it, and
 /// gives signal 0 no such exception. So where the group's `SIGCONT` went to `pid` ([`Delivery`]), the
@@ -343,17 +340,12 @@ fn probed(pass: &Pass<'_>, pid: RawPid, sys: super::Sys<'_>) -> MemberOutcome {
             if pass.signal == Signal::SIGCONT && took_sigcont(pid, pass.pgid, pass.delivery) {
                 return MemberOutcome::Delivered;
             }
-            // The expected, common case for a genuine refuser — logged at debug (not warn),
-            // but logged: every other "member did not clear" branch in this module records
-            // its cause, and this is the one that produces the primary, expected outcome of
-            // the whole feature (a confirmed refusal), so it should be no less traceable.
+            // The common case for a genuine refuser, so not a warn.
             log::debug!("containment::unix::group: signal 0 to pid {pid} refused: EPERM");
             MemberOutcome::refused(Error::Io(e.into()))
         }
         Err(e) => {
-            // Neither EPERM nor ESRCH: genuinely anomalous. Not evidence of a refusal, and
-            // not evidence the tree came down either — the conservative "we don't know"
-            // answer, not a guess in either direction.
+            // Evidence neither of a refusal nor of an exit.
             log::warn!(
                 "containment::unix::group: signal 0 to pid {pid} answered {report}, neither EPERM nor ESRCH",
                 report = crate::error::Report(&e)
@@ -616,7 +608,7 @@ fn second_look(kernel: &dyn Kernel, id: ProcessId, pgid: i32) -> SecondLook {
 /// microseconds later still answers `EPERM` (measured — a foreign-uid zombie answers identically to a
 /// foreign-uid live refuser), so without this re-check a member that finished dying mid-teardown would
 /// be misreported as a survivor. A member that has left the group is outside the tree, and is no
-/// survivor either. Only a refusal is re-checked: no other outcome claims a definite, still-running refuser.
+/// survivor either. Only a refusal is re-checked.
 ///
 /// The group is read after the probe's session read. A group lies inside one session, so a member still
 /// in it then was in the group's session at that read.
@@ -657,37 +649,30 @@ fn reconfirm_refusal(
     }
 }
 
-/// List `pgid` once, classify every member, and decide the group's verdict. See this task's
-/// design note above for why there is exactly one listing pass, and why `SIGKILL` resends the
-/// real signal while every other signal (a cooperative stop of the caller's choice) only probes. Runs
-/// the loop to completion — a member that is `NotAssessed` does NOT short-circuit the pass:
+/// List `pgid` once, classify every member, and decide the group's verdict. Runs the loop to
+/// completion — a member that is `NotAssessed` does NOT short-circuit the pass:
 /// on the `SIGKILL` path `converge` is the delivery mechanism itself, so cutting the loop
 /// short would silently skip signalling every member listed after it. `decide` (below) is
 /// what turns the fully-accumulated result into one verdict.
 ///
 /// A pid excluded from the `SIGKILL` resend (see `excluded_from_sigkill_resend`, just below)
 /// is `NotAssessed`, NOT `Ended`: it was never actually reached, so folding it into
-/// "not a survivor" would manufacture the same false-`Ok` #61 exists to eliminate, just for
-/// this pid specifically.
+/// "not a survivor" would manufacture a false `Ok`.
 ///
 /// **The group's number, and each resend.** The listing names members by `pgid`, a number that
 /// stays the root's group only while the group has a member: on Linux 6.9+ the root's pidfd shows
 /// that exactly, and elsewhere the root's state stands in for it (unreaped). Each `SIGKILL` resend
 /// and each probe checks the root ([`check_number`]) first. A `SIGKILL` resend opens the
 /// member by its identity before that check (see `containment::unix`'s module doc); a member that cannot be opened
-/// is unassessable and not signalled. A
-/// probe checks the root, then opens the member by its identity and goes through that handle; on macOS, where signal 0
-/// goes by number, the identity is read right before the probe. A member
-/// whose root check fails is unassessable and not signalled; on
+/// is unassessable and not signalled. A member whose root check fails is unassessable and not signalled; on
 /// 6.9+, once the group has no member left, it is in another group that took the number, and is not
 /// a survivor. A change between a check and the send is not seen: the window `Child::kill_tree`
 /// documents.
 ///
 /// A [`numbered`](Listing::numbered) member is reached after the others, by its number ([`os::reach_numbered`]).
 ///
-/// A `SIGKILL` pass records in `killed` what it found of each member that has an identity, and names there each one the
-/// resend was delivered to, for the kill's wait: a numbered one whose pidfd tells no identity by its number in the
-/// group. The verdict is of this pass alone.
+/// A `SIGKILL` pass records its outcomes in `killed` ([`KillReach`](super::KillReach)). The verdict is of this pass
+/// alone.
 ///
 /// **The root** is judged by its own handle. For a `SIGKILL` it is passed
 /// over here: [`settle_root`] reads its group and resends to it. The window above covers it too: a root that moves

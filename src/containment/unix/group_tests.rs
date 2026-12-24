@@ -232,9 +232,8 @@ fn state_of_an_all_zombie_group_is_cleared() {
 
 /// `classify_member`'s pure decision. Only `Liveness::Dead` skips the attempt (a panicking
 /// closure proves it); `Alive` AND `Unknown` both proceed to `attempt()` and take its
-/// answer — the fix for a guard-then-do inversion review caught
-/// (`classify_member`'s own doc comment has the full account). An attempt that cannot say still needs
-/// a real permission-denying host (`hidepid`) to construct for real; exercised here directly.
+/// answer. An `Unknown` liveness needs a permission-denying host (`hidepid`) to occur live, so it is
+/// passed in directly.
 #[skuld::test]
 fn classify_member_is_total_over_liveness_and_the_attempts_answer() {
     use super::{classify_member, MemberOutcome};
@@ -1148,7 +1147,7 @@ fn a_probes_answer_is_the_members_outcome() {
     assert!(matches!(reaped, MemberOutcome::Ended), "reaped: {reaped:?}");
 }
 
-/// Passes of one kill over a live member: the kill's record holds one outcome of it, the strongest told so far. A
+/// Passes of one kill over a live member: the kill's record holds one outcome of it. A
 /// refusal stands over a later pass that cannot assess the member, and gives way to a later delivery; the wait is then
 /// for that member, once. Each pass's own verdict is of that pass alone.
 ///

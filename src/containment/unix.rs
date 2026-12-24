@@ -173,14 +173,13 @@ pub(crate) fn set_session(steps: &mut crate::child::spawn::in_child::InChild) {
 #[derive(Debug, Default)]
 pub(crate) struct KillReach {
     /// What was found of each member, the root left out, in the order they were first reached: one entry per name,
-    /// whatever number of passes looked at it ([`MemberOutcome::update`]). A member with no identity (Linux) has one
-    /// only where its resend was delivered or found its exit begun, by its number in the group.
+    /// whatever number of passes looked at it ([`MemberOutcome::update`]). A member listed with no identity (Linux)
+    /// has one only where its resend was delivered ([`group`]'s `Handle::name`).
     outcomes: Vec<(MemberName, MemberOutcome)>,
     /// Where in `outcomes` each name is.
     places: std::collections::HashMap<MemberName, usize>,
-    /// The root's pid, and what was found of it: one entry too, whatever number of passes looked at it. A field of its
-    /// own, since its owner waits for it, and the kill's wait for the members alone. `None`: it is outside the group, or
-    /// was not looked at, so it is neither killed nor waited for.
+    /// The root's pid, and what was found of it: one entry too, whatever number of passes looked at it. Apart
+    /// from `outcomes`: its owner waits for it, not the kill's wait. `None`: outside the group, or not looked at.
     pub(crate) root: Option<(RawPid, MemberOutcome)>,
 }
 

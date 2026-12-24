@@ -47,17 +47,12 @@ impl Handle {
     /// Re-verifies that the pid still names the SAME process, and probes it with `kill(pid, 0)`. macOS has no handle
     /// that signal 0 goes through.
     ///
-    /// **The identity check and the probe are two separate syscalls — a narrowed, not eliminated,
-    /// race.** A pid recycled between the listing and this call is not "never mistakenly probed":
-    /// the re-verify and the `kill(2)` below are non-atomic, so a recycle in THAT gap (not the
-    /// earlier, listing-to-here gap the re-verify closes) is still possible, as it is for the session
-    /// read after the probe. Neither sends a signal, so a recycled pid causes a misreport at worst.
+    /// The re-verify and the `kill` are not atomic: a pid recycled between them, or before the later session read, is
+    /// misreported. Neither sends a signal.
     pub(super) fn probe(&self, pass: &Pass<'_>) -> Option<MemberOutcome> {
         use crate::identity::Resolved;
         let pid = self.pid();
-        // The listing named the root's group only while the group's number is still the root's: the
-        // root's check proves it. The member's identity check, after it and right before the `kill`,
-        // guards the probe by the member's pid.
+        // Root first: the listing is the root's group only while the number is still the root's.
         if let Err(stopped) = root_check_before_send(pass.root, pid, None) {
             return stopped;
         }
@@ -76,10 +71,7 @@ impl Handle {
             Resolved::Unknown => return Some(MemberOutcome::not_assessed(unread(pid, cause))),
         }
         let Some(target) = crate::identity::probe::signal_target(pid) else {
-            // Defence in depth: a kernel-reported pid is never 0 or overflowing, so this should be
-            // unreachable. Logged loudly if it ever is, and treated as unassessable rather than
-            // (wrongly) cleared — the conservative direction, matching every other "should never
-            // happen" branch in this module.
+            // Unreachable: a kernel-reported pid is never 0 or overflowing.
             log::warn!("containment::unix::group: pid {pid} is not a single-process signal target");
             return Some(MemberOutcome::not_assessed(Error::Unassessable {
                 detail: "it is not a single-process signal target".to_owned(),
