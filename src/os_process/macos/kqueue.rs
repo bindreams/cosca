@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue as NixKqueue};
 
+use crate::above_stdio::FIRST_ABOVE_STDIO;
 use crate::error::Error;
 
 /// The longest timeout ONE `kevent` call is armed with: `i32::MAX` seconds (~68 years). XNU's
@@ -230,6 +231,22 @@ fn receipt_error(errno: i64) -> Error {
 impl Kqueue {
     pub(crate) fn new() -> Result<Self, Error> {
         NixKqueue::new().map(Kqueue).map_err(|e| Error::Io(e.into()))
+    }
+
+    /// A kqueue at 3 or above, clear of the stdio slots.
+    ///
+    /// nix's `Kqueue` cannot be built from an `OwnedFd`, so [`above_stdio`](crate::above_stdio::above_stdio)
+    /// cannot move one. This makes kqueues until one is clear and drops the others, each of which
+    /// holds its slot until then, so each try takes another slot.
+    pub(crate) fn above_stdio() -> Result<Self, Error> {
+        let mut in_slots = Vec::new();
+        loop {
+            let kq = Self::new()?;
+            if kq.as_raw_fd() >= FIRST_ABOVE_STDIO {
+                return Ok(kq);
+            }
+            in_slots.push(kq);
+        }
     }
 
     /// Applies one `EV_RECEIPT` change; a receipt whose `data` is an errno is that error.

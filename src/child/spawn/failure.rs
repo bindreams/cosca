@@ -19,15 +19,8 @@ pub(crate) enum SpawnFailure {
     /// The program did not start, and cosca has proved it.
     NotStarted(Error),
     /// As [`NotStarted`](Self::NotStarted), after the spawn created a child it held and dealt with:
-    /// `fate` is what became of it. Linux (a child ended before `exec`) and Windows (a child still
-    /// suspended) produce it.
-    #[cfg_attr(
-        not(any(target_os = "linux", windows)),
-        allow(
-            dead_code,
-            reason = "only the Linux and Windows spawns hold a child they prove never ran"
-        )
-    )]
+    /// `fate` is what became of it. Linux and macOS (a child of the fork-exec core ended before `exec`)
+    /// and Windows (a child still suspended) produce it.
     NotStartedWithChild {
         /// What failed.
         cause: Error,
@@ -297,7 +290,6 @@ impl SpawnFailure {
 
     /// The error and fate of a failure that answered that the program did not start and that the
     /// spawn dealt with a child it held; panics otherwise.
-    #[cfg(target_os = "linux")]
     #[track_caller]
     pub(crate) fn expect_not_started_with_child(self) -> (Error, ChildFate) {
         match self {
@@ -307,10 +299,6 @@ impl SpawnFailure {
     }
 
     /// The error of a failure that answered that the program did not start; panics otherwise.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "only the Linux spawn's tests take a not-started failure apart")
-    )]
     #[track_caller]
     pub(crate) fn expect_not_started(self) -> Error {
         match self {

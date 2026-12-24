@@ -1219,6 +1219,43 @@ fn unix_session_child_is_own_session_leader() {
     );
 }
 
+/// macOS: a `Strongest` child leads a process group of its own, which its tree's kill reaches, and an
+/// uncontained one stays in this process's group. Each child blocks on its stdin, unreaped, so its pid
+/// is its own while it is looked at.
+///
+/// Mutant: `containment::prepare` asks for no process group.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_contained_child_leads_a_process_group_of_its_own() {
+    let pgid_of = |contain: bool| {
+        let mut cmd = common::command(common::Console::Hidden);
+        cmd.executable(testbin())
+            .args(["cosca_testbin", "tee-both"])
+            .stdin(Stdio::pipe())
+            .expect("stdin pipe")
+            .stdout(Stdio::null())
+            .expect("null stdout")
+            .stderr(Stdio::null())
+            .expect("null stderr");
+        if contain {
+            cmd.contain_with(cosca::ContainMode::Strongest);
+        }
+        let mut child = cmd.spawn().expect("spawn tee-both");
+        let pid = child.pid() as libc::pid_t;
+        // SAFETY: `getpgid` reads only its argument.
+        let pgid = unsafe { libc::getpgid(pid) };
+        drop(child.stdin());
+        assert_eq!(child.wait().expect("wait").code(), Some(0));
+        (pid, pgid)
+    };
+    let (pid, pgid) = pgid_of(true);
+    assert_eq!(pgid, pid, "a contained child leads its own process group");
+    // SAFETY: `getpgid(0)` reads this process's group.
+    let own = unsafe { libc::getpgid(0) };
+    let (_, pgid) = pgid_of(false);
+    assert_eq!(pgid, own, "an uncontained child stays in this process's group");
+}
+
 // TreeWalk containment =====
 
 /// `ContainMode::TreeWalk` kills the whole tree by identity. Deterministic

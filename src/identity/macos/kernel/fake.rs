@@ -82,6 +82,7 @@ pub(crate) struct FakeKernel<'a> {
     peeks: Rows<u32, io::Result<Option<Record>>>,
     consumes: Rows<u32, io::Result<Option<Record>>>,
     unique_infos: Rows<RawPid, UniqRead>,
+    live_parent_ids: Rows<RawPid, Result<u64, ReadErr>>,
     short_bsds: Rows<RawPid, Result<libc::proc_bsdshortinfo, ReadErr>>,
     bsd_infos: Rows<RawPid, Result<libc::proc_bsdinfo, ReadErr>>,
     kinfos: Rows<RawPid, KinfoAnswer>,
@@ -124,6 +125,7 @@ impl<'a> FakeKernel<'a> {
             peeks: Rows::new(),
             consumes: Rows::new(),
             unique_infos: Rows::new(),
+            live_parent_ids: Rows::new(),
             short_bsds: Rows::new(),
             bsd_infos: Rows::new(),
             kinfos: Rows::new(),
@@ -193,6 +195,16 @@ impl<'a> FakeKernel<'a> {
     /// a pid beforehand (a spawned child's) states the row from the spawn hook that knows it.
     pub(crate) fn state_unique_info(&self, pid: RawPid, answer: UniqRead) {
         self.unique_infos.push(pid, answer);
+    }
+
+    /// Every read of the id of the process that forked `pid` answers what `answer` says at that read.
+    pub(crate) fn on_every_live_parent_id(
+        self,
+        pid: RawPid,
+        answer: impl Fn() -> Result<u64, ReadErr> + Send + Sync + 'static,
+    ) -> Self {
+        self.live_parent_ids.push_every(pid, answer);
+        self
     }
 
     /// The next short BSD-info read of `pid` answers `answer`.
@@ -359,6 +371,7 @@ impl<'a> FakeKernel<'a> {
         self.peeks.spent()
             && self.consumes.spent()
             && self.unique_infos.spent()
+            && self.live_parent_ids.spent()
             && self.short_bsds.spent()
             && self.bsd_infos.spent()
             && self.kinfos.spent()
@@ -393,6 +406,13 @@ impl Kernel for FakeKernel<'_> {
         self.unique_infos.take(&pid).unwrap_or_else(|| {
             self.real(format_args!("a unique-id read of pid {pid}"))
                 .unique_info(pid)
+        })
+    }
+
+    fn live_parent_id(&self, pid: RawPid) -> Result<u64, ReadErr> {
+        self.live_parent_ids.take(&pid).unwrap_or_else(|| {
+            self.real(format_args!("a read of the id of the process that forked pid {pid}"))
+                .live_parent_id(pid)
         })
     }
 

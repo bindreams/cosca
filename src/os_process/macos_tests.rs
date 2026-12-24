@@ -1,21 +1,31 @@
 use std::os::unix::process::ExitStatusExt;
 use std::time::Duration;
 
-use super::{signal_by_token, ExitWatch, MacosProcess, SignalByTokenOutcome};
+use super::child::ChildKqueues;
+use super::{read_for_open, signal_by_token, ExitWatch, MacosProcess, SignalByTokenOutcome};
 use crate::child::spawn::identity_macos_tests::other_unique_id;
+use crate::child::spawn::spawn_lock;
 use crate::error::Error;
 use crate::identity::kinfo::kinfo_proc;
 use crate::identity::{
-    short_info, short_info_with_exit, FakeKernel, HostKernel, Kernel as _, ProcessId, ReadErr, UniqInfo, UniqRead,
+    own_unique_id, short_info, short_info_with_exit, FakeKernel, HostKernel, Kernel as _, ProcessId, ReadErr, UniqInfo,
+    UniqRead,
 };
+use crate::os_process::child::OsChild as _;
 use crate::os_process::drive::exited_held;
-use crate::os_process::{kill, open, terminate, Exit, OsProcess, OPEN_CONSEQUENCE};
+use crate::os_process::fork::{CloneKind, Fork};
+use crate::os_process::macos::fork::fork_libc;
+use crate::os_process::poll::is_readable;
+use crate::os_process::{kill, open, terminate, Exit, OsProcess, WaitFor, OPEN_CONSEQUENCE};
 use crate::send_log::Via;
 use crate::signal::{Sent, Sig};
 use crate::test_child::{wait_until_zombie, StdChild};
+use crate::test_groups::{tracer_group, Group};
 use crate::test_support::kill_and_two_graceful_signals;
+use crate::test_support::tracer::{self, Mode, Report, Tracee};
 use crate::wait::exit_only::macos_tests::unique_of;
-use crate::wait::macos::reap_registration;
+use crate::wait::exit_only::Reap;
+use crate::wait::macos::{drain_exit_events, reap_registration, TracerWatch};
 
 // ExitWatch =====
 
@@ -80,6 +90,102 @@ fn an_unfired_watch_is_a_recheck_only_where_xnu_may_withhold_the_exit() {
         assert_eq!(look, want, "pbsi_ppid {ppid}, pbsi_flags {flags:#x}");
     }
     assert!(kernel.all_rows_taken(), "each look read the record once");
+}
+
+// ChildKqueues =====
+
+/// A box's kqueues are made apart from the registrations on the pid, so the child may have exited by
+/// the time the pid is registered: the watch then reads exited.
+///
+/// Mutant: the `ESRCH` of the exit registration leaves a watch that has not fired.
+#[skuld::test]
+fn an_armed_watch_of_a_child_that_already_exited_reads_exited() {
+    let kqueues = ChildKqueues::new(&HostKernel).expect("the box's kqueues");
+    let pid = {
+        let _lock = spawn_lock();
+        // SAFETY: this thread holds `spawn_lock`, and the child calls `_exit` only.
+        match unsafe { fork_libc(CloneKind::Plain) }.expect("a fork") {
+            // SAFETY: as above.
+            Fork::Child => unsafe { libc::_exit(0) },
+            Fork::Parent(child) => child.pid as u32,
+        }
+    };
+    wait_until_zombie(pid);
+    let armed = kqueues.arm(HostKernel, pid).expect("register a zombie");
+    let look = armed.look(own_unique_id().expect("own id")).expect("look");
+    assert!(matches!(look, Exit::Exited), "the child has exited: {look:?}");
+    let read = read_for_open(&HostKernel, pid, OPEN_CONSEQUENCE)
+        .expect("read the zombie's unique id")
+        .expect("an unreaped zombie holds its pid");
+    let child = armed.adopt(read.unique_id);
+    assert!(matches!(child.try_reap().expect("reap"), Reap::Reaped(_)));
+}
+
+/// The descriptor a wait for the child's move blocks on turns readable at the child's exit, by the child's own
+/// `NOTE_EXIT`: a `SIGCHLD` of any child makes it readable too.
+///
+/// Mutant: the look lends a kqueue that does not get the child's `NOTE_EXIT`.
+#[skuld::test]
+fn an_armed_watch_turns_readable_at_the_childs_exit() {
+    let kqueues = ChildKqueues::new(&HostKernel).expect("the box's kqueues");
+    let (mut child, id) = blocker();
+    let armed = kqueues.arm(HostKernel, id.pid()).expect("register a live child");
+    let edge = match armed.look(own_unique_id().expect("own id")).expect("look") {
+        Exit::Running(WaitFor::Readable(edge)) => edge,
+        other => panic!("the child runs: {other:?}"),
+    };
+    let exited = || {
+        let (_reaped, exited) = drain_exit_events(&armed.watches.reap, id.pid(), &mut TracerWatch::default())
+            .expect("read the kqueue's events");
+        exited
+    };
+    assert!(!exited(), "the child runs");
+    drop(child.stdin.take());
+    // `NOTE_EXIT` precedes the zombie state, so the event is queued by now.
+    wait_until_zombie(id.pid());
+    assert!(is_readable(edge).expect("look"), "the child has exited");
+    assert!(exited(), "the child's exit is not among the events");
+}
+
+/// A live process this one did not fork, as one that took the child's pid before the watches were registered,
+/// shows the child gone. This process's own parent stands in for it.
+///
+/// Mutant: any live pid is a recheck.
+#[skuld::test]
+fn a_live_stranger_that_has_the_childs_pid_shows_the_child_exited() {
+    let kqueues = ChildKqueues::new(&HostKernel).expect("the box's kqueues");
+    // SAFETY: `getppid` has no preconditions.
+    let stranger = unsafe { libc::getppid() } as u32;
+    let armed = kqueues.arm(HostKernel, stranger).expect("register a live process");
+    let look = armed.look(own_unique_id().expect("own id")).expect("look");
+    assert!(matches!(look, Exit::Exited), "the stranger is not the child: {look:?}");
+}
+
+/// A child killed while a live tracer holds it has exited for the spawn's look, though XNU sends its
+/// `NOTE_EXIT` to the tracer alone and this process's `waitid` answers `ECHILD` until the hand-back. While it
+/// runs in the tracer's hands, the look is a recheck.
+///
+/// Mutants: the look waits for the hand-back; it compares the current parent, which is the tracer.
+#[skuld::test]
+fn a_dead_child_a_tracer_holds_has_exited_for_the_spawns_look(#[fixture(tracer_group)] _group: &Group) {
+    let own = own_unique_id().expect("own id");
+    let kqueues = ChildKqueues::new(&HostKernel).expect("the box's kqueues");
+    let (tracee, _) = tracer::spawn_tracee(Tracee::Plain);
+    let armed = kqueues.arm(HostKernel, tracee.pid()).expect("register a live child");
+    let mut helper = tracer::start(Mode::Hold).attach_shared(&tracee);
+    assert_eq!(helper.recv(), Report::Attached);
+    let look = armed.look(own).expect("look");
+    assert!(matches!(look, Exit::Recheck), "the held child runs: {look:?}");
+
+    tracee.kill().expect("kill");
+    assert_eq!(helper.recv(), Report::Exited);
+    let look = armed.look(own).expect("look");
+    assert!(matches!(look, Exit::Exited), "the held child is dead: {look:?}");
+
+    helper.signal();
+    assert_eq!(helper.recv(), Report::Reaped);
+    drop(helper);
+    tracee.wait().expect("the handed-back zombie is ours to reap");
 }
 
 // MacosProcess =====
@@ -1198,6 +1304,23 @@ fn esrch_at_the_reap_registration_adopts_a_running_child() {
         matches!(os.exited().unwrap(), Exit::Running(_)),
         "the exit watch registered on its own: the child runs"
     );
+    drop(stdin);
+}
+
+/// A reap registration refused with `ESRCH` leaves a reap kqueue that never fires for the child, so a
+/// look that finds it running is a recheck, never a wait on that kqueue.
+///
+/// Mutant: the refusal is not kept, so the look is `Running` on the reap kqueue.
+#[skuld::test]
+fn an_esrch_at_the_reap_registration_makes_a_running_look_a_recheck() {
+    use crate::os_process::child::{OsChild, TryObserveOutcome};
+
+    let (_child, stdin, _id, mac, kernel) = a_running_child_with_a_watch(|pid| {
+        FakeKernel::over(&HostKernel).on_subscribe_refused(reap_registration(pid), libc::ESRCH)
+    });
+    let look = mac.try_observe().expect("look");
+    assert!(matches!(look, TryObserveOutcome::Recheck), "{look:?}");
+    assert!(kernel.all_rows_taken(), "the reap registration consumed the refusal");
     drop(stdin);
 }
 

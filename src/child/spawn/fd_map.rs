@@ -48,9 +48,10 @@
 //! does — `dup2` returns `EBADF`, the checked closure returns that as an `io::Error`, and
 //! the spawn's child-to-parent error channel turns that into an ordinary `Err` from the spawn.
 //!
-//! On Linux that channel is the spawn core's (`child::spawn::fork_exec`), whose write end
-//! is kept off every `child_fd` (`InChild::mapped_fds`), so no mapping can replace it. On macOS
-//! it is std's own error pipe, with one known exception: std allocates it itself, inside `spawn()`,
+//! On the spawn core (`child::spawn::fork_exec`: every Linux spawn, and macOS's start-suspended one)
+//! that channel is the core's, whose write end is kept off every `child_fd` (`InChild::mapped_fds`),
+//! so no mapping can replace it. On macOS's std route it is std's own error pipe, with one known
+//! exception: std allocates it itself, inside `spawn()`,
 //! AFTER this module's own dup2 plan has already been built from the caller's `child_fd`s. Nothing
 //! here steers a `child_fd` away from whatever number that pipe's write end lands on. If a caller's
 //! `child_fd` equals that number, this module's own pass 2 dup2s the caller's mapping onto it —
@@ -79,10 +80,10 @@ use super::in_child::InChild;
 /// `EBADF`) spawn failure rather than a parent-side refusal.
 ///
 /// Before building the plan, relocates (in the parent, before any fork) any mapping whose
-/// `parent_fd` sits below fd 3, via `F_DUPFD_CLOEXEC(fd, 3)`. The reason differs by platform: on
-/// Linux the stdio plan (`Plan::stdio`) is the first step of the child, and its `dup2`s onto 0 to
-/// 2 would clobber a source left there before this plan ran; on macOS std's own stdio `dup2`s run
-/// before any `pre_exec` hook. That relocation is the only parent-side failure mode left: an
+/// `parent_fd` sits below fd 3, via `F_DUPFD_CLOEXEC(fd, 3)`. The reason differs by route: on
+/// the spawn core the stdio plan (`Plan::stdio`) is an early step of the child, and its `dup2`s onto 0
+/// to 2 would clobber a source left there before this plan ran; on macOS's std route std's own stdio
+/// `dup2`s run before any `pre_exec` hook. That relocation is the only parent-side failure mode left: an
 /// ordinary `Err` (e.g. `EMFILE`) if the duplicate itself cannot be made.
 ///
 /// The vacated original number is deliberately NOT freed at this point: it stays open, owned by
@@ -143,7 +144,6 @@ pub(super) struct Plan {
 impl Plan {
     /// The plan of the child's stdio: `mappings` put onto 0 to 2. Its sources may sit on any number,
     /// 0 to 2 included: pass 1 moves a source that sits on another mapping's number out of the way.
-    #[cfg(target_os = "linux")]
     pub(super) fn stdio(mappings: BTreeMap<RawFd, OwnedFd>) -> Plan {
         Plan::build(mappings, Vec::new())
     }
@@ -158,7 +158,6 @@ impl Plan {
     }
 
     /// Every child fd number the plan maps onto, ascending.
-    #[cfg(target_os = "linux")]
     pub(super) fn child_fds(&self) -> &[RawFd] {
         &self.child_fds
     }
