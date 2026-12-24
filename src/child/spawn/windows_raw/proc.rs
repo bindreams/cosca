@@ -19,6 +19,18 @@ use windows::Win32::System::Threading::{
 
 use crate::error::{win32_io_error, Error};
 
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn RtlAreLongPathsEnabled() -> u8;
+}
+
+/// Whether this process may use plain paths past `MAX_PATH`: its manifest opts in and the `LongPathsEnabled`
+/// policy is set.
+pub(crate) fn long_paths_enabled() -> bool {
+    // SAFETY: no arguments; reads this process's own state.
+    unsafe { RtlAreLongPathsEnabled() != 0 }
+}
+
 /// Read an exited process's status. Only valid after the handle has signaled. `pub(crate)`:
 /// `wait::exit_only` reads a signalled handle's code through the same seam.
 pub(crate) fn exit_status(handle: HANDLE) -> io::Result<ExitStatus> {

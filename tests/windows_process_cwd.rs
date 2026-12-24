@@ -33,6 +33,9 @@ fn probe(mode: &str, child: &str) -> String {
 /// on: `CreateProcessW` refuses a NULL `lpCurrentDirectory` inherited from it as
 /// `ERROR_INVALID_PARAMETER` (87), and the same directory passed explicitly as `ERROR_DIRECTORY`
 /// (267). It fails before any child runs, so the child's own manifest changes nothing.
+///
+/// From an ordinary directory such a process starts a program past `MAX_PATH` by its plain path. Mutant:
+/// the spawn does not ask whether this process may use long paths, so the child sees a `\\?\` name.
 #[skuld::test]
 fn no_route_spawns_from_a_long_cwd_even_when_long_path_aware() {
     let report = probe("long", env!("CARGO_BIN_EXE_cosca_testbin_image"));
@@ -44,6 +47,7 @@ fn no_route_spawns_from_a_long_cwd_even_when_long_path_aware() {
     );
     let expected = [
         "long_paths_enabled=true",
+        r"cosca_long_image=ok,module=<long>\image.exe",
         "set_plain=ok",
         "cosca_raw_aware=err=267",
         "null_cwd_aware=err=87",
@@ -73,7 +77,7 @@ fn a_verbatim_process_cwd_completes_a_relative_name_as_win32_does() {
         r"raw_tool=ok,image=<d>\tool.exe",
         r"raw_nested=ok,image=<d>\sub\tool.exe",
         r"exe_nested=ok,image=<d>\sub\tool.exe",
-        r"raw_sub=ok,cwd=<vd>\sub",
+        r"raw_sub=ok,cwd=<d>\sub",
         r"std_sub=ok,cwd=<vd>\sub",
         r"gfpn_rooted=\\t.exe",
         // Win32's floor on a verbatim drive cwd is after `\\?\`, not after the drive.
@@ -294,8 +298,7 @@ fn a_unc_current_dir_runs_there_and_a_verbatim_unc_cwd_completes_as_win32_does()
     let expected = [
         "cosca_unc_cwd=ok,cwd=<unc>",
         "std_unc_cwd=ok,cwd=<unc>",
-        "cosca_vunc_cwd=ok,cwd=<vd>",
-        // std runs a verbatim `current_dir` as its plain spelling; cosca passes it as written.
+        "cosca_vunc_cwd=ok,cwd=<unc>",
         "std_vunc_cwd=ok,cwd=<unc>",
         "set=ok",
         "cosca_rooted_cwd=err(InvalidInput)",

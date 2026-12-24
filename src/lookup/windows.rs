@@ -33,7 +33,7 @@ mod name;
 mod search;
 
 use drive_relative::DriveBase;
-use name::{name_kind, names_root, parse, refuse_nameless};
+use name::{name_kind, names_root, parse, refuse_nameless, refused};
 pub(crate) use name::{reject_unloadable_image, Name};
 use search::{check_base, rooted_on_device, search, ResolveInput};
 
@@ -634,7 +634,8 @@ impl<'a> DriveDirs<'a> {
     }
 }
 
-/// The longest `=X:` value Win32 uses, in UTF-16 units: `MAX_PATH` less its NUL.
+/// The longest plain path Win32 takes without long paths, and the longest `=X:` value it uses, in UTF-16
+/// units: `MAX_PATH` less its NUL.
 const MAX_PATH_UNITS: usize = 259;
 
 /// The name of the variable holding `drive`'s own current directory: `=Q:` for `Q:`.
@@ -705,6 +706,37 @@ fn full_path_name(path: &Path) -> Result<PathBuf, Error> {
     // already identifies the call for its caller — unlike the system-directory queries, which take
     // no caller-supplied argument that could otherwise distinguish one from the other.
     .map_err(Error::Io)
+}
+
+/// The string a Win32 call is handed for `path`, fully qualified. It names the same file or directory, plain
+/// wherever a plain string can: a child started by a `\\?\` name, or in a `\\?\` directory, sees that name,
+/// and many programs cannot use it (`cmd` runs in the Windows directory instead). `long_paths`: this process
+/// may use plain paths past `MAX_PATH`.
+///
+/// - A `\\?\` drive or share path loses its prefix, unless Win32 would read the rest as another name
+///   (`x.`, `nul.exe`) or it is too long. Any other `\\?\` path is kept.
+/// - A plain path that is too long is normalised, and gets the prefix if it still is.
+pub(crate) fn api_string(path: &Path, long_paths: bool) -> Result<PathBuf, Error> {
+    let fits = |path: &Path| long_paths || path.as_os_str().encode_wide().count() <= MAX_PATH_UNITS;
+    if is_verbatim(path) {
+        let plain = grammar::PathBuf::from_std_path(path)
+            .ok()
+            .filter(|p| matches!(p.anchor(), Anchor::Drive { .. } | Anchor::Unc { .. }) && p.is_fully_qualified())
+            .and_then(|p| p.to_win32_string().ok())
+            .map(|p| std_path(&p));
+        return Ok(plain.filter(|p| fits(p)).unwrap_or_else(|| path.to_path_buf()));
+    }
+    if fits(path) {
+        return Ok(path.to_path_buf());
+    }
+    let full = full_path_name(path)?;
+    if fits(&full) {
+        return Ok(full);
+    }
+    let verbatim = parse(full.as_os_str())?
+        .to_verbatim()
+        .map_err(|e| refused(format!("{path:?} is too long, and has no verbatim form"), e))?;
+    Ok(std_path(&verbatim))
 }
 
 /// The checks on a `raw_executable()` token as written, before it is completed. The token holds no

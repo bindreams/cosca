@@ -728,6 +728,110 @@ fn an_argv_only_program_is_found_in_the_system_directories_before_the_childs_pat
 }
 
 #[cfg(windows)]
+/// `dir` as Windows reports it, without the `\\?\` of a canonical path.
+fn plain_canonical(dir: &std::path::Path) -> std::path::PathBuf {
+    let full = dir.canonicalize().unwrap().into_os_string().into_string().unwrap();
+    full.strip_prefix(r"\\?\").expect("a verbatim canonical path").into()
+}
+
+#[cfg(windows)]
+/// The `<key>=` line a `cosca_testbin_image` child of `cmd` printed.
+fn image_report(what: &str, cmd: &mut cosca::Command, key: &str) -> String {
+    let out = cmd.output().unwrap_or_else(|e| panic!("{what}: {e}"));
+    let text = String::from_utf8(out.stdout).unwrap();
+    text.lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("{what}: no {key}= in {text:?}"))
+        .to_owned()
+}
+
+#[cfg(windows)]
+/// A program whose path is past `MAX_PATH` runs, named by its path or found on `PATH`, from this process,
+/// which is not long-path aware: its child's own name for itself is then the `\\?\` one.
+///
+/// Mutant: the path the lookup answered is handed to `CreateProcessW` as it is.
+#[skuld::test]
+fn a_long_image_loads_in_an_unaware_process() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = plain_canonical(tmp.path());
+    let short = base.join("short");
+    let mut long = base.join("long");
+    while long.as_os_str().len() < 300 {
+        long.push("cosca-long-image-component-0123456789");
+    }
+    for dir in [&short, &long] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::copy(
+            env!("CARGO_BIN_EXE_cosca_testbin_image"),
+            dir.join("cosca-long-probe.exe"),
+        )
+        .unwrap();
+    }
+    let path = std::env::join_paths([&long, &short]).unwrap();
+    let want = long.join("cosca-long-probe.exe");
+    type Name<'a> = &'a dyn Fn(&mut cosca::Command);
+    let rows: [(&str, Name); 4] = [
+        ("argv, bare", &|c| _ = c.args(["cosca-long-probe"])),
+        ("executable(), bare", &|c| {
+            _ = c.executable("cosca-long-probe").args(["x"])
+        }),
+        ("argv, the path", &|c| _ = c.args([&want])),
+        ("raw_executable(), the path", &|c| {
+            _ = c.raw_executable(&want).args(["x"])
+        }),
+    ];
+    for (what, name) in rows {
+        let run = |key: &str| {
+            let mut c = common::command(common::Console::Hidden);
+            name(&mut c);
+            image_report(what, c.env("PATH", &path), key)
+        };
+        let image = run("image");
+        assert_eq!(
+            std::path::Path::new(image.strip_prefix(r"\\?\").unwrap_or(&image)),
+            want,
+            "{what}"
+        );
+        assert_eq!(run("module"), format!(r"\\?\{}", want.display()), "{what}");
+    }
+}
+
+#[cfg(windows)]
+/// A program and a `current_dir` given as `\\?\`, the form `fs::canonicalize` returns, reach the child in
+/// their plain spelling. `cmd` started in a `\\?\` directory would run in the Windows directory instead.
+///
+/// Mutants: the program is handed over as given; the directory is.
+#[skuld::test]
+fn a_verbatim_program_and_directory_reach_the_child_plain() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (vdir, dir) = (tmp.path().canonicalize().unwrap(), plain_canonical(tmp.path()));
+    let (vprogram, program) = (vdir.join("tool.exe"), dir.join("tool.exe"));
+    std::fs::copy(env!("CARGO_BIN_EXE_cosca_testbin_image"), &program).unwrap();
+    type Name<'a> = &'a dyn Fn(&mut cosca::Command);
+    let rows: [(&str, Name); 3] = [
+        ("argv", &|c| _ = c.args([&vprogram])),
+        ("executable()", &|c| _ = c.executable(&vprogram).args(["x"])),
+        ("raw_executable()", &|c| _ = c.raw_executable(&vprogram).args(["x"])),
+    ];
+    for (what, name) in rows {
+        for (key, want) in [("module", &program), ("cwd", &dir)] {
+            let mut c = common::command(common::Console::Hidden);
+            name(&mut c);
+            let got = image_report(what, c.current_dir(&vdir), key);
+            assert_eq!(std::path::Path::new(&got), want, "{what}: {key}");
+        }
+    }
+
+    let mut cmd = common::command(common::Console::Hidden);
+    let out = cmd.args(["cmd", "/d", "/c", "cd"]).current_dir(&vdir).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim_end(),
+        dir.to_str().unwrap(),
+        "cmd"
+    );
+}
+
+#[cfg(windows)]
 /// An inheritable write end given to the child through no `Stdio` does not reach it: the child
 /// inherits the handles `cosca` lists, and no others ([Raymond Chen, 2011]). The child writes a
 /// byte to that exact handle value; the parent closes its own copy, so the read returns EOF with

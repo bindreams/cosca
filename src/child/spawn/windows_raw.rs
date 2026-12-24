@@ -53,7 +53,7 @@ mod proc;
 
 // The exit-status reader, which `wait::exit_only` reads a signalled handle's code through too.
 pub(crate) use proc::exit_status;
-use proc::without_error_box;
+use proc::{long_paths_enabled, without_error_box};
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -79,7 +79,7 @@ use crate::command::{Arguments, Command, ExecutableSpec};
 use crate::error::{win32_io_error, Error};
 use crate::lookup::env::{debug_assert_no_nul_wide, ensure_no_nul_wide, read_block, to_wide_nul, Env};
 use crate::lookup::windows::{
-    complete_base, exact_in, find_in, windows_system_dirs, Completed, DriveDirs, DriveProbes,
+    api_string, complete_base, exact_in, find_in, windows_system_dirs, Completed, DriveDirs, DriveProbes,
 };
 use crate::lookup::Target;
 use crate::os_process::windows::WindowsProcess;
@@ -111,7 +111,8 @@ pub(crate) fn spawn_raw(
     debug_assert_no_nul_wide("program image", target.file.as_os_str());
     let mut cmdline = raw_program_and_line(cmd).not_started()?; // each token NUL-checked
     cmdline.push(0);
-    let app_name = to_wide_nul(target.file.as_os_str());
+    let long_paths = long_paths_enabled();
+    let app_name = to_wide_nul(api_string(&target.file, long_paths).not_started()?.as_os_str());
 
     // Containment: the pre-spawn decision. An uncontained spawn keeps
     // the defaults (`contain_flags` 0, a `mode: None`/`is_root: false` `Prepared`); a Strongest root
@@ -125,7 +126,13 @@ pub(crate) fn spawn_raw(
         target.dir.is_some(),
         "a Windows lookup answers its directory: {target:?}"
     );
-    let cwd_w = target.dir.as_deref().map(|dir| to_wide_nul(dir.as_os_str()));
+    let cwd_w = target
+        .dir
+        .as_deref()
+        .map(|dir| api_string(dir, long_paths))
+        .transpose()
+        .not_started()?
+        .map(|dir| to_wide_nul(dir.as_os_str()));
 
     // Cap the MSVCRT fd-table to the WORD-sized `cbReserved2` field BEFORE allocating anything.
     ensure_fd_table_fits(&fds).not_started()?;

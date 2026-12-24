@@ -300,6 +300,11 @@ impl Command {
     /// Either error takes its [`kind`](std::io::Error::kind) from the OS error down its
     /// [`source()`](std::error::Error::source) chain.
     ///
+    /// On Windows the child is started by the plain spelling of its program (`C:\dir\x.exe`), also when it
+    /// was given or found as `\\?\C:\dir\x.exe`. It keeps the `\\?\` spelling, which its `current_exe()`
+    /// then shows, when the plain one names another file (`x.exe.`), is a device path, or is 260 UTF-16
+    /// units or more and this process is not long-path aware.
+    ///
     /// Both platforms' lookup rules are those of [`cosca::lookup`](crate::lookup);
     /// [`find`](crate::lookup::find) resolves a name by them without spawning.
     ///
@@ -410,6 +415,8 @@ impl Command {
     /// the child's `=C:` variable (as left by [`env`](Self::env), `env_remove` and `env_clear`),
     /// by the rule [`executable`](Self::executable) states, including where that rule differs from
     /// Win32.
+    ///
+    /// On Windows the child sees the spelling of its program that [`executable`](Self::executable) states.
     ///
     /// A name that names no file — empty, separator-terminated, or a final `.`/`..` — is refused
     /// with [`std::io::ErrorKind::InvalidInput`] on every platform. On Windows so are a relative
@@ -614,6 +621,10 @@ impl Command {
     /// a fresh environment, and only the completed directory carries over. The `=E:` rule is
     /// [`executable`](Self::executable)'s: it stands in for Win32's own test, which opens the
     /// value as a directory, so some hand-written values come out differently.
+    ///
+    /// The child gets the plain spelling of a `\\?\` directory by the same rule as its program
+    /// ([`executable`](Self::executable)). A directory longer than 258 UTF-16 units cannot be entered: the
+    /// spawn fails with Windows's error 267.
     ///
     /// On Windows an empty value is refused at spawn as [`std::io::ErrorKind::InvalidFilename`], on
     /// every route.

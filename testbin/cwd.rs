@@ -7,7 +7,8 @@
 //!
 //! - `long <base> <unaware-child>`: whether long paths are enabled for this process
 //!   (`RtlAreLongPathsEnabled`, the manifest and the `LongPathsEnabled` policy together), then
-//!   whether it can enter a directory over 300 characters. If it can, one spawn per route and
+//!   the name a child sees that cosca started by a path in a directory over 300 characters, then
+//!   whether this process can enter that directory. If it can, one spawn per route and
 //!   child: cosca's raw backend (the cwd as `lpCurrentDirectory`), `std` with no `current_dir` (a
 //!   NULL `lpCurrentDirectory`, main's route) and `std` with the long `current_dir`. The children
 //!   are this binary (long-path aware) and `<unaware-child>` (`cosca_testbin_image`, which is not).
@@ -179,16 +180,24 @@ mod probe {
             long.push("cosca-long-cwd-component-0123456789");
         }
         std::fs::create_dir_all(verbatim_of(&long)).expect("create the long directory");
+        let render = Render(vec![
+            (long.to_str().unwrap().to_owned(), "<long>"),
+            (d.to_str().unwrap().to_owned(), "<d>"),
+        ]);
+        let image = long.join("image.exe");
+        std::fs::copy(unaware, &image).expect("copy the image child");
+        let mut long_image = cosca::Command::new();
+        long_image.executable(&image).commandline("x");
+        outln!(
+            "cosca_long_image={}",
+            spawned(cosca_output(&mut long_image), "module=", &render)
+        );
         let plain = set_cwd(long.as_os_str());
         outln!("set_plain={}", outcome(&plain));
         if plain.is_err() {
             outln!("set_verbatim={}", outcome(&set_cwd(&verbatim_of(&long))));
             return;
         }
-        let render = Render(vec![
-            (long.to_str().unwrap().to_owned(), "<long>"),
-            (d.to_str().unwrap().to_owned(), "<d>"),
-        ]);
         let aware = std::env::current_exe().unwrap();
         for (label, child, args) in [
             ("aware", aware.as_path(), &["report-cwd"][..]),
