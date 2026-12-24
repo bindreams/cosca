@@ -12,6 +12,13 @@ use std::path::Path;
 use super::fixture_role::FixtureRole;
 use crate::child::spawn::program::Program;
 
+#[cfg_attr(target_os = "linux", path = "signal_state/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "signal_state/macos.rs")]
+mod platform;
+
+use platform::state;
+pub(crate) use platform::thread_mask;
+
 pub(crate) const ROLE: FixtureRole = FixtureRole::new("--cosca-signal-state", run);
 
 /// The program that writes its signal state to `out`. Its environment is empty.
@@ -43,79 +50,4 @@ pub(crate) fn signal_mask(state: &str, field: &str) -> u64 {
         .find_map(|line| line.strip_prefix(field))
         .unwrap_or_else(|| panic!("no {field} line in the program's status"));
     u64::from_str_radix(hex.trim(), 16).expect("a hexadecimal mask")
-}
-
-#[cfg(target_os = "linux")]
-fn state() -> String {
-    std::fs::read_to_string("/proc/self/status").expect("read this process's status")
-}
-
-/// The signal mask of this thread.
-#[cfg(target_os = "linux")]
-pub(crate) fn thread_mask() -> u64 {
-    let status = std::fs::read_to_string("/proc/thread-self/status").expect("read this thread's status");
-    signal_mask(&status, "SigBlk:")
-}
-
-/// `ShdPnd:` is empty: XNU keeps no pending signals but the threads'.
-#[cfg(target_os = "macos")]
-fn state() -> String {
-    // SAFETY: an all-zero set is valid, and is the out-parameter.
-    let pending = unsafe {
-        let mut pending: libc::sigset_t = std::mem::zeroed();
-        assert_eq!(libc::sigpending(&mut pending), 0, "sigpending");
-        pending
-    };
-    let (mut ignored, mut caught) = (0, 0);
-    for signal in SIGNALS.filter(|&signal| signal != libc::SIGKILL && signal != libc::SIGSTOP) {
-        // SAFETY: an all-zero `sigaction` is valid, and a null new action only reads.
-        let handler = unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            assert_eq!(
-                libc::sigaction(signal, std::ptr::null(), &mut action),
-                0,
-                "sigaction({signal})"
-            );
-            action.sa_sigaction
-        };
-        match handler {
-            libc::SIG_DFL => {}
-            libc::SIG_IGN => ignored |= bit(signal),
-            _ => caught |= bit(signal),
-        }
-    }
-    format!(
-        "SigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{ignored:016x}\nSigCgt:\t{caught:016x}\n",
-        bits(&pending),
-        0,
-        thread_mask(),
-    )
-}
-
-/// The signal mask of this thread.
-#[cfg(target_os = "macos")]
-pub(crate) fn thread_mask() -> u64 {
-    // SAFETY: an all-zero set is valid, and is the out-parameter; a null new set only reads.
-    let blocked = unsafe {
-        let mut blocked: libc::sigset_t = std::mem::zeroed();
-        assert_eq!(
-            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut blocked),
-            0
-        );
-        blocked
-    };
-    bits(&blocked)
-}
-
-/// Every signal of macOS.
-#[cfg(target_os = "macos")]
-const SIGNALS: std::ops::RangeInclusive<libc::c_int> = 1..=31;
-
-#[cfg(target_os = "macos")]
-fn bits(set: &libc::sigset_t) -> u64 {
-    SIGNALS
-        // SAFETY: `set` is a valid set, and the number a signal's.
-        .filter(|&signal| unsafe { libc::sigismember(set, signal) } == 1)
-        .map(bit)
-        .sum()
 }
