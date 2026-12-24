@@ -362,15 +362,29 @@ impl SpawnEnv {
                 EnvOp::Clear => _ = std_cmd.env_clear(),
             }
         }
-        if let Ok(Some(Completed {
-            origin: Origin::DriveVar { var, .. } | Origin::DriveRoot { var },
-            ..
-        })) = self.dir()
-        {
-            match self.child.get(var) {
-                Some(value) => _ = std_cmd.env(var, value),
-                None => _ = std_cmd.env_remove(var),
+        let dir = self.dir();
+        debug_assert!(
+            dir.is_ok(),
+            "a refused directory is returned before std is handed anything"
+        );
+        let Ok(Some(done)) = dir else {
+            return;
+        };
+        let var = match &done.origin {
+            Origin::DriveVar { var, value } => {
+                debug_assert_eq!(
+                    self.child.get(var),
+                    Some(value.as_os_str()),
+                    "the directory was taken from the child's {var:?}"
+                );
+                var
             }
+            Origin::DriveRoot { var } => var,
+            Origin::Written | Origin::ProcessCwd => return,
+        };
+        match self.child.get(var) {
+            Some(value) => _ = std_cmd.env(var, value),
+            None => _ = std_cmd.env_remove(var),
         }
     }
 
