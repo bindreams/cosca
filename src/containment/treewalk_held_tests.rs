@@ -9,10 +9,11 @@ use crate::containment::{Call, KillTree, Mechanism, Tree};
 use crate::error::Error;
 use crate::identity::exit_begun_tests::await_exit_without_reaping;
 use crate::identity::{ticks_id, FakeKernel, HostKernel, Key, ProcessId};
+use crate::test_child::over_fake::whole_listing;
 use crate::test_child::{release_unsignalled, stat_of_a_new_owner};
 
 use super::treewalk_view_tests::{live_member_with_descendant, release_with_a_signalled_root};
-use super::{with_earlier, Left, Listing, Walker};
+use super::{with_earlier, Left, Sighting, Walker};
 
 /// A kernel in which `root` and `descendant` are told by their `/proc` start time.
 fn kernel_of(root: ProcessId, descendant: ProcessId) -> FakeKernel<'static> {
@@ -32,14 +33,7 @@ fn kill_once(
     let kernel = Arc::new(kernel);
     let tree = Tree::contained(Mechanism::Walk(Walker::over(root, Arc::clone(&kernel))));
     if held {
-        let members = vec![descendant];
-        tree.hold_walked(
-            Listing {
-                members,
-                complete: true,
-            },
-            None,
-        );
+        tree.hold_walked(Sighting::Listing(whole_listing(vec![descendant])), None);
     }
     let call = Call {
         walk: None,
@@ -116,19 +110,16 @@ fn members_left_under_a_reused_pid_are_held_each_by_its_own_identity() {
         .0
         .expect_err("neither member could be opened");
 
-    let held = Left::of(&left);
-    assert!(
-        matches!(held[..], [Left::Resolved(first), Left::Resolved(second)] if [first, second] == members),
-        "{held:?}"
-    );
+    let left_by: Vec<_> = left.members.iter().map(|member| member.id).collect();
+    assert_eq!(left_by, members.map(Some));
 }
 
-/// A member never read and one read later, held under one pid, stay two members: once the one that was read
-/// is gone, only the other is left, as it was first reported.
+/// A member read later under the pid of a process a walk could not read does not stand in for it: once the
+/// member is gone the tree is still not vouched for.
 ///
-/// Mutant: the member never read takes the other's identity, and the other the place of one never read.
+/// Mutant: the end of the member with the pid of the process never read vouches for the tree.
 #[skuld::test]
-fn a_member_never_read_and_one_read_under_its_pid_stay_two_members() {
+fn a_process_never_read_and_a_member_read_under_its_pid_are_two() {
     let (child, root, descendant) = live_member_with_descendant();
     let (root, descendant) = (ticks_id(root.pid()), ticks_id(descendant.pid()));
     let pid = descendant.pid();
@@ -139,49 +130,33 @@ fn a_member_never_read_and_one_read_under_its_pid_stay_two_members() {
         .on_pidfd_open(pid, Err(rustix::io::Errno::MFILE))
         .on_pidfd_open_after_reads(pid, &format!("{pid}/stat"), 3, Err(rustix::io::Errno::SRCH));
     let tree = Tree::contained(Mechanism::Walk(Walker::over(root, kernel)));
-    // The causes of the members under `pid` that a kill leaves, in order.
     let kill = || {
         let call = Call {
             walk: None,
             walk_follows: &|| false,
         };
-        let answer = tree.kill(None, call, KillTree::SendOnly).answer;
-        let Err(Error::MembersLeft { members, .. }) = answer else {
-            panic!("a member never read stays left: {answer:?}");
-        };
-        members
-            .iter()
-            .filter_map(|member| match &**member {
-                Error::MemberNotKilled { pid: left, source } if *left == pid => Some(Arc::clone(source)),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
+        tree.kill(None, call, KillTree::SendOnly)
+            .answer
+            .expect_err("no kill vouches for the tree")
+    };
+    let left_under_the_pid = |error: &Error| {
+        error
+            .left_members()
+            .into_iter()
+            .filter(|member| matches!(member, Error::MemberNotKilled { pid: left, .. } if *left == pid))
+            .count()
     };
 
-    let never_read = kill();
-    assert_eq!(never_read.len(), 1, "the walk could not read it: {never_read:?}");
+    assert_eq!(left_under_the_pid(&kill()), 1, "the walk could not read it");
     // The kernel reparents a process's children before a wait sees its exit: no later walk finds the member.
     await_exit_without_reaping(root.pid());
-    let members = vec![descendant];
-    tree.hold_walked(
-        Listing {
-            members,
-            complete: true,
-        },
-        None,
-    );
-    let refused = kill();
-    assert_eq!(refused.len(), 2, "each is left: {refused:?}");
+    tree.hold_walked(Sighting::Listing(whole_listing(vec![descendant])), None);
+    assert_eq!(left_under_the_pid(&kill()), 1, "the member is tried by its identity");
     let after_exit = kill();
 
-    assert_eq!(
-        after_exit.len(),
-        1,
-        "the member that is gone is not left: {after_exit:?}"
-    );
     assert!(
-        Arc::ptr_eq(&after_exit[0], &never_read[0]),
-        "the member never read is reported as it first was: {after_exit:?}"
+        matches!(&after_exit, Error::Unassessable { detail, .. } if detail.contains("met a process that it could not read")),
+        "{after_exit:?}"
     );
     release_with_a_signalled_root("kill", child, libc::SIGKILL);
 }

@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::containment::treewalk::Sighting;
 use crate::error::Error;
 use crate::identity::{FakeKernel, HostKernel, Liveness, ProcessId};
 use crate::test_child::{wait_until_zombie, TERM_SURVIVOR_TREE_ARGV};
@@ -390,7 +391,6 @@ fn assert_no_walk_was_made(err: &Error) {
 /// leaf.
 #[skuld::test]
 fn a_retry_after_an_unwalked_kill_tree_over_a_running_root_reaches_what_a_held_member_forked() {
-    use crate::containment::treewalk::Listing;
     let kernel = Arc::new(FakeKernel::over(&HostKernel));
     let (child, stdin, survivors) = survivor_tree_over(&kernel);
     let root = child.id().expect("the root's identity");
@@ -399,10 +399,7 @@ fn a_retry_after_an_unwalked_kill_tree_over_a_running_root_reaches_what_a_held_m
     };
     let leaf = *survivors.iter().find(|member| **member != subshell).expect("the leaf");
     child.tree.hold_walked(
-        Listing {
-            members: vec![subshell],
-            complete: true,
-        },
+        Sighting::Listing(crate::test_child::over_fake::whole_listing(vec![subshell])),
         None,
     );
 
@@ -454,6 +451,34 @@ fn an_unwalked_kill_tree_over_an_exited_root_kills_the_held_members() {
     }
     drop(stdin);
     child.wait().expect("reap the root");
+}
+
+/// The `SIGTERM` walk of a separate `terminate_tree` that met a process it could not read leaves a tree no
+/// call vouches for: a later `kill_tree` kills all it finds and is `Unassessable`, and the drop warns once.
+///
+/// Mutant: only a graceful call's own walk records what it met.
+#[skuld::test]
+fn kill_tree_after_a_sigterm_walk_that_met_a_process_unread_kills_the_tree_and_is_unassessable() {
+    let (child, stdin, members) = survivor_tree();
+    child
+        .tree
+        .hold_walked(Sighting::Listing(crate::test_child::over_fake::unread_listing()), None);
+
+    let err = child
+        .kill_tree()
+        .expect_err("whether the process still runs is unknown");
+
+    assert!(
+        matches!(&err, Error::Unassessable { detail, .. } if detail.contains("met a process that it could not read")),
+        "{err:?}"
+    );
+    for member in &members {
+        assert_eq!(member.is_alive(), Liveness::Dead, "{member:?} is killed by the walk");
+    }
+    let warns = drop_warns(child);
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert!(warns[0].contains("met a process that it could not read"), "{warns:?}");
+    drop(stdin);
 }
 
 /// A `graceful_shutdown_tree` whose `SIGTERM` walk cannot be made ends with the walk's failure, which is its

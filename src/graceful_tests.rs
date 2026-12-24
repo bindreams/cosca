@@ -144,7 +144,7 @@ fn after_grace_a_kill_error_with_a_slot_keeps_its_variant() {
 
 #[skuld::test]
 fn after_tree_grace_sweeps_even_when_the_root_exited() {
-    let (out, sweeps) = counted(Ok(()), |s| after_tree_grace(CALL, Ok(true), s));
+    let (out, sweeps) = counted(Ok(()), |s| after_tree_grace(CALL, None, Ok(true), s));
     out.expect("a successful sweep is done");
     assert_eq!(sweeps, 1);
 }
@@ -154,7 +154,7 @@ fn after_tree_grace_an_io_sweep_error_stays_the_answer_and_the_watch_error_is_a_
     crate::log_capture::install();
     let mark = crate::log_capture::mark();
     let (out, sweeps) = counted(Err(io_error("sweep")), |s| {
-        after_tree_grace(CALL, Err(io_error("watch")), s)
+        after_tree_grace(CALL, None, Err(io_error("watch")), s)
     });
     assert!(matches!(&out, Err(Error::Io(e)) if e.to_string() == "sweep"), "{out:?}");
     assert_eq!(sweeps, 1);
@@ -192,7 +192,7 @@ fn a_sweep_that_left_members_carries_the_refusal_and_the_watch_error_in_others()
         "{texts:?}"
     );
 
-    let out = after_tree_grace(CALL, Err(io_error("watch")), || Err(left()));
+    let out = after_tree_grace(CALL, None, Err(io_error("watch")), || Err(left()));
     assert!(
         matches!(&out, Err(Error::MembersLeft { others: Some(o), .. }) if said(o) == crate::error::io_said("watch")),
         "{out:?}"
@@ -202,13 +202,48 @@ fn a_sweep_that_left_members_carries_the_refusal_and_the_watch_error_in_others()
 #[skuld::test]
 fn after_tree_grace_a_sweep_error_with_a_slot_keeps_its_variant() {
     let (out, _) = counted(Err(containment("sweep")), |s| {
-        after_tree_grace(CALL, Err(io_error("watch")), s)
+        after_tree_grace(CALL, None, Err(io_error("watch")), s)
     });
     assert!(
         matches!(&out, Err(Error::Containment { detail, source: Some(cause) })
             if detail == "sweep" && said(cause) == crate::error::io_said("watch")),
         "{out:?}"
     );
+}
+
+// The refusal of the cooperative signal is a peer of a sweep that failed, before the watch error, and is
+// dropped by a sweep that succeeded, where the watch error is the answer as without a refusal.
+//
+// Mutants: a failed sweep drops the refusal; the watch error comes first; the refusal is the answer after a
+// sweep that succeeded; no line says it was dropped.
+#[skuld::test]
+fn after_tree_grace_joins_the_refusal_to_a_failed_sweep_and_drops_it_after_one_that_succeeded() {
+    crate::log_capture::install();
+    let refusal = || Some(containment("refused"));
+    let (out, _) = counted(Err(containment("sweep")), |s| {
+        after_tree_grace(CALL, refusal(), Err(io_error("watch")), s)
+    });
+    let out = out.expect_err("the sweep failed");
+    assert!(
+        matches!(&out, Error::Containment { detail, .. } if detail == "sweep"),
+        "{out:?}"
+    );
+    let below = failures_below(&out);
+    assert!(
+        below.len() == 2 && below[0].contains("refused") && below[1] == crate::error::io_said("watch"),
+        "{below:?}"
+    );
+
+    let mark = crate::log_capture::mark();
+    let (out, _) = counted(Ok(()), |s| after_tree_grace(CALL, refusal(), Ok(false), s));
+    out.expect("the sweep cleared the tree");
+    let logged = crate::log_capture::records_since_on_current_thread(mark, "refused");
+    assert!(
+        matches!(&logged[..], [(log::Level::Debug, text)] if text.contains(CALL)),
+        "{logged:?}"
+    );
+    let (out, _) = counted(Ok(()), |s| after_tree_grace(CALL, refusal(), Err(io_error("watch")), s));
+    assert_eq!(message(out), crate::error::io_said("watch"));
 }
 
 // The root's reap is the answer when it fails, with the refusal of the cooperative signal and then
@@ -263,7 +298,7 @@ fn message_of(r: Result<std::process::ExitStatus, Error>) -> String {
 
 #[skuld::test]
 fn after_tree_grace_reports_the_watch_error_after_the_sweep() {
-    let (out, sweeps) = counted(Ok(()), |s| after_tree_grace(CALL, Err(io_error("watch")), s));
+    let (out, sweeps) = counted(Ok(()), |s| after_tree_grace(CALL, None, Err(io_error("watch")), s));
     assert!(message(out).contains("watch"));
     assert_eq!(sweeps, 1);
 }

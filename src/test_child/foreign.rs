@@ -7,6 +7,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 
 use super::StdChild;
+use crate::error::Error;
 use crate::send_log::Capture;
 
 /// A root (see [`blocked_tree_root`](super::blocked_tree_root), which defines what it reports) with
@@ -64,6 +65,57 @@ pub(crate) fn assert_tree_sigtermed(sends: &Capture, root: u32, grandchild: u32)
         sent,
         [(root, libc::SIGTERM), (grandchild, libc::SIGTERM)],
         "the walk must SIGTERM the root {root}, then its grandchild {grandchild}"
+    );
+}
+
+/// `answer` is the error of a `terminate_tree` whose every send was refused: nothing was sent, and it
+/// names each of `pids` once, in order, with the OS's refusal.
+#[track_caller]
+pub(crate) fn assert_refused_by_all(answer: Result<(), crate::stop::StopError>, pids: &[u32]) {
+    let err = answer.expect_err("every send was refused");
+    assert_eq!(err.outcome(), crate::stop::SendOutcome::NotSent, "{err:?}");
+    assert!(matches!(err.error(), Error::Containment { .. }), "{err:?}");
+    let below = err.error().failures_below();
+    assert_eq!(below.len(), pids.len(), "{below:?}");
+    for (refused, pid) in below.into_iter().zip(pids) {
+        assert!(
+            matches!(refused, Error::Containment { detail, .. } if detail.starts_with(&format!("pid {pid}:"))),
+            "pid {pid}: {refused:?}"
+        );
+        assert_eq!(crate::error::first_os_code(refused), Some(libc::EPERM), "{refused:?}");
+    }
+}
+
+/// `answer` is the error of a graceful tree shutdown of the tree rooted at `root`, refused every signal:
+/// the sweep's members, with the refusal of the `SIGTERM` walk beside them.
+#[track_caller]
+pub(crate) fn assert_left_beside_a_refused_sigterm(answer: Result<(), Error>, root: u32) {
+    let err = answer.expect_err("the sweep was refused too");
+    let Error::MembersLeft {
+        others: Some(others), ..
+    } = &err
+    else {
+        panic!("the sweep's error, with the refusal in its slot: {err:?}");
+    };
+    assert!(
+        matches!(&**others, Error::Containment { detail, .. }
+            if detail.contains("SIGTERM") && detail.contains(&format!("pid {root}"))),
+        "{others:?}"
+    );
+}
+
+/// Since `mark`, a graceful tree shutdown of the tree rooted at `root` logged once, at debug, the refusal
+/// of its `SIGTERM` walk that its sweep superseded.
+#[track_caller]
+pub(crate) fn assert_superseded_refusal_logged(mark: usize, root: u32) {
+    let logged = crate::log_capture::records_since_on_current_thread(mark, "superseded");
+    let [(level, text)] = &logged[..] else {
+        panic!("the refusal is logged once: {logged:?}");
+    };
+    assert_eq!(*level, log::Level::Debug, "{text}");
+    assert!(
+        text.contains(&format!("graceful_shutdown_tree({root})")) && text.contains("SIGTERM"),
+        "{text}"
     );
 }
 

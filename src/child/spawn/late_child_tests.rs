@@ -38,6 +38,7 @@ fn member_left() -> Result<(), Unkilled> {
         }
         .into()],
         root: None,
+        process_unread: false,
     })
 }
 
@@ -73,6 +74,7 @@ fn the_note_names_a_root_the_walk_left_unless_the_root_kill_ended_it() {
                     source: None,
                 }),
             })),
+            process_unread: false,
         })])
     };
 

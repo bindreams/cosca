@@ -487,7 +487,11 @@ impl crate::containment::Contains for JobHandle {
             }
             unnamed.push(gap.for_send());
         }
-        Ok(Members { named, unnamed })
+        Ok(Members {
+            named,
+            unnamed,
+            unread: false,
+        })
     }
 
     /// The send the caller's stop function made: the job sends nothing and lists nothing.
@@ -498,11 +502,11 @@ impl crate::containment::Contains for JobHandle {
         how: crate::containment::TreeStop,
     ) -> (
         crate::containment::TerminateOutcome,
-        Option<crate::containment::treewalk::Listing>,
+        crate::containment::treewalk::Sighting,
     ) {
         let earlier = how.earlier();
         let sent = crate::containment::TerminateOutcome::of(how.into_sent(), Some(earlier));
-        (sent, None)
+        (sent, crate::containment::treewalk::Sighting::Nothing)
     }
 
     fn drain_edge(&self) -> Option<crate::containment::drain_edge::DrainEdge<'_>> {

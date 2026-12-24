@@ -419,18 +419,20 @@ pub enum Error {
     },
     /// A tree-walk kill killed what it could and left members running, one or more. Each of `members`
     /// is an [`Error::MemberNotKilled`], in the order the walk found them. `others` holds the call's
-    /// failures besides the members left, none of which names a process: a walk that could not be made,
+    /// failures besides the members left: a walk that could not be made,
     /// or found no root, over members the handle holds, which an earlier kill left or a `SIGTERM` walk
     /// reached, and which this call's kill by identity did not end (the walk's [`Error::Unassessable`]
     /// or [`Error::Unsupported`]; the call returns this variant in place of the `Unassessable` that
-    /// means nothing was killed), and, from a graceful tree call, its refused cooperative signal and its
-    /// failed grace wait. It is one error, or an [`Error::Several`] of them in the order they happened.
-    /// Its `source` is the first member.
+    /// means nothing was killed); a walk that could not read a process the handle holds as a member, so that
+    /// what it started was not looked for (an [`Error::Unassessable`]); and, from a graceful tree call, its
+    /// refused cooperative signal and its failed grace wait. It is one error, or an [`Error::Several`] of them
+    /// in the order they happened. Its `source` is the first member.
     ///
     /// Comes from the `TreeWalk` mechanism's `kill_tree` and `graceful_shutdown_tree`, and from
     /// [`Process::kill_tree`](crate::Process::kill_tree) and its `graceful_shutdown_tree`, which walk
-    /// the tree. A `TreeWalk` handle's retry kills the members it left again by identity, and a member
-    /// whose identity was never read is reported again. `Process::kill_tree` walks again.
+    /// the tree. A `TreeWalk` handle's retry kills the members it left again by identity (see
+    /// [`Child::kill_tree`](crate::Child::kill_tree) for what a handle remembers). `Process::kill_tree` walks
+    /// again and keeps nothing between calls.
     ///
     /// **macOS.** There [`ContainMode::TreeWalk`](crate::ContainMode::TreeWalk) is the fd marker's
     /// sweep, which reports a member it could not reach as [`Error::Containment`] or

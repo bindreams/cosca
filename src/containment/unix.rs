@@ -56,7 +56,7 @@ use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
 use crate::containment::drain_edge::DrainEdge;
 use crate::containment::mechanism::{Contains, Release};
 use crate::containment::root::{NotItsGroup, NumberLook, Refusal};
-use crate::containment::treewalk::Listing;
+use crate::containment::treewalk::Sighting;
 use crate::containment::{
     check_number, Containment, Root, RootReach, SendAnswer, Skip, TerminateOutcome, TreeKill, TreeStop, UnsentKind, Why,
 };
@@ -108,8 +108,8 @@ impl Contains for Group {
         kill_group_tree(&*self.kernel, self.pgid, root)
     }
 
-    fn send_terminate(&self, _pid: u32, root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Option<Listing>) {
-        (term_group_tree(self.pgid, root, how), None)
+    fn send_terminate(&self, _pid: u32, root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Sighting) {
+        (term_group_tree(self.pgid, root, how), Sighting::Nothing)
     }
 
     /// No kernel object says "every member has exited".
