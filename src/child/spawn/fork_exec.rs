@@ -60,7 +60,8 @@
 //! program inherits the dispositions, mask and pending signals that a spawn with its handlers kept gives
 //! it. The parent blocks every signal on the calling thread across the clone, or fails with
 //! [`SpawnError::Mask`] before it, and then restores its mask (for a vfork clone, after the child's
-//! `execve` or exit: until then only `SIGKILL` ends a caller with no other thread to take a signal); the
+//! `execve` or exit: until then only `SIGKILL` ends a caller with no other thread to take a signal). On macOS a
+//! companion thread accepts signals meanwhile, unless the caller is the main thread (`fork_exec/macos.rs`). The
 //! child, with every signal still blocked, leaves each signal's action as `execve` would (`SIG_DFL` for
 //! a caught one, ignored ones and `SIG_DFL` kept), and then restores the spawning thread's mask. A
 //! caught signal of [`NOT_TERMINATING`] gets a handler of the child's own that does nothing instead of
@@ -388,6 +389,9 @@ pub(crate) enum SpawnError {
     Pipe(i32),
     /// The calling thread's signal mask could not be blocked across the clone, with this errno.
     Mask(i32),
+    /// macOS: the thread that accepts signals during the fork could not be started.
+    #[cfg(target_os = "macos")]
+    Thread(io::Error),
 }
 
 /// How [`spawn`] clones the child, and what the child does before its steps.
@@ -608,7 +612,7 @@ pub(crate) unsafe fn spawn(
                 status.read.as_raw_fd(),
                 write.as_raw_fd(),
                 parent_end,
-                signals,
+                &signals,
                 program,
                 first,
                 steps,
@@ -637,7 +641,7 @@ unsafe fn run_child(
     read: RawFd,
     write: RawFd,
     parent_end: Option<RawFd>,
-    signals: SignalPlan,
+    signals: &SignalPlan,
     program: &Program,
     first: Option<ChildStep<'_>>,
     steps: ChildStep<'_>,

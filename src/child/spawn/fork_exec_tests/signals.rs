@@ -69,11 +69,16 @@ pub(crate) fn ran_in_a_child(caught: &std::io::PipeReader) -> bool {
 
 /// Blocks `signal` on this thread.
 fn block(signal: libc::c_int) {
+    change_mask(libc::SIG_BLOCK, signal);
+}
+
+/// Changes this thread's mask by `how` (`SIG_BLOCK` or `SIG_UNBLOCK`) with `signal`.
+fn change_mask(how: libc::c_int, signal: libc::c_int) {
     // SAFETY: an all-zero set is valid, and `sigaddset` adds to it.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigaddset(&mut set, signal);
-        assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()), 0);
+        assert_eq!(libc::pthread_sigmask(how, &set, std::ptr::null_mut()), 0);
     }
 }
 
