@@ -437,8 +437,10 @@ impl Child {
     /// still running by their identities and waits for them, and the call returns the root's real
     /// status when every one is gone or killed. A root with no descendants is an empty listing. Members that an
     /// earlier stop through this handle reached, and that this walk no longer finds under the root, belong to the
-    /// listing too. The limit is [`kill_tree`](Child::kill_tree)'s: a process forked after the listing, here the
-    /// `SIGTERM` walk, is not seen. The call is [`Error::Unassessable`](crate::error::Error::Unassessable) if its
+    /// listing too. The limits are [`kill_tree`](Child::kill_tree)'s: a process forked after the listing, here the
+    /// `SIGTERM` walk, is not seen, nor is one already unlinked from the root
+    /// ([`TreeWalk`](crate::Containment::TreeWalk)), such as a child of a member that exited after an earlier stop.
+    /// The call is [`Error::Unassessable`](crate::error::Error::Unassessable) if its
     /// sweep, or a [`kill_tree`](Child::kill_tree) from another thread, meets such a process under a root whose exit
     /// has begun, or if that `kill_tree` ends members while the root may still run: others may be running. A
     /// `kill_tree` after the root's exit is itself `Unassessable`, having listed nothing while the root ran, but does

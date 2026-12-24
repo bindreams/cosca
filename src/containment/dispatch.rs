@@ -1556,8 +1556,9 @@ impl TreeKilled {
     /// ([`listed`](TreeState::listed)) and names every process this sweep's own walk handled, and each held member
     /// is gone or killed by identity and waited for, the tree is vouched for, `Killed`, and the answer `Ok`; a
     /// walk that found nothing is an empty listing. Another kill keeps or drops the list by the rules on
-    /// [`listed_after`]. The limit is `kill_tree`'s: a process forked after the listing that no walk meets is not
-    /// seen. Over a list that does not stand, the answer is the held members' own.
+    /// [`listed_after`]. The limits are those of [`TreeWalk`](crate::Containment::TreeWalk): a process forked after
+    /// the listing, or already unlinked from the root, that no walk meets is not seen. Over a list that does not
+    /// stand, the answer is the held members' own.
     ///
     /// Over a tree whose walk met a process it could not read
     /// ([`ProcessUnread`](UnvouchedKind::ProcessUnread)) no kill that ran answers `Ok`: one that left nothing
