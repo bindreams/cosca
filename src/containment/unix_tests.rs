@@ -16,7 +16,7 @@ use crate::test_support::stated_root::StatedRoot;
 // which spawn `process_group(0)` children (pgid == pid). A collision would deliver a REAL
 // SIGKILL to an unrelated process. That coverage is not missing: `converge`'s "empty result
 // list ⇒ Cleared" path is identical whether the listing found zero members or one member
-// `classify_member` immediately drops as `NotASurvivor` (the pure
+// `classify_member` immediately drops as `Ended` (the pure
 // `classify_member_is_total_over_liveness` test proves the classification directly, with no
 // listing involved at all), and `kill_group_on_an_all_zombie_group_is_ok`/
 // `term_group_on_an_all_zombie_group_is_ok` below exercise that exact shape through the real

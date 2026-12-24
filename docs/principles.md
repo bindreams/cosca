@@ -54,8 +54,12 @@ something it killed warn once past 1 s, as the drop's does, each naming what it 
   (`abandon_late_child` in [`late_child.rs`](../src/child/spawn/late_child.rs), which waits for the
   root to exit before the second sweep of its tree, then settles the reap as every failed spawn's
   teardown does);
+- on macOS, the wait for the killed holders of the fd marker of a child with no unique id, the child
+  among them when it held the marker, and of a start-suspended child whose start failed after its
+  program may have started, once the child itself is reaped (`wait_for_killed_holders` in
+  [`spawn.rs`](../src/child/spawn.rs)): a holder slow to finish exiting holds it;
 - on Linux, the wait for a child it killed that its status channel showed never ran the program
-  ([`conclude`](../src/child/spawn/fork_spawn.rs)), after `spawn_lock` is released;
+  ([`conclude`](../src/child/spawn/fork_spawn/linux.rs)), after `spawn_lock` is released;
 - on Linux, the wait for an elevation front its leaf's kill ended, in the teardown after the handle
   exists (`tear_down_held` in [`held_teardown.rs`](../src/child/spawn/held_teardown.rs));
 - on Linux, the wait for a cgroup leaf's drain, in the leaf's `Drop` and in the leaf's abandonment
@@ -70,15 +74,24 @@ kernel holds the parent until the child's `exec` or exit) completes at `exec`, s
 stuck in D state between the clone and `exec` holds the pool thread. Cosca's placement report is a
 record on the status channel the spawn reads when the clone returns: it waits for nothing. A Linux
 held spawn's clone does not wait for `exec`: the spawn waits instead for the child to reach its hold
-([`await_held`](../src/child/spawn/hold.rs)), bounded by the child's progress through its steps as
-the clone is, after `spawn_lock` is released, and reads the placement report once the child is
-held. The wait
-for macOS's unique-id report
-([`unique_report::await_report`](../src/child/spawn/unique_report.rs)) is bounded the same way, with
-accepted residuals: if something else reaps the child and another child of this process takes its
-pid before the wait registers its watch, the wait lasts as long as that process; and a tracer
-holding the child's zombie keeps it waiting until the tracer hands the zombie back. It runs after
-`spawn_lock` is released, so it holds up only its own spawn.
+([`await_move`](../src/child/spawn/moved_channel.rs)), bounded by the child's progress through its
+steps as the clone is, after `spawn_lock` is released, and reads the placement report once the child
+is held. A macOS start-suspended spawn's `fork` does not wait for the child either. After
+`spawn_lock` is released, the spawn waits for the child to move its status channel or exit
+(`await_move`), then for the moved channel's end, which the child's exec or exit closes
+([`ExecWait`](../src/child/spawn/moved_channel/exec_wait.rs)), and last to see the child stopped
+([`await_frozen`](../src/child/suspended/macos.rs)). The child's progress bounds each. For a child
+killed before its move while another process holds a copy of the status channel, only the exit ends
+the first wait: a child past its exit ends it, whoever holds the child, a live tracer included. That wait
+has one accepted residual: if something else in this program reaps the child before the wait's watch is
+registered, and another child of this process takes its pid, or any process does while a sandbox refuses
+the read that tells them apart, the wait lasts until that process exits or the channel ends. The wait
+for macOS's unique-id report, which every other macOS spawn makes
+([`unique_report::await_report`](../src/child/spawn/unique_report.rs)), is bounded by the child's
+progress too, with accepted residuals: if something else reaps the child and another child of this
+process takes its pid before the wait registers its watch, the wait lasts as long as that process;
+and a tracer holding the child's zombie keeps it waiting until the tracer hands the zombie back. It
+runs after `spawn_lock` is released, so it holds up only its own spawn.
 
 The pool holds bounded work only: no exit wait of cosca's own occupies it, because a wait for a child
 that exits only after another wait returned would queue behind it for ever on a pool of any size.
@@ -197,8 +210,8 @@ as principle 7 says (principle 5).
 
 On Windows the `Drop` terminates the tree, or the root of an uncontained child, then waits for a root
 the kill reached. Where a job's kill fails, the job's close ends the child: the `Drop`, and the
-teardown after a failed run or a refused disarm, count it killed, wait for nothing and hand no child
-back.
+teardown after a failed run, a failed resume or a refused disarm, count it killed, wait for nothing
+and hand no child back.
 
 An [`Unreaped`](../src/child/owned/unreaped.rs) a tokio call hands back does not block when it is
 dropped: it sends no kill, looks once without waiting, reaps the child if it exited, and logs one
@@ -354,7 +367,9 @@ genuinely unreachable is asserted in debug, not merely documented.
 A failure is reported once, by whoever ends its journey: one that a call returns is in that call's
 error, with the resource and the cause, and is not logged above `debug`; one that cosca drops (in a
 `Drop`, on a thread of its own, in a call that answers without it, or beside an error that has no
-place for it) is logged there, once, at the level its class has below.
+place for it) is logged there, once, at the level its class has below. An error cosca hands to a caller's
+closure is the closure's from then on. The call reports what the closure answers; an error the closure
+kept to itself is logged at most at `debug`.
 
 A future dropped before it answers returns nothing. A failure its call had met goes unsaid if it changes
 nothing the caller is left with: a refused cooperative signal, a grace or a wait that failed. What the call

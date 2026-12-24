@@ -664,7 +664,7 @@ fn converge_looks_at_a_members_liveness_through_its_kernel() {
 /// A member that refused the probe (`EPERM`) is looked at once more before it counts as a survivor,
 /// through the kernel the pass reads through. Its `stat` is read by the listing, the member's
 /// identity, the first look, the re-verify before the probe and then the second look, which finds
-/// its pid's new owner: the member is gone. Mutant: "`reconfirm_survivor`'s look reads through
+/// its pid's new owner: the member is gone. Mutant: "`reconfirm_refusal`'s look reads through
 /// `HostKernel`": the member is still alive and the group is `Refused`.
 #[cfg(target_os = "linux")]
 #[skuld::test]
@@ -832,6 +832,49 @@ fn second_look_tells_a_new_owner_of_the_pid_from_a_dead_member() {
     );
 }
 
+/// A member whose pid another process takes while the second look reads its `stat` is no survivor, on that read
+/// alone: every later open of the pid fails here (`EMFILE`) and its number stays in the group, which would keep the
+/// refusal.
+///
+/// Mutant: `second_look` asks `group_member` about whoever holds the number.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_member_whose_pid_is_taken_during_the_second_looks_stat_read_is_no_survivor() {
+    use super::{reconfirm_refusal, second_look, MemberOutcome};
+    use rustix::io::Errno;
+    use rustix::process::{Pid, PidfdFlags};
+
+    const PID: u32 = 4242;
+    const STAT: &str = "4242/stat";
+    let id = ProcessId::from_parts_for_test(PID, crate::identity::Key::Pidfs(100));
+
+    // The read shows it in one of two ways: it fails with `ESRCH` while `kill(pid, 0)` finds a task, or the pid
+    // opens as another inode after it, whether or not it gave a `stat`. The second column counts the opens made
+    // until then.
+    let ways: [(Result<&[u8], i32>, usize); 3] = [
+        (Err(libc::ESRCH), 1),
+        (Ok(b"4242 (x) S 1 4242"), 2),
+        (Err(libc::ENOENT), 2),
+    ];
+    for (read, opens) in ways {
+        let (pidfd, _writer) = std::io::pipe().expect("a pipe");
+        let kernel = FakeKernel::over(&HostKernel)
+            .same_view()
+            .on_read(STAT, read)
+            .on_pidfd_open(PID, Ok(pidfd.into()))
+            .on_pidfs_ino(PID, Ok(Some(100)))
+            .on_pidfs_ino_after_read(PID, STAT, Ok(Some(101)))
+            .on_signal_probe(Pid::from_raw(PID as i32).expect("not zero"), Ok(()))
+            .on_pidfd_open_flags_after_opens(PID, PidfdFlags::empty(), opens, Err(Errno::MFILE))
+            .on_process_group(PID, Ok(PID as i32));
+
+        let refusal = MemberOutcome::Refused(cause(libc::EPERM).into());
+        let outcome = reconfirm_refusal(PID, Some(refusal), || second_look(&kernel, id, PID as i32));
+
+        assert!(outcome.is_none(), "{read:?}: {outcome:?}");
+    }
+}
+
 /// A pass lists the group through the kernel it is given, and a member's identity is made by
 /// opening its pidfd: where that kernel fails the open, the member is unassessed, and nothing
 /// is sent. Mutant: "`converge` hands `HostKernel` to the listing": the open succeeds and the kill
@@ -997,9 +1040,11 @@ fn resend_answer(errno: Option<i32>) -> Option<super::MemberOutcome> {
     reached
 }
 
-/// The send's answer is the member's: delivered, or already gone (`ESRCH`), reached it; `EPERM` is a
-/// confirmed refusal; any other errno says nothing about the member. Mutants: "`EPERM` is
-/// `NotAssessed`", "another errno is `Refused`", "`Gone` is `NotAssessed`".
+/// The send's answer is the member's: delivered, or already gone, reached it; `EPERM` is a confirmed
+/// refusal; any other errno says nothing about the member. `ESRCH` through a Linux pidfd is a gone
+/// member; through a macOS token, from a member that still holds its pid, it is an exit that has begun,
+/// which the kill waits for. Mutants: "`EPERM` is `NotAssessed`", "another errno is `Refused`", "`Gone` is
+/// `NotAssessed`", "a begun exit is `Ended`".
 #[skuld::test]
 fn a_resends_answer_is_the_members_outcome() {
     use super::MemberOutcome;
@@ -1008,9 +1053,26 @@ fn a_resends_answer_is_the_members_outcome() {
         matches!(resend_answer(None), Some(MemberOutcome::Delivered)),
         "delivered"
     );
+    #[cfg(target_os = "linux")]
     assert!(
         matches!(resend_answer(Some(libc::ESRCH)), Some(MemberOutcome::Ended)),
         "gone"
+    );
+    #[cfg(target_os = "macos")]
+    assert!(
+        matches!(resend_answer(Some(libc::ESRCH)), Some(MemberOutcome::Delivered)),
+        "exit begun"
+    );
+    assert!(
+        matches!(super::resent(1, Ok(crate::signal::Sent::Gone)), MemberOutcome::Ended),
+        "gone"
+    );
+    assert!(
+        matches!(
+            super::resent(1, Ok(crate::signal::Sent::Exited)),
+            MemberOutcome::Delivered
+        ),
+        "exited, not reaped"
     );
     // A refusal and an anomalous answer keep the error the send answered.
     assert!(

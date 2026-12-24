@@ -229,11 +229,10 @@ struct TreeSends {
     /// The last send's record.
     last: Option<TreeRecord>,
     /// Whether any send of the call, the last or one before it, went out or may have.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "only a Linux freeze that falls short reads it")
-    )]
     any_went_out: bool,
+    /// Whether a freeze of the call was tried and fell short. Not one whose bound had passed before it, as with
+    /// a zero grace. Only Linux freezes a tree.
+    freeze_fell_short: bool,
 }
 
 /// What the last prepared send of a call on the tree did, for the call to go on from.
@@ -265,13 +264,16 @@ pub(crate) enum TreeRecord {
     )]
     HoldersOnly(crate::containment::Skip, Sig),
     /// `graceful_shutdown_tree`, made on Linux: the tree's freeze fell short (its bound passed, it was refused,
-    /// or its wait failed), and no send of the call went out; the report is the shortfall's error. The call
-    /// sweeps at once, with no grace, unless the action went on and answered `Ok`.
+    /// or its wait failed), and no send of the call went out. The call sweeps at once, with no grace, unless the
+    /// action went on and answered `Ok`.
     #[cfg_attr(
         not(target_os = "linux"),
         allow(dead_code, reason = "only a Linux cgroup leaf's freeze falls short")
     )]
-    Unfrozen(String),
+    Unfrozen {
+        /// The shortfall's error.
+        report: String,
+    },
 }
 
 impl RootRecord {
@@ -303,7 +305,7 @@ impl TreeRecord {
             TreeRecord::NotSent(_, kind) => kind.outcome(),
             TreeRecord::RootThroughPidfd(_, sent, _) => signal_outcome(sent),
             TreeRecord::HoldersOnly(skip, _) => skip.outcome(),
-            TreeRecord::Unfrozen(_) => SendOutcome::NotSent,
+            TreeRecord::Unfrozen { .. } => SendOutcome::NotSent,
         }
     }
 
@@ -554,24 +556,17 @@ impl<'a> StopTarget<'a> {
         }
     }
 
-    /// Linux: leaves a tree send that sent nothing because the tree's freeze fell short (`shortfall`) as what the
-    /// last send did. For `terminate_tree` it is any send that sent nothing. For `graceful_shutdown_tree` it
-    /// depends on every send of the call:
+    /// Linux: leaves a tree send that sent nothing because the tree's freeze fell short (`shortfall`; `attempted`:
+    /// the freeze was tried) as what the last send did. For `terminate_tree` it is any send that sent nothing.
+    /// For `graceful_shutdown_tree` it depends on every send of the call:
     ///
     /// - the last send went out, or may have: its record stays;
     /// - only an earlier one did: the record has the call wait the grace that send is owed;
     /// - none did: [`TreeRecord::Unfrozen`].
-    ///
-    /// A shutdown also logs a shortfall that `attempted` a freeze at `warn`, since the call can go on to the
-    /// sweep and succeed: the stop it makes is then no longer graceful.
     #[cfg(target_os = "linux")]
     pub(crate) fn note_unfrozen(&self, shortfall: &Error, attempted: bool) {
         match self.scope {
             Scope::Tree(TreeCall::Shutdown { .. }) => {
-                let report = crate::error::Report(shortfall).to_string();
-                if attempted {
-                    log::warn!("graceful_shutdown_tree({}): sent nothing: {report}", self.pid());
-                }
                 let mut sends = lock(&self.tree_sends);
                 debug_assert!(
                     !matches!(
@@ -580,12 +575,15 @@ impl<'a> StopTarget<'a> {
                     ),
                     "only a tree that freezes nothing leaves these records"
                 );
+                sends.freeze_fell_short |= attempted;
                 if !sends.last.as_ref().is_some_and(TreeRecord::may_have_gone_out) {
                     sends.last = Some(if sends.any_went_out {
                         // It names no walk and no earlier stop: the sweep of a cgroup leaf reads neither.
                         TreeRecord::bare(SendOutcome::NotSent)
                     } else {
-                        TreeRecord::Unfrozen(report)
+                        TreeRecord::Unfrozen {
+                            report: crate::error::Report(shortfall).to_string(),
+                        }
                     });
                 }
             }
@@ -598,6 +596,14 @@ impl<'a> StopTarget<'a> {
         let mut sends = lock(&self.tree_sends);
         sends.any_went_out |= record.may_have_gone_out();
         sends.last = Some(record);
+    }
+
+    /// Whether a freeze of this call on the tree was tried and fell short, and no send of the call went out or
+    /// may have, whatever the last send did.
+    pub(crate) fn unsignalled(&self) -> bool {
+        debug_assert!(self.covers_tree(), "only a tree is frozen for a send");
+        let sends = lock(&self.tree_sends);
+        sends.freeze_fell_short && !sends.any_went_out
     }
 
     /// What the last prepared send of a call on the root did; `None` when the action sent none.

@@ -136,7 +136,7 @@ impl Handle<'_> {
 pub(crate) fn members(kernel: &dyn Kernel, pgid: i32) -> Result<Listing, ListingFailure> {
     use crate::identity::pid_file::{self, ReadOutcome};
     use crate::identity::stat_parse::parse_pgrp;
-    use crate::identity::GroupRead;
+    use crate::identity::{Candidate, GroupRead};
 
     let proc_dir = crate::identity::proc_view_with(kernel)
         .into_dir()
@@ -194,7 +194,7 @@ pub(crate) fn members(kernel: &dyn Kernel, pgid: i32) -> Result<Listing, Listing
         if g != pgid as u32 {
             continue;
         }
-        match crate::identity::group_member(kernel, pid, pgid as RawPid) {
+        match crate::identity::group_member(kernel, Candidate::HolderOf(pid), pgid as RawPid) {
             GroupRead::Member { id, system } => out.members.push(Member { id, system }),
             GroupRead::Elsewhere => {
                 log::debug!("containment::unix::group::members: pid {pid} is no longer in pgid {pgid}; excluding it");

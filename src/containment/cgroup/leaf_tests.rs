@@ -4420,8 +4420,9 @@ fn a_member_whose_placement_fails_is_named_with_the_os_text_once() {
 }
 
 /// A listed member that has exited and is not yet reaped is not signalled, and is no failure: it
-/// still has the leaf's place, so only its pidfd says it is gone. Nothing warns. Mutant: "a pinned
-/// member shown to be in the leaf is signalled without asking whether it exited".
+/// still has the leaf's place, so only its pidfd says it exited. Its answer is `Exited`, since it still
+/// holds its pid. Nothing warns. Mutants: "a pinned member shown to be in the leaf is signalled without
+/// asking whether it exited", "its answer is `Gone`".
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn cgroup_terminate_does_not_signal_a_member_that_exited_unreaped(#[fixture(cgroup)] _group: &Group) {
@@ -4440,10 +4441,15 @@ fn cgroup_terminate_does_not_signal_a_member_that_exited_unreaped(#[fixture(cgro
     take_member_terms();
     let mark = crate::log_capture::mark();
     let answer = leaf.terminate_listed_sent(&format!("{pid}\n"), crate::signal::Signal::Term);
+    let member_answer = leaf.terminate_member(pid, &leaf.listing_subtree(), crate::signal::Signal::Term);
     let noted = take_member_terms();
     let warns = crate::log_capture::warns_since(mark, &leaf_name);
     member.wait().expect("reap the member");
     drop(leaf);
+    assert!(
+        matches!(member_answer, Ok(crate::signal::Sent::Exited)),
+        "an exited member that is not reaped still holds its pid"
+    );
     assert_eq!(
         answer.outcome(),
         crate::stop::SendOutcome::NotSent,

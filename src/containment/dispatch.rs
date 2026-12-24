@@ -128,6 +128,21 @@ impl Prepared {
         }
     }
 
+    /// macOS: the marker, when the child is a contained root with one, as a tree that names its members
+    /// by the marker pipe alone: its holders, not its process group nor the processes its root's pid
+    /// parents. The tree of a root that is not shown ours, or has no box.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn marker_holders(self) -> Option<crate::containment::Tree> {
+        if self.mode.is_none() || !self.is_root {
+            return None;
+        }
+        self.marker.map(|marker| {
+            crate::containment::Tree::contained(crate::containment::Mechanism::Marker(
+                crate::containment::fdmarker::Marker::without_root(marker),
+            ))
+        })
+    }
+
     /// Linux: the cgroup leaf this spawn made, if it made one, for the spawn to record the child's
     /// placement report on.
     #[cfg(target_os = "linux")]
@@ -488,7 +503,13 @@ impl RootEnded {
 
 /// The settlement of a tree ([`TreeKilled`]): two facts the handle knows, the [`Vouching`] and the
 /// members it holds, and [`next`] moves them by one rule. Only a walk that leaves nothing vouches for
-/// the tree; only a member seen running un-vouches it. A settlement, from any state:
+/// the tree; only a member seen running, or a process a walk could not read, un-vouches it.
+///
+/// A walk of this handle that met a process it could not read, a kill's, a `SIGTERM` walk's or the one that
+/// lists the members a `WM_CLOSE` asks, makes the tree [`ProcessUnread`](UnvouchedKind::ProcessUnread) from any state, and no settlement leaves that
+/// kind: the process has no identity to look for, what it started was never listed, and the end of its
+/// parent takes it out of every later walk. Members go on being held and killed over it. Otherwise a
+/// settlement, from any state:
 ///
 /// - leaves members with identities (held ones still left, or new ones): holds them, and keeps an
 ///   `Unvouched` tree's kind, unless this settlement saw the root running (the latest fact below); a
@@ -523,11 +544,9 @@ struct TreeState {
     vouching: Vouching,
     /// What a kill left, or a `SIGTERM` walk reached: empty when nothing is held, in every state. Every
     /// later kill and drop answers them first: the root's death reparents them out of a later walk, so
-    /// the handle kills by identity those it read that the call's kill did not handle, and reports the
-    /// others again. The two
-    /// kinds are told apart by the entry ([`Left`](crate::containment::treewalk::Left)): `Resolved` and
-    /// `Unread` are leftovers of a kill that did not kill them, `Termed` members of a `SIGTERM` walk,
-    /// which nothing has refused.
+    /// the handle kills by identity the ones that the call's kill did not handle. The two kinds are
+    /// told apart by the entry ([`Left`](crate::containment::treewalk::Left)): `Resolved` is a leftover
+    /// of a kill that was refused it, `Termed` a member of a `SIGTERM` walk, which nothing has refused.
     held: Vec<crate::containment::treewalk::Left>,
 }
 
@@ -624,7 +643,8 @@ impl TreeState {
 /// did not make (a gone root's or an unmade walk's error is not a member seen running);
 /// `root_seen_running`, the walk left the root (whatever then ended it), which is `running`;
 /// `exit_unread`, the walk killed all it found but could not read whether the root's exit had begun,
-/// which leaves nothing running and the tree unvouched.
+/// which leaves nothing running and the tree unvouched; `process_unread`, the walk met a process it could
+/// not read ([`Unkilled::process_unread`]), which is `running`.
 fn next(
     prev: &TreeState,
     walked: bool,
@@ -632,6 +652,7 @@ fn next(
     running: bool,
     root_seen_running: bool,
     exit_unread: bool,
+    process_unread: bool,
 ) -> TreeState {
     debug_assert!(
         !root_seen_running || running,
@@ -641,6 +662,13 @@ fn next(
         !exit_unread || (walked && !running),
         "an unread exit flag is a walk that left nothing running"
     );
+    debug_assert!(
+        !process_unread || (walked && running),
+        "a process a walk could not read is something it left running"
+    );
+    if process_unread || prev.vouching == Vouching::Unvouched(UnvouchedKind::ProcessUnread) {
+        return TreeState::new(Vouching::Unvouched(UnvouchedKind::ProcessUnread), left_now);
+    }
     if !left_now.is_empty() {
         return TreeState::new(prev.vouching.under_held(root_seen_running), left_now);
     }
@@ -716,13 +744,7 @@ impl TreeKilled {
         let (left, failure) = match answer {
             Err(left) => (crate::error::Report(&left).to_string(), left),
             Ok(()) => match self.status() {
-                TreeStatus::Unvouched(kind) => (
-                    kind.drop_text(),
-                    Error::Unassessable {
-                        detail: kind.unvouched_text(),
-                        source: None,
-                    },
-                ),
+                TreeStatus::Unvouched(kind) => (kind.drop_text(), kind.unvouched_error()),
                 TreeStatus::NotKilled | TreeStatus::Killed => return None,
             },
         };
@@ -791,27 +813,37 @@ impl TreeKilled {
             .clone()
     }
 
-    /// Holds `members`, which a `SIGTERM` walk found and reached, as members a later kill answers first
+    /// Records that a walk of this handle met a process it could not read: the tree is
+    /// [`ProcessUnread`](UnvouchedKind::ProcessUnread) from now on, whatever it was. For a walk that kills
+    /// nothing; a kill's walk says so to its settlement ([`Unkilled::process_unread`]).
+    pub(crate) fn record_process_unread(&self) {
+        self.lock().state.vouching = Vouching::Unvouched(UnvouchedKind::ProcessUnread);
+    }
+
+    /// Holds the members of `listing`, which a `SIGTERM` walk found, as members a later kill answers first
     /// ([`held`](TreeState::held), as `Termed` entries, not as leftovers of a refused kill): the root's
-    /// exit reparents them out of every later walk, so only their identities reach them. `complete`:
-    /// the walk read every candidate, so `members` list the tree whole as it saw it. `call` is the call
-    /// that walked, if it will sweep: the returned token is the one its sweep may vouch with, `Some`
-    /// only for a complete walk, and tags the members it reached. A member held already (the same
-    /// process, by pid and start identity, in either kind) is held once, and is tagged by the call
-    /// that reached it now. The vouching follows [`Vouching::under_held`].
+    /// exit reparents them out of every later walk, so only their identities reach them. `call` is the
+    /// call that walked, if it will sweep: the returned token is the one its sweep may vouch with, `Some`
+    /// only for a [`complete`](crate::containment::treewalk::Listing::complete) listing, and tags the
+    /// members it reached. A member held already (the same process, by pid and start identity, in either
+    /// kind) is held once, and is tagged by the call that reached it now. That the walk met a process it
+    /// could not read is recorded first ([`record_process_unread`](Self::record_process_unread)), with
+    /// members or none; held members then move the vouching by [`Vouching::under_held`].
     pub(crate) fn hold(
         &self,
-        members: Vec<crate::identity::ProcessId>,
-        complete: bool,
+        listing: crate::containment::treewalk::Listing,
         call: Option<&crate::containment::treewalk::WalkToken>,
     ) -> Option<crate::containment::treewalk::WalkToken> {
         use crate::containment::treewalk::Left;
 
-        let walk = call.filter(|_| complete).cloned();
+        let walk = call.filter(|_| listing.complete()).cloned();
+        if listing.unread {
+            self.record_process_unread();
+        }
         let mut locked = self.lock();
         let state = &mut locked.state;
         let mut held = state.held.clone();
-        for id in members {
+        for id in listing.members {
             match held.iter_mut().find(|member| member.names(id)) {
                 Some(Left::Termed { walk: tagged, .. }) => {
                     if walk.is_some() {
@@ -840,6 +872,8 @@ pub(crate) struct Unkilled {
     /// The root, when a walk left it. Only a `TreeWalk` walk can: the root's own death then settles it.
     /// Boxed so that a `Result` of an `Unkilled` stays small.
     pub(crate) root: Option<Box<Error>>,
+    /// Whether a `TreeWalk` walk met a process it could not read, which the members then name too.
+    pub(crate) process_unread: bool,
 }
 
 /// One of the [`Unkilled::members`].
@@ -847,7 +881,7 @@ pub(crate) struct Unkilled {
 pub(crate) struct MemberLeft {
     pub(crate) error: Error,
     /// The member's identity, when a `TreeWalk` walk read it and its kill was refused: a later kill can
-    /// kill it again by it. `None` for one never read, and for an error that names no member.
+    /// kill it again by it. `None` for one the walk could not read, and for an error that names no member.
     pub(crate) id: Option<crate::identity::ProcessId>,
 }
 
@@ -911,6 +945,7 @@ impl From<Error> for Unkilled {
         Unkilled {
             members: vec![error.into()],
             root: None,
+            process_unread: false,
         }
     }
 }
@@ -965,6 +1000,10 @@ pub(crate) enum UnvouchedKind {
     /// ([`TreeKillOutcome::ExitUnread`]): nothing was seen running, and the children the exit may have
     /// reparented out of the walk were never looked for.
     ExitUnread,
+    /// A walk of this handle, a kill's, a `SIGTERM` walk's or a member listing's, met a process it could not
+    /// read ([`Unkilled::process_unread`], [`TreeKilled::record_process_unread`]). No settlement leaves this
+    /// kind ([`TreeState`]).
+    ProcessUnread,
 }
 
 impl UnvouchedKind {
@@ -985,12 +1024,24 @@ impl UnvouchedKind {
                 "the walk could not tell whether the root's exit had begun, so children it may have reparented out \
                  of the walk were never looked for"
             }
+            UnvouchedKind::ProcessUnread => {
+                "a walk of the tree met a process that it could not read, and whether that process, or what it \
+                 started, still runs is unknown"
+            }
         }
     }
 
     /// The text of a cleanup's or a drop's report over a tree it cannot vouch for.
     pub(crate) fn unvouched_text(self) -> String {
         format!("{}, so the tree could not be vouched for", self.found())
+    }
+
+    /// The error of a call or a drop that left nothing it knows of in a tree it cannot vouch for.
+    fn unvouched_error(self) -> Error {
+        Error::Unassessable {
+            detail: self.unvouched_text(),
+            source: None,
+        }
     }
 
     /// The drop's warn for a settlement over a tree it cannot vouch for: a kind that came of a skipped
@@ -1000,7 +1051,9 @@ impl UnvouchedKind {
             UnvouchedKind::HeldMembersGone | UnvouchedKind::Earlier => {
                 format!("the drop skipped the kill, and {}", self.unvouched_text())
             }
-            UnvouchedKind::RootSeenRunning | UnvouchedKind::ExitUnread => self.unvouched_text(),
+            UnvouchedKind::RootSeenRunning | UnvouchedKind::ExitUnread | UnvouchedKind::ProcessUnread => {
+                self.unvouched_text()
+            }
         }
     }
 
@@ -1023,6 +1076,10 @@ impl UnvouchedKind {
             UnvouchedKind::ExitUnread => {
                 "an earlier walk could not tell whether the root's exit had begun, and the root is gone now; the tree \
                  could not be walked from it, so children its exit may have reparented are unknown"
+            }
+            UnvouchedKind::ProcessUnread => {
+                "a walk of the tree met a process that it could not read, and whether that process, or what it \
+                 started, still runs is unknown; the tree could not be walked from its exited root"
             }
         }
     }
@@ -1348,6 +1405,10 @@ impl TreeKilled {
     /// anything else (a refused kill's leftovers, members of a separate `terminate_tree` or of an
     /// incomplete walk, an unvouched state) is not vouched: the answer is the held members' own.
     ///
+    /// Over a tree whose walk met a process it could not read
+    /// ([`ProcessUnread`](UnvouchedKind::ProcessUnread)) no kill that ran answers `Ok`: one that left nothing
+    /// is [`Error::Unassessable`].
+    ///
     /// For a skip, which is made before any walk: its kill handled no held member.
     #[cfg_attr(windows, allow(dead_code, reason = "only a Unix skip settles alone"))]
     pub(crate) fn settle(&self, mechanism: Option<&Mechanism>, outcome: impl Into<TreeKillOutcome>) -> Settled {
@@ -1429,7 +1490,16 @@ impl TreeKilled {
         // forked first. Only the answer follows the root's end.
         let running = (result.is_err() && !looked_for_no_member) || root_left.is_some();
         let root_seen_running = matches!(&result, Err(left) if left.root.is_some());
-        let after = next(state, ran, left_now, running, root_seen_running, exit_unread);
+        let process_unread = matches!(&result, Err(left) if left.process_unread);
+        let after = next(
+            state,
+            ran,
+            left_now,
+            running,
+            root_seen_running,
+            exit_unread,
+            process_unread,
+        );
         let listing_clear = listing_stands && result.is_ok();
         let after = if listing_clear && root_left.is_none() {
             TreeState::new(Vouching::Killed, Vec::new())
@@ -1458,6 +1528,13 @@ impl TreeKilled {
         let unsettled = match root_left {
             Some(root) => Err(with_root_left(unsettled, root)),
             None => unsettled,
+        };
+        let unsettled = match after.vouching {
+            // No later walk shows what an unread process started.
+            Vouching::Unvouched(kind @ UnvouchedKind::ProcessUnread) if ran => {
+                unsettled.and_then(|()| Err(kind.unvouched_error()))
+            }
+            _ => unsettled,
         };
         // The answer follows the state left: `Killed` only over a vouched tree. A gone root answers
         // `Ok` only over a killed tree.
@@ -1530,6 +1607,7 @@ impl TreeKilled {
                     Unkilled {
                         members: members.into_iter().map(MemberLeft::from).collect(),
                         root: None,
+                        process_unread: false,
                     }
                     .unsettled(false),
                 )
@@ -1570,7 +1648,7 @@ pub(crate) enum UnixSetup {
     /// Add the `setsid` step to the spawn's in-child hook (ContainMode::Session). Must NOT be
     /// combined with ProcessGroup on the same Command (EPERM on a session leader).
     Session,
-    /// Apply `process_group(0)` (ContainMode::Strongest or default).
+    /// Add the process group step to the spawn's in-child steps (ContainMode::Strongest or default).
     ProcessGroup,
     /// Apply NO pre-spawn grouping (ContainMode::TreeWalk). TreeWalk's whole
     /// point is to catch children that `setsid`/`setpgid` out of a process group,
@@ -1683,7 +1761,7 @@ pub(crate) fn child_marker_op(req: &ContainRequest, marker_present: bool) -> Mar
     reason = "each Unix platform reads its own subset of the arguments"
 )]
 pub(crate) fn prepare(
-    #[cfg(not(target_os = "linux"))] std_cmd: &mut std::process::Command,
+    #[cfg(windows)] std_cmd: &mut std::process::Command,
     #[cfg(unix)] steps: &mut crate::child::spawn::in_child::InChild,
     req: &ContainRequest,
     marker_present: bool,
@@ -1841,12 +1919,12 @@ pub(crate) fn prepare(
 
     // Non-Linux Unix: process group or session (mutually exclusive).
     // Mechanism selection via `unix_setup_for`: Session → setsid only;
-    // Strongest (= ProcessGroup on macOS) → process_group(0).
+    // Strongest (= ProcessGroup on macOS) → the process group step.
     #[cfg(all(unix, not(target_os = "linux")))]
     if is_root && mode.is_some() {
         match unix_setup_for(mode) {
             UnixSetup::Session => crate::containment::unix::set_session(steps),
-            UnixSetup::ProcessGroup => crate::containment::unix::set_process_group(std_cmd),
+            UnixSetup::ProcessGroup => steps.process_group(),
             UnixSetup::None => {} // TreeWalk: no pre-spawn grouping (identity teardown)
         }
     }
@@ -1922,6 +2000,9 @@ pub(crate) struct AttachFailure {
     /// Boxed so that a `Result` of an `AttachFailure` stays small (`clippy::result_large_err`).
     #[cfg(windows)]
     pub(crate) proven: Option<Box<crate::containment::windows::ProvenRoot>>,
+    /// Windows: what the root's job did to it, which says what the caller still owes it.
+    #[cfg(windows)]
+    pub(crate) job_end: crate::containment::windows::JobEnd,
 }
 
 /// The not-started failure of a child that is not in its leaf (`reason`, in the leaf at `path`), or
@@ -2011,6 +2092,8 @@ impl From<Error> for AttachFailure {
             not_started: false,
             #[cfg(windows)]
             proven: None,
+            #[cfg(windows)]
+            job_end: crate::containment::windows::JobEnd::NoJob,
         }
     }
 }
@@ -2147,7 +2230,7 @@ fn attach_tree(
     // For Session: setsid was called pre-spawn (not process_group(0)); the child
     // is a session leader with pgid == pid. Teardown via killpg is identical —
     // the group mechanism is reused since the pgroup == session leader's pid.
-    // For Strongest (= ProcessGroup on macOS): process_group(0) was called pre-spawn.
+    // For Strongest (= ProcessGroup on macOS): the child's process group step ran before exec.
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         if prepared.mode.is_some() {

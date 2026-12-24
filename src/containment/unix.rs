@@ -56,7 +56,7 @@ use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
 use crate::containment::drain_edge::DrainEdge;
 use crate::containment::mechanism::{Contains, Release};
 use crate::containment::root::{NotItsGroup, NumberLook, Refusal};
-use crate::containment::treewalk::Listing;
+use crate::containment::treewalk::Sighting;
 use crate::containment::{
     check_number, Containment, MemberName, Root, RootReach, SendAnswer, Skip, TerminateOutcome, TreeKill, TreeStop,
     UnsentKind, Why,
@@ -109,8 +109,8 @@ impl Contains for Group {
         kill_group_tree(&*self.kernel, self.pgid, root)
     }
 
-    fn send_terminate(&self, _pid: u32, root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Option<Listing>) {
-        (term_group_tree(self.pgid, root, how), None)
+    fn send_terminate(&self, _pid: u32, root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Sighting) {
+        (term_group_tree(self.pgid, root, how), Sighting::Nothing)
     }
 
     /// No kernel object says "every member has exited".
@@ -154,23 +154,14 @@ impl Contains for Group {
     }
 }
 
-/// Apply pre-spawn group setup to `std_cmd` (root spawns only). Linux asks its own steps for the same
-/// (`InChild::process_group`).
-/// Must not be combined with `set_session` on the same command.
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn set_process_group(std_cmd: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt;
-    std_cmd.process_group(0); // leader: pgid == pid
-}
-
 /// Apply pre-spawn session setup: a `setsid` step in the spawn's in-child hook (root spawns
 /// only, `ContainMode::Session`).
 ///
 /// `setsid` makes the child a session leader *and* process-group leader (pgid
 /// == sid == pid), detached from any controlling terminal. Because the child is
-/// already a process-group leader after `setsid`, calling `setpgid` or
-/// `process_group(0)` on it would return `EPERM` — do not call
-/// `set_process_group` on the same command.
+/// already a process-group leader after `setsid`, calling `setpgid` on it would
+/// return `EPERM` — do not add the process group step (`InChild::process_group`)
+/// to the same spawn.
 ///
 /// Failure of `setsid` aborts the spawn.
 pub(crate) fn set_session(steps: &mut crate::child::spawn::in_child::InChild) {
@@ -183,7 +174,7 @@ pub(crate) fn set_session(steps: &mut crate::child::spawn::in_child::InChild) {
 pub(crate) struct KillReach {
     /// What was found of each member, the root left out, in the order they were first reached: one entry per name,
     /// whatever number of passes looked at it ([`MemberOutcome::update`]). A member with no identity (Linux) has one
-    /// only where its resend was delivered, by its number in the group.
+    /// only where its resend was delivered or found its exit begun, by its number in the group.
     outcomes: Vec<(MemberName, MemberOutcome)>,
     /// Where in `outcomes` each name is.
     places: std::collections::HashMap<MemberName, usize>,
@@ -203,7 +194,8 @@ impl KillReach {
         }
     }
 
-    /// The members whose `SIGKILL` was delivered: the kill's wait waits for them. Not a member that was already gone.
+    /// The members whose `SIGKILL` was delivered or found their exit begun: the kill's wait waits for them. Not a member
+    /// that was already gone.
     pub(crate) fn members(&self) -> Vec<MemberName> {
         let delivered = |(name, outcome): &(MemberName, MemberOutcome)| {
             matches!(outcome, MemberOutcome::Delivered).then_some(*name)
@@ -914,10 +906,15 @@ fn unlisted(detail: &str, signal: Signal, reach: Reach) -> String {
     )
 }
 
-/// Send the cooperative `signal` to the leader `pid` alone, after the kernel refused it for the group. Already-gone is
-/// success ([`Sent::Gone`](crate::signal::Sent::Gone), where a delivered signal is
-/// [`Sent::Delivered`](crate::signal::Sent::Delivered)). Nothing else delivers it: the group's pass only probes for a
-/// cooperative signal, since a program may take a second one as an escalation.
+/// Send the cooperative `signal` to the leader `pid` alone, after the kernel refused it for the group. Nothing else
+/// delivers it: the group's pass only probes for a cooperative signal, since a program may take a second one as an
+/// escalation.
+///
+/// Both kernels accept a signal to a zombie: [`Sent::Delivered`](crate::signal::Sent::Delivered). `ESRCH` is success
+/// too, and what it means is the platform's. On macOS the root was just checked to be this process's unreaped child,
+/// and the kernel finds no process while one is exiting and not yet a zombie:
+/// [`Sent::Exited`](crate::signal::Sent::Exited). On Linux the root was reaped elsewhere, which a tree call allows
+/// while its group has a member: [`Sent::Gone`](crate::signal::Sent::Gone).
 ///
 /// A failure is logged, not propagated: the group's listing decides the contract answer either way.
 ///
@@ -945,6 +942,9 @@ fn signal_direct(pid: i32, signal: Signal, root: Option<&dyn Root>) -> io::Resul
     };
     match sent {
         Ok(()) => Ok(crate::signal::Sent::Delivered),
+        #[cfg(target_os = "macos")]
+        Err(nix::errno::Errno::ESRCH) => Ok(crate::signal::Sent::Exited),
+        #[cfg(not(target_os = "macos"))]
         Err(nix::errno::Errno::ESRCH) => Ok(crate::signal::Sent::Gone),
         Err(e) => {
             log::debug!(

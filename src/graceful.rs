@@ -36,25 +36,39 @@ pub(crate) fn after_grace(
 }
 
 /// The tree twin of [`after_grace`]: `sweep` always runs, because a root that exited in grace
-/// does not mean its descendants drained. A sweep error is the answer, with a watch error below it
-/// as its peer; a watch error alone surfaces after the sweep succeeded.
+/// does not mean its descendants drained. A sweep error is the answer, with the refusal of the
+/// cooperative signal (`refusal`) and then a watch error below it as its peers. A sweep that succeeded
+/// proved the tree clear, which supersedes the refusal: it is logged at debug, and a watch error surfaces.
 ///
 /// The async twin runs the two halves itself, with its sweep awaited between them, and calls
 /// [`after_sweep`] with its answer.
 pub(crate) fn after_tree_grace(
     call: &str,
+    refusal: Option<Error>,
     watch: Result<bool, Error>,
     sweep: impl FnOnce() -> Result<(), Error>,
 ) -> Result<(), Error> {
-    after_sweep(call, sweep(), watch)
+    after_sweep(call, sweep(), refusal, watch)
 }
 
-/// What [`after_tree_grace`] does with the sweep's answer: a failed sweep is the answer, with a
-/// failed watch below it; with the sweep done, the watch failure is.
-pub(crate) fn after_sweep(call: &str, sweep: Result<(), Error>, watch: Result<bool, Error>) -> Result<(), Error> {
+/// What [`after_tree_grace`] does with the sweep's answer.
+pub(crate) fn after_sweep(
+    call: &str,
+    sweep: Result<(), Error>,
+    refusal: Option<Error>,
+    watch: Result<bool, Error>,
+) -> Result<(), Error> {
     match sweep {
-        Ok(()) => watch.map(|_| ()),
-        Err(e) => Err(joined(call, e, watch.err())),
+        Ok(()) => {
+            if let Some(refusal) = refusal {
+                log::debug!(
+                    "{call}: tree confirmed clear; discarding the superseded terminate_tree refusal: {report}",
+                    report = crate::error::Report(&refusal)
+                );
+            }
+            watch.map(|_| ())
+        }
+        Err(e) => Err(joined(call, e, refusal.into_iter().chain(watch.err()))),
     }
 }
 

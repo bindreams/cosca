@@ -52,7 +52,7 @@ fn a_tree_call_given_no_owner_sends_the_roots_term_by_identity() {
         None,
         crate::containment::TreeStop::default(),
     ) {
-        (crate::containment::TerminateOutcome::Sent { result: Ok(()), .. }, Some(_)) => {}
+        (crate::containment::TerminateOutcome::Sent { result: Ok(()), .. }, super::Sighting::Listing(_)) => {}
         other => panic!("the walk found the root and signalled it: {other:?}"),
     }
 
@@ -74,10 +74,10 @@ fn a_sends_answer_is_one_outcome_whoever_sent() {
     match KillOutcome::of(Err(Error::Io(std::io::Error::from(
         std::io::ErrorKind::PermissionDenied,
     )))) {
-        KillOutcome::NotAttempted(Error::Io(refused)) => {
+        KillOutcome::Refused(Error::Io(refused)) => {
             assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
         }
-        other => panic!("a refusal is not attempted, with the OS's own error: {other:?}"),
+        other => panic!("a refusal is `Refused`, with the OS's own error: {other:?}"),
     }
 }
 
@@ -326,8 +326,9 @@ fn complete_members_keeps_every_candidate_below_an_unassessable_when_the_first_i
 
 /// A walk's `member_ids` ([`super::listed_members`]) names the walk's members, and every
 /// candidate the walk could not assess as unnamed: whether or not there is a member, which the send decides.
+/// Such a candidate is a process the walk could not read, which the listing says.
 ///
-/// Mutants: an unassessed candidate is dropped, or is the walk's raw read error, not worded for a send; or a
+/// Mutants: the listing never says so; an unassessed candidate is dropped, or is the walk's raw read error, not worded for a send; or a
 /// walk that named nothing and assessed nothing is not an empty listing.
 #[cfg(windows)]
 #[skuld::test]
@@ -340,6 +341,7 @@ fn a_walks_member_ids_name_the_members_and_each_candidate_it_could_not_assess() 
         &no_reads(),
     );
     let listed = super::listed_members(unassessed_only);
+    assert!(listed.unread, "{listed:?}");
     assert!(listed.named.is_empty(), "{listed:?}");
     // Worded for a send, as the Job's gaps are, with the read's own error as the cause.
     let [Error::Unassessable { detail, source }] = &listed.unnamed[..] else {
@@ -371,11 +373,13 @@ fn a_walks_member_ids_name_the_members_and_each_candidate_it_could_not_assess() 
     );
     let listed = super::listed_members(with_a_member);
     assert_eq!(listed.named, [id(300, ROOT_TOKEN + 1)]);
+    assert!(listed.unread, "{listed:?}");
     assert_eq!(listed.unnamed.len(), 1, "{listed:?}");
 
     let none = descendants_with(root(), root_bound(), &[], |_, _, _| Ok(None), &no_reads());
     let listed = super::listed_members(none);
     assert!(listed.named.is_empty() && listed.unnamed.is_empty(), "{listed:?}");
+    assert!(!listed.unread, "{listed:?}");
 }
 
 /// A snapshot that lists the unreadable pid twice reads it once and counts it once.
@@ -939,7 +943,7 @@ fn the_anchor_hands_out_a_bound_only_on_windows() {
 
 /// `resolve_or_drop` is a named discard site: an access-denied descendant must be dropped
 /// from the walk as an error naming it, never be silently folded in with a gone pid. The walk's
-/// caller reports it ([`super::warn_unassessed`]), so the walk itself logs nothing.
+/// caller reports it, so the walk itself logs nothing.
 #[cfg(windows)]
 #[skuld::test]
 fn resolve_or_drop_drops_an_access_denied_pid_as_an_error() {
@@ -1104,6 +1108,29 @@ fn an_unreadable_candidate_is_placed_by_the_live_creator_and_key_reads_on_window
     assert_eq!(nothing_after, reported, "no anchor follows the candidate");
 }
 
+/// A live `cmd /c more`, the write end of its stdin, and the shell's identity. `more` inherits the shell's
+/// pipes: closing either one ends it, so the caller holds both.
+#[cfg(windows)]
+fn shell_over_more() -> (crate::test_child::StdTree, std::process::ChildStdin, ProcessId) {
+    use std::process::Stdio;
+
+    let mut shell = crate::test_child::StdTree::spawn(
+        std::process::Command::new("cmd.exe")
+            .arg("/c")
+            .arg(crate::test_child::windows_more())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()),
+    );
+    let root = ProcessId::of(shell.id()).found().expect("the live root resolves");
+    // `more` echoes a line as it reads it, so the first byte read back says it exists.
+    let mut stdin = shell.stdin.take().expect("piped stdin");
+    std::io::Write::write_all(&mut stdin, b"x\r\n").expect("feed the child a line");
+    let mut first = [0u8; 1];
+    let read = std::io::Read::read(shell.stdout.as_mut().expect("piped stdout"), &mut first).expect("read the echo");
+    assert_eq!(read, 1, "the root closed its output before its child echoed");
+    (shell, stdin, root)
+}
+
 /// A root that exits while its handle is held is walked, and its running child is killed. Windows
 /// does not reparent: the child's creator pid is still the root's. Windows does not list an exited
 /// process whose handle is held (measured on Windows 11 26100.10251), so the snapshot has no row for
@@ -1119,8 +1146,6 @@ fn an_unreadable_candidate_is_placed_by_the_live_creator_and_key_reads_on_window
 #[cfg(windows)]
 #[skuld::test]
 fn a_root_that_exited_while_its_handle_is_held_is_walked_and_its_child_killed() {
-    use std::process::Stdio;
-
     use windows::Win32::Foundation::WAIT_OBJECT_0;
     use windows::Win32::System::Threading::{
         GetExitCodeProcess, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -1130,23 +1155,7 @@ fn a_root_that_exited_while_its_handle_is_held_is_walked_and_its_child_killed() 
     use crate::Recursive;
 
     // The std `Child` holds the root's process handle until it is dropped, at the end of the row.
-    let more = crate::test_child::windows_more();
-    let mut shell = crate::test_child::StdTree::spawn(
-        std::process::Command::new("cmd.exe")
-            .arg("/c")
-            .arg(&more)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped()),
-    );
-    let root = ProcessId::of(shell.id()).found().expect("the live root resolves");
-    // `more` inherits the root's pipes. It echoes a line as it reads it, so the first byte read
-    // back says it exists. Both pipes stay open: `std`'s `wait` would close the stdin, which ends
-    // `more`, and a closed stdout would end it too.
-    let mut stdin = shell.stdin.take().expect("piped stdin");
-    std::io::Write::write_all(&mut stdin, b"x\r\n").expect("feed the child a line");
-    let mut first = [0u8; 1];
-    let read = std::io::Read::read(shell.stdout.as_mut().expect("piped stdout"), &mut first).expect("read the echo");
-    assert_eq!(read, 1, "the root closed its output before its child echoed");
+    let (mut shell, stdin, root) = shell_over_more();
     // The root's children are its console host and its `more`.
     let children = root.children(Recursive::No).expect("the root's children");
     let held = children
@@ -1205,26 +1214,10 @@ fn a_root_that_exited_while_its_handle_is_held_is_walked_and_its_child_killed() 
 #[cfg(windows)]
 #[skuld::test]
 fn a_walk_kills_each_descendant_through_its_kernel_on_windows() {
-    use std::process::Stdio;
-
     use crate::identity::{FakeKernel, HostKernel, Kernel as _};
     use crate::Recursive;
 
-    let more = crate::test_child::windows_more();
-    let mut shell = crate::test_child::StdTree::spawn(
-        std::process::Command::new("cmd.exe")
-            .arg("/c")
-            .arg(&more)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped()),
-    );
-    let root = ProcessId::of(shell.id()).found().expect("the live root resolves");
-    // The first byte read back says `more` exists; both pipes stay open so it keeps running.
-    let mut stdin = shell.stdin.take().expect("piped stdin");
-    std::io::Write::write_all(&mut stdin, b"x\r\n").expect("feed the child a line");
-    let mut first = [0u8; 1];
-    let read = std::io::Read::read(shell.stdout.as_mut().expect("piped stdout"), &mut first).expect("read the echo");
-    assert_eq!(read, 1, "the root closed its output before its child echoed");
+    let (_shell, _stdin, root) = shell_over_more();
     let descendants = root.children(Recursive::Yes).expect("the root's descendants");
     assert!(!descendants.is_empty(), "precondition: the root has descendants");
     let listed = FakeKernel::new().on_processes(HostKernel.processes());
@@ -1241,6 +1234,56 @@ fn a_walk_kills_each_descendant_through_its_kernel_on_windows() {
         kernel.all_rows_taken(),
         "a descendant's kill did not ask the walk's kernel"
     );
+}
+
+/// `TerminateProcess` refuses a member whose exit has begun before the member is signalled. The kill waits for
+/// such a member: a timeout that runs out names it. The kernel states the refusal for every descendant, so
+/// nothing ends them, and each is running at the one look. The root's kill is the host's.
+///
+/// Mutant: a refusal by an exiting member is `Gone`, so the call does not wait for it.
+#[cfg(windows)]
+#[skuld::test]
+fn a_foreign_kill_tree_waits_for_the_members_whose_exit_had_begun() {
+    use windows::core::HRESULT;
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    use crate::identity::{FakeKernel, HostKernel, Kernel as _};
+    use crate::Recursive;
+
+    let (_shell, _stdin, root) = shell_over_more();
+    let descendants = root.children(Recursive::Yes).expect("the root's descendants");
+    assert!(!descendants.is_empty(), "precondition: the root has descendants");
+    let listed = FakeKernel::new().on_processes(HostKernel.processes());
+    let killed = descendants.iter().fold(listed, |kernel, descendant| {
+        kernel
+            .on_creation_token(Ok(descendant.key()))
+            .on_terminate(Err(HRESULT::from_win32(ERROR_ACCESS_DENIED.0)))
+    });
+    // The wait opens each member again, then reads the root's identity.
+    let kernel = descendants
+        .iter()
+        .chain([&root])
+        .fold(killed, |kernel, waited| kernel.on_creation_token(Ok(waited.key())));
+    let process = crate::Process::open(root)
+        .expect("open the root")
+        .expect("the root runs");
+
+    let answer = process.kill_tree_with(
+        "kill_tree_timeout",
+        &kernel,
+        crate::stop::Deadline::real(std::time::Duration::ZERO),
+    );
+
+    let Err(Error::TimedOut { members, .. }) = &answer else {
+        panic!("the members were running when the timeout ran out: {answer:?}");
+    };
+    for descendant in &descendants {
+        assert!(
+            members.contains(descendant),
+            "{descendant:?} is waited for: {members:?}"
+        );
+    }
+    assert!(kernel.all_rows_taken(), "each descendant's kill was refused");
 }
 
 /// The handle a walk sends a member's kill through is open for the member's exit: it can be waited
@@ -1272,9 +1315,9 @@ fn a_walk_members_handle_can_be_waited_on_after_its_kill() {
 /// `kill_by_identity`-s pre-open Denied arm - the outcome that can leave a process running.
 #[cfg(windows)]
 #[skuld::test]
-fn kill_by_identity_reports_not_attempted_when_the_open_is_denied() {
+fn kill_by_identity_reports_not_opened_when_the_open_is_denied() {
     let Some(done) = crate::test_own_process::own_process(
-        crate::test_own_process::test_path!(kill_by_identity_reports_not_attempted_when_the_open_is_denied),
+        crate::test_own_process::test_path!(kill_by_identity_reports_not_opened_when_the_open_is_denied),
         crate::test_spawn::spawn,
     ) else {
         return;
@@ -1285,13 +1328,13 @@ fn kill_by_identity_reports_not_attempted_when_the_open_is_denied() {
             .expect("the owned handle always yields an identity");
     assert!(child.is_running(), "precondition: the subject must be live");
     let outcome = super::kill_by_identity(&crate::identity::HostKernel, id);
-    assert!(matches!(outcome, super::KillOutcome::NotAttempted(_)), "{outcome:?}");
+    assert!(matches!(outcome, super::KillOutcome::NotOpened(_)), "{outcome:?}");
     assert!(child.is_running(), "a denied open must leave the process running");
 }
 
 /// A root the walk may read but not terminate is left running, and `hard_kill` is an error naming it
 /// and why: the open succeeds with the rights the process grants, and the kill is refused. Mutant:
-/// `hard_kill` drops a `NotAttempted` outcome.
+/// `hard_kill` drops a `Refused` outcome.
 #[cfg(windows)]
 #[skuld::test]
 fn hard_kill_of_a_root_it_may_read_but_not_terminate_is_an_error_naming_it() {
@@ -1501,36 +1544,171 @@ fn process_kill_tree_returns_every_refusing_member_and_warns_of_none(
     crate::test_child::assert_killed("the root", child.wait().expect("reap the root"));
 }
 
-/// `terminate` is best effort: a member that refuses the `SIGTERM` is warned of once, with its pid and
-/// the OS's refusal, and the call is `Ok`.
+/// `terminate_tree` of a tree whose root takes the `SIGTERM` and one member refuses it is an error that
+/// names the member with the OS's refusal, says the signal went out, and is the only report.
 ///
-/// Mutants: the refusal is not warned of; it is warned of twice.
+/// Mutants: the answer is `Ok`; its outcome is `NotSent`; the refusal is warned of too.
 #[cfg(unix)]
 #[skuld::test]
-fn terminate_warns_once_of_a_member_that_refuses_the_signal(#[fixture(setuid)] _group: &crate::test_groups::Group) {
+fn terminate_tree_with_a_member_that_refuses_the_signal_is_an_error_naming_it(
+    #[fixture(setuid)] _group: &crate::test_groups::Group,
+) {
     crate::log_capture::install();
     let (child, stdin) = crate::test_privilege::root_over_setuid_blockers(1, |_| {});
+    let process = crate::Process::open_pid(child.pid()).expect("open").expect("running");
+    let members = process.id().children(crate::Recursive::Yes).expect("the helper");
+    let [helper] = members[..] else {
+        panic!("the helper is the root's one descendant: {members:?}");
+    };
     let mark = crate::log_capture::mark();
 
-    let id = child.id().expect(crate::test_child::IDENTITY_READ);
-    let kernel = crate::identity::HostKernel;
-    super::terminate(
-        &kernel,
-        id,
-        &super::ByIdentity::new(&kernel, id),
-        crate::containment::TreeStop::default(),
-    )
-    .0
-    .into_tree_result()
-    .expect("best effort");
+    let err = process.terminate_tree().expect_err("the helper refuses the signal");
 
-    let os = std::io::Error::from_raw_os_error(libc::EPERM);
-    let warned = crate::log_capture::warns_since(mark, "was sent no SIGTERM");
-    assert_eq!(warned.len(), 1, "{warned:?}");
-    assert!(warned[0].starts_with("treewalk: pid "), "{warned:?}");
-    assert!(warned[0].contains(&os.to_string()), "{warned:?}");
+    assert_eq!(
+        err.outcome(),
+        crate::stop::SendOutcome::Sent,
+        "the root took it: {err:?}"
+    );
+    assert!(matches!(err.error(), Error::Containment { .. }), "{err:?}");
+    let below = err.error().failures_below();
+    let [refused] = below[..] else {
+        panic!("only the helper refused: {below:?}");
+    };
+    assert!(
+        matches!(refused, Error::Containment { detail, .. } if detail.starts_with(&format!("pid {}:", helper.pid()))),
+        "{refused:?}"
+    );
+    assert_eq!(crate::error::first_os_code(refused), Some(libc::EPERM), "{refused:?}");
+    let warned = crate::log_capture::warns_since(mark, &format!("pid {}", helper.pid()));
+    assert_eq!(warned, Vec::<String>::new(), "the error is the report");
     drop(stdin);
     child.wait().expect("reap the root");
+}
+
+/// A root that exits as it refuses the `SIGTERM` (a zombie of another user's keeps its credentials) is
+/// gone, not a refusal.
+///
+/// Mutant: the root's refusal is taken as a running root's.
+#[cfg(unix)]
+#[skuld::test]
+fn terminate_of_a_root_that_exits_as_it_refuses_the_signal_is_ok_and_reached_nobody() {
+    let (child, stdin) = crate::test_child::held_uncontained_blocker(false);
+    let id = child.id().expect(crate::test_child::IDENTITY_READ);
+    let held = child.proc.hold(child.pid());
+    let root = crate::test_support::exits_refusing::ExitsRefusing::new(&held, stdin);
+
+    let (answer, _) = super::terminate(
+        &crate::identity::HostKernel,
+        id,
+        &root,
+        crate::containment::TreeStop::default(),
+    );
+
+    assert!(
+        matches!(answer, super::SendAnswer::NoneReached(Ok(()))),
+        "the root had exited: {answer:?}"
+    );
+}
+
+/// A member that has exited and is not reaped refuses nothing, whatever the kernel answers the signal.
+///
+/// Mutant: the member's refusal is taken as a running member's.
+#[cfg(unix)]
+#[skuld::test]
+fn a_signal_refused_for_a_member_that_has_exited_is_no_refusal() {
+    use crate::signal::{Sig, Signal};
+    let (child, stdin) = crate::test_child::held_uncontained_blocker(false);
+    let id = child.id().expect(crate::test_child::IDENTITY_READ);
+    drop(stdin);
+    crate::test_child::wait_until_zombie(child.pid());
+
+    for sig in [Sig::Graceful(Signal::Term), Sig::Kill] {
+        let refused = crate::signal::seams::refuse_kills();
+        let outcome = super::kill_by_identity(&crate::identity::HostKernel, id, sig);
+        drop(refused);
+        assert!(
+            matches!(outcome, super::KillOutcome::Exited | super::KillOutcome::AlreadyGone),
+            "{sig}: {outcome:?}"
+        );
+    }
+    child.wait().expect("reap the blocker");
+}
+
+/// [`a_signal_refused_for_a_member_that_has_exited_is_no_refusal`], refused by the kernel: the member is
+/// an exited setuid-root helper.
+///
+/// Mutant: the member's refusal is taken as a running member's.
+#[cfg(unix)]
+#[skuld::test]
+fn a_signal_the_kernel_refuses_for_an_exited_member_of_another_user_is_no_refusal(
+    #[fixture(setuid)] _group: &crate::test_groups::Group,
+) {
+    let (child, stdin) = crate::test_privilege::spawn_setuid_blocker();
+    let id = child.id().expect(crate::test_child::IDENTITY_READ);
+    drop(stdin);
+    crate::test_child::wait_until_zombie(child.pid());
+
+    let outcome = super::kill_by_identity(
+        &crate::identity::HostKernel,
+        id,
+        crate::signal::Sig::Graceful(crate::signal::Signal::Term),
+    );
+
+    assert!(
+        matches!(outcome, super::KillOutcome::Exited | super::KillOutcome::AlreadyGone),
+        "{outcome:?}"
+    );
+    assert!(child.wait().expect("reap the helper").success());
+}
+
+/// The root of a `TreeWalk` tree, then its descendants in the order a walk finds them.
+#[cfg(target_os = "linux")]
+fn walked_pids(root: ProcessId) -> Vec<RawPid> {
+    let members = root.children(crate::Recursive::Yes).expect("the root's descendants");
+    assert!(!members.is_empty(), "the root has descendants");
+    std::iter::once(root).chain(members).map(|id| id.pid()).collect()
+}
+
+/// A `Child` on a `TreeWalk` tree answers as a foreign `Process` does. Linux only: on macOS an fd marker
+/// holds such a `Child`.
+///
+/// Mutant: the walk's refusals are dropped.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_treewalk_childs_terminate_tree_whose_every_send_is_refused_is_an_error() {
+    let (child, _stdin, _stdout) = crate::test_child::ready_tree(crate::test_child::TERM_SURVIVOR_TREE_ARGV, |cmd| {
+        cmd.contain_with(crate::ContainMode::TreeWalk);
+    });
+    let pids = walked_pids(child.id().expect(crate::test_child::IDENTITY_READ));
+    let refused = crate::signal::seams::refuse_kills();
+
+    let answer = child.terminate_tree();
+    drop(refused);
+
+    crate::test_child::foreign::assert_refused_by_all(answer, &pids);
+    child.kill_tree().expect("end the tree");
+}
+
+/// [`a_treewalk_childs_terminate_tree_whose_every_send_is_refused_is_an_error`], awaited.
+///
+/// Mutant: the walk's refusals are dropped.
+#[cfg(all(target_os = "linux", feature = "tokio"))]
+#[skuld::test]
+async fn an_async_treewalk_childs_terminate_tree_whose_every_send_is_refused_is_an_error() {
+    crate::tokio::test_runtime::assert_current_thread();
+    let (child, _stdin, _stdout) =
+        crate::test_child::ready_tree_async(crate::test_child::TERM_SURVIVOR_TREE_ARGV, |cmd| {
+            cmd.contain_with(crate::ContainMode::TreeWalk);
+        })
+        .await;
+    let pids = walked_pids(child.id().expect(crate::test_child::IDENTITY_READ));
+    let refused = crate::signal::seams::refuse_kills();
+
+    let answer = child.terminate_tree().await;
+    drop(refused);
+
+    crate::test_child::foreign::assert_refused_by_all(answer, &pids);
+    child.kill_tree().await.expect("end the tree");
 }
 
 /// A `SIGTERM` walk whose every send found its process gone, or with its exit under way (the root's handle
@@ -1550,7 +1728,7 @@ fn a_terminate_whose_every_send_found_its_process_gone_sent_to_nobody() {
             crate::test_support::stated_root::StatedRoot::with_state(id.pid(), || crate::signal::RootState::Unreaped)
                 .answering(answered);
 
-        let (answer, listing) = super::terminate(&kernel, id, &held, crate::containment::TreeStop::default());
+        let (answer, sighting) = super::terminate(&kernel, id, &held, crate::containment::TreeStop::default());
 
         assert_eq!(
             answer.outcome(),
@@ -1558,7 +1736,7 @@ fn a_terminate_whose_every_send_found_its_process_gone_sent_to_nobody() {
             "{answered:?}: {answer:?}"
         );
         assert!(
-            matches!(answer, super::SendAnswer::NoneReached(Ok(()))) && listing.is_some(),
+            matches!(answer, super::SendAnswer::NoneReached(Ok(()))) && matches!(sighting, super::Sighting::Listing(_)),
             "the walk's listing is beside the answer: {answered:?}: {answer:?}"
         );
         drop(stdin);
@@ -1615,13 +1793,15 @@ fn kill_by_identity_spares_a_stale_identity_and_kills_a_matching_one() {
 }
 
 /// A member that exits between `kill_by_identity`'s identity check and its `TerminateProcess`
-/// is gone, not a failed kill: Windows refuses `TerminateProcess` on an exited process with
-/// `ERROR_ACCESS_DENIED`. Mutant: the error arm warns and answers `NotAttempted` unconditionally.
+/// has exited, not a failed kill: Windows refuses `TerminateProcess` on an exited process with
+/// `ERROR_ACCESS_DENIED`. Mutant: the error arm warns and answers `Refused` unconditionally.
 #[cfg(windows)]
 #[skuld::test]
-fn kill_by_identity_reports_a_member_that_exits_before_the_terminate_as_gone() {
+fn kill_by_identity_reports_a_member_that_exits_before_the_terminate_as_exited() {
     let Some(done) = crate::test_own_process::own_process(
-        crate::test_own_process::test_path!(kill_by_identity_reports_a_member_that_exits_before_the_terminate_as_gone),
+        crate::test_own_process::test_path!(
+            kill_by_identity_reports_a_member_that_exits_before_the_terminate_as_exited
+        ),
         crate::test_spawn::spawn,
     ) else {
         return;
@@ -1639,20 +1819,19 @@ fn kill_by_identity_reports_a_member_that_exits_before_the_terminate_as_gone() {
 
     let outcome = super::kill_by_identity(&crate::identity::HostKernel, id);
     assert!(
-        matches!(outcome, super::KillOutcome::AlreadyGone),
+        matches!(outcome, super::KillOutcome::Exited),
         "a member that exited before the terminate has nothing left to kill: {outcome:?}"
     );
     assert!(!child.is_running(), "precondition: the hook ended the member");
 }
 
-/// A member whose exit is under way but not yet signalled is gone, not a failed kill, and
-/// `hard_kill` stays complete.
+/// A member whose exit is under way but not yet signalled is neither gone nor a failed kill: `hard_kill`
+/// stays complete, and waits for it.
 ///
-/// Mutant: a refusal is gone only once the process reads signalled, so this one warns and answers
-/// `NotAttempted`.
+/// Mutants: `Refused`; a refusal by an exiting process is `AlreadyGone`.
 #[cfg(windows)]
 #[skuld::test]
-fn kill_by_identity_reports_a_member_that_is_exiting_but_not_signalled_as_gone() {
+fn kill_by_identity_reports_a_member_that_is_exiting_but_not_signalled_as_exited() {
     use std::os::windows::io::AsRawHandle;
     let child = crate::test_child::spawn_more_blocker();
     let id = crate::identity::windows_identity_from_handle_result(
@@ -1669,7 +1848,7 @@ fn kill_by_identity_reports_a_member_that_is_exiting_but_not_signalled_as_gone()
         kernel.all_rows_taken(),
         "the kill reached TerminateProcess to be refused"
     );
-    assert!(matches!(outcome, super::KillOutcome::AlreadyGone), "{outcome:?}");
+    assert!(matches!(outcome, super::KillOutcome::Exited), "{outcome:?}");
 }
 
 /// A walk guards itself by proving its root still holds its pid, so off macOS `kill_tree` and
@@ -1753,199 +1932,6 @@ fn a_skipped_kills_wait_reads_through_the_kernel_the_call_was_given() {
 
     assert_eq!(crate::error::first_os_code(&err), Some(libc::EPERM), "{err:?}");
     assert!(kernel.all_rows_taken(), "the wait read the row");
-}
-
-/// The held member's `source` is the first report's own `Arc`.
-///
-/// Mutant: the held member copies the cause or drops the note.
-#[skuld::test]
-fn a_member_never_read_is_held_with_its_own_cause() {
-    use super::{not_killed, Left};
-    use crate::containment::dispatch::Unkilled;
-    let code = if cfg!(windows) { 5 } else { 13 };
-    let Error::MemberNotKilled { pid, source, .. } = not_killed(
-        7,
-        Error::Unassessable {
-            detail: "pid 7 identity could not be confirmed".into(),
-            source: Some(std::sync::Arc::new(Error::Containment {
-                detail: "the middle layer".into(),
-                source: Some(Error::io_cause(std::io::Error::from_raw_os_error(code))),
-            })),
-        },
-    ) else {
-        unreachable!("`not_killed` builds a `MemberNotKilled`");
-    };
-    let member = Error::MemberNotKilled {
-        pid,
-        source: std::sync::Arc::clone(&source),
-    };
-    let first = Unkilled {
-        members: vec![member.into()],
-        root: None,
-    };
-
-    let held = Left::of(&first);
-
-    let [Left::Unread { pid: 7, source: held }] = held.as_slice() else {
-        panic!("never read: {held:?}");
-    };
-    assert!(
-        std::sync::Arc::ptr_eq(held, &source),
-        "the held source is the member's own"
-    );
-    assert_eq!(crate::error::first_os_code(&**held), Some(code), "{held:?}");
-}
-
-/// A member the walk never read, held over two later `kill_left` rounds, is reported each time as the
-/// first round reported it: the `Report` does not grow a layer per round, and a bare OS error stays an
-/// `Error::Io` with its code on the `io::Error`, where a caller matches it.
-///
-/// Each round's member is the first round's own: its `source` is the same `Arc`.
-///
-/// Mutants: a round wraps the held cause in another layer; the held cause is rebuilt as another
-/// variant, so the code is no longer on the `Error::Io`; a round rebuilds the source from parts, so
-/// it is not the first round's.
-#[skuld::test]
-fn a_member_never_read_is_reported_the_same_over_every_round() {
-    use super::{not_killed, with_earlier, Left};
-    use crate::containment::dispatch::Unkilled;
-    let code = if cfg!(windows) { 5 } else { 13 };
-    let bare = || std::io::Error::from_raw_os_error(code);
-    let layered = || Error::Containment {
-        detail: "the middle layer".into(),
-        source: Some(Error::io_cause(crate::error::io_context("w", bare()))),
-    };
-    for (what, below) in [
-        ("a bare OS error", Error::Io(bare())),
-        ("layers over an OS error", layered()),
-    ] {
-        let Error::MemberNotKilled { pid, source, .. } = not_killed(
-            7,
-            Error::Unassessable {
-                detail: "pid 7 identity could not be confirmed".into(),
-                source: Some(std::sync::Arc::new(below)),
-            },
-        ) else {
-            unreachable!("`not_killed` builds a `MemberNotKilled`");
-        };
-        let mut round = Unkilled {
-            members: vec![Error::MemberNotKilled {
-                pid,
-                source: std::sync::Arc::clone(&source),
-            }
-            .into()],
-            root: None,
-        };
-        let first = crate::error::said(&round.members[0].error);
-        for n in 2..=3 {
-            let held = Left::of(&round);
-            round = with_earlier(&crate::identity::HostKernel, held, Ok(()))
-                .0
-                .expect_err("never read, so never shown killed");
-            assert_eq!(crate::error::said(&round.members[0].error), first, "{what}, round {n}");
-            let Error::MemberNotKilled { source: again, .. } = &round.members[0].error else {
-                panic!("{round:?}");
-            };
-            assert!(
-                std::sync::Arc::ptr_eq(again, &source),
-                "{what}, round {n}: the first round's source"
-            );
-        }
-        assert_eq!(
-            crate::error::first_os_code(&round.members[0].error),
-            Some(code),
-            "{what}"
-        );
-        let Error::MemberNotKilled { source, .. } = &round.members[0].error else {
-            panic!("{round:?}");
-        };
-        let Error::Unassessable {
-            source: Some(cause), ..
-        } = &**source
-        else {
-            panic!("{source:?}");
-        };
-        if what == "a bare OS error" {
-            assert!(
-                matches!(&**cause, Error::Io(e) if e.raw_os_error() == Some(code)),
-                "{cause:?}"
-            );
-        }
-    }
-}
-
-/// A member the walk never read, reported as `Unsupported`, is reported again as `Unsupported`, with
-/// its `op` and `platform`: not as `Unassessable`.
-///
-/// Mutant: the held member is re-reported as `Unassessable` whatever its first error was.
-#[skuld::test]
-fn a_member_never_read_is_reported_again_as_the_variant_it_was() {
-    use super::{not_killed, with_earlier, Left};
-    use crate::containment::dispatch::Unkilled;
-    let first = Unkilled {
-        members: vec![not_killed(
-            7,
-            Error::Unsupported {
-                op: "process open".into(),
-                platform: "linux",
-                detail: "pidfd_open was refused".into(),
-                source: None,
-            },
-        )
-        .into()],
-        root: None,
-    };
-    let held = Left::of(&first);
-
-    let again = with_earlier(&crate::identity::HostKernel, held, Ok(()))
-        .0
-        .expect_err("never read, so never shown killed");
-
-    let Error::MemberNotKilled { pid, source, .. } = &again.members[0].error else {
-        panic!("{again:?}");
-    };
-    assert_eq!(*pid, 7);
-    assert!(
-        matches!(&**source, Error::Unsupported { op, platform: "linux", detail, .. }
-            if op == "process open" && detail == "pidfd_open was refused"),
-        "{source:?}"
-    );
-}
-
-/// A member no earlier walk could read, whose identity this kill's walk read and whose kill was refused, is one
-/// member left, held by the identity: the walk's own entry stands for it.
-///
-/// Mutant: only an entry the walk could not read stands for a held member with its pid.
-#[skuld::test]
-fn a_member_never_read_that_the_walk_reads_and_cannot_kill_is_left_once() {
-    use super::{not_killed, with_earlier, Left};
-    use crate::containment::dispatch::{MemberLeft, Unkilled};
-    let why = |detail: &str| Error::Unassessable {
-        detail: detail.into(),
-        source: None,
-    };
-    let held = vec![Left::Unread {
-        pid: 7,
-        source: std::sync::Arc::new(why("its identity could not be read")),
-    }];
-    let walked = Unkilled {
-        members: vec![MemberLeft {
-            error: not_killed(7, why("it refused its kill")),
-            id: Some(id(7, 1)),
-        }],
-        root: None,
-    };
-
-    let left = with_earlier(&crate::identity::HostKernel, held, Err(walked))
-        .0
-        .expect_err("the member was left");
-
-    assert_eq!(left.members.len(), 1, "{left:?}");
-    let now = Left::of(&left);
-    assert!(
-        matches!(now[..], [Left::Resolved(member)] if member == id(7, 1)),
-        "{now:?}"
-    );
 }
 
 /// Reads that find nothing: no row can be shown to be an anchor but the parent's own.

@@ -296,8 +296,9 @@ impl OwnedChild {
         Ok(matches!(peeked, PeekOutcome::Running))
     }
 
-    /// The root's own kill through its handle: `Sent::Gone` once it has exited or been reaped, a
-    /// refusal mapped as the tracked kind says. An exited front's refusal is `Ok(Sent::Exited)`
+    /// The root's own kill through its handle. A root whose exit the handle has already recorded is sent
+    /// nothing and answered `Sent::Gone`, as one reaped elsewhere is; a refusal is mapped as the tracked
+    /// kind says. An exited front's refusal is `Ok(Sent::Exited)`
     /// ([`signal_to`](Self::signal_to)): an exit is permanent, so a refused signal to it changes nothing.
     pub(crate) fn send_kill(&self, exited_front: bool) -> Result<Sent, Error> {
         match self.signal_to(Sig::Kill, exited_front).map_err(Error::into_io) {

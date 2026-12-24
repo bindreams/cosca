@@ -1196,8 +1196,10 @@ impl CgroupLeaf {
     }
 
     /// [`terminate`](Self::terminate)'s `signal` to the listed `pid`, if it is still a running
-    /// member of the leaf. `Ok(Delivered)` once sent, `Ok(Gone)` for a pid that is gone or not a running
-    /// member, which it logs at `debug`; `Err` says why a pid that may be a member got none.
+    /// member of the leaf. `Ok(Delivered)` once sent. `Ok(Exited)` for a member whose pidfd shows its
+    /// exit. `Ok(Gone)` for a pid that is reaped, before or after its pin (an exited process whose place
+    /// cannot be read counts as reaped), and, unlike any other send's `Gone`, for a process that is no
+    /// member of the leaf. Both are logged at `debug`. `Err` says why a pid that may be a member got none.
     fn terminate_member(
         &self,
         pid: u32,
@@ -1254,7 +1256,7 @@ impl CgroupLeaf {
             Ok(false) => {}
             Ok(true) => {
                 log::debug!("cgroup terminate: pid {pid} has exited; not signalled");
-                return Ok(Sent::Gone);
+                return Ok(Sent::Exited);
             }
             Err(e) => {
                 return Err(Unsignalled::Unproven(crate::error::Error::of_member(

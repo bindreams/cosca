@@ -122,7 +122,7 @@ pub(super) fn unlisted_refuser(_: &dyn Kernel, _: i32, _: &dyn Root) -> Option<G
 /// whose read failed is [`unreadable`](Listing::unreadable): it may be a live member. A failed listing
 /// is [`ListingFailure::Failed`]; macOS has no refusal table.
 pub(crate) fn members(kernel: &dyn Kernel, pgid: i32) -> Result<Listing, ListingFailure> {
-    use crate::identity::GroupRead;
+    use crate::identity::{Candidate, GroupRead};
 
     let pids = kernel.group_pids(pgid).map_err(|e| {
         failed_listing(
@@ -134,7 +134,7 @@ pub(crate) fn members(kernel: &dyn Kernel, pgid: i32) -> Result<Listing, Listing
     for pid in pids {
         debug_assert!(pid > 0, "the kernel listed pid {pid} in process group {pgid}");
         let pid = pid as RawPid;
-        match crate::identity::group_member(kernel, pid, pgid as RawPid) {
+        match crate::identity::group_member(kernel, Candidate::HolderOf(pid), pgid as RawPid) {
             GroupRead::Member { id, system } => out.members.push(Member { id, system }),
             GroupRead::Elsewhere => {
                 log::debug!("containment::unix::group::members: pid {pid} is no longer in pgid {pgid}; excluding it");
@@ -149,9 +149,9 @@ pub(crate) fn members(kernel: &dyn Kernel, pgid: i32) -> Result<Listing, Listing
 /// [`root_place`] by the group of `root`'s pid, read with its identity in one call. Not `getpgid`, which answers
 /// `ESRCH` for a zombie on macOS.
 pub(super) fn root_group(kernel: &dyn Kernel, pgid: i32, root: &dyn Root) -> RootPlace {
-    use crate::identity::GroupRead;
+    use crate::identity::{Candidate, GroupRead};
     let pid = root.pid();
-    match crate::identity::group_member(kernel, pid, pgid as RawPid) {
+    match crate::identity::group_member(kernel, Candidate::HolderOf(pid), pgid as RawPid) {
         GroupRead::Member { id, .. } if id.is_alive_with(kernel) == Liveness::Dead => RootPlace::Exited,
         GroupRead::Member { .. } => RootPlace::Inside,
         GroupRead::Elsewhere => RootPlace::Elsewhere,

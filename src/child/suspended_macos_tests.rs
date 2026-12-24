@@ -23,6 +23,7 @@ use crate::identity::{short_info, spawn_kernel, FakeKernel, HostKernel, Kernel, 
 use crate::os_process::child::{ExitRecord, Foreign, PeekOutcome};
 use crate::os_process::fake::FakeProcess;
 use crate::test_child::Console;
+use crate::test_own_process::{own_process, test_path};
 use crate::SuspendMode;
 
 /// The pid the pure tests' rows are about.
@@ -473,4 +474,143 @@ fn resume_of_a_frozen_child_that_had_exited_fails_as_may_have_started() {
     assert_eq!(first_os_code(&cause), Some(libc::ESRCH), "{cause:?}");
     assert_eq!(fate, ChildFate::Reaped, "the teardown reaped the child");
     assert!(is_reaped(pid), "the child {pid} was reaped");
+}
+
+// A host that ignores `SIGCHLD`, and a sandboxed one =====
+
+/// Whether the process whose unique id is `unique` still has the pid `pid`, as a zombie or not.
+fn holds_its_pid(pid: u32, unique: u64) -> bool {
+    matches!(HostKernel.unique_info(pid), UniqRead::Found(info) if info.unique_id == unique)
+}
+
+/// Under `SIGCHLD` set to `SIG_IGN` the kernel reaps a child at its exit and keeps no status. A start-suspended
+/// child still starts and resumes, and its wait ends at the exit with `ECHILD`, as every child's does.
+///
+/// Mutant: the wait on a child reaped by someone else does not answer `ECHILD`.
+#[skuld::test]
+fn a_child_of_a_host_that_ignores_sigchld_starts_resumes_and_is_waited_for() {
+    let Some(_done) = own_process(
+        test_path!(a_child_of_a_host_that_ignores_sigchld_starts_resumes_and_is_waited_for),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    crate::test_child::set_signal_ignored(libc::SIGCHLD, true);
+    let child = command()
+        .spawn_suspended_with(SuspendMode::StartSuspended)
+        .expect("spawn start-suspended")
+        .resume()
+        .expect("resume");
+    let error = child.wait().expect_err("the kernel kept no status");
+    assert_eq!(first_os_code(&error), Some(libc::ECHILD), "{error:?}");
+    crate::test_child::assert_no_child_of_this_thread("the child the kernel reaped");
+}
+
+/// A program whose exec fails is not started, with the exec's errno, also where the kernel reaps the child itself.
+///
+/// Mutant: a failed exec is taken as may-have-started.
+#[skuld::test]
+fn a_failed_exec_in_a_host_that_ignores_sigchld_is_not_started() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(_done) = own_process(
+        test_path!(a_failed_exec_in_a_host_that_ignores_sigchld_is_not_started),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    // Neither a `#!` nor a Mach-O header.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let plain = dir.path().join("plain");
+    std::fs::write(&plain, "exit 0\n").expect("write the file");
+    std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    crate::test_child::set_signal_ignored(libc::SIGCHLD, true);
+    let mut cmd = crate::Command::new();
+    cmd.raw_executable(&plain).arg("plain");
+    let started = cmd.spawn_suspended_with(SuspendMode::StartSuspended);
+    let error = crate::child::spawn::failure::expect_not_started(started.expect_err("the exec fails"));
+    assert_eq!(first_os_code(&error), Some(libc::ENOEXEC), "{error:?}");
+    crate::test_child::assert_no_child_of_this_thread("the child whose exec failed");
+}
+
+/// A frozen child that was killed, and reaped by the kernel, before `resume` fails it as may-have-started. Its
+/// fate is `Gone`: cosca killed nothing and could collect nothing.
+///
+/// Mutant: a `SIGCONT` for a child that is gone is taken as sent.
+#[skuld::test]
+fn resume_of_a_killed_child_the_kernel_reaped_fails_with_the_child_gone() {
+    let Some(_done) = own_process(
+        test_path!(resume_of_a_killed_child_the_kernel_reaped_fails_with_the_child_gone),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    crate::test_child::set_signal_ignored(libc::SIGCHLD, true);
+    let frozen = command()
+        .spawn_suspended_with(SuspendMode::StartSuspended)
+        .expect("spawn start-suspended");
+    let pid = frozen.pid();
+    let UniqRead::Found(info) = HostKernel.unique_info(pid) else {
+        panic!("the frozen child {pid} has a unique id");
+    };
+    // SAFETY: `pid` is this test's own frozen child.
+    let killed = unsafe { libc::kill(libc::pid_t::try_from(pid).expect("a pid fits"), libc::SIGKILL) };
+    assert_eq!(killed, 0, "kill: {}", std::io::Error::last_os_error());
+    // The kernel reaps it at its exit, which no event reports to a parent that is not watching.
+    while holds_its_pid(pid, info.unique_id) {
+        std::thread::yield_now();
+    }
+
+    let error = frozen.resume().expect_err("the SIGCONT reached no process");
+
+    let (cause, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
+    assert_eq!(first_os_code(&cause), Some(libc::ESRCH), "{cause:?}");
+    assert_eq!(fate, ChildFate::Gone, "{cause:?}");
+    crate::test_child::assert_no_child_of_this_thread("the child the kernel reaped");
+}
+
+/// A sandbox that denies outbound traffic, Unix sockets' included, does not keep a start-suspended child from
+/// starting: the gate is a socket pair, which connects to nothing.
+///
+/// Mutant: the start connects a socket.
+#[skuld::test]
+fn a_sandbox_that_denies_outbound_traffic_does_not_stop_a_start_suspended_spawn() {
+    let Some(_done) = own_process(
+        test_path!(a_sandbox_that_denies_outbound_traffic_does_not_stop_a_start_suspended_spawn),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    crate::test_support::enter_sandbox(c"(version 1)(allow default)(deny network-outbound)");
+    let refused = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, 9)).expect_err("the precondition");
+    assert_eq!(
+        refused.raw_os_error(),
+        Some(libc::EPERM),
+        "the precondition: the sandbox refuses a connect: {refused}"
+    );
+    let status = command()
+        .spawn_suspended_with(SuspendMode::StartSuspended)
+        .and_then(|frozen| frozen.resume())
+        .and_then(|child| child.wait())
+        .expect("spawn, resume and wait");
+    assert!(status.success(), "{status:?}");
+}
+
+/// A sandbox that denies this process its own unique id fails the spawn before the fork: a child, which has the
+/// same sandbox, would be denied too, and could not be reaped.
+///
+/// Mutant: a refused own id does not fail the spawn.
+#[skuld::test]
+fn a_sandbox_that_denies_process_info_fails_a_start_suspended_spawn_with_no_child() {
+    let Some(_done) = own_process(
+        test_path!(a_sandbox_that_denies_process_info_fails_a_start_suspended_spawn_with_no_child),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    crate::test_support::deny_process_info();
+    let started = command().spawn_suspended_with(SuspendMode::StartSuspended);
+    let error = crate::child::spawn::failure::expect_not_started(started.expect_err("no unique id can be read"));
+    assert!(matches!(error, Error::Unassessable { .. }), "{error:?}");
+    crate::test_child::assert_no_child_of_this_thread("the spawn that was refused");
 }

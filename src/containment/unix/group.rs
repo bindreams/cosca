@@ -159,7 +159,8 @@ pub(crate) enum GroupState {
 /// the tree, whatever it does there.
 #[derive(Debug, Clone)]
 pub(crate) enum MemberOutcome {
-    /// The signal reached it. After a `SIGKILL` it may still be exiting, and the kill's wait waits for its exit.
+    /// The signal reached it, or a `SIGKILL` found its exit begun. After a `SIGKILL` it may still be exiting, and the
+    /// kill's wait waits for its exit.
     Delivered,
     /// It had exited: a zombie at the look, or gone at the resend or the probe.
     Ended,
@@ -461,8 +462,9 @@ fn root_check_before_send(
 ///   (`pidfd_open` `EINVAL`/`ENOENT`, which a `Pidfs` id takes as lost and a `Ticks` id settles by
 ///   `id.exists()` saying `Gone`) and a ptraced zombie thread, and a macOS pid that names another
 ///   process.
-/// - `EPERM` from a member whose exit has begun (macOS `P_WEXIT`, not yet a zombie) is
-///   `Delivered`; from a zombie or gone member, `Ended`; otherwise `Refused`.
+/// - A send that found the member's exit begun or finished, and the member not reaped
+///   ([`Sent::Exited`](crate::signal::Sent::Exited)), is `Delivered`; one that found it gone, `Ended`; any other
+///   `EPERM`, `Refused`.
 /// - `Error::NotThreadGroupLeader` is `NotAssessed`, with no fallback. The kernel did answer:
 ///   this pid is a live thread, not a process. `kill(2)` on a tid signals the whole thread group
 ///   that owns it, which is not the member that was listed.
@@ -518,13 +520,13 @@ fn resent(pid: RawPid, sent: Result<crate::signal::Sent, Error>) -> MemberOutcom
     use crate::containment::treewalk::KillOutcome;
     match KillOutcome::of(sent) {
         KillOutcome::Terminated | KillOutcome::Exited => MemberOutcome::Delivered,
-        // Exited before the send.
+        // Reaped before the send, or its pid names another process.
         KillOutcome::AlreadyGone => MemberOutcome::Ended,
-        KillOutcome::NotAttempted(refused) if crate::containment::root::is_refusal(&refused) => {
+        KillOutcome::Refused(refused) if crate::containment::root::is_refusal(&refused) => {
             log::debug!("containment::unix::group: SIGKILL to pid {pid} refused: EPERM");
             MemberOutcome::refused(refused)
         }
-        KillOutcome::NotAttempted(e) => {
+        KillOutcome::NotOpened(e) | KillOutcome::Refused(e) => {
             log::warn!(
                 "containment::unix::group: SIGKILL to pid {pid} answered {report}, neither EPERM nor ESRCH",
                 report = crate::error::Report(&e)
@@ -593,11 +595,11 @@ enum SecondLook {
 /// The second look at the member listed as `id` in group `pgid`: its group, then whether it runs. On Linux a member
 /// whose `stat` cannot be read is asked for its group by its number.
 fn second_look(kernel: &dyn Kernel, id: ProcessId, pgid: i32) -> SecondLook {
-    use crate::identity::GroupRead;
+    use crate::identity::{Candidate, GroupRead};
     let pid = id.pid();
-    match crate::identity::group_member(kernel, pid, pgid as RawPid) {
-        GroupRead::Member { id: held, .. } if held == id => SecondLook::Member(id.is_alive_with(kernel)),
-        GroupRead::Member { .. } | GroupRead::Elsewhere | GroupRead::Gone => SecondLook::Outside,
+    match crate::identity::group_member(kernel, Candidate::Process(id), pgid as RawPid) {
+        GroupRead::Member { .. } => SecondLook::Member(id.is_alive_with(kernel)),
+        GroupRead::Elsewhere | GroupRead::Gone => SecondLook::Outside,
         GroupRead::Unknown(cause) => {
             let why = cause.into_error(&format!("pid {pid}"));
             log::debug!(

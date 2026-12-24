@@ -11,9 +11,9 @@ use super::Diagnosis;
 #[cfg(unix)]
 use super::FrontFate;
 use crate::child::drop_teardown::Torn;
-use crate::child::owned::teardown::{Disposition, Expect, HandleTeardown, Kill, Remains, RootKill};
+use crate::child::owned::teardown::{Disposition, Expect, HandleTeardown, Kill, Remains, RootKill, TeardownOutcome};
 #[cfg(unix)]
-use crate::child::owned::teardown::{LookedAt, NotKilled, Reach, TeardownOutcome};
+use crate::child::owned::teardown::{LookedAt, NotKilled, Reach};
 use crate::child::owned::unreaped::DropKind;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::policy::SpawnPolicy;
@@ -120,6 +120,9 @@ pub(crate) fn tear_down_after_failed_attach(
         // Held across the teardown: the root stays suspended until it is ended.
         #[cfg(windows)]
             proven: _proven,
+        // The Windows caller's, to choose `otherwise`.
+        #[cfg(windows)]
+            job_end: _,
     } = failure;
     let (detail, torn) = if not_started {
         (None, tear_down_unexecuted(child, id, policy, why))
@@ -130,8 +133,12 @@ pub(crate) fn tear_down_after_failed_attach(
 }
 
 /// [`tear_down_after_failed_attach`] for a Windows spawn (std or raw): a suspended root that never ran
-/// is ended as one ([`tear_down_unexecuted`]); any other child is killed over its handle and handed back
-/// if it cannot be ([`tear_down_failed_spawn`]).
+/// is ended as one ([`tear_down_unexecuted`]). Any other child is killed once, by its job if it had one
+/// ([`JobEnd`]): one the job's kill ended is reaped, and one the job's close ends is not waited for. One
+/// with no job is killed over its handle ([`tear_down_failed_spawn`]). A child whose reap fails, or whose
+/// handle's kill is refused while it runs, is handed back.
+///
+/// [`JobEnd`]: crate::containment::windows::JobEnd
 #[cfg(windows)]
 pub(crate) fn tear_down_after_failed_windows_attach(
     child: OwnedChild,
@@ -140,9 +147,22 @@ pub(crate) fn tear_down_after_failed_windows_attach(
     policy: SpawnPolicy,
     why: &mut Diagnosis,
 ) -> super::SpawnFailure {
+    use crate::containment::windows::JobEnd;
+    let job_end = failure.job_end;
     tear_down_after_failed_attach(child, id, failure, policy, why, |child, why| {
-        let torn = tear_down_failed_spawn(child, id, Disposition::HandBack, policy, why);
-        (None, torn)
+        let disposition = Disposition::HandBack;
+        let outcome = match job_end {
+            JobEnd::NoJob => return (None, tear_down_failed_spawn(child, id, disposition, policy, why)),
+            JobEnd::Killed => child
+                .begin_reap_after_tree_kill(id, child.teardown_subject(), disposition, policy.teardown_warn_after)
+                .settle(&child),
+            JobEnd::Closed => TeardownOutcome::ended_by_job_close(child.pid()),
+        };
+        let torn = HandleTeardown::new(outcome, Expect::of(&child));
+        (
+            None,
+            say_failed_spawn(child, id, torn, disposition, policy.unreaped_drop, why),
+        )
     })
 }
 

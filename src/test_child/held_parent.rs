@@ -2,7 +2,7 @@
 //! a marker path and [`Fork`]'s argument. It makes `/usr/bin/touch <marker>` a held child on the
 //! fork-exec core whose first step reads its stdin (this process's, which the test holds) to its end,
 //! prints `pid=<child> holder=<pid|->` and parks until it is killed. With [`Fork::Holder`] the clone is
-//! `fork_exec_tests::holder_then_fork`'s, so a fork that never execs holds copies of this process's
+//! `fork_holder::holder_then_fork`'s, so a fork that never execs holds copies of this process's
 //! descriptors, the gate's end among them.
 
 use std::ffi::{OsStr, OsString};
@@ -14,6 +14,7 @@ use crate::child::spawn::fork_exec::{self, fork_exec_tests, CloneOptions, Handle
 use crate::child::spawn::fork_spawn::{hold_kind, KIND_STEP, STEP_EXIT};
 use crate::child::spawn::hold;
 use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind};
+use crate::test_support::fork_holder;
 
 pub(crate) const ROLE: FixtureRole = FixtureRole::new("--cosca-held-parent", run);
 
@@ -41,7 +42,7 @@ fn run(args: &[OsString]) -> ! {
     };
     let fork: crate::os_process::linux::fork::ForkFn = match fork.to_str() {
         Some("plain") => fork_with_pidfd,
-        Some("holder") => fork_exec_tests::holder_then_fork,
+        Some("holder") => fork_holder::holder_then_fork,
         other => panic!("held_parent: no fork {other:?}"),
     };
     let program = fork_exec_tests::program("/usr/bin/touch", &["touch", marker.to_str().expect("UTF-8")], &[]);
@@ -92,7 +93,7 @@ fn run(args: &[OsString]) -> ! {
     .expect("the held spawn");
     drop(step);
     drop(lock);
-    let holder = fork_exec_tests::holder_pid().map_or_else(|| "-".to_owned(), |pid| pid.to_string());
+    let holder = fork_holder::holder_pid().map_or_else(|| "-".to_owned(), |pid| pid.to_string());
     let mut out = std::io::stdout().lock();
     writeln!(out, "pid={} holder={holder}", spawned.child.pid).expect("report the pids");
     out.flush().expect("report the pids");

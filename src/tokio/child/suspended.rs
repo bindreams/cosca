@@ -75,7 +75,8 @@ impl Command {
     /// [`Strongest`](crate::ContainMode::Strongest), [`BestEffort`](crate::ContainMode::BestEffort)
     /// or [`Session`](crate::ContainMode::Session) root whose Job Object assignment fails. On macOS,
     /// [`Error::MayHaveStarted`] also for a child seen exited or continued, or whose state could
-    /// not be read, before it was seen stopped.
+    /// not be read, before it was seen stopped, and for one whose status channel could not be
+    /// received.
     pub async fn spawn_suspended_with(&mut self, mode: SuspendMode) -> Result<SuspendedChild, Error> {
         spawn_suspended_with_kernel(self, mode, crate::identity::HostKernel).await
     }

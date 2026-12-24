@@ -914,6 +914,7 @@ fn a_member_a_send_cannot_name_is_not_asked_and_the_error_says_so() {
     // The member is not the root: this process is.
     let listed = job.member_ids(std::process::id()).expect("the listing is made");
     assert!(listed.named.is_empty(), "{listed:?}");
+    assert!(!listed.unread, "a member a job could not name is still in the job");
     let [error] = &listed.unnamed[..] else {
         panic!("the one member that could not be named: {listed:?}")
     };
@@ -2115,7 +2116,7 @@ fn caller_has_console_is_true_under_cargo_test() {
 
 /// The `Err` arm's production, via the fault seam — a live `GetConsoleProcessList` cannot be
 /// made to fail. This exercises the fault-injection scaffolding, not a real API failure; the
-/// consumption side is covered by `invalid_handle_with_a_failed_probe_stays_io`.
+/// consumption side is covered by `a_failed_probe_keeps_the_sends_code_and_is_warned_of_alone`.
 #[skuld::test]
 fn console_probe_error_surfaces() {
     super::fault::set_force_console_probe_error(true);
@@ -2190,21 +2191,44 @@ fn terminate_classifies_a_real_no_console_failure() {
     assert!(matches!(e, crate::error::Error::NoConsole { .. }), "got {e:?}");
 }
 
+/// A probe that fails leaves the send's failure as it is, whatever its code. The error returned is the send's, so
+/// only the probe's failure is logged, once.
+///
+/// Mutants: the warn repeats the send's failure; the probe's failure is dropped.
 #[skuld::test]
-fn invalid_handle_with_a_failed_probe_stays_io() {
-    let probe = Err(std::io::Error::from_raw_os_error(87)); // ERROR_INVALID_PARAMETER
-    let e = super::classify_ctrl_event_failure(1, io_err(ERROR_INVALID_HANDLE), probe);
-    assert!(matches!(e, crate::error::Error::Io(_)), "got {e:?}");
+fn a_failed_probe_keeps_the_sends_code_and_is_warned_of_alone() {
+    const PROBE_FAILED: i32 = 87; // ERROR_INVALID_PARAMETER
+    crate::log_capture::install();
+    for sent in [ERROR_INVALID_HANDLE, ERROR_ACCESS_DENIED] {
+        let mark = crate::log_capture::mark();
+        let e = super::classify_ctrl_event_failure(4242, io_err(sent), Err(io_err(PROBE_FAILED)));
+        assert!(
+            matches!(&e, crate::error::Error::Io(e) if e.raw_os_error() == Some(sent)),
+            "{sent}: got {e:?}"
+        );
+        let records = crate::log_capture::records_since_on_current_thread(mark, "");
+        assert!(
+            matches!(records.as_slice(), [(log::Level::Warn, text)]
+                if text.contains("4242")
+                    && text.contains(&format!("os error {PROBE_FAILED}"))
+                    && text.contains("whether this process has a console")
+                    && !text.contains("CTRL_BREAK")),
+            "{sent}: {records:?}"
+        );
+    }
 }
 
+/// Mutant: a returned failure is warned of.
 #[skuld::test]
 fn a_different_failure_code_stays_io_whatever_the_probe_says() {
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
     for console in [Ok(true), Ok(false)] {
         let e = super::classify_ctrl_event_failure(1, io_err(ERROR_ACCESS_DENIED), console);
         assert!(matches!(e, crate::error::Error::Io(_)), "got {e:?}");
     }
-    let e = super::classify_ctrl_event_failure(1, io_err(ERROR_ACCESS_DENIED), Err(io_err(87)));
-    assert!(matches!(e, crate::error::Error::Io(_)), "got {e:?}");
+    let records = crate::log_capture::records_since_on_current_thread(mark, "");
+    assert!(records.is_empty(), "{records:?}");
 }
 
 // The console facts the creation-flag word settles, one test per row. Nine inputs, three distinct
@@ -3139,7 +3163,8 @@ fn death_watch_attach_job_succeeds_when_the_initial_thread_was_already_running()
 /// changed by it, and it is not in the cause's text.
 ///
 /// Mutants: the kill's failure is only logged; it replaces the resume's as the cause; it is among
-/// the cause's `source`s; it is not logged at warn, naming the job and that the tree may still run.
+/// the cause's `source`s; it is logged at warn beside the error that holds it; it does not name the
+/// job's child; the job is said to have killed the child, or to be none.
 #[skuld::test]
 fn attach_job_whose_resume_and_job_kill_both_fail_returns_the_kill_as_cleanup() {
     use super::fault::{force_next, set_before_job_kill, Step};
@@ -3174,6 +3199,11 @@ fn attach_job_whose_resume_and_job_kill_both_fail_returns_the_kill_as_cleanup() 
         Some(ERROR_ACCESS_DENIED as i32),
         "the resume's failure is the cause: {failure:?}"
     );
+    assert_eq!(
+        failure.job_end,
+        super::JobEnd::Closed,
+        "the job's close ended the child"
+    );
     let cleanup = failure.cleanup.expect("the job kill's failure is the cleanup");
     assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
     assert_eq!(
@@ -3181,64 +3211,15 @@ fn attach_job_whose_resume_and_job_kill_both_fail_returns_the_kill_as_cleanup() 
         Some(ERROR_INVALID_HANDLE as i32),
         "{cleanup:?}"
     );
-    let warns = crate::log_capture::warns_since(mark, "job kill after a failed resume also failed");
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(
-        warns[0].contains("the tree may still be running") && warns[0].contains("terminating the job"),
-        "{warns:?}"
-    );
-    assert!(
-        crate::error::said(&**cleanup.first()).starts_with(&crate::error::io_said("terminating the job: ")),
-        "the cleanup member names its step: {cleanup:?}"
-    );
-    drop(kill_failure);
-}
-
-/// A spawn whose attach fails in its resume, and whose job kill after it fails too, returns the
-/// resume as the cause and the kill in the `cleanup` of the error that says the program may have
-/// started, beside the child's fate.
-///
-/// Mutant: the spawn drops the attach's cleanup when it tears the child down.
-#[skuld::test]
-fn a_spawn_whose_attach_fails_returns_the_job_kill_in_its_cleanup() {
-    use super::fault::{force_next, set_before_job_kill, Step};
-    const ERROR_ACCESS_DENIED: u32 = 5;
-    const ERROR_INVALID_HANDLE: u32 = 6;
-
-    let mut cmd = crate::test_child::command(Console::Hidden);
-    cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
-    cmd.contain();
-    let kill_failure = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let _resume = force_next(Step::Resume, ERROR_ACCESS_DENIED);
-    let _arms_the_kill = set_before_job_kill({
-        let kill_failure = std::rc::Rc::clone(&kill_failure);
-        move || *kill_failure.borrow_mut() = Some(force_next(Step::JobKill, ERROR_INVALID_HANDLE))
-    });
-
-    let error = cmd.spawn().expect_err("the resume failed");
-
-    let crate::error::Error::MayHaveStarted {
-        source, cleanup, fate, ..
-    } = &error
-    else {
-        panic!("expected MayHaveStarted, got {error:?}");
-    };
-    assert_eq!(*fate, crate::error::ChildFate::Reaped, "{error:?}");
-    assert!(
-        matches!(**source, crate::error::Error::Containment { .. }),
-        "{source:?}"
-    );
     assert_eq!(
-        crate::error::first_os_code(&**source),
-        Some(ERROR_ACCESS_DENIED as i32),
-        "{source:?}"
+        crate::log_capture::warns_since(mark, ""),
+        Vec::<String>::new(),
+        "the error is the failure's one report"
     );
-    let cleanup = cleanup.as_ref().expect("the job kill's failure is the cleanup");
-    assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
-    assert_eq!(
-        crate::error::first_os_code(&**cleanup.first()),
-        Some(ERROR_INVALID_HANDLE as i32),
-        "{cleanup:?}"
+    let named = format!("the kill of child {} by its job failed", child.id());
+    assert!(
+        crate::error::said(&**cleanup.first()).contains(&named),
+        "the cleanup member names its step and its child: {cleanup:?}"
     );
     drop(kill_failure);
 }

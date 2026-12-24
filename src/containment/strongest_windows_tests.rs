@@ -1,10 +1,12 @@
 //! Windows: what a spawn gets when its Job Object assignment fails. `Strongest` fails the spawn
 //! and the program never runs; `BestEffort` degrades to a tree walk, warns, and the program runs.
+//! A spawn whose resume fails ends its child once: by its job (the kill, or the close where the kill is
+//! refused), else by its handle.
 //! Both spawn backends are driven: the std one, and the raw `CreateProcessW` one (a command with an
 //! `executable()`).
 
 use crate::child::spawn::fault::{self, SpawnPoint};
-use crate::containment::windows::fault::{force_next, Step};
+use crate::containment::windows::fault::{force_next, set_before_job_kill, Step};
 use crate::error::{ChildFate, Error};
 use crate::test_child::Console;
 use crate::test_frozen::{InitialThread, Remote};
@@ -369,5 +371,193 @@ fn a_suspended_spawn_whose_job_assignment_fails_keeps_its_answer() {
             "raw {raw}: {error:?}"
         );
         assert!(!marker.exists(), "raw {raw}: the program ran");
+    }
+}
+
+/// What a spawn whose resume was forced to fail came to.
+struct FailedResume {
+    /// The resume's failure, checked to be the error's cause.
+    cause: std::sync::Arc<Error>,
+    cleanup: Option<crate::error::Failures>,
+    fate: ChildFate,
+    /// How many kills the root was sent by its handle.
+    by_handle: u32,
+    child: Remote,
+}
+
+/// Spawns `cmd` with its resume forced to fail: the error says the program may have started, hands no
+/// child back, and has the resume's failure as its cause.
+fn fail_the_resume(cmd: &mut crate::Command, watch: ChildWatch, which: &str) -> FailedResume {
+    let by_handle = crate::child::owned::seams::record_root_teardowns();
+    let _resume = force_next(Step::Resume, ERROR_ACCESS_DENIED);
+
+    let Err(error) = cmd.spawn() else {
+        panic!("{which}: a failed resume must fail the spawn");
+    };
+
+    let said = format!("{which}: {error:?}");
+    let Error::MayHaveStarted {
+        source,
+        cleanup,
+        fate,
+        unreaped,
+        ..
+    } = error
+    else {
+        panic!("expected MayHaveStarted: {said}");
+    };
+    assert!(unreaped.is_none(), "the child was handed back: {said}");
+    assert!(matches!(*source, Error::Containment { .. }), "{said}");
+    assert_eq!(
+        crate::error::first_os_code(&*source),
+        Some(ERROR_ACCESS_DENIED as i32),
+        "the resume's failure is the cause: {said}"
+    );
+    FailedResume {
+        cause: source,
+        cleanup,
+        fate,
+        by_handle: by_handle.count(),
+        child: watch.into_child(),
+    }
+}
+
+/// A child whose resume failed is ended by its job's kill alone: its handle sends it nothing, and it
+/// is reaped before the spawn returns. Nothing failed in the cleanup, so the error has none.
+///
+/// Mutant: the root is killed by its handle after the job's kill landed.
+#[skuld::test]
+fn a_child_whose_resume_failed_is_killed_once_by_its_job() {
+    for raw in BACKENDS {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cmd = writes_marker(&dir.path().join("ran"), ContainMode::Strongest, raw);
+        let job_kill = set_before_job_kill(|| ());
+
+        let failed = fail_the_resume(&mut cmd, ChildWatch::arm(), &format!("raw {raw}"));
+
+        job_kill.assert_fired();
+        assert_eq!(failed.by_handle, 0, "raw {raw}: the job's kill is the one kill");
+        assert!(failed.cleanup.is_none(), "raw {raw}: {:?}", failed.cleanup);
+        assert_eq!(failed.fate, ChildFate::Reaped, "raw {raw}");
+        assert!(failed.child.is_dead_now(), "raw {raw}: the child was left");
+    }
+}
+
+/// A child whose resume failed and whose job refused the kill is ended by the job's close: its handle
+/// sends it nothing, and it is killed and not waited for. The refusal is in the error's `cleanup`; the
+/// spawn's one warn says that the close ends the child, and does not repeat the refusal.
+///
+/// The test resumes the child after the spawn, so one the close did not end writes its marker and exits.
+///
+/// Mutants: the root is killed by its handle too; the job stays open; the refusal is left out of
+/// `cleanup`; it is warned of too.
+#[skuld::test]
+fn a_child_whose_resume_failed_and_whose_job_kill_is_refused_is_ended_by_its_jobs_close() {
+    crate::log_capture::install();
+    for raw in BACKENDS {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("ran");
+        let mut cmd = writes_marker(&marker, ContainMode::Strongest, raw);
+        let root = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let watch = ChildWatch::arm_then({
+            let root = std::rc::Rc::clone(&root);
+            move |pid| *root.borrow_mut() = Some((pid, InitialThread::of(pid)))
+        });
+        let mark = crate::log_capture::mark();
+        let _job_kill = force_next(Step::JobKill, ERROR_INVALID_HANDLE);
+
+        let failed = fail_the_resume(&mut cmd, watch, &format!("raw {raw}"));
+
+        let (pid, thread) = root.take().expect("the spawn reached its attach");
+        assert_eq!(failed.by_handle, 0, "raw {raw}: the job's close is the one kill");
+        assert_eq!(failed.fate, ChildFate::Killed, "raw {raw}");
+        thread.resume_whatever_the_outcome();
+        failed.child.wait_for_death();
+        assert!(!marker.exists(), "raw {raw}: the job's close did not end the child");
+        assert_eq!(
+            failed.child.exit_code(),
+            0,
+            "raw {raw}: the close's code, not a handle's kill's ({})",
+            crate::identity::WINDOWS_TERMINATE_EXIT_CODE
+        );
+        let cleanup = failed
+            .cleanup
+            .unwrap_or_else(|| panic!("raw {raw}: the refusal is the cleanup"));
+        assert_eq!(cleanup.iter().len(), 1, "raw {raw}: {cleanup:?}");
+        assert_eq!(
+            crate::error::first_os_code(&**cleanup.first()),
+            Some(ERROR_INVALID_HANDLE as i32),
+            "raw {raw}: {cleanup:?}"
+        );
+        assert_eq!(
+            crate::log_capture::warns_since(mark, ""),
+            [format!(
+                "teardown after a failed spawn: the job's close ends child {pid}"
+            )],
+            "raw {raw}: the one warn, without the refusal the error holds"
+        );
+    }
+}
+
+/// A child whose resume failed and that has no job (its assignment failed too, under `BestEffort`) is
+/// killed by its handle, once. The error holds both failures, the resume's first, and nothing is
+/// logged above `debug`.
+///
+/// Mutants: a child with no job is taken as ended by one; the assignment's failure is dropped; it is in
+/// `cleanup`; it is logged at warn.
+#[skuld::test]
+fn a_child_whose_resume_failed_and_that_has_no_job_is_killed_by_its_handle() {
+    crate::log_capture::install();
+    for raw in BACKENDS {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cmd = writes_marker(&dir.path().join("ran"), ContainMode::BestEffort, raw);
+        let mark = crate::log_capture::mark();
+        let _assign = force_next(Step::Assign, ERROR_READ_FAULT);
+        let watch = ChildWatch::arm();
+        // Under the first mutant nothing kills the frozen child: end it before the wait, so the count fails
+        // and nothing hangs.
+        let _taken_as_killed = fault::set_between_kill_and_wait({
+            let child = std::rc::Rc::clone(&watch.remote);
+            move || child.borrow().as_ref().expect("the watch opened the child").end()
+        });
+
+        let FailedResume {
+            cause,
+            cleanup,
+            fate,
+            by_handle,
+            child,
+        } = fail_the_resume(&mut cmd, watch, &format!("raw {raw}"));
+
+        assert_eq!(by_handle, 1, "raw {raw}: nothing else kills the child");
+        assert_eq!(fate, ChildFate::Reaped, "raw {raw}");
+        assert!(child.is_dead_now(), "raw {raw}: the child was left");
+        assert!(cleanup.is_none(), "raw {raw}: {cleanup:?}");
+        let [resume, assignment] = cause.failures_below()[..] else {
+            panic!("raw {raw}: the failed resume and the failed assignment: {cause:?}");
+        };
+        assert_eq!(
+            crate::error::first_os_code(resume),
+            Some(ERROR_ACCESS_DENIED as i32),
+            "raw {raw}: {cause:?}"
+        );
+        assert_eq!(
+            crate::error::first_os_code(assignment),
+            Some(ERROR_READ_FAULT as i32),
+            "raw {raw}: {cause:?}"
+        );
+        assert!(
+            matches!(assignment, Error::Containment { detail, .. } if detail == "the child could not be put in its Job Object"),
+            "raw {raw}: a failed assignment is a containment failure in every mode: {assignment:?}"
+        );
+        let above_debug: Vec<_> = crate::log_capture::levels_since(mark, "")
+            .into_iter()
+            .filter(|level| *level < log::Level::Debug)
+            .collect();
+        assert_eq!(
+            above_debug,
+            Vec::<log::Level>::new(),
+            "raw {raw}: the error is the one report"
+        );
     }
 }

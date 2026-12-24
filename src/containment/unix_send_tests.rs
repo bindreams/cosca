@@ -536,6 +536,51 @@ fn term_group_ends_the_leader_by_its_number_when_the_group_send_is_refused() {
     result.expect("term_group on an owned group");
 }
 
+/// The leader's own signal, answered `ESRCH` for a leader whose check says it is unreaped, finds it exited:
+/// macOS answers so while a process is exiting and not yet a zombie. The leader here is reaped, for the same
+/// answer at any time, and its members keep its number from being used again.
+///
+/// Mutant: the exiting leader is `Gone`.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn the_leader_signal_to_an_exiting_leader_is_exited() {
+    let (mut child, stdin, _) = group_of_three();
+    child.kill().expect("kill the leader");
+    child
+        .wait()
+        .expect("reap the leader; the members keep the group's number in use");
+    let root = StatedRoot::with_state(child.id(), || crate::signal::RootState::Unreaped);
+    let sent = super::signal_direct(child.id() as i32, super::Signal::SIGTERM, Some(&root));
+    drop(stdin);
+
+    assert_eq!(
+        sent.expect("an exiting leader is no failure"),
+        crate::signal::Sent::Exited
+    );
+}
+
+/// The leader's own signal through the pidfd of a leader reaped elsewhere, whose group still has members,
+/// finds it gone.
+///
+/// Mutant: every `ESRCH` is `Exited`.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn the_leader_signal_to_a_reaped_leader_is_gone() {
+    use std::os::fd::AsFd as _;
+    let (mut child, stdin, _) = group_of_three();
+    let pidfd = crate::containment::cgroup::test_support::pidfd_of(child.id());
+    child.kill().expect("kill the leader");
+    child
+        .wait()
+        .expect("reap the leader; the members keep the group's number in use");
+    let root = StatedRoot::with_state(child.id(), || crate::signal::RootState::Reaped)
+        .with_pidfd(pidfd.as_fd(), &crate::identity::HostKernel);
+    let sent = super::signal_direct(child.id() as i32, super::Signal::SIGTERM, Some(&root));
+    drop(stdin);
+
+    assert_eq!(sent.expect("a reaped leader is no failure"), crate::signal::Sent::Gone);
+}
+
 /// A group send the kernel refused whole, whose fallback (the leader's signal) finds the leader gone,
 /// reached nobody: the members are up and the check after it finds nothing wrong, so the answer is `Ok`,
 /// and the send did not go out ([`SendAnswer::outcome`](crate::containment::SendAnswer::outcome)).

@@ -265,11 +265,13 @@ fn linux_cgroup_suspended_gives_the_argv_environment_directory_and_descriptors_s
     assert_parity(&[ContainMode::Strongest, ContainMode::BestEffort]);
 }
 
-/// A file with no `#!` and no Mach-O header, which `exec` refuses with `ENOEXEC`, runs through
-/// `/bin/sh`, as `spawn` runs it.
+/// A file with no `#!` and no Mach-O header, which the exec refuses with `ENOEXEC`, fails the suspended spawn
+/// with that errno, not started: there is no `/bin/sh` retry. The file never runs.
+///
+/// Mutant: the frozen exec retries an `ENOEXEC` through `/bin/sh`.
 #[cfg(target_os = "macos")]
 #[skuld::test]
-fn suspended_runs_a_file_without_shebang_through_sh() {
+fn suspended_of_a_file_without_shebang_fails_with_enoexec() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let (dir, marker) = marker();
@@ -279,58 +281,11 @@ fn suspended_runs_a_file_without_shebang_through_sh() {
 
     let mut cmd = common::command(common::Console::Hidden);
     cmd.args([&script]);
-    let status = cmd
-        .spawn_suspended_with(MODE)
-        .expect("spawn suspended")
-        .resume()
-        .expect("resume")
-        .wait()
-        .expect("wait");
+    let held = cannot_start(&mut cmd);
 
-    assert!(status.success(), "{status:?}");
-    assert!(marker.exists(), "the file ran through /bin/sh");
-}
-
-/// A file with no `#!` given arguments, one with a space, gets through `/bin/sh` the `$0` and `$@`
-/// that `spawn` gives it.
-#[cfg(target_os = "macos")]
-#[skuld::test]
-fn suspended_gives_a_file_without_shebang_the_argv_spawn_gives() {
-    use std::ffi::OsStr;
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let script = dir.path().join("plain");
-    std::fs::write(&script, "printf '%s\\n' \"$0\" \"$@\"\n").expect("write the file");
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    let command = || {
-        let mut cmd = common::command(common::Console::Hidden);
-        cmd.args([script.as_os_str(), OsStr::new("a"), OsStr::new("b c")]);
-        cmd.stdout(cosca::Stdio::pipe()).expect("stdout pipe");
-        cmd
-    };
-
-    let spawned = command().output().expect("spawn");
-    assert!(spawned.status.success(), "{spawned:?}");
-    let mut child = command()
-        .spawn_suspended_with(MODE)
-        .expect("spawn suspended")
-        .resume()
-        .expect("resume");
-    let mut held = String::new();
-    child
-        .stdout()
-        .expect("piped stdout")
-        .read_to_string(&mut held)
-        .expect("read the program's output");
-    assert!(child.wait().expect("wait").success(), "{held}");
-
-    assert_eq!(held.lines().skip(1).collect::<Vec<_>>(), ["a", "b c"], "{held}");
-    assert_eq!(
-        held,
-        String::from_utf8_lossy(&spawned.stdout),
-        "suspended against spawn"
-    );
+    assert_eq!(cosca::error::first_os_code(&held), Some(libc::ENOEXEC), "{held:?}");
+    assert_eq!(held.fate(), None, "not started: {held:?}");
+    assert!(!marker.exists(), "the file ran");
 }
 
 /// A file with no `#!` and no ELF header fails at `resume` with the `ENOEXEC` that `spawn` gives:
@@ -375,7 +330,7 @@ fn suspended_of_a_file_without_shebang_fails_as_spawn_fails() {
 /// same OS error, and not started. macOS fails the spawn; Linux, whose held child execs at `resume`,
 /// fails the resume.
 ///
-/// Mutant (macOS): the frozen exec retries through `/bin/sh` on any failure, which runs the file.
+/// Mutant (macOS): the frozen exec's failure is read as started.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[skuld::test]
 fn suspended_of_a_file_whose_interpreter_is_missing_fails_as_spawn_fails() {

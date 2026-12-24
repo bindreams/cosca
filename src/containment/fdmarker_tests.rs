@@ -1024,7 +1024,7 @@ fn a_cooperative_signal_reaches_a_group_member_only_the_group_send_names() {
 /// pass's only send.
 ///
 /// Mutant: the exit is read for a `SIGKILL`'s `EPERM` only (`signal_by_token`'s old `Sig::Kill` guard):
-/// the holder reads `NotAttempted`, and the sweep is `incomplete`; or the exiting holder counts as delivered.
+/// the holder reads `Refused`, and the sweep is `incomplete`; or the exiting holder counts as delivered.
 #[skuld::test]
 fn a_cooperative_pass_over_a_holder_whose_exit_began_is_a_complete_sweep() {
     use crate::identity::{FakeKernel, HostKernel};
@@ -1084,10 +1084,7 @@ fn kill_holder_leaves_a_denied_pid_unsignalled_and_reports_incomplete() {
     let mark = crate::log_capture::mark();
     let outcome = marker.kill_holder(id, crate::signal::Sig::Kill);
     assert!(
-        matches!(
-            outcome,
-            Some(crate::containment::treewalk::KillOutcome::NotAttempted(_))
-        ),
+        matches!(outcome, Some(crate::containment::treewalk::KillOutcome::NotOpened(_))),
         "a Denied re-check on a supposedly-known holder must be a kill not attempted (which the sweep \
          folds into `incomplete`), not silently succeed: {outcome:?}"
     );
@@ -1624,10 +1621,7 @@ fn a_holders_kill_reads_its_identity_through_the_markers_kernel() {
     let outcome = marker.kill_holder(id, crate::signal::Sig::Kill);
 
     assert!(
-        matches!(
-            outcome,
-            Some(crate::containment::treewalk::KillOutcome::NotAttempted(_))
-        ),
+        matches!(outcome, Some(crate::containment::treewalk::KillOutcome::NotOpened(_))),
         "{outcome:?}"
     );
     assert!(
@@ -1908,7 +1902,7 @@ fn the_roots_own_kill_records_the_root_and_names_no_member() {
     use crate::signal::Sig;
 
     let id = crate::identity::ProcessId::from_parts_for_test(4242, crate::identity::Key::for_test(1));
-    let refused = || KillOutcome::NotAttempted(crate::error::Error::Io(std::io::Error::from_raw_os_error(libc::EPERM)));
+    let refused = || KillOutcome::Refused(crate::error::Error::Io(std::io::Error::from_raw_os_error(libc::EPERM)));
     for (outcome, expected) in [
         (KillOutcome::Terminated, Some("delivered")),
         (KillOutcome::Exited, Some("delivered")),
