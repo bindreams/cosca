@@ -16,8 +16,7 @@ use crate::child::spawn::program::Program;
 #[cfg_attr(target_os = "macos", path = "signal_state/macos.rs")]
 mod platform;
 
-use platform::state;
-pub(crate) use platform::thread_mask;
+pub(crate) use platform::{state, thread_mask};
 
 pub(crate) const ROLE: FixtureRole = FixtureRole::new("--cosca-signal-state", run);
 

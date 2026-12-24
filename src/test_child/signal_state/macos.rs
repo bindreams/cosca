@@ -4,7 +4,7 @@ use super::bit;
 
 /// The state, with the pending signals and the mask of this thread. `ShdPnd:` is empty: XNU keeps no pending signals
 /// but the threads'.
-pub(super) fn state() -> String {
+pub(crate) fn state() -> String {
     // SAFETY: an all-zero set is valid, and is the out-parameter.
     let pending = unsafe {
         let mut pending: libc::sigset_t = std::mem::zeroed();
