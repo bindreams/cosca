@@ -1505,10 +1505,16 @@ impl Marker {
             if Some(id) == self.root && fault::take_force_root_kill_noop() {
                 continue;
             }
-            let outcome = crate::containment::treewalk::kill_by_identity(&*self.kernel, id, signal);
+            let is_root = Some(id) == self.root;
+            // A root whose exit was seen is sent nothing: judging the send's answer could ask for that exit again.
+            let outcome = if is_root && group_root.is_some_and(Root::exit_seen) {
+                KillOutcome::Exited
+            } else {
+                crate::containment::treewalk::kill_by_identity(&*self.kernel, id, signal)
+            };
             crate::containment::treewalk::warn_if_not_attempted(id, signal, &outcome);
             // The root's owner waits for the root.
-            state.record(id, signal, &outcome, Some(id) == self.root);
+            state.record(id, signal, &outcome, is_root);
         }
         for id in new_holders {
             if let Some(outcome) = self.kill_holder(id, signal) {

@@ -134,11 +134,12 @@ fn graceful_shutdown_kills_a_root_launchd_holds_and_answers_its_reap() {
     }
 }
 
-/// Control for the quiet wait: the public `wait_timeout` still reports a zombie launchd holds.
+/// The public `wait_timeout` answers a root launchd holds with `ECHILD`, and warns of nothing: the error is
+/// the report.
 ///
-/// Mutant: every wait is quiet.
+/// Mutant: the wait warns of the failure it returns.
 #[skuld::test]
-fn wait_timeout_still_warns_of_an_orphaned_root() {
+fn wait_timeout_answers_an_orphaned_root_with_echild_and_does_not_warn() {
     crate::log_capture::install();
     let (mut child, writer) = walked_blocker();
     let mark = crate::log_capture::mark();
@@ -147,14 +148,16 @@ fn wait_timeout_still_warns_of_an_orphaned_root() {
         .proc
         .script_over(|f| f.reaps([ReapAnswer::Foreign(Foreign::Orphaned)]));
 
-    child
+    let error = child
         .wait_timeout(Duration::ZERO)
         .expect_err("a zombie launchd holds is not reaped");
 
     assert_eq!(fake.looks(), 1, "the wait looked once");
-    let warns = warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(warns[0].contains("not ours to reap"), "{warns:?}");
+    assert!(
+        matches!(&error, crate::error::Error::Io(e) if e.raw_os_error() == Some(libc::ECHILD)),
+        "{error:?}"
+    );
+    assert_eq!(warns_since(mark, ""), Vec::<String>::new());
     drop(writer);
 }
 

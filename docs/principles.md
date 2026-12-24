@@ -340,12 +340,25 @@ guarantees at all.
 
 An outcome the OS can really produce, such as `EACCES` from a privilege drop, `ECHILD`, `ESRCH` or a
 failed `cgroup.kill` write, is handled, not `debug_assert!`ed. A contract violation that is
-genuinely unreachable is asserted in debug, not merely documented. Handled outcomes are logged by
-class:
+genuinely unreachable is asserted in debug, not merely documented.
+
+A failure is reported once, by whoever ends its journey: one that a call returns is in that call's
+error, with the resource and the cause, and is not logged above `debug`; one that cosca drops (in a
+`Drop`, on a thread of its own, in a call that answers without it, or beside an error that has no
+place for it) is logged there, once, at the level its class has below.
+
+A future dropped before it answers returns nothing. A failure its call had met goes unsaid if it changes
+nothing the caller is left with: a refused cooperative signal, a grace or a wait that failed. What the call
+leaves behind against its documentation is logged once, at `warn`: a member whose kill failed, a tree left
+frozen, a child its teardown could not end. So is the failure of work that runs on after the drop, such as a
+spawn.
+
+Handled outcomes are logged by class:
 
 - A foreign reap, anywhere, logs at `debug`.
-- A failed kill or signal logs at least at `warn` and names the resource. A mechanism failure may
-  log at `error`.
+- A failed kill or signal that no returned error carries logs at least at `warn` and names the
+  resource. A mechanism failure may log at `error`. The cooperative signal of a call dropped before it
+  answered is the exception above.
 - A drop that leaves behind something the caller did not ask to keep logs at least at `warn` and
   names it. A deliberate `detach()` or `kill_on_drop(false)` is not such a leftover.
 

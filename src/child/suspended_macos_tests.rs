@@ -216,9 +216,10 @@ fn await_frozen_of_a_gone_process_is_an_error() {
 /// Mutant: a failed read is "not stopped yet", and the wait reads on (no row: a panic).
 #[skuld::test]
 fn await_frozen_of_a_failed_read_is_the_reads_error() {
-    for (answer, errno) in [
-        (ReadErr::Refused(libc::EPERM), libc::EPERM),
-        (ReadErr::Partial { wrote: 1, expected: 2 }, libc::EIO),
+    let refusal = std::io::Error::from_raw_os_error(libc::EPERM).to_string();
+    for (answer, errno, cause) in [
+        (ReadErr::Refused(libc::EPERM), Some(libc::EPERM), refusal.as_str()),
+        (ReadErr::Partial { wrote: 1, expected: 2 }, None, "1 of 2 bytes"),
     ] {
         let kernel = Arc::new(FakeKernel::new().on_short_bsd(PID, Err(answer)));
 
@@ -232,7 +233,9 @@ fn await_frozen_of_a_failed_read_is_the_reads_error() {
             "reading whether the child has stopped at the start of its program",
             "{answer:?}"
         );
-        assert_eq!(crate::error::first_os_code(&error), Some(errno), "{answer:?}");
+        assert_eq!(crate::error::first_os_code(&error), errno, "{answer:?}");
+        let report = crate::error::Report(&error).to_string();
+        assert!(report.ends_with(cause), "{answer:?}: {report}");
         assert!(kernel.all_rows_taken(), "{answer:?}");
     }
 }

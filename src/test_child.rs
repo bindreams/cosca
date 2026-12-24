@@ -39,6 +39,12 @@ pub(crate) mod wm_close_gui;
 #[cfg(windows)]
 pub(crate) mod wm_close_station;
 
+#[cfg(windows)]
+pub(crate) mod x86;
+
+#[cfg(windows)]
+pub(crate) mod held_start;
+
 #[cfg(unix)]
 pub(crate) mod blocked_tree_root;
 

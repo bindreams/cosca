@@ -1559,6 +1559,39 @@ fn a_sweeps_kill_of_a_walked_member_reads_its_identity_through_the_markers_kerne
     crate::child::spawn::identity_macos_tests::end_unsignalled_and_reap(pid);
 }
 
+/// A root whose exit the call already saw is sent no kill by identity: the sweep is complete and reached the root,
+/// though a send here would be refused.
+///
+/// Mutant: the root is killed by its identity though its exit was seen (the refusal makes the sweep `incomplete`).
+#[skuld::test]
+fn a_sweep_sends_nothing_to_a_root_whose_exit_was_seen() {
+    let _serialize = crate::spawn_lock();
+    let (member, prepared) = held_child();
+    let pid = member.id();
+    let root = crate::identity::ProcessId::of(pid)
+        .found()
+        .expect("the live member resolves");
+    let marker = super::Marker::new(prepared, root, None);
+    let stated = crate::test_support::stated_root::StatedRoot::unreaped();
+    let seen = crate::containment::Seen::new(&stated, crate::signal::RootState::Reaped);
+
+    let mut reached = crate::containment::unix::KillReach::default();
+    let mut state = super::SweepState::new(&mut reached);
+    let refused = crate::signal::seams::refuse_kills();
+    marker.sweep_pass(
+        crate::signal::Sig::Kill,
+        &mut state,
+        true,
+        super::Scope::Full(Some(&seen)),
+    );
+    drop(refused);
+
+    assert!(!state.incomplete, "a root that has exited is no gap in the sweep");
+    drop(state);
+    assert_eq!(reached.root, crate::containment::RootReach::Reached);
+    crate::child::spawn::identity_macos_tests::end_unsignalled_and_reap(pid);
+}
+
 /// A holder's kill reads its identity through the marker's kernel: a kernel that refuses that read
 /// leaves the holder running, and the kill is not attempted. The row is asserted taken.
 ///

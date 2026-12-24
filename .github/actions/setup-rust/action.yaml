@@ -1,6 +1,10 @@
 name: Set up Rust build environment
-description: Installs the Rust toolchain pinned in .github/ci-toolchain, caches the cargo registry, and configures sccache.
+description: Installs a Rust toolchain (by default the one pinned in .github/ci-toolchain), caches the cargo registry, and configures sccache.
 inputs:
+  toolchain:
+    description: "Rust version to install in place of the pin"
+    required: false
+    default: ""
   components:
     description: "Extra rustup components (e.g. 'clippy, rustfmt')"
     required: false
@@ -23,7 +27,7 @@ runs:
       id: rust-toolchain
       uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # v1
       with:
-        toolchain: ${{ steps.pin.outputs.version }}
+        toolchain: ${{ inputs.toolchain || steps.pin.outputs.version }}
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
 
