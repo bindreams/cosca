@@ -1,5 +1,4 @@
-//! The raw and std Windows backends hand a child the same environment block — names, values and
-//! order — for the same inherited environment and env ops.
+//! The environment block a child gets from the raw and std Windows backends.
 
 #[cfg(windows)]
 use std::ffi::OsString;
@@ -235,6 +234,37 @@ fn a_changed_std_child_gets_one_entry_of_a_name_held_twice() {
             [OsString::from(format!("Twice={twice}"))],
             "{ops}: {block:?}"
         );
+    }
+}
+
+#[cfg(windows)]
+/// A name removed and set again keeps its inherited spelling in an uncontained child std starts, else
+/// that of the first call that named it: std merges the calls into its own reading. Every other child gets
+/// the later spelling.
+///
+/// Mutants: an uncontained std child is handed the reading with the calls applied; a contained one is handed
+/// the calls alone.
+#[skuld::test]
+fn a_name_removed_and_set_again_is_spelled_as_the_route_merges_it() {
+    for (backend, ops, want) in [
+        ("std", "remove:PATH set:pAth=x", "Path=x"),
+        ("raw", "remove:PATH set:pAth=x", "pAth=x"),
+        ("std", "contain remove:PATH set:pAth=x", "pAth=x"),
+        ("raw", "contain remove:PATH set:pAth=x", "pAth=x"),
+        // Not inherited.
+        ("std", "remove:New set:nEw=x", "New=x"),
+        ("raw", "remove:New set:nEw=x", "nEw=x"),
+        ("std", "contain remove:New set:nEw=x", "nEw=x"),
+        ("raw", "contain remove:New set:nEw=x", "nEw=x"),
+    ] {
+        let args: Vec<String> = ops.split(' ').map(String::from).collect();
+        let block = child_block(backend, &args);
+        let prefix = format!("{}=", want.split_once('=').unwrap().0).to_ascii_uppercase();
+        let got: Vec<_> = block
+            .iter()
+            .filter(|e| e.to_string_lossy().to_ascii_uppercase().starts_with(&prefix))
+            .collect();
+        assert_eq!(got, [want], "{backend} {ops}: {block:?}");
     }
 }
 
