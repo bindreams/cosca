@@ -10,7 +10,7 @@
 //!
 //! The id is in hand once the message's first eight bytes are, whatever the child did after it sent them. A
 //! child whose id came is in a box ([`ArmedChild::adopt`]) and torn down through it; if its program may have
-//! started, its marker's holders are killed too. One whose id never came is
+//! started, its tree is killed too ([`Prepared::tree_to_kill`]). One whose id never came is
 //! given up ([`leave_child_without_id`]): nothing shows that its pid still names it.
 //!
 //! The kqueues of the box and the gate are made before the fork, and this process reads its own unique id
@@ -33,8 +33,8 @@ use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
 use crate::child::spawn::unique_report::refused_error;
 use crate::child::spawn::{
-    identity_check_error, kept_without_identity, leave_child_without_id, note_group_left_running, sweep_marker_holders,
-    Diagnosis, IdentityCheckError, MarkerSweep, SpawnFailure, SpawnLockGuard, Unidentified,
+    identity_check_error, kept_without_identity, leave_child_without_id, note_group_left_running, sweep_tree,
+    Diagnosis, IdentityCheckError, SpawnFailure, SpawnLockGuard, TreeSweep, Unidentified,
 };
 use crate::containment::Prepared;
 use crate::error::{io_context, Error, Failures};
@@ -153,8 +153,9 @@ pub(in crate::child::spawn) struct Started {
 
 /// Spawns `program`, which must be start-suspended ([`Program::start_suspended`]), after `steps`, under `lock`
 /// ([`clone_child`] releases it). Returns once the child has reached its exec, stopped there, with `prepared`
-/// back. The box owns `kernel`. A failed spawn consumes `prepared`: a child that may have started its program,
-/// with or without its id, has its marker's holders swept. `own` is this process's unique id ([`own_id`]).
+/// back. The box owns `kernel`. A failed spawn consumes `prepared`: a child that may have started its program
+/// has its tree swept ([`Prepared::tree_to_kill`]), or with no id its marker's holders alone. `own` is this
+/// process's unique id ([`own_id`]).
 pub(in crate::child::spawn) fn start_suspended(
     program: &Program,
     steps: InChild,
@@ -226,6 +227,7 @@ pub(in crate::child::spawn) fn start_suspended_via(
                 Ok(Ok(Execed::Garbled(e))) => Err(swept_and_torn_down(
                     owned,
                     pid,
+                    unique,
                     Error::Io(io_context(GARBLED, e)),
                     prepared,
                     policy,
@@ -234,6 +236,7 @@ pub(in crate::child::spawn) fn start_suspended_via(
                 Err(e) => Err(swept_and_torn_down(
                     owned,
                     pid,
+                    unique,
                     e,
                     prepared,
                     policy,
@@ -261,6 +264,7 @@ pub(in crate::child::spawn) fn start_suspended_via(
             return Err(swept_and_torn_down(
                 owned,
                 pid,
+                unique,
                 why.error(),
                 prepared,
                 policy,
@@ -287,14 +291,16 @@ fn adopt(armed: ArmedChild<SpawnKernel>, unique: u64) -> OwnedChild {
 /// unless its containment needs the identity. That child, and one another party reaped, is torn down
 /// ([`swept_and_torn_down`]).
 ///
-/// `reach` is `None` and `held` is false: macOS has no cgroup leaf, and no start that holds its child.
+/// `unique` is the id the child reported. `reach` is `None` and `held` is false: macOS has
+/// no cgroup leaf, and no start that holds its child.
 #[allow(
     clippy::too_many_arguments,
-    reason = "what the spawn knows of the child, in one signature for both platforms"
+    reason = "what the spawn knows of the child, as Linux's takes it, and its unique id"
 )]
 pub(in crate::child::spawn) fn keep_or_tear_down(
     owned: OwnedChild,
     pid: u32,
+    unique: u64,
     prepared: Prepared,
     check: (Resolved<ProcessId>, UnknownCause),
     reach: Option<&dyn Reach>,
@@ -310,40 +316,45 @@ pub(in crate::child::spawn) fn keep_or_tear_down(
     // Reaped by another party, or refused an identity the containment needs.
     let (IdentityCheckError::OfCheck(error) | IdentityCheckError::OfRead(error)) =
         identity_check_error(outcome, cause, why);
-    Err(swept_and_torn_down(owned, pid, error, prepared, policy, why))
+    Err(swept_and_torn_down(owned, pid, unique, error, prepared, policy, why))
 }
 
-/// The failed spawn, for `cause`, of the child `pid`, in `owned`, whose program may have started: the holders
-/// of its marker, if it is a contained root with one, are killed, the child is ended through its box, and
-/// then the holders are waited for ([`sweep_marker_holders`]). What failed of the sweep is in the failure's
-/// `cleanup`, before what failed of the child's teardown. `why` leads the teardown's one warn.
+/// The failed spawn, for `cause`, of the child `pid`, in `owned`, whose unique id is `unique` and whose program
+/// may have started: its tree, if it has one that can be named ([`Prepared::tree_to_kill`]), is killed, the
+/// child is ended through its box, and then the killed are waited for ([`sweep_tree`]). What failed of the
+/// sweep is in the failure's `cleanup`, before what failed of the child's teardown. `why` leads the teardown's
+/// one warn.
+///
+/// A walk from a root that is gone kills nothing, as its descendants were reparented: that is its failure.
 ///
 /// An elevation front is sent nothing, and has no marker: `sudo` and `doas` are started with it suppressed,
 /// and a contained command is never elevated through `osascript`.
 fn swept_and_torn_down(
     owned: OwnedChild,
     pid: u32,
+    unique: u64,
     cause: Error,
     prepared: Prepared,
     policy: SpawnPolicy,
     why: &mut Diagnosis,
 ) -> SpawnFailure {
-    if owned.tracked_kind().front().is_some() {
+    let tree = if owned.tracked_kind().front().is_some() {
         debug_assert!(prepared.marker.is_none(), "an elevation front has no marker");
+        None
     } else {
         note_group_left_running(&prepared, pid, why);
-    }
-    let holders = prepared.marker_holders();
+        prepared.tree_to_kill(pid, unique)
+    };
     let end = || tear_down_started(owned, policy, why);
-    let Some(holders) = holders else {
+    let Some(tree) = tree else {
         return may_have_started(cause, None, end());
     };
-    let MarkerSweep {
+    let TreeSweep {
         answer,
         waited,
         among: _,
         between: torn_down,
-    } = sweep_marker_holders(&holders, pid, policy, end);
+    } = sweep_tree(&tree, pid, policy, end);
     let swept = [answer.err(), waited.err()].into_iter().flatten().map(Arc::new);
     may_have_started(cause, Failures::collect(swept), torn_down)
 }

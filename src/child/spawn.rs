@@ -651,8 +651,18 @@ fn spawn_reported<S: Start>(
         crate::identity::Resolved::Found(id) => (owned, prepared, Ok(id)),
         outcome => {
             let check = (outcome, cause);
-            let (owned, prepared, error) =
-                fork_spawn::keep_or_tear_down(owned, pid, prepared, check, reach, S::HOLDS, policy, &mut why)?;
+            let (owned, prepared, error) = fork_spawn::keep_or_tear_down(
+                owned,
+                pid,
+                #[cfg(target_os = "macos")]
+                unique,
+                prepared,
+                check,
+                reach,
+                S::HOLDS,
+                policy,
+                &mut why,
+            )?;
             (owned, prepared, Err(error))
         }
     };
@@ -862,16 +872,14 @@ fn leave_child_without_id(pid: u32, error: Error, left: Unidentified, policy: Sp
     };
     #[cfg(test)]
     fault::capture(ProcessId::of(pid));
-    let swept = holders
-        .as_ref()
-        .map(|holders| sweep_marker_holders(holders, pid, policy, || ()));
+    let swept = holders.as_ref().map(|holders| sweep_tree(holders, pid, policy, || ()));
     let (fate, tree, left) = match swept {
         None => (
             ChildFate::Running { id: None },
             ", and it may still be running; its tree, if it started one, was not killed".to_owned(),
             None,
         ),
-        Some(MarkerSweep {
+        Some(TreeSweep {
             answer,
             waited,
             among,
@@ -907,36 +915,37 @@ fn leave_child_without_id(pid: u32, error: Error, left: Unidentified, policy: Sp
         .with_cleanup(left)
 }
 
-/// macOS: what [`sweep_marker_holders`] did.
+/// macOS: what [`sweep_tree`] did.
 #[cfg(target_os = "macos")]
-struct MarkerSweep<R> {
+struct TreeSweep<R> {
     /// The kill's answer.
     answer: Result<(), Error>,
-    /// The wait's, for the holders it killed.
+    /// The wait's, for the members it killed.
     waited: Result<(), Error>,
-    /// Whether the child was among the holders the kill reached. Meaningful only for an unreaped child: a
-    /// reaped one's pid can name another holder.
+    /// Whether the child was among the members the kill reached. Meaningful only for an unreaped child and its
+    /// marker's holders: a reaped one's pid can name another holder, and a walk does not list its root.
     among: bool,
     /// What the caller's step between the two returned.
     between: R,
 }
 
-/// macOS: kills the holders of the marker of the child `pid`, reaped or not (`holders`, a
+/// macOS: kills `tree`, the marker's holders or the walk of the child `pid`, reaped or not
+/// ([`Prepared::tree_to_kill`](crate::containment::Prepared::tree_to_kill),
 /// [`Prepared::marker_holders`](crate::containment::Prepared::marker_holders)), runs `between`, and waits for
-/// the holders to exit, with `policy`'s threshold for the wait's warn.
+/// the members it killed to exit, with `policy`'s threshold for the wait's warn.
 ///
 /// A caller that ends the child itself does so in `between`: the wait makes a kqueue per member still there,
 /// and a reaped child needs none.
 #[cfg(target_os = "macos")]
-fn sweep_marker_holders<R>(
-    holders: &crate::containment::Tree,
+fn sweep_tree<R>(
+    tree: &crate::containment::Tree,
     pid: u32,
     policy: SpawnPolicy,
     between: impl FnOnce() -> R,
-) -> MarkerSweep<R> {
+) -> TreeSweep<R> {
     use crate::containment::{Call, KillTree};
 
-    let killed = holders.kill(
+    let killed = tree.kill(
         None,
         Call {
             walk: None,
@@ -944,22 +953,22 @@ fn sweep_marker_holders<R>(
         },
         KillTree::Waiting,
     );
-    debug_assert!(killed.skipped.is_none(), "a marker with no root skips no root");
+    debug_assert!(killed.skipped.is_none(), "a kill given no root skips none");
     // Before `between`, which may reap the child.
     let among = killed.wait.members().iter().any(|id| id.pid() == pid);
     let between = between();
-    MarkerSweep {
+    TreeSweep {
         answer: killed.answer,
-        waited: wait_for_killed_holders(killed.wait.without_root(), pid, policy),
+        waited: wait_for_killed_members(killed.wait.without_root(), pid, policy),
         among,
         between,
     }
 }
 
-/// macOS: the wait for the holders a sweep of child `pid`'s marker killed. Past `policy`'s threshold
+/// macOS: the wait for the members a sweep of child `pid`'s tree killed. Past `policy`'s threshold
 /// it warns once ([`warn_sweep_still_waiting`]) and goes on waiting, unbounded.
 #[cfg(target_os = "macos")]
-fn wait_for_killed_holders(wait: crate::containment::KillWait<'_>, pid: u32, policy: SpawnPolicy) -> Result<(), Error> {
+fn wait_for_killed_members(wait: crate::containment::KillWait<'_>, pid: u32, policy: SpawnPolicy) -> Result<(), Error> {
     crate::wait::teardown_warn::wait_warning(
         wait,
         crate::wait::teardown_warn::Due::in_(policy.teardown_warn_after),
@@ -969,11 +978,11 @@ fn wait_for_killed_holders(wait: crate::containment::KillWait<'_>, pid: u32, pol
     )
 }
 
-/// macOS: the one `warn` of [`wait_for_killed_holders`] past `after`; the wait goes on.
+/// macOS: the one `warn` of [`wait_for_killed_members`] past `after`; the wait goes on.
 #[cfg(target_os = "macos")]
 fn warn_sweep_still_waiting(pid: u32, after: std::time::Duration) {
     log::warn!(
-        "the killed holders of child {pid}'s marker have not all exited {after:?} after their kill; still \
+        "the killed members of child {pid}'s tree have not all exited {after:?} after their kill; still \
          waiting for them to exit"
     );
 }

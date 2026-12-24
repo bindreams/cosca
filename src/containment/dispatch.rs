@@ -169,6 +169,24 @@ impl Prepared {
         })
     }
 
+    /// macOS: the tree a failed spawn kills of the child `pid`, whose unique id is `unique`, before it ends
+    /// the child itself: the marker's holders if there is a marker, else a tree walk's root and its
+    /// descendants, by identity. `None` for any other child: a group has no exact kill, and a child that is no
+    /// root has no tree of its own. An elevation front is the caller's to leave out.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn tree_to_kill(self, pid: u32, unique: u64) -> Option<Tree> {
+        use crate::containment::treewalk::Walker;
+
+        match self.tree_name() {
+            TreeName::Marker => self.marker_holders(),
+            TreeName::Walk => {
+                let root = crate::identity::ProcessId::from_parts(pid, unique);
+                Some(Tree::contained(Mechanism::Walk(Walker::new(root, self.kernel))))
+            }
+            TreeName::Group | TreeName::NotItsOwn => None,
+        }
+    }
+
     /// macOS: how the attach names the child's tree.
     #[cfg(target_os = "macos")]
     pub(crate) fn tree_name(&self) -> TreeName {

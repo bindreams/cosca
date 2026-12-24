@@ -505,7 +505,7 @@ pub(super) fn conclude(
 /// `reach` is where the kill of a front's leaf goes. `held`: the child waits before its `execve`.
 #[allow(
     clippy::too_many_arguments,
-    reason = "what the spawn knows of the child, in one signature for both platforms"
+    reason = "what the spawn knows of the child, as macOS's takes it, which takes its unique id too"
 )]
 pub(in crate::child::spawn) fn keep_or_tear_down(
     owned: OwnedChild,
