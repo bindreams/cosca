@@ -171,8 +171,8 @@ pub(crate) fn set_session(steps: &mut crate::child::spawn::in_child::InChild) {
 /// the root.
 #[derive(Debug, Default)]
 pub(crate) struct KillReach {
-    /// The listed members, the root left out, whose `SIGKILL` resend was delivered: the kill's wait
-    /// waits for them. Not a member that was already gone.
+    /// The listed members, the root left out, whose `SIGKILL` resend was delivered or found their
+    /// exit begun: the kill's wait waits for them. Not a member that was already gone.
     pub(crate) members: Vec<crate::identity::ProcessId>,
     /// Whether the kill reached the root, as what it sent shows: [`Reached`](RootReach::Reached) when a
     /// `SIGKILL` to the root alone was delivered, or it had exited; [`Unknown`](RootReach::Unknown) when its
@@ -865,10 +865,15 @@ fn unlisted(detail: &str, signal: Signal, reach: Reach) -> String {
     )
 }
 
-/// Send the cooperative `signal` to the leader `pid` alone, after the kernel refused it for the group. Already-gone is
-/// success ([`Sent::Gone`](crate::signal::Sent::Gone), where a delivered signal is
-/// [`Sent::Delivered`](crate::signal::Sent::Delivered)). Nothing else delivers it: the group's pass only probes for a
-/// cooperative signal, since a program may take a second one as an escalation.
+/// Send the cooperative `signal` to the leader `pid` alone, after the kernel refused it for the group. Nothing else
+/// delivers it: the group's pass only probes for a cooperative signal, since a program may take a second one as an
+/// escalation.
+///
+/// Both kernels accept a signal to a zombie: [`Sent::Delivered`](crate::signal::Sent::Delivered). `ESRCH` is success
+/// too, and what it means is the platform's. On macOS the root was just checked to be this process's unreaped child,
+/// and the kernel finds no process while one is exiting and not yet a zombie:
+/// [`Sent::Exited`](crate::signal::Sent::Exited). On Linux the root was reaped elsewhere, which a tree call allows
+/// while its group has a member: [`Sent::Gone`](crate::signal::Sent::Gone).
 ///
 /// A failure is logged, not propagated: the group's listing decides the contract answer either way.
 ///
@@ -896,6 +901,9 @@ fn signal_direct(pid: i32, signal: Signal, root: Option<&dyn Root>) -> io::Resul
     };
     match sent {
         Ok(()) => Ok(crate::signal::Sent::Delivered),
+        #[cfg(target_os = "macos")]
+        Err(nix::errno::Errno::ESRCH) => Ok(crate::signal::Sent::Exited),
+        #[cfg(not(target_os = "macos"))]
         Err(nix::errno::Errno::ESRCH) => Ok(crate::signal::Sent::Gone),
         Err(e) => {
             log::debug!(

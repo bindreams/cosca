@@ -741,10 +741,10 @@ impl<'k> SweepState<'k> {
     /// holder alike. [`KillOutcome::NotAttempted`] means the OS refused to query or signal an identity
     /// that was resolved: a known member left running, not a gap in discovery, so the sweep is
     /// `incomplete`, and it is not retried (see [`Marker::sweep_pass`]). Any delivered signal is
-    /// `delivered`; only a delivered `SIGKILL` adds `id` to `killed`: to the members the kill's wait
-    /// waits for, or, for the `root`'s own kill, as the root reached, which its owner waits for. A root whose
-    /// `SIGKILL` found it already gone has exited, so it was reached too: an unreaped zombie, or one reaped
-    /// elsewhere whose pid may name another process by now. Its owner's wait ends in each.
+    /// `delivered`; only a `SIGKILL` that was delivered or found the exit begun adds `id` to `killed`: to
+    /// the members the kill's wait waits for, or, for the `root`'s own kill, as the root reached, which its
+    /// owner waits for. A root whose `SIGKILL` found it gone was reaped elsewhere, so it counts as reached
+    /// too, and its owner's wait ends.
     fn record(&mut self, id: ProcessId, signal: Sig, outcome: &KillOutcome, root: bool) {
         match outcome {
             KillOutcome::Terminated | KillOutcome::Exited => {

@@ -226,9 +226,8 @@ pub(crate) fn open_pid_with<'k, K: crate::identity::Kernel + Send + 'k>(
     }
 }
 
-/// Hard-kill the held process. Already gone: `Ok`.
+/// Hard-kill the held process. Already gone, or its exit begun: `Ok`.
 pub(crate) fn kill(p: &dyn OsProcess) -> Result<(), Error> {
-    // `Gone` and `Delivered` are both success: nothing is left for the caller to do.
     p.signal(Sig::Kill).map(|_: Sent| ())
 }
 
