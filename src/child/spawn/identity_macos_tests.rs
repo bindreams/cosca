@@ -1116,7 +1116,7 @@ fn unmarked_tree_walk(cmd: &mut crate::Command) {
 /// spawn's error, the root's pid, the tree's ends, and the log's mark from before the spawn.
 fn fail_a_tree_at_its_identity_check(
     contain: impl FnOnce(&mut crate::Command),
-    at_check: impl FnOnce(u32, &FakeKernel<'static>) + 'static,
+    at_check: impl FnOnce(u32, &Arc<FakeKernel<'static>>) + 'static,
 ) -> (Error, u32, super::late_report_tests::Tree, usize) {
     crate::log_capture::install();
     let (mut cmd, tree) = tree_spawn();
@@ -1140,7 +1140,7 @@ fn fail_a_tree_at_its_identity_check(
 }
 
 /// Refuses the next peek of `pid`, the identity check's.
-fn refuse_the_check(pid: u32, kernel: &FakeKernel<'static>) {
+fn refuse_the_check(pid: u32, kernel: &Arc<FakeKernel<'static>>) {
     kernel.state_peek(pid, Err(std::io::Error::from_raw_os_error(libc::EPERM)));
 }
 
@@ -1263,6 +1263,51 @@ fn a_tree_walk_root_with_no_marker_whose_identity_is_refused_is_reaped() {
     );
     let (cause, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
     assert!(matches!(cause, Error::Unassessable { .. }), "{cause:?}");
+    assert_eq!(fate, crate::error::ChildFate::Reaped);
+}
+
+/// The walk's own kill of the root is refused, and the box's, right after it, is not: the root is reaped, so the
+/// error does not also name it as not killed. The walk still kills the grandchild.
+///
+/// The walk opens the root by one read of its unique id, which the test refuses. The reads before it are two
+/// for each look at the root: its row of the process table, the proof that it holds its pid, that proof again
+/// for its one child, and its exit flag.
+///
+/// Mutant: the walk's root is settled as not ended.
+#[skuld::test]
+fn a_tree_walk_root_whose_kill_only_the_walk_is_refused_is_not_named_as_left() {
+    use crate::send_log::Via;
+
+    const READS_BEFORE_THE_KILL: usize = 4 * 2;
+
+    let kernel = Rc::new(RefCell::new(None));
+    let sent = crate::send_log::Capture::start();
+    let (error, pid, tree, _) = fail_a_tree_at_its_identity_check(unmarked_tree_walk, {
+        let shared = Rc::clone(&kernel);
+        move |pid, kernel| {
+            refuse_the_check(pid, kernel);
+            for _ in 0..READS_BEFORE_THE_KILL {
+                kernel.state_unique_info(pid, HostKernel.unique_info(pid));
+            }
+            kernel.state_unique_info(pid, REFUSED_KILL_READ);
+            *shared.borrow_mut() = Some(Arc::clone(kernel));
+        }
+    });
+    assert!(!tree.grandchild_survived(), "the walk kills the root's descendants");
+    let kernel = kernel.borrow_mut().take().expect("the hook must have run");
+    assert!(kernel.all_rows_taken(), "the refusal was used");
+    assert!(
+        sent.entries()
+            .iter()
+            .all(|&(to, _, via)| to != pid || via == Via::Handle),
+        "the walk sent the root nothing: {:?}",
+        sent.entries()
+    );
+    assert!(
+        matches!(&error, Error::MayHaveStarted { cleanup: None, .. }),
+        "the reaped root is not named as left: {error:?}"
+    );
+    let (_, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
     assert_eq!(fate, crate::error::ChildFate::Reaped);
 }
 

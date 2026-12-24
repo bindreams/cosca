@@ -918,7 +918,7 @@ fn leave_child_without_id(pid: u32, error: Error, left: Unidentified, policy: Sp
 /// macOS: what [`sweep_tree`] did.
 #[cfg(target_os = "macos")]
 struct TreeSweep<R> {
-    /// The kill's answer.
+    /// The kill's answer, which never names a walk's root as left.
     answer: Result<(), Error>,
     /// The wait's, for the members it killed.
     waited: Result<(), Error>,
@@ -943,23 +943,23 @@ fn sweep_tree<R>(
     policy: SpawnPolicy,
     between: impl FnOnce() -> R,
 ) -> TreeSweep<R> {
-    use crate::containment::{Call, KillTree};
-
-    let killed = tree.kill(
-        None,
-        Call {
-            walk: None,
-            walk_follows: &|| false,
-        },
-        KillTree::Waiting,
+    let (report, wait) = tree.kill_unsettled(None).split();
+    debug_assert!(
+        !matches!(
+            report.outcome,
+            crate::containment::dispatch::TreeKillOutcome::Skipped(_)
+        ),
+        "a kill given no root skips none"
     );
-    debug_assert!(killed.skipped.is_none(), "a kill given no root skips none");
+    // `true` leaves out a walk's root whose kill failed: the caller's teardown of the child ends the root, or
+    // reports why it could not.
+    let answer = report.outcome.into_result().or_else(|left| left.unsettled(true));
     // Before `between`, which may reap the child.
-    let among = killed.wait.members().iter().any(|id| id.pid() == pid);
+    let among = wait.members().iter().any(|id| id.pid() == pid);
     let between = between();
     TreeSweep {
-        answer: killed.answer,
-        waited: wait_for_killed_members(killed.wait.without_root(), pid, policy),
+        answer,
+        waited: wait_for_killed_members(wait, pid, policy),
         among,
         between,
     }
