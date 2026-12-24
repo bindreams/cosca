@@ -53,6 +53,11 @@ impl Command {
         self.inner.get_envs()
     }
 
+    /// As [`Command::get_env_clear`](crate::Command::get_env_clear).
+    pub fn get_env_clear(&self) -> bool {
+        self.inner.get_env_clear()
+    }
+
     /// As [`Command::get_current_dir`](crate::Command::get_current_dir).
     pub fn get_current_dir(&self) -> Option<&Path> {
         self.inner.get_current_dir()

@@ -61,7 +61,7 @@ impl Command {
     /// Each variable [`env`](Self::env) or [`envs`](Self::envs) set, with its value, and each that
     /// [`env_remove`](Self::env_remove) removed, with `None`, since the last [`env_clear`](Self::env_clear):
     /// one item per call, in order, so the last of a name is the one that holds. What the child inherits is
-    /// not listed, nor whether `env_clear` was called.
+    /// not listed; [`get_env_clear`](Self::get_env_clear) says whether it is inherited at all.
     pub fn get_envs(&self) -> impl Iterator<Item = (&OsStr, Option<&OsStr>)> + '_ {
         let since_clear = self
             .env_ops
@@ -73,6 +73,11 @@ impl Command {
             EnvOp::Remove(name) => Some((name.as_os_str(), None)),
             EnvOp::Clear => None,
         })
+    }
+
+    /// Whether [`env_clear`](Self::env_clear) was called: the child then inherits nothing.
+    pub fn get_env_clear(&self) -> bool {
+        self.env_ops.iter().any(|op| matches!(op, EnvOp::Clear))
     }
 
     /// The directory set with [`current_dir`](Self::current_dir), as written; `None` if it was not called.
