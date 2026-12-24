@@ -299,8 +299,10 @@ async fn an_awaited_kill_settles_the_root_through_the_kernel_the_spawn_was_start
     let kernel = Arc::new(
         FakeKernel::new()
             .on_terminate(Ok(()))
-            .on_creation_token(Ok(Key::from_raw(1)))
-            .on_creation_token(Ok(Key::from_raw(1)))
+            // The spawn's identity, the walk's proof of its root, and the wait's settlement of it.
+            .on_any_creation_token(Ok(Key::from_raw(1)))
+            .on_any_creation_token(Ok(Key::from_raw(1)))
+            .on_any_creation_token(Ok(Key::from_raw(1)))
             .on_processes(Ok(Vec::new())),
     );
     let child = crate::child::spawn::spawn_uncommitted(

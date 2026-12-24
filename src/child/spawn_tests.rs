@@ -395,11 +395,11 @@ fn assert_a_refused_teardown_kill_is_handed_back(
 /// the only one left. The child's box answers from a stated row (Linux, macOS: for a pid no host
 /// process can have; Windows: a `terminate` row, one per backend), and the identity read is counted:
 /// on Linux a `pidfs_ino` of the held pidfd, on macOS a unique-id read of the child's pid, on Windows
-/// the `creation_token` row of the held handle, one per backend (each backend's own key, and every row
+/// one `creation_token` call per backend, of the handle the box holds (each backend's own key, and every row
 /// consumed). The cgroup leaf's kernel is `cgroup_a_created_leaf_reads_through_the_kernel_it_was_created_over`'s.
 ///
 /// Mutants: the child's box is built over its own kernel; `resolve_identity` reads through a host
-/// kernel; the box is leaked.
+/// kernel, or by pid; the box is leaked.
 #[skuld::test]
 fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
     use std::sync::Arc;
@@ -420,8 +420,8 @@ fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
     #[cfg(windows)]
     let kernel = Arc::new(
         FakeKernel::new()
-            .on_creation_token(Ok(crate::identity::Key::from_raw(1)))
-            .on_creation_token(Ok(crate::identity::Key::from_raw(2)))
+            .on_any_creation_token(Ok(crate::identity::Key::from_raw(1)))
+            .on_any_creation_token(Ok(crate::identity::Key::from_raw(2)))
             .on_terminate(Err(stated))
             .on_terminate(Err(stated)),
     );
@@ -438,6 +438,8 @@ fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
     let backends = [false];
     #[cfg(windows)]
     let backends = [false, true];
+    #[cfg(windows)]
+    let mut held = Vec::new();
     for raw in backends {
         let mut c = crate::test_child::command(Console::Hidden);
         #[cfg(unix)]
@@ -489,6 +491,17 @@ fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
                 Some((child.pid(), crate::identity::Key::from_raw(if raw { 2 } else { 1 }))),
                 "the identity is the stated row's, read through the spawn's kernel (raw backend: {raw})"
             );
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle as _;
+
+                held.push(child.proc.os_handle().as_raw_handle() as isize);
+                assert_eq!(
+                    kernel.creation_token_handles(),
+                    held,
+                    "the identity is read from the handle the box holds, once (raw backend: {raw})"
+                );
+            }
             assert!(child.wait().expect("wait").success());
         }
         assert_eq!(
@@ -497,7 +510,7 @@ fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
             "no box or leaf of the spawn outlives its child (raw backend: {raw})"
         );
     }
-    // Every row answered: a spawn that read by pid or through a host kernel leaves its `creation_token` row.
+    // Every row answered: a spawn that read through a host kernel leaves its `creation_token` row.
     #[cfg(windows)]
     assert!(kernel.all_rows_taken(), "each backend's spawn consumed its stated rows");
 }
@@ -555,8 +568,10 @@ fn a_windows_raw_tree_walk_spawn_walks_through_the_kernel_the_spawn_was_started_
     let kernel = Arc::new(
         FakeKernel::new()
             .on_terminate(Ok(()))
-            .on_creation_token(Ok(Key::from_raw(1)))
-            .on_creation_token(Ok(Key::from_raw(1)))
+            // The spawn's identity, the walk's proof of its root, and the wait's settlement of it.
+            .on_any_creation_token(Ok(Key::from_raw(1)))
+            .on_any_creation_token(Ok(Key::from_raw(1)))
+            .on_any_creation_token(Ok(Key::from_raw(1)))
             .on_processes(Ok(Vec::new())),
     );
     let child = super::spawn_with(&mut cmd, Arc::clone(&kernel)).expect("spawn");

@@ -2,9 +2,9 @@
 //!
 //! - `start_token`: raw creation `FILETIME` (identity, NOT epoch-adjusted).
 //! - `created_at`: that 100 ns-since-1601 value converted to `SystemTime`.
-//! - `ordered_read`: the id's key and the `OrderKey` (the process sequence number, through the
-//!   private `NtQueryInformationProcess` class 92), read on one handle; when asked, also the
-//!   creator pid (class 0), on the same handle.
+//! - `ordered_read`: the id's key, read through the caller's kernel, and the `OrderKey` (the
+//!   process sequence number, through the private `NtQueryInformationProcess` class 92), read on
+//!   one handle; when asked, also the creator pid (class 0), on the same handle.
 //! - `is_running`: authoritative "not exited" via `WaitForSingleObject(_, 0)`, which tests
 //!   the process's *signaled state* — so it flips to dead the instant the process exits,
 //!   without the object-teardown window that an existence check (`OpenProcess` succeeding)
@@ -334,8 +334,8 @@ fn creator_pid(handle: HANDLE) -> Result<usize, NTSTATUS> {
 /// [`ProcessId::of_ordered_with`](super::ProcessId::of_ordered_with). `ask_parent`: also read the creator
 /// pid on that handle, never a fall back to the process list's `ListedProcess::creator`; a refused creator
 /// query is [`ParentRead::Unreadable`] with its `NTSTATUS` in the cause ([`creator_read`]).
-pub(super) fn ordered_read(pid: RawPid, expected: Option<Key>, ask_parent: bool) -> OrderedRead {
-    let (read, parent, cause) = open_and_read(pid, expected, ask_parent);
+pub(super) fn ordered_read(kernel: &dyn Kernel, pid: RawPid, expected: Option<Key>, ask_parent: bool) -> OrderedRead {
+    let (read, parent, cause) = open_and_read(kernel, pid, expected, ask_parent);
     OrderedRead {
         read: read.map(|(key, order)| (key, Some(order))),
         parent,
@@ -347,6 +347,7 @@ pub(super) fn ordered_read(pid: RawPid, expected: Option<Key>, ask_parent: bool)
 /// ([`open_for_query`]), the reads on it, and its close. With no handle there is no creator, so a
 /// read that asked for it is told it could not read it.
 fn open_and_read(
+    kernel: &dyn Kernel,
     pid: RawPid,
     expected: Option<Key>,
     ask_parent: bool,
@@ -355,7 +356,7 @@ fn open_and_read(
         Ok(handle) => handle,
         Err(read) => return (read, ParentRead::not_read(ask_parent), UnknownCause::default()),
     };
-    let (read, cause) = combine(pid, expected, creation_token_result(handle), sequence_number(handle));
+    let (read, cause) = combine(pid, expected, kernel.creation_token(handle), sequence_number(handle));
     let (parent, cause) = if ask_parent {
         creator_read(pid, creator_pid(handle), cause)
     } else {
@@ -447,8 +448,8 @@ fn log_sequence_failure(pid: RawPid, status: NTSTATUS) {
 /// The order key of the process that holds `pid` as `key`: [`Resolved::Gone`] when another
 /// process holds it now. The read that proves the process is still there is the one that gives the
 /// key.
-pub(super) fn order_key(pid: RawPid, key: Key) -> (Resolved<OrderKey>, UnknownCause) {
-    let (read, _, cause) = open_and_read(pid, Some(key), false);
+pub(super) fn order_key(kernel: &dyn Kernel, pid: RawPid, key: Key) -> (Resolved<OrderKey>, UnknownCause) {
+    let (read, _, cause) = open_and_read(kernel, pid, Some(key), false);
     (read.map(|(_, order)| order), cause)
 }
 
@@ -477,15 +478,15 @@ pub(super) fn current_token() -> Resolved<Key> {
     }
 }
 
-pub(super) fn start_token(pid: RawPid) -> Resolved<Key> {
+pub(super) fn start_token(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<Key>, UnknownCause) {
     let handle = match open_for_query(pid) {
         Ok(handle) => handle,
-        Err(read) => return read,
+        Err(read) => return (read, UnknownCause::default()),
     };
-    let token = creation_token_result(handle);
+    let token = kernel.creation_token(handle);
     close(handle);
     match token {
-        Ok(t) => Resolved::Found(t),
+        Ok(t) => (Resolved::Found(t), UnknownCause::default()),
         // The open SUCCEEDED, so the process object exists. A GetProcessTimes failure is not
         // evidence of absence — and it is reachable when the process exits mid-query, so it
         // must not be an assertion.
@@ -494,7 +495,7 @@ pub(super) fn start_token(pid: RawPid) -> Resolved<Key> {
                 "GetProcessTimes failed on an opened handle for pid {pid}: {report}",
                 report = crate::error::Report(&e)
             );
-            Resolved::Unknown
+            (Resolved::Unknown, UnknownCause::of_creation_token_error(e))
         }
     }
 }
