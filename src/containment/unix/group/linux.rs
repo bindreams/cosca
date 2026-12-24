@@ -382,7 +382,7 @@ pub(super) fn judge_root(pass: &Pass<'_>, root: &dyn Root) -> RootLook {
 /// ([`open_in_group`](crate::os_process::open_in_group)), and gives what the pass finds of each.
 ///
 /// A member that is gone or in another group by the open has no outcome. One that cannot be opened, or whose group
-/// is refused, was in the group when it was listed: unassessable, and sent nothing.
+/// is refused, was in the group when it was listed: unassessable, and the pass sends it nothing.
 pub(super) fn reach_numbered(
     pass: &Pass<'_>,
     numbered: Vec<NumberedMember>,

@@ -574,7 +574,8 @@ fn one_unassessed(state: &Result<GroupState, ListingFailure>, pid: u32) -> &crat
 /// the call that failed: the `pidfd_open` itself (no descriptor free, or refused), or the `stat` read after it. A
 /// `stat` that `hidepid` hides has no errno to give. The error is the answer, so nothing is logged as a warning.
 ///
-/// Mutants: a failed open is an exit (`Cleared`); the member's error has no cause; a warn says it too.
+/// Mutants: a failed open is an exit (`Cleared`); the member's error has no cause; the member's error says that no
+/// signal was sent, though the group's went out; a warn says it too.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_member_that_cannot_be_opened_is_not_probed_and_its_error_is_the_opens() {
@@ -597,13 +598,13 @@ fn a_member_that_cannot_be_opened_is_not_probed_and_its_error_is_the_opens() {
         (
             "no descriptor for the stat",
             |pid, host| host.on_read_after(&format!("{pid}/stat"), 3, Err(libc::EMFILE)),
-            "existence query could not be read",
+            "existence query could not be read; it was not opened",
             Some(libc::EMFILE),
         ),
         (
             "a hidden stat",
             |pid, host| host.on_read_after(&format!("{pid}/stat"), 3, Err(libc::EACCES)),
-            "existence query could not be read",
+            "existence query could not be read; it was not opened",
             None,
         ),
     ];
