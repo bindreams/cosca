@@ -43,8 +43,8 @@ tests pass a `FakeKernel` of stated answers). The trait exists on every platform
 takes `&dyn Kernel` with no `#[cfg]`; Linux's and macOS's have the methods, and Windows's has
 `terminate` (`TerminateProcess`), `creation_token` (`GetProcessTimes` of a handle the caller holds),
 `start_state` (how far a process has got in starting, read through a handle the caller holds; see
-`identity/windows/peb.rs`) and `processes` (the system's process list, the one the tree walk and the
-Job's drain both read). Linux's has three for the file-holder query: `descriptors` (the numbers in a thread's `/proc`
+`identity/windows/peb.rs`), `processes` (the system's process list, the one the tree walk and the
+Job's drain both read) and `in_job` (whether a process is in a given Job Object). Linux's has three for the file-holder query: `descriptors` (the numbers in a thread's `/proc`
 descriptor table), `descriptor_file` (which file a descriptor is of) and `share_descriptors` (whether two threads
 use one table). A method enters with its first caller. A read that a test answers takes `&dyn Kernel`; code
 that runs between fork and exec never does, and stays raw. What the Linux kernel has, a fact no call changes, is a
@@ -70,7 +70,8 @@ leaf, the placement probe's box, the macOS fd marker, the tree walk (`Walker`), 
 (`Group`) and the Job Object (`JobHandle`) each own a clone of the `Arc`: a tree outlives the box.
 A mechanism's `TreeKill` is built over its kernel, so the wait for the members it reached re-opens
 them through that kernel. The Job's drain takes the process list through its kernel, and the Group's
-kill its listing. The Group's terminate, the Job's listing and the drain's other reads still read the host. The
+kill its listing; the Job asks it whether each process it looks at is a member. The Group's terminate, the
+Job's pid list and the drain's other reads still read the host. The
 spawn's own reads ask it as `&dyn Kernel`. A foreign
 `Process`'s graceful call makes one kernel for the call and every read of it goes through that. A
 borrow, a `Box` and an `Arc` of a kernel are kernels, so the walks, which open one process per

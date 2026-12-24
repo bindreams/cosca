@@ -2,8 +2,9 @@
 //! with no row left panics, naming the call, except under [`FakeKernel::over`], which passes it to
 //! the real kernel.
 //!
-//! `creation_token` rows are keyed by the pid of the handle the call is asked of (`GetProcessId`);
-//! an any-pid row is for a pid the test cannot know beforehand.
+//! `creation_token` and `in_job` rows are keyed by the pid of the process handle the call is asked of
+//! (`GetProcessId`); an any-pid `creation_token` row is for a pid the test cannot know beforehand.
+//! The job handle of an `in_job` call is not part of the key.
 //!
 //! `terminate`, `start_state` and `processes` rows are keyed by call order, not by handle: each
 //! answers one call, in the order stated. `start_state` is asked of a `FakeProcess`'s event handle,
@@ -38,6 +39,8 @@ pub(crate) struct FakeKernel<'a> {
     start_states: Mutex<VecDeque<std::io::Result<StartupRead>>>,
     /// The answers of the `processes` calls, in call order.
     process_lists: Mutex<VecDeque<std::io::Result<Vec<ListedProcess>>>>,
+    /// The `in_job` answers; `Err` is the failure's `HRESULT`.
+    in_jobs: Rows<RawPid, Result<bool, HRESULT>>,
 }
 
 /// The refusal `TerminateProcess` gives a process that is exiting, or a handle without
@@ -67,6 +70,7 @@ impl<'a> FakeKernel<'a> {
             terminates: Mutex::new(VecDeque::new()),
             start_states: Mutex::new(VecDeque::new()),
             process_lists: Mutex::new(VecDeque::new()),
+            in_jobs: Rows::new(),
         }
     }
 
@@ -117,6 +121,12 @@ impl<'a> FakeKernel<'a> {
         self
     }
 
+    /// The next `in_job` call for `pid` answers `answer`, and reads nothing.
+    pub(crate) fn on_in_job(self, pid: RawPid, answer: Result<bool, HRESULT>) -> Self {
+        self.in_jobs.push(pid, answer);
+        self
+    }
+
     /// The raw handles the `creation_token` calls were asked of, in call order.
     pub(crate) fn creation_token_handles(&self) -> Vec<isize> {
         self.creation_token_handles
@@ -133,6 +143,7 @@ impl<'a> FakeKernel<'a> {
             .is_empty()
             && self.creation_tokens.spent()
             && self.any_pid_creation_tokens.spent()
+            && self.in_jobs.spent()
             && self
                 .start_states
                 .lock()
@@ -158,15 +169,7 @@ impl Kernel for FakeKernel<'_> {
             .lock()
             .expect("no thread panics holding the handles")
             .push(handle.0 as isize);
-        // SAFETY: the caller's handle; the call only reads it. A failed call answers 0: a handle that
-        // names no process, or one without a query right.
-        let pid = unsafe { GetProcessId(handle) };
-        assert_ne!(
-            pid,
-            0,
-            "creation_token of a handle GetProcessId cannot read: {}",
-            std::io::Error::last_os_error()
-        );
+        let pid = pid_of(handle, "creation_token");
         let row = self
             .creation_tokens
             .take(&pid)
@@ -208,4 +211,26 @@ impl Kernel for FakeKernel<'_> {
             .pop_front();
         row.unwrap_or_else(|| self.real(format_args!("processes")).processes())
     }
+
+    fn in_job(&self, process: HANDLE, job: HANDLE) -> windows::core::Result<bool> {
+        let pid = pid_of(process, "in_job");
+        match self.in_jobs.take(&pid) {
+            Some(answer) => answer.map_err(windows::core::Error::from_hresult),
+            None => self.real(format_args!("in_job of pid {pid}")).in_job(process, job),
+        }
+    }
+}
+
+/// The key of a row: the pid of the process `handle` names.
+fn pid_of(handle: HANDLE, call: &str) -> RawPid {
+    // SAFETY: the caller's handle; the call only reads it. A failed call answers 0: a handle that
+    // names no process, or one without a query right.
+    let pid = unsafe { GetProcessId(handle) };
+    assert_ne!(
+        pid,
+        0,
+        "{call} of a handle GetProcessId cannot read: {}",
+        std::io::Error::last_os_error()
+    );
+    pid
 }
