@@ -1,6 +1,6 @@
-//! The macOS frozen spawn: the ordinary spawn, whose last step in the child execs the program
-//! stopped before its first instruction (`SuspendedExec`), and a wait for that stop before the spawn
-//! returns. `resume` sends `SIGCONT`.
+//! The macOS frozen spawn: the spawn on the fork-exec core (`child::spawn::fork_spawn`), whose child
+//! execs the program stopped before its first instruction (`Program::start_suspended`), and a wait
+//! for that stop before the spawn returns. `resume` sends `SIGCONT`.
 
 use std::io;
 
@@ -71,9 +71,10 @@ pub(crate) fn spawn_held<K: Kernel + Send + 'static>(
 /// `<sys/proc_info.h>` `pbsi_flags` bit: the process has called exec. Not in `libc`.
 pub(crate) const PROC_FLAG_EXEC: u32 = 0x4000;
 
-/// Wait until `child` is stopped at the start of its program. std's spawn returns once the exec has
-/// closed the close-on-exec descriptors, which the kernel does before it stops the child, so a
-/// `SIGCONT` sent before this wait could arrive before the stop and be lost.
+/// Wait until `child` is stopped at the start of its program. The spawn on the core returns once the
+/// child's moved status channel ends, which happens as the exec closes the close-on-exec
+/// descriptors, before the kernel stops the child. So a `SIGCONT` sent before this wait could arrive
+/// before the stop and be lost.
 ///
 /// Re-reads the child's state by its pid, through its kernel, with [`drive`]'s backoff, with no cap.
 /// The stop is set inside the exec, not through the signal-stop path a `waitid(WSTOPPED)` sees. The

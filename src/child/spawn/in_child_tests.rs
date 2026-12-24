@@ -21,11 +21,14 @@ fn line_from(pipe: impl Read) -> String {
 /// Every step the hook carries takes effect in the one child it registers on. The steps are added
 /// in the reverse of the order they run in, so a hook that runs them in the order they were added
 /// fails too. Rows: the directory the child enters, its own session, the marker descriptor it keeps
-/// open across `exec`, and its fd mapping.
+/// open across `exec`, and its fd mapping. A second child takes the process group step, which a
+/// session leader cannot.
 ///
 /// The other pairs of steps are not observable from outside the child, so no row pins them: the
 /// session leaves the directory alone, and a map that ran before `preserve` would leave the same
 /// descriptors behind, since `dup2` clears `FD_CLOEXEC` itself.
+///
+/// Mutant: the process group step is skipped.
 #[cfg(not(target_os = "linux"))]
 #[skuld::test]
 fn every_in_child_step_takes_effect() {
@@ -99,6 +102,24 @@ fn every_in_child_step_takes_effect() {
         "the session step makes the child a session leader"
     );
 
+    drop(child.stdin.take());
+    assert!(child.wait().expect("wait").success());
+
+    // The process group cannot share the child above: `setsid` refuses a group leader.
+    let mut steps = InChild::default();
+    steps.process_group();
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "read _ || true"]).stdin(Stdio::piped());
+    steps.register(&mut cmd);
+    let mut child = crate::test_child::StdChild::spawn(&mut cmd);
+    drop(cmd);
+    let pid = child.id() as libc::pid_t;
+    // SAFETY: `getpgid` reads only its argument; the child is unreaped, so `pid` is still its own.
+    assert_eq!(
+        unsafe { libc::getpgid(pid) },
+        pid,
+        "the process group step makes the child lead a group of its own"
+    );
     drop(child.stdin.take());
     assert!(child.wait().expect("wait").success());
 }
@@ -218,6 +239,10 @@ fn is_empty_counts_every_step() {
     steps.session();
     assert!(!steps.is_empty(), "is_empty ignores the session step");
 
+    let mut steps = InChild::default();
+    steps.process_group();
+    assert!(!steps.is_empty(), "is_empty ignores the process group step");
+
     #[cfg(target_os = "macos")]
     {
         let (_read, write) = std::io::pipe().expect("pipe");
@@ -240,15 +265,10 @@ fn is_empty_counts_every_step() {
 
     #[cfg(target_os = "macos")]
     {
-        let mut cmd = crate::Command::new();
-        cmd.args(["/usr/bin/true"]);
-        let exec = crate::child::spawn::invocation(&cmd)
-            .and_then(|invocation| invocation.find(&[], cmd.get_on_lookup_error()))
-            .expect("an absolute name is found without a PATH");
-        let exec = super::SuspendedExec::of(&exec, &BTreeMap::new()).expect("no NUL");
+        let (_read, write) = std::io::pipe().expect("pipe");
         let mut steps = InChild::default();
-        steps.exec_suspended(exec);
-        assert!(!steps.is_empty(), "is_empty ignores the exec step");
+        steps.map_stdio(fd_map::Plan::stdio(BTreeMap::from([(1, OwnedFd::from(write))])));
+        assert!(!steps.is_empty(), "is_empty ignores the stdio plan");
     }
 }
 
@@ -262,9 +282,8 @@ fn envp_strings(envp: &[*const libc::c_char]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// A start-suspended macOS child, through its exec and through the `/bin/sh` retry, gets the environment
-/// std gives an ordinary child of the same command, for a reading that carries a name twice with nothing
-/// changing it.
+/// A start-suspended macOS child gets the environment std gives an ordinary child of the same command, for a
+/// reading that carries a name twice with nothing changing it.
 ///
 /// Mutant: the exec is given the reading as the list it is (it gets both entries of `B`, in the reading's
 /// order).
@@ -277,9 +296,8 @@ fn a_start_suspended_child_gets_the_environment_an_ordinary_one_gets() {
         .collect();
     let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
     cmd.args(["/bin/sh"]);
-    cmd.set_suspended(Some(crate::Suspension::StartSuspended));
-    let mut steps = InChild::default();
-    let (std_cmd, ()) = crate::child::spawn::build_std_command_with(&cmd, &mut steps, &env, |_| ()).expect("build");
+    let (std_cmd, ()) =
+        crate::child::spawn::build_std_command_with(&cmd, &mut InChild::default(), &env, |_| ()).expect("build");
 
     // After `env_clear`, the envp std builds is these, in this order.
     let ordinary: Vec<Vec<u8>> = std_cmd
@@ -291,12 +309,11 @@ fn a_start_suspended_child_gets_the_environment_an_ordinary_one_gets() {
         [b"A=a".to_vec(), b"B=first".to_vec()],
         "precondition: std keeps one entry per name"
     );
-    let exec = steps
-        .exec
-        .as_ref()
-        .expect("a start-suspended spawn ends in its own exec");
-    assert_eq!(envp_strings(&exec.program.envp), ordinary, "the program's exec");
-    assert_eq!(envp_strings(&exec.shell.envp), ordinary, "the /bin/sh retry");
+    let exec = crate::child::spawn::invocation(&cmd)
+        .and_then(|invocation| invocation.find(&env, cmd.get_on_lookup_error()))
+        .expect("an absolute name is found");
+    let program = crate::child::spawn::suspended_program(&exec, &env).expect("no NUL");
+    assert_eq!(envp_strings(&program.envp), ordinary, "the program's exec");
 }
 
 /// A held child runs every other step before its hold, which closes the close-on-exec descriptors: the fd
@@ -309,7 +326,8 @@ fn a_held_child_runs_every_step_before_its_hold() {
     use std::os::fd::AsFd;
 
     use crate::child::spawn::fork_exec::{self, CloneOptions, Handlers, StepFailure};
-    use crate::child::spawn::hold::{self, HeldOutcome, Hold};
+    use crate::child::spawn::hold::{Hold, PidfdEdge, HELD_LEN};
+    use crate::child::spawn::moved_channel::{await_move, Execed, GateReader, MoveOutcome};
     use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind};
 
     let mut steps = InChild::default();
@@ -349,14 +367,19 @@ fn a_held_child_runs_every_step_before_its_hold() {
     drop(steps);
     drop(lock);
     let fork_exec::Spawned { child, mut status } = spawned;
-    let outcome = hold::await_held(gate.as_fd(), &mut status, child.pidfd.as_fd());
-    assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
+    let outcome = await_move(
+        &mut GateReader::new(gate.as_fd(), HELD_LEN),
+        &mut status,
+        &mut PidfdEdge(child.pidfd.as_fd()),
+    );
+    assert!(matches!(outcome, MoveOutcome::Moved), "{outcome:?}");
     let mut wait = Hold::new(gate, status, child.pid as u32)
         .release()
         .expect("the release");
-    crate::os_process::drive::run_until_done(&mut wait)
+    let execed = crate::os_process::drive::run_until_done(&mut wait)
         .expect("the wait")
         .expect("the program started");
+    assert!(matches!(execed, Execed::Started), "{execed:?}");
     let mut mapped = String::new();
     mapped_read.read_to_string(&mut mapped).expect("read the mapped pipe");
     assert_eq!(mapped, "mapped\n", "the fd map lands the pipe on fd {mapped_fd}");

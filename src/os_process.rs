@@ -16,6 +16,8 @@ pub(crate) mod child;
 pub(crate) mod drive;
 #[cfg(test)]
 pub(crate) mod fake;
+#[cfg(unix)]
+pub(crate) mod fork;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 #[cfg(target_os = "macos")]

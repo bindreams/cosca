@@ -677,8 +677,22 @@ pub(crate) fn caller_has_console() -> io::Result<bool> {
 /// to be false.
 pub(crate) fn classify_ctrl_event_failure(pid: u32, err: io::Error, console: io::Result<bool>) -> crate::error::Error {
     use windows::Win32::Foundation::ERROR_INVALID_HANDLE;
-    let no_console = ERROR_INVALID_HANDLE.0 as i32;
-    if err.raw_os_error() == Some(no_console) && matches!(console, Ok(true)) {
+    let console = match console {
+        Ok(attached) => attached,
+        Err(probe) => {
+            // The error returned is the send's, which has no place for the probe's.
+            log::warn!(
+                "console event to group {pid}: GetConsoleProcessList failed, so whether this process has a console \
+                 is not known: {report}",
+                report = crate::error::Report(&probe)
+            );
+            return crate::error::Error::Io(err);
+        }
+    };
+    if err.raw_os_error() != Some(ERROR_INVALID_HANDLE.0 as i32) {
+        return crate::error::Error::Io(err);
+    }
+    if console {
         // Another thread attached a console in the confirmation gap, or this code does not mean "no
         // console" on this host. The returned bare code cannot say that a console is attached.
         log::debug!(
@@ -687,34 +701,15 @@ pub(crate) fn classify_ctrl_event_failure(pid: u32, err: io::Error, console: io:
         );
         return crate::error::Error::Io(err);
     }
-    if err.raw_os_error() == Some(no_console) {
-        if let Err(probe) = &console {
-            log::warn!(
-                "CTRL_BREAK to group {pid}: the console probe failed ({report}); cannot classify",
-                report = crate::error::Report(probe)
-            );
-            return crate::error::Error::Io(err);
-        }
-        return crate::error::Error::NoConsole {
-            detail: format!(
-                "cannot send CTRL_BREAK to process group {pid}: this process has no attached \
-                 console. A GUI-subsystem binary, a service, or a detached spawn cannot deliver \
-                 console control events — Windows delivers them only within the caller's \
-                 console. Attach a console before spawning the tree, or use kill_tree() for a \
-                 hard teardown."
-            ),
-        };
+    crate::error::Error::NoConsole {
+        detail: format!(
+            "cannot send CTRL_BREAK to process group {pid}: this process has no attached \
+             console. A GUI-subsystem binary, a service, or a detached spawn cannot deliver \
+             console control events — Windows delivers them only within the caller's \
+             console. Attach a console before spawning the tree, or use kill_tree() for a \
+             hard teardown."
+        ),
     }
-    // The probe cannot change this classification, but if it ALSO failed that is a second,
-    // independent OS failure and the arms above log theirs — say so here too rather than
-    // dropping it silently.
-    if let Err(probe) = &console {
-        log::warn!(
-            "CTRL_BREAK to group {pid} failed, and the console probe also failed ({report})",
-            report = crate::error::Report(probe)
-        );
-    }
-    crate::error::Error::Io(err)
 }
 
 /// What this process's ambient job object says about a child breaking away from it.

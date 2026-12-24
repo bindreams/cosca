@@ -62,14 +62,12 @@ pub(crate) fn poll_readable(fd: BorrowedFd<'_>, deadline: Option<Instant>) -> st
     Ok(seen.is_some())
 }
 
-/// What a `poll` that reported events found: `Ok(())` for `POLLIN` (a zombie, or an armed kqueue
-/// holding the exit) or `POLLHUP` (a reaped pidfd), both an exit; `POLLERR` and `POLLNVAL` are errors.
-fn readable(revents: PollFlags) -> std::io::Result<()> {
-    // POLLNVAL on an fd we own and hold alive is a contract violation.
-    debug_assert!(
-        !revents.contains(PollFlags::NVAL),
-        "poll reported POLLNVAL: owned-fd contract violation"
-    );
+/// What a `poll` that reported `revents` for a descriptor found: `Ok(())` for `POLLIN` (a zombie, or an armed
+/// kqueue holding the exit) or `POLLHUP` (a reaped pidfd), both an exit, and for no event; `POLLERR` and
+/// `POLLNVAL` are errors.
+pub(crate) fn readable(revents: PollFlags) -> std::io::Result<()> {
+    // Not only a closed descriptor: XNU answers it for an open one when the process's knote list would have to
+    // grow past a lowered `RLIMIT_NOFILE`.
     if revents.contains(PollFlags::NVAL) {
         return Err(std::io::Error::other("poll reported POLLNVAL on an owned descriptor"));
     }

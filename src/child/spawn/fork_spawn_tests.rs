@@ -9,7 +9,8 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
-use super::{conclude, prepare_hold, start, start_held_via, start_via, OnFailure, Started};
+use super::platform::conclude;
+use super::{prepare_hold, start, start_held_via, start_via, OnFailure, Started};
 use crate::child::spawn::child_env::child_env_over;
 use crate::child::spawn::fork_exec::fork_exec_tests::signals::{install, refusing};
 use crate::child::spawn::in_child::InChild;
@@ -780,7 +781,7 @@ fn assert_unmovable_pidfd_ends_the_child(failure: Result<Started, SpawnFailure>)
     assert!(
         crate::error::Report(&cause)
             .to_string()
-            .contains(super::UNMOVABLE_PIDFD),
+            .contains(super::platform::UNMOVABLE_PIDFD),
         "{cause:?}"
     );
     let pid = CLONED.get().expect("the clone ran");
@@ -1092,16 +1093,8 @@ fn the_childs_signal_mask_is_the_spawning_threads() {
 /// Mutant: the `SIGPIPE` step is not run.
 #[skuld::test]
 fn the_childs_sigpipe_is_the_default() {
-    // SAFETY: querying this process's disposition for `SIGPIPE`, which a Rust runtime sets to ignored.
-    let mut ours = unsafe { std::mem::zeroed::<libc::sigaction>() };
-    // SAFETY: a null new action only reads.
-    assert_eq!(
-        unsafe { libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut ours) },
-        0
-    );
-    assert_eq!(
-        ours.sa_sigaction,
-        libc::SIG_IGN,
+    assert!(
+        crate::test_support::is_ignored(libc::SIGPIPE),
         "this process ignores SIGPIPE, as a Rust program's runtime does"
     );
     let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
@@ -1123,15 +1116,16 @@ fn the_childs_sigpipe_is_the_default() {
 /// hold, by its records, as an ordinary spawn's has always been judged; any other held child did not
 /// start, whatever its channel says.
 ///
-/// Mutants: a child that exited unheld with a channel still pending is started; a held child's
+/// Mutants: a child that exited unmoved with a channel still pending is started; a held child's
 /// unreadable gate or channel is taken to have started.
 #[skuld::test]
 fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
     use std::io;
 
     use super::fork_exec::{Failure, Progress};
-    use super::hold::HeldOutcome;
-    use super::{verdict, Verdict, DIED_BEFORE_EXEC, TRUNCATED, UNLOOKED, UNMOVABLE, UNREADABLE};
+    use super::platform::{verdict, Verdict};
+    use super::DIED_BEFORE_EXEC;
+    use crate::child::spawn::moved_channel::{MoveFailed, MoveOutcome};
     use crate::error::{first_os_code, Report};
 
     const PID: u32 = 4_000_001;
@@ -1140,23 +1134,19 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
         Ordinary,
         Holding,
         Settled,
-        ExitedUnheld,
-        Truncated,
-        Unmovable,
-        Unknown,
-        Unlooked,
+        ExitedUnmoved,
+        Failed,
     }
     impl Wait {
-        fn outcome(self) -> Option<HeldOutcome> {
+        fn outcome(self) -> Option<MoveOutcome> {
             match self {
                 Wait::Ordinary => None,
-                Wait::Holding => Some(HeldOutcome::Held),
-                Wait::Settled => Some(HeldOutcome::Settled),
-                Wait::ExitedUnheld => Some(HeldOutcome::ExitedUnheld),
-                Wait::Truncated => Some(HeldOutcome::Truncated),
-                Wait::Unmovable => Some(HeldOutcome::Unmovable(io::Error::from_raw_os_error(libc::EMFILE))),
-                Wait::Unknown => Some(HeldOutcome::Unknown(io::Error::from_raw_os_error(libc::EBADF))),
-                Wait::Unlooked => Some(HeldOutcome::Unlooked(io::Error::from_raw_os_error(libc::ENOMEM))),
+                Wait::Holding => Some(MoveOutcome::Moved),
+                Wait::Settled => Some(MoveOutcome::Settled),
+                Wait::ExitedUnmoved => Some(MoveOutcome::ExitedUnmoved),
+                Wait::Failed => Some(MoveOutcome::Failed(MoveFailed::Unknown(io::Error::from_raw_os_error(
+                    libc::EBADF,
+                )))),
             }
         }
     }
@@ -1188,11 +1178,8 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
         NotStarted(&'static str, Option<i32>),
     }
     let expected = |held: Wait, channel: Channel, refused: bool| match held {
-        Wait::Truncated => Expected::NotStarted(TRUNCATED, None),
-        Wait::Unmovable => Expected::NotStarted(UNMOVABLE, Some(libc::EMFILE)),
-        Wait::Unknown => Expected::NotStarted(UNREADABLE, Some(libc::EBADF)),
-        Wait::Unlooked => Expected::NotStarted(UNLOOKED, Some(libc::ENOMEM)),
-        Wait::ExitedUnheld => match channel {
+        Wait::Failed => Expected::NotStarted("reading the held child's gate or status channel", Some(libc::EBADF)),
+        Wait::ExitedUnmoved => match channel {
             Channel::Failed => Expected::NotStarted("", Some(libc::ENOENT)),
             _ => Expected::NotStarted(DIED_BEFORE_EXEC, None),
         },
@@ -1209,11 +1196,8 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
         Wait::Ordinary,
         Wait::Holding,
         Wait::Settled,
-        Wait::ExitedUnheld,
-        Wait::Truncated,
-        Wait::Unmovable,
-        Wait::Unknown,
-        Wait::Unlooked,
+        Wait::ExitedUnmoved,
+        Wait::Failed,
     ];
     let channels = [
         Channel::Pending,
@@ -1262,7 +1246,7 @@ fn a_failed_walk_of_close_fds_names_the_step_and_the_call() {
 
     let of = |call, errno: i32| {
         let failure = Failure::Step(StepFailure {
-            kind: super::mark_kind(call),
+            kind: super::platform::mark_kind(call),
             value: errno as u16,
         });
         super::failed(4_000_001, failure, None)
@@ -1293,12 +1277,12 @@ fn a_failed_walk_of_close_fds_names_the_step_and_the_call() {
 }
 
 /// The held spawn of `/bin/true` through `fork`, as `spawn` makes it, with no containment.
-fn start_held_over(fork: ForkFn) -> Result<(Started, super::Hold), SpawnFailure> {
+fn start_held_over(fork: ForkFn) -> Result<(Started, crate::child::spawn::hold::Hold), SpawnFailure> {
     start_held_of(fork, &program_of("/bin/true", &["true"]))
 }
 
 /// [`start_held_over`] of `program`.
-fn start_held_of(fork: ForkFn, program: &Program) -> Result<(Started, super::Hold), SpawnFailure> {
+fn start_held_of(fork: ForkFn, program: &Program) -> Result<(Started, crate::child::spawn::hold::Hold), SpawnFailure> {
     let mut steps = InChild::default();
     let gate = prepare_hold(&crate::identity::HostKernel, &mut steps, program).expect("ready the hold");
     GATE.set(gate.as_raw_fd());
@@ -1423,7 +1407,10 @@ fn a_held_spawn_whose_gate_cannot_be_read_fails_not_started_and_leaves_no_child(
         Err(failure) => failure.expect_not_started_with_child(),
     };
     let said = crate::error::Report(&cause).to_string();
-    assert!(said.contains(super::UNREADABLE), "{said}");
+    assert!(
+        said.contains("reading the held child's gate or status channel"),
+        "{said}"
+    );
     assert_eq!(crate::error::first_os_code(&cause), Some(libc::EPERM), "{cause:?}");
     assert_cloned_child_reaped();
 }
@@ -1542,7 +1529,7 @@ fn a_held_spawn_whose_pidfd_cannot_be_moved_fails_not_started() {
         Err(failure) => failure.expect_not_started_with_child(),
     };
     let said = crate::error::Report(&cause).to_string();
-    assert!(said.contains(super::UNMOVABLE_PIDFD), "{said}");
+    assert!(said.contains(super::platform::UNMOVABLE_PIDFD), "{said}");
     assert_cloned_child_reaped();
 }
 
@@ -1559,17 +1546,36 @@ fn reap_cloned_child() {
     );
 }
 
+thread_local! {
+    /// The child of [`clone_then_refuse_polls`] sends nothing until this end is closed.
+    static SILENT_UNTIL_CLOSED: RefCell<Option<std::io::PipeWriter>> = const { RefCell::new(None) };
+}
+
 /// The real clone, after which this thread's `poll`s fail with `EPERM`: a seccomp filter the parent arm
-/// installs, which the child, cloned before it, does not have.
+/// installs, which the child, cloned before it, does not have. The child waits for [`SILENT_UNTIL_CLOSED`]: a
+/// message there at the parent's first look would be a start, whatever the look answers.
 ///
 /// # Safety
 ///
 /// As `fork_with_pidfd`.
 unsafe fn clone_then_refuse_polls(kind: CloneKind) -> Result<Fork, i32> {
+    let (read, write) = std::io::pipe().expect("a pipe");
+    let (read_fd, write_fd) = (read.as_raw_fd(), write.as_raw_fd());
     // SAFETY: the caller's contract.
     let forked = unsafe { crate::os_process::linux::fork::fork_with_pidfd(kind) }?;
+    if let Fork::Child = &forked {
+        let mut byte = 0u8;
+        // SAFETY: async-signal-safe, on the child's own copies of the two ends.
+        unsafe {
+            libc::close(write_fd);
+            while libc::read(read_fd, (&raw mut byte).cast(), 1) == -1 && *libc::__errno_location() == libc::EINTR {}
+        }
+        std::mem::forget((read, write));
+        return Ok(forked);
+    }
     if let Fork::Parent(child) = &forked {
         CLONED.set(Some(child.pid.unsigned_abs()));
+        SILENT_UNTIL_CLOSED.set(Some(write));
         #[cfg(target_arch = "x86_64")]
         let calls = [libc::SYS_ppoll, libc::SYS_poll];
         #[cfg(not(target_arch = "x86_64"))]
@@ -1615,8 +1621,9 @@ fn a_held_spawn_that_cannot_look_at_its_pidfd_fails_not_started_and_never_runs_t
         Err(failure) => failure.expect_not_started_with_child(),
     };
     let said = crate::error::Report(&cause).to_string();
-    assert!(said.contains(super::UNLOOKED), "{said}");
+    assert!(said.contains("looking at the held child's pidfd"), "{said}");
     assert_eq!(crate::error::first_os_code(&cause), Some(libc::EPERM), "{cause:?}");
+    drop(SILENT_UNTIL_CLOSED.take());
     reap_cloned_child();
     assert!(!marker.exists(), "the program never ran");
 }
