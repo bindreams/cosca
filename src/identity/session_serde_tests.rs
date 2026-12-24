@@ -1,26 +1,26 @@
 //! The stored form of a session. The literals are the format, written by hand: stored files hold them, so a later
 //! release must still match.
 
-use super::session_tests::{linux_session, refused_kind};
-use super::{Boot, Session};
+use super::session_tests::{linux_session, mounted, refused_kind};
+use super::Session;
 use crate::error::SessionErrorKind;
 
 /// Every platform's form, on every host.
 ///
-/// Mutants: a field is renamed; the two boot fields are swapped; the boot is not flattened; a namespace is written as a
-/// string; an absent field is written as `null`.
+/// Mutants: a field is renamed; the two boot fields are swapped; a namespace is written as a string; an absent field is
+/// written as `null`.
 #[skuld::test]
 fn each_platforms_session_has_its_stored_form() {
     let macos = Session {
         platform: "macos".into(),
-        boot: Some(Boot::Kernel("8C4F2A51-3E0B-4D6A-9F27-6B1E0C5D7A93".into())),
+        boot: Some("8C4F2A51-3E0B-4D6A-9F27-6B1E0C5D7A93".into()),
         pid_ns: None,
         time_ns: None,
         ..linux_session()
     };
     let windows = Session {
         platform: "windows".into(),
-        boot: Some(Boot::Kernel("17".into())),
+        boot: Some("17".into()),
         pid_ns: None,
         time_ns: None,
         ..linux_session()
@@ -31,10 +31,7 @@ fn each_platforms_session_has_its_stored_form() {
             r#"{"v":4,"platform":"linux","boot":"36c39237-f06e-4e88-a74d-ea99d42b817c","pid_ns":4026531836,"time_ns":4026531834}"#,
         ),
         (
-            Session {
-                boot: Some(Boot::Mounted("6edd7c2b-1b9f-4c1a-8a0e-0d3f7a2c9b51".into())),
-                ..linux_session()
-            },
+            mounted("6edd7c2b-1b9f-4c1a-8a0e-0d3f7a2c9b51"),
             r#"{"v":4,"platform":"linux","mounted_boot":"6edd7c2b-1b9f-4c1a-8a0e-0d3f7a2c9b51","pid_ns":4026531836,"time_ns":4026531834}"#,
         ),
         (
@@ -77,8 +74,7 @@ fn a_record_of_an_earlier_release_is_a_session_of_an_unknown_version() {
 
 /// What a later release may add decodes, so that the comparison refuses it by name.
 ///
-/// Mutants: the boot is an enum inside one field, so a new kind of it is a decode error; a boot of an unknown kind is
-/// taken for the kernel's; an unknown platform, or an unknown field, is a decode error.
+/// Mutant: an unknown platform, or an unknown field, is a decode error.
 #[skuld::test]
 fn what_a_later_release_adds_decodes_and_is_refused_by_name() {
     let rows = [
@@ -87,19 +83,11 @@ fn what_a_later_release_adds_decodes_and_is_refused_by_name() {
             SessionErrorKind::ForeignPlatform,
         ),
         (
-            r#"{"v":5,"platform":"linux","boot":{"container":"x"}}"#,
-            SessionErrorKind::UnknownVersion,
-        ),
-        (
             r#"{"v":5,"platform":"linux","container_boot":"x"}"#,
             SessionErrorKind::UnknownVersion,
         ),
         (
             r#"{"v":4,"platform":"linux","container_boot":"x","pid_ns":4026531836}"#,
-            SessionErrorKind::Incomplete,
-        ),
-        (
-            r#"{"v":4,"platform":"linux","boot":17,"pid_ns":4026531836}"#,
             SessionErrorKind::Incomplete,
         ),
     ];

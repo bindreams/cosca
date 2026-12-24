@@ -604,7 +604,7 @@ pub(super) fn session() -> Result<super::Session, crate::error::Error> {
     let boot_id = boot_id_of(&buf[..len.min(buf.len())])
         .map_err(|what| failed(std::io::Error::new(std::io::ErrorKind::InvalidData, what)))?;
     Ok(super::Session {
-        boot: Some(super::session::Boot::Kernel(boot_id.to_owned())),
+        boot: Some(boot_id.to_owned()),
         ..super::Session::unscoped()
     })
 }

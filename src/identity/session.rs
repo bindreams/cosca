@@ -8,39 +8,13 @@ use crate::error::{Error, SessionErrorKind};
 /// know. 1 to 3 are taken by the older one-id records.
 ///
 /// This release decodes the whole session before it compares the version, so every later format keeps `v` and
-/// `platform` and the JSON type of `pid_ns` and `time_ns`. What needs another type gets another name.
+/// `platform`, and the JSON type of every other field here. What needs another type gets another name.
 pub(super) const SESSION_VERSION: u32 = 4;
-
-/// Which boot, and whose word that is. Each variant is a field of the stored session: a kind this build does not
-/// know reads as no boot.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub(super) enum Boot {
-    /// The kernel's own id: two that differ are two boots.
-    #[cfg_attr(feature = "serde", serde(rename = "boot"))]
-    Kernel(String),
-    /// Linux: the id in a file mounted over the kernel's, as systemd-nspawn and LXC do. It names one start of a
-    /// container, so two that differ can be of one boot.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "only the Linux backend builds it")
-    )]
-    #[cfg_attr(feature = "serde", serde(rename = "mounted_boot"))]
-    Mounted(String),
-}
-
-impl Boot {
-    /// The id itself, whoever says it.
-    pub(super) fn text(&self) -> &str {
-        match self {
-            Boot::Kernel(id) | Boot::Mounted(id) => id,
-        }
-    }
-}
 
 /// What ids written on this host are relative to: the format version, the platform, the boot, and on Linux the
 /// pid and time namespaces. Store one beside each batch of ids, taken by the process that read those ids. The
-/// caller writes the file, atomically.
+/// caller writes the file, atomically, and replaces the session whole: one merged into an older one can hold two
+/// boot ids, and is then [`Incomplete`](SessionErrorKind::Incomplete).
 ///
 /// Decode it before the ids and [`check`](Self::check) it: a file of another version or platform may hold ids
 /// this build cannot decode. Then [`check`](super::UncheckedProcessId::check) each id. If the stored session equals
@@ -75,8 +49,13 @@ pub struct Session {
     pub(super) version: u32,
     /// The writer's [`std::env::consts::OS`].
     pub(super) platform: String,
-    #[cfg_attr(feature = "serde", serde(flatten))]
-    pub(super) boot: Option<Boot>,
+    /// The kernel's own boot id: two that differ are two boots. A session has this one or `mounted_boot`.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub(super) boot: Option<String>,
+    /// Linux: the boot id in a file mounted over the kernel's, as systemd-nspawn and LXC do. It names one start of a
+    /// container, so two that differ can be of one boot.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub(super) mounted_boot: Option<String>,
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub(super) pid_ns: Option<u64>,
     /// `None` on a kernel without time namespaces too.
@@ -128,6 +107,7 @@ impl Session {
             version: SESSION_VERSION,
             platform: std::env::consts::OS.to_owned(),
             boot: None,
+            mounted_boot: None,
             pid_ns: None,
             time_ns: None,
         }
@@ -154,11 +134,12 @@ impl Session {
             Err(SessionErrorKind::ForeignPlatform)
         } else if self.lacks_a_field_of(live) {
             Err(SessionErrorKind::Incomplete)
-        } else if self.boot != live.boot {
+        } else if (&self.boot, &self.mounted_boot) != (&live.boot, &live.mounted_boot) {
             // Only two ids of the kernel's own can show another boot.
-            match (&self.boot, &live.boot) {
-                (Some(Boot::Kernel(_)), Some(Boot::Kernel(_))) => Err(SessionErrorKind::ForeignBootSession),
-                _ => Err(SessionErrorKind::IncomparableBootSession),
+            if self.boot.is_some() && live.boot.is_some() {
+                Err(SessionErrorKind::ForeignBootSession)
+            } else {
+                Err(SessionErrorKind::IncomparableBootSession)
             }
         } else if self.pid_ns != live.pid_ns {
             Err(SessionErrorKind::ForeignPidNamespace)
@@ -167,11 +148,15 @@ impl Session {
         }
     }
 
-    /// Whether this session lacks the boot or the pid namespace that `live`, of the same version and platform,
-    /// has. A blank boot id is none. Not asked of the time namespace: a kernel can have none.
+    /// Whether this session lacks a boot, which every platform has, or the pid namespace that `live`, of the same
+    /// version and platform, has. A blank boot id is none, and so are two: nothing says which one the ids are of.
+    /// Not asked of the time namespace: a kernel can have none.
     fn lacks_a_field_of(&self, live: &Session) -> bool {
-        let no_boot = self.boot.as_ref().is_none_or(|boot| boot.text().trim().is_empty());
-        (no_boot && live.boot.is_some()) || (self.pid_ns.is_none() && live.pid_ns.is_some())
+        let has_boot = match (&self.boot, &self.mounted_boot) {
+            (Some(id), None) | (None, Some(id)) => !id.trim().is_empty(),
+            _ => false,
+        };
+        !has_boot || (self.pid_ns.is_none() && live.pid_ns.is_some())
     }
 }
 

@@ -50,7 +50,6 @@ use self::proc_read::ProcDir;
 use self::prove::Proof;
 use self::refusal::FailedCall;
 use super::probe::{classify_unreadable, SignalProbe};
-use super::session::Boot;
 use super::stat_parse::{parse_pgrp, parse_ppid, parse_starttime_jiffies, running_from_stat, Task};
 use super::{
     log_read_again, Candidate, Existence, GroupRead, Liveness, OrderedRead, ParentRead, RawPid, Resolved, Session,
@@ -1006,7 +1005,7 @@ pub(super) fn session_at(
     use super::session::unreadable;
     use std::os::unix::fs::MetadataExt as _;
 
-    let boot = boot_at(boot_id).map_err(|e| unreadable(boot_id.display(), e))?;
+    let booted = booted_at(boot_id).map_err(|e| unreadable(boot_id.display(), e))?;
     let pid_ns = std::fs::metadata(pid_ns)
         .map_err(|e| unreadable(pid_ns.display(), e))?
         .ino();
@@ -1017,16 +1016,16 @@ pub(super) fn session_at(
         Err(e) => return Err(unreadable(time_ns.display(), e)),
     };
     Ok(Session {
-        boot: Some(boot),
         pid_ns: Some(pid_ns),
         time_ns,
-        ..Session::unscoped()
+        ..booted
     })
 }
 
-/// The boot id in the file at `path`, and whether that is the kernel's own file: it is on procfs, and one mounted
-/// over it is on the filesystem it came from. Both are asked of one open file.
-fn boot_at(path: &std::path::Path) -> std::io::Result<Boot> {
+/// A session with only the boot id in the file at `path`: its `boot` if that is the kernel's own file, which is on
+/// procfs, and its `mounted_boot` if it is one mounted over that, which is on the filesystem it came from. Both are
+/// asked of one open file.
+fn booted_at(path: &std::path::Path) -> std::io::Result<Session> {
     use std::io::{Read as _, Seek as _};
 
     let mut file = std::fs::File::open(path)?;
@@ -1052,12 +1051,18 @@ fn boot_at(path: &std::path::Path) -> std::io::Result<Boot> {
             "the file gives another id at each read",
         ));
     }
-    let boot = if rustix::fs::fstatfs(&file)?.f_type == rustix::fs::PROC_SUPER_MAGIC {
-        Boot::Kernel
+    let id = Some(id.trim().to_owned());
+    Ok(if rustix::fs::fstatfs(&file)?.f_type == rustix::fs::PROC_SUPER_MAGIC {
+        Session {
+            boot: id,
+            ..Session::unscoped()
+        }
     } else {
-        Boot::Mounted
-    };
-    Ok(boot(id.trim().to_owned()))
+        Session {
+            mounted_boot: id,
+            ..Session::unscoped()
+        }
+    })
 }
 
 /// The inode of this process's own pidfd: `Some` on pidfs, `None` where pidfds have none.

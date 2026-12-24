@@ -111,8 +111,9 @@ pub enum SessionErrorKind {
     /// The ids were stored on another OS, whose keys are other numbers.
     #[error("stored on another platform")]
     ForeignPlatform,
-    /// The stored session has this version and platform but lacks its boot or has a blank one, or on Linux lacks its
-    /// pid namespace. cosca always writes both, so the file was damaged, edited or written by another program.
+    /// The stored session has this version and platform but lacks its boot, has a blank one or two of them, or on
+    /// Linux lacks its pid namespace. cosca writes one boot and that namespace, so the file was damaged, edited,
+    /// merged with an older one or written by another program.
     #[error("the stored session is incomplete")]
     Incomplete,
     /// The ids were stored in another boot. A key of that boot can be another process's in this one. A file shared

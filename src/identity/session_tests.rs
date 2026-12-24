@@ -1,6 +1,6 @@
 //! Which stored sessions the current one admits, and what the current one is read from.
 
-use super::{Boot, Session, SESSION_VERSION};
+use super::{Session, SESSION_VERSION};
 use crate::error::{Error, SessionErrorKind};
 use crate::identity::Key;
 #[cfg(target_os = "linux")]
@@ -14,7 +14,8 @@ pub(in crate::identity) fn linux_session() -> Session {
     Session {
         version: SESSION_VERSION,
         platform: "linux".into(),
-        boot: Some(Boot::Kernel(BOOT_ID.into())),
+        boot: Some(BOOT_ID.into()),
+        mounted_boot: None,
         pid_ns: Some(4_026_531_836),
         time_ns: Some(4_026_531_834),
     }
@@ -25,6 +26,14 @@ fn but(change: impl FnOnce(&mut Session)) -> Session {
     let mut session = linux_session();
     change(&mut session);
     session
+}
+
+/// [`linux_session`] with the boot id `id` in a file mounted over the kernel's.
+pub(in crate::identity) fn mounted(id: &str) -> Session {
+    but(|s| {
+        s.boot = None;
+        s.mounted_boot = Some(id.into());
+    })
 }
 
 /// The kind `stored.check()` refuses with while `live` is current. Its error names both sessions.
@@ -56,7 +65,7 @@ fn an_equal_session_is_admitted() {
 /// Mutants: `admits` or `check` does not compare a field; a stored session that lacks a field is admitted; a
 /// missing boot is `ForeignBootSession`; a missing pid namespace is `ForeignPidNamespace`; the boot is compared
 /// before completeness; a mounted boot id counts as the kernel's; only the boot id's text is compared; the pid
-/// namespace is compared before the boot; a blank boot id is another boot.
+/// namespace is compared before the boot; a blank boot id is another boot; of two boot ids, one is taken.
 #[skuld::test]
 fn a_session_that_differs_in_one_field_or_lacks_it_is_refused_for_that_field() {
     let rows = [
@@ -68,37 +77,37 @@ fn a_session_that_differs_in_one_field_or_lacks_it_is_refused_for_that_field() {
             SessionErrorKind::ForeignPlatform,
         ),
         (
-            but(|s| s.boot = Some(Boot::Kernel(OTHER_BOOT_ID.into()))),
+            but(|s| s.boot = Some(OTHER_BOOT_ID.into())),
             SessionErrorKind::ForeignBootSession,
         ),
-        (
-            but(|s| s.boot = Some(Boot::Mounted(OTHER_BOOT_ID.into()))),
-            SessionErrorKind::IncomparableBootSession,
-        ),
+        (mounted(OTHER_BOOT_ID), SessionErrorKind::IncomparableBootSession),
         // The same text under another source is not the same boot id.
+        (mounted(BOOT_ID), SessionErrorKind::IncomparableBootSession),
         (
-            but(|s| s.boot = Some(Boot::Mounted(BOOT_ID.into()))),
-            SessionErrorKind::IncomparableBootSession,
-        ),
-        (
-            but(|s| {
-                s.boot = Some(Boot::Mounted(OTHER_BOOT_ID.into()));
-                s.pid_ns = Some(4_026_532_417);
-            }),
+            Session {
+                pid_ns: Some(4_026_532_417),
+                ..mounted(OTHER_BOOT_ID)
+            },
             SessionErrorKind::IncomparableBootSession,
         ),
         (but(|s| s.boot = None), SessionErrorKind::Incomplete),
         // cosca writes no blank boot id.
+        (but(|s| s.boot = Some(String::new())), SessionErrorKind::Incomplete),
+        (mounted(""), SessionErrorKind::Incomplete),
+        (but(|s| s.boot = Some(" \n".into())), SessionErrorKind::Incomplete),
+        // A container's session merged into the host's, of an earlier boot and of this one.
         (
-            but(|s| s.boot = Some(Boot::Kernel(String::new()))),
+            Session {
+                boot: Some(OTHER_BOOT_ID.into()),
+                ..mounted(BOOT_ID)
+            },
             SessionErrorKind::Incomplete,
         ),
         (
-            but(|s| s.boot = Some(Boot::Mounted(String::new()))),
-            SessionErrorKind::Incomplete,
-        ),
-        (
-            but(|s| s.boot = Some(Boot::Kernel(" \n".into()))),
+            Session {
+                boot: Some(BOOT_ID.into()),
+                ..mounted(OTHER_BOOT_ID)
+            },
             SessionErrorKind::Incomplete,
         ),
         (
@@ -109,7 +118,7 @@ fn a_session_that_differs_in_one_field_or_lacks_it_is_refused_for_that_field() {
         // An incomplete session cannot say that its boot is another.
         (
             but(|s| {
-                s.boot = Some(Boot::Kernel(OTHER_BOOT_ID.into()));
+                s.boot = Some(OTHER_BOOT_ID.into());
                 s.pid_ns = None;
             }),
             SessionErrorKind::Incomplete,
@@ -130,9 +139,8 @@ fn a_session_that_differs_in_one_field_or_lacks_it_is_refused_for_that_field() {
 /// Mutants: only the stored side's source is looked at; every mounted boot id is refused.
 #[skuld::test]
 fn a_mounted_boot_id_cannot_show_another_boot() {
-    let live = but(|s| s.boot = Some(Boot::Mounted(BOOT_ID.into())));
-    for boot in [Boot::Kernel(OTHER_BOOT_ID.into()), Boot::Mounted(OTHER_BOOT_ID.into())] {
-        let stored = but(|s| s.boot = Some(boot));
+    let live = mounted(BOOT_ID);
+    for stored in [but(|s| s.boot = Some(OTHER_BOOT_ID.into())), mounted(OTHER_BOOT_ID)] {
         assert_eq!(
             stored.admits(&live, Key::for_test(1)),
             Err(SessionErrorKind::IncomparableBootSession),
@@ -176,6 +184,7 @@ fn the_comparisons_go_in_order_version_platform_completeness_boot_pid_namespace_
         version: 5,
         platform: "macos".into(),
         boot: None,
+        mounted_boot: None,
         pid_ns: None,
         time_ns: None,
     };
@@ -186,13 +195,14 @@ fn the_comparisons_go_in_order_version_platform_completeness_boot_pid_namespace_
     assert_eq!(stored.admits(&live, key), Err(SessionErrorKind::ForeignPlatform));
     stored.platform.clone_from(&live.platform);
     assert_eq!(stored.admits(&live, key), Err(SessionErrorKind::Incomplete));
-    stored.boot = Some(Boot::Mounted(OTHER_BOOT_ID.into()));
+    stored.mounted_boot = Some(OTHER_BOOT_ID.into());
     stored.pid_ns = Some(4_026_532_417);
     assert_eq!(
         stored.admits(&live, key),
         Err(SessionErrorKind::IncomparableBootSession)
     );
-    stored.boot = Some(Boot::Kernel(OTHER_BOOT_ID.into()));
+    stored.mounted_boot = None;
+    stored.boot = Some(OTHER_BOOT_ID.into());
     assert_eq!(stored.admits(&live, key), Err(SessionErrorKind::ForeignBootSession));
     stored.boot.clone_from(&live.boot);
     assert_eq!(stored.admits(&live, key), Err(SessionErrorKind::ForeignPidNamespace));
@@ -236,7 +246,7 @@ fn the_current_session_is_this_hosts() {
         let pid_ns = std::fs::metadata("/proc/self/ns/pid").expect("stat ns/pid").ino();
         assert_eq!(session.platform, "linux");
         // Mounted over the kernel's in an LXC or nspawn container.
-        assert_eq!(session.boot.as_ref().map(Boot::text), Some(boot.trim()));
+        assert_eq!(session.boot.or(session.mounted_boot).as_deref(), Some(boot.trim()));
         assert_eq!(session.pid_ns, Some(pid_ns));
         // Absent on a kernel without time namespaces.
         let time_ns = std::fs::metadata("/proc/self/ns/time").ok().map(|file| file.ino());
@@ -250,7 +260,7 @@ fn the_current_session_is_this_hosts() {
         assert!(out.status.success(), "sysctl -n kern.bootsessionuuid: {out:?}");
         let boot = String::from_utf8(out.stdout).expect("the boot session is UTF-8");
         assert_eq!(session.platform, "macos");
-        assert_eq!(session.boot, Some(Boot::Kernel(boot.trim().into())));
+        assert_eq!(session.boot, Some(boot.trim().into()));
         assert_eq!(session.pid_ns, None);
     }
     #[cfg(windows)]
@@ -259,7 +269,7 @@ fn the_current_session_is_this_hosts() {
         // `KUSER_SHARED_DATA.BootId`: the kernel's own copy, in the page it maps into every process.
         // SAFETY: the page is mapped at this address in every process, readable, and the field is a `u32`.
         let boot = unsafe { std::ptr::read_volatile((0x7FFE_0000_usize + 0x2C4) as *const u32) };
-        assert_eq!(session.boot, Some(Boot::Kernel(boot.to_string())));
+        assert_eq!(session.boot, Some(boot.to_string()));
         assert_eq!(session.pid_ns, None);
     }
 }
@@ -359,10 +369,10 @@ fn a_boot_id_is_the_kernels_only_on_procfs() {
     let file = dir.path().join("boot_id");
     std::fs::write(&file, format!("{BOOT_ID}\n")).expect("write");
     let mounted = read(&file).expect("a session");
-    assert_eq!(mounted.boot, Some(Boot::Mounted(BOOT_ID.into())));
+    assert_eq!((mounted.boot, mounted.mounted_boot), (None, Some(BOOT_ID.into())));
     // Any file of procfs shows it; `boot_id` itself is a mounted one in LXC.
     let procfs = read("/proc/sys/kernel/ostype".as_ref()).expect("a session");
-    assert!(matches!(procfs.boot, Some(Boot::Kernel(_))), "got {procfs:?}");
+    assert!(procfs.boot.is_some() && procfs.mounted_boot.is_none(), "got {procfs:?}");
 
     let refused = std::thread::scope(|scope| {
         scope
@@ -431,8 +441,8 @@ fn fixture_new_time_ns_outer() {
 
     let inner = crate::test_child::fixture_path!(fixture_new_time_ns_inner);
     let mut cmd = crate::test_child::fixture_command(inner);
-    let (boot, pid_ns, time_ns) = (before.boot.unwrap(), before.pid_ns.unwrap(), before.time_ns.unwrap());
-    let boot = boot.text();
+    let boot = before.boot.or(before.mounted_boot).unwrap();
+    let (pid_ns, time_ns) = (before.pid_ns.unwrap(), before.time_ns.unwrap());
     cmd.env(OUTER_SESSION, format!("{boot} {pid_ns} {time_ns}"));
     crate::test_child::run_fixture_command(inner, cmd);
 }
@@ -448,12 +458,14 @@ fn fixture_new_time_ns_inner() {
         panic!("got {outer:?}");
     };
     let live = Session::current().expect("this session");
-    assert_eq!(live.boot.as_ref().map(Boot::text), Some(boot));
+    assert_eq!(
+        live.boot.as_ref().or(live.mounted_boot.as_ref()).map(String::as_str),
+        Some(boot)
+    );
     let outer = Session {
-        boot: live.boot.clone(),
         pid_ns: Some(pid_ns.parse().expect("an inode")),
         time_ns: Some(time_ns.parse().expect("an inode")),
-        ..Session::unscoped()
+        ..live.clone()
     };
     assert_eq!(live.pid_ns, outer.pid_ns);
     assert_ne!(live.time_ns, outer.time_ns);
