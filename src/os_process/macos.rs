@@ -167,26 +167,6 @@ fn send_with_token(pid: u32, id_version: i32, sig: Sig) -> Result<(), i32> {
     }
 }
 
-/// How [`signal_by_token`] ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SignalByTokenOutcome {
-    /// The kernel took the signal.
-    Delivered,
-    /// The process has exited and is not reaped: `ESRCH`, and the pid still has the same unique id
-    /// at the same `p_idversion`; or a signal was refused with `EPERM` and the process is a zombie.
-    /// Nothing was delivered. A caller that owns the child reads this as [`Sent::Exited`]; a caller that
-    /// holds no child reads it as gone.
-    ExitedUnreaped,
-    /// A signal was refused with `EPERM` and the process's exit has begun (`P_WEXIT`, with `p_stat`
-    /// not yet `SZOMB`). The kernel answers `EPERM` to a send in that window, so it is no refusal.
-    /// Measured for `SIGKILL`, `SIGTERM` and `SIGUSR1`; other signals are not measured. Nothing was
-    /// delivered. Every caller, a holder of no child too, reads it as [`Sent::Exited`]: the exit is what a
-    /// stop asked for.
-    Exiting,
-    /// The process is gone, or its pid names another process.
-    Gone,
-}
-
 /// The `p_idversion` of the process `unique` names, if `pid` still names it. `Ok(None)`: the pid is
 /// gone or names another process. A failed read is an error that keeps its errno.
 pub(crate) fn read_version(kernel: &dyn Kernel, pid: u32, unique: u64, sig: Sig) -> io::Result<Option<i32>> {
@@ -204,14 +184,16 @@ pub(crate) fn read_version(kernel: &dyn Kernel, pid: u32, unique: u64, sig: Sig)
 /// follows the process across an `exec` and is left at the version it was last sent at. The kernel
 /// checks the pid with its `p_idversion` and signals while it holds a reference, so only the
 /// documented 2^32 version wrap can redirect it. A refused send is the bare errno, so an `EPERM`
-/// stays raw for the callers that promise it. The one exception is an `EPERM` that the process's
-/// exit may have caused (see [`SignalByTokenOutcome::Exiting`] for the signals measured to get it):
-/// a read of the process `unique` names, taken after the `EPERM`, finds how it ended:
+/// stays raw for the callers that promise it.
 ///
-/// - exit begun, not yet a zombie: [`SignalByTokenOutcome::Exiting`];
-/// - a zombie: [`SignalByTokenOutcome::ExitedUnreaped`], as `ESRCH` from a zombie is;
-/// - gone, or the pid names another process: [`SignalByTokenOutcome::Gone`];
-/// - still running, or the read refused: the raw `EPERM`.
+/// The kernel also refuses a send because the process's exit has begun: with `EPERM` once `P_LEXIT` is
+/// set (measured for `SIGKILL`, `SIGTERM` and `SIGUSR1`), and with `ESRCH` from shortly before it is a
+/// zombie until it is reaped. A read of the process `unique` names, taken after the refusal, tells what
+/// it means:
+///
+/// - the process still holds the pid, and its exit has begun or finished: [`Sent::Exited`];
+/// - reaped, or the pid names another process: [`Sent::Gone`];
+/// - `EPERM`, and it is still running or the read is refused: the raw `EPERM`.
 ///
 /// `pid` must be a single-process signal target. No cap on the loop: each pass past the first needs
 /// a fresh `exec` of the process.
@@ -222,7 +204,7 @@ pub(crate) fn signal_by_token(
     idversion: &mut i32,
     sig: Sig,
     #[cfg(test)] via: crate::send_log::Via,
-) -> io::Result<SignalByTokenOutcome> {
+) -> io::Result<Sent> {
     #[cfg(test)]
     {
         let mut attempts = 0;
@@ -242,37 +224,30 @@ fn send_until_settled(
     idversion: &mut i32,
     sig: Sig,
     #[cfg(test)] attempts: &mut u32,
-) -> io::Result<SignalByTokenOutcome> {
+) -> io::Result<Sent> {
     loop {
         #[cfg(test)]
         {
             *attempts += 1;
         }
         match send_with_token(pid, *idversion, sig) {
-            Ok(()) => return Ok(SignalByTokenOutcome::Delivered),
+            Ok(()) => return Ok(Sent::Delivered),
             Err(libc::ESRCH) => {}
             // `P_LEXIT` is never cleared, so an `EPERM` that came from the exit shows it at this read.
             Err(libc::EPERM) => {
                 return match held_by(kernel, pid, unique) {
                     Held::Parent {
-                        exit: ExitState::Exiting,
+                        exit: ExitState::Exiting | ExitState::Zombie,
                         ..
                     } => {
-                        log::debug!("{sig} to pid {pid}: refused with EPERM, its exit has begun");
-                        Ok(SignalByTokenOutcome::Exiting)
-                    }
-                    Held::Parent {
-                        exit: ExitState::Zombie,
-                        ..
-                    } => {
-                        log::debug!("{sig} to pid {pid}: refused with EPERM, it has exited and is not reaped yet");
-                        Ok(SignalByTokenOutcome::ExitedUnreaped)
+                        log::debug!("{sig} to pid {pid}: refused with EPERM, its exit has begun or finished");
+                        Ok(Sent::Exited)
                     }
                     Held::Other | Held::Gone => {
                         log::debug!(
                             "{sig} to pid {pid}: refused with EPERM, and it is gone, or its pid names another process"
                         );
-                        Ok(SignalByTokenOutcome::Gone)
+                        Ok(Sent::Gone)
                     }
                     Held::Refused(failure) => {
                         log::debug!(
@@ -289,17 +264,17 @@ fn send_until_settled(
             }
             Err(errno) => return Err(io::Error::from_raw_os_error(errno)),
         }
-        // `ESRCH` is a zombie, an `exec`, or a process that is gone: read what the pid names.
+        // `ESRCH` is an exit not yet reaped, an `exec`, or a process that is gone: read what the pid names.
         match read_version(kernel, pid, unique, sig)? {
             Some(now) if now == *idversion => {
                 log::debug!("{sig} to pid {pid}: it has exited and is not reaped yet");
-                return Ok(SignalByTokenOutcome::ExitedUnreaped);
+                return Ok(Sent::Exited);
             }
             // It `exec`ed: the same process under a new version.
             Some(now) => *idversion = now,
             None => {
                 log::debug!("{sig} to pid {pid}: it is gone, or its pid names another process");
-                return Ok(SignalByTokenOutcome::Gone);
+                return Ok(Sent::Gone);
             }
         }
     }
@@ -317,7 +292,7 @@ impl<K: Kernel + Send> OsProcess for MacosProcess<K> {
             });
         }
         let mut idversion = self.idversion.load(Ordering::Relaxed);
-        let outcome = signal_by_token(
+        let sent = signal_by_token(
             &self.kernel,
             pid,
             self.unique,
@@ -327,12 +302,7 @@ impl<K: Kernel + Send> OsProcess for MacosProcess<K> {
             crate::send_log::Via::Identity,
         );
         self.idversion.store(idversion, Ordering::Relaxed);
-        match outcome.map_err(Error::Io)? {
-            SignalByTokenOutcome::Delivered => Ok(Sent::Delivered),
-            SignalByTokenOutcome::Exiting => Ok(Sent::Exited),
-            // This process holds no child: an exited process is gone to it.
-            SignalByTokenOutcome::ExitedUnreaped | SignalByTokenOutcome::Gone => Ok(Sent::Gone),
-        }
+        sent.map_err(Error::Io)
     }
 
     /// `Exited` once the process is a zombie or gone: see [`ExitWatch::look`].

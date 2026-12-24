@@ -305,10 +305,16 @@ pub(crate) async fn shutdown_tree<W: Waits>(
     // The mechanism's look at the root decides the cooperative signal (see `terminate_tree`), and
     // what the sweep may say was sent before it.
     // `graced`: the signal went out (or may have), so the grace is waited; a freeze that fell short sent
-    // nothing, and the sweep follows at once.
-    let (term, earlier, walk, graced) = match signal_tree_cooperatively(&*w, grace, deadline).await {
-        SignalTreeCooperativelyOutcome::Sent { result, earlier, walk } => (result, earlier, walk, true),
-        SignalTreeCooperativelyOutcome::Unfrozen(e) => (Err(e), None, None, false),
+    // nothing, and the sweep follows at once. `unsignalled` (`StopTarget::unsignalled`) sets the level the
+    // action's error is logged at.
+    let (term, earlier, walk, graced, unsignalled) = match signal_tree_cooperatively(&*w, grace, deadline).await {
+        SignalTreeCooperativelyOutcome::Sent {
+            result,
+            earlier,
+            walk,
+            unsignalled,
+        } => (result, earlier, walk, true, unsignalled),
+        SignalTreeCooperativelyOutcome::Unfrozen { error, unsignalled } => (Err(error), None, None, false, unsignalled),
         SignalTreeCooperativelyOutcome::End(e) => return Err(e),
         #[cfg(target_os = "linux")]
         SignalTreeCooperativelyOutcome::RootThroughPidfd(skip, started, sig, acted) => {
@@ -401,13 +407,21 @@ pub(crate) async fn shutdown_tree<W: Waits>(
         }
         Err(left) => Err(left),
     };
-    // The tree is confirmed clear (drained, or the sweep returned Ok), which disproves a `term`
-    // refusal: a successful reap discards it; a failed reap keeps it as a peer.
+    // The tree is confirmed clear (drained, or the sweep returned Ok), which disproves a member's refusal of the
+    // signal, but not that the freeze fell short and no signal went out. A successful reap drops the `term`
+    // error, so it is logged here; a failed reap keeps it as a peer.
     if let (Ok(_), Err(e)) = (&waited, &term) {
-        log::debug!(
-            "graceful_shutdown_tree({pid}): tree confirmed clear; discarding the superseded terminate_tree refusal: {report}",
-            report = crate::error::Report(e)
-        );
+        let report = crate::error::Report(e);
+        if unsignalled {
+            log::warn!(
+                "graceful_shutdown_tree({pid}): the tree has ended, and cosca sent it no stop signal, because it \
+                 could not be frozen for one; the stop action answered: {report}"
+            );
+        } else {
+            log::debug!(
+                "graceful_shutdown_tree({pid}): tree confirmed clear; discarding the superseded terminate_tree refusal: {report}"
+            );
+        }
     }
     crate::graceful::after_reap(call, waited, term.err(), watch_err)
 }

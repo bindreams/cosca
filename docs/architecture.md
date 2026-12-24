@@ -216,7 +216,7 @@ In order:
      (`OsChild::kill_refusal`) and whether a wait may fail (`OsChild::wait_may_fail`). On Linux and
      macOS a kill may be refused for any reason (`KillRefusal::Any`) and a wait may fail; on Windows a
      handle with `PROCESS_TERMINATE` is never refused a kill, and a wait on a child's handle does not
-     fail: a `CreateProcess` handle has that right, a UAC handle what it was granted. Together they make the `Expect` that `warn_teardown`, which logs the teardown's warn,
+     fail. Which rights a handle has is read from the handle, whoever opened it (`handle_rights`). Together they make the `Expect` that `warn_teardown`, which logs the teardown's warn,
      asserts. No spawn starts a background reaping thread.
      `Settlement` is the one
      classification of what a wait or look answered (the fate, and a clause for every answer: a
