@@ -16,8 +16,13 @@ use common::test_groups::{drive_mapping, Group};
 #[cfg(windows)]
 fn probe(mode: &str, child: &str) -> String {
     let base = tempfile::tempdir().unwrap();
+    run_probe(mode, base.path(), child)
+}
+
+#[cfg(windows)]
+fn run_probe(mode: &str, dir: &std::path::Path, child: &str) -> String {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_cosca_testbin_cwd"));
-    cmd.arg(mode).arg(base.path()).arg(child);
+    cmd.arg(mode).arg(dir).arg(child);
     let out = common::output_locked(&mut cmd).expect("spawn the probe");
     let report = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
@@ -30,7 +35,7 @@ fn probe(mode: &str, child: &str) -> String {
 
 #[cfg(windows)]
 /// No route spawns from a cwd past `MAX_PATH`, even in a long-path-aware process with the policy
-/// on: `CreateProcessW` refuses a NULL `lpCurrentDirectory` inherited from it as
+/// on: `CreateProcessW` refuses a NULL `lpCurrentDirectory` (std's and cosca's) inherited from it as
 /// `ERROR_INVALID_PARAMETER` (87), and the same directory passed explicitly as `ERROR_DIRECTORY`
 /// (267). It fails before any child runs, so the child's own manifest changes nothing.
 ///
@@ -49,10 +54,10 @@ fn no_route_spawns_from_a_long_cwd_even_when_long_path_aware() {
         "long_paths_enabled=true",
         r"cosca_long_image=ok,module=<long>\image.exe",
         "set_plain=ok",
-        "cosca_raw_aware=err=267",
+        "cosca_raw_aware=err=87",
         "null_cwd_aware=err=87",
         "explicit_cwd_aware=err=267",
-        "cosca_raw_unaware=err=267",
+        "cosca_raw_unaware=err=87",
         "null_cwd_unaware=err=87",
         "explicit_cwd_unaware=err=267",
     ];
@@ -153,27 +158,33 @@ fn a_rooted_exact_program_on_a_verbatim_digit_drive_loads_from_that_drive(#[fixt
 }
 
 #[cfg(windows)]
-/// M12: a process cwd on a `subst` drive that is then removed, or re-pointed at another
-/// directory. A child spawned with `NULL` (std's route), with the cwd string explicitly (std's and
-/// the raw backend's), and by the raw backend with no `current_dir` (which passes the cwd string,
-/// not `NULL`), reports its cwd string and what it finds there. Records `M12` lines;
-/// asserts only that the probe entered the drive and that the mapping was removed or re-pointed
-/// before each recording.
+/// A process whose directory's name is gone (a junction it entered, then removed) starts a program that
+/// was not read against that directory, by each setter, and the child inherits the directory. A program
+/// read against it, and that name as `current_dir`, get Windows's own refusal (267).
 ///
-/// System-affecting: the probe maps a drive letter for the logon session, so it is the
-/// `DRIVE_MAPPING` group.
+/// Mutants: the directory is always handed over by name; it never is; whether `current_dir` is set is
+/// ignored.
 #[skuld::test]
-fn m12_a_cwd_on_a_removed_or_repointed_subst(#[fixture(drive_mapping)] _group: &Group) {
-    let report = probe("subst-cwd", env!("CARGO_BIN_EXE_cosca_testbin_cwd"));
-    for line in report.lines() {
-        println!("M12 {line}");
-    }
-    for key in ["removed_set", "repointed_set"] {
-        assert!(
-            report.lines().any(|line| line == format!("{key}=ok")),
-            "precondition: {key}=ok, the probe entered the mapped drive; full report:\n{report}"
-        );
-    }
+fn a_child_starts_from_a_process_directory_whose_name_is_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let (work, link) = (root.path().join("work"), root.path().join("link"));
+    std::fs::create_dir(&work).unwrap();
+    let image = std::path::Path::new(env!("CARGO_BIN_EXE_cosca_testbin_image"));
+    std::fs::copy(image, work.join(image.file_name().unwrap())).unwrap();
+    common::windows_reparse::junction(&link, &work).unwrap();
+    let report = run_probe("gone-cwd", &link, env!("CARGO_BIN_EXE_cosca_testbin_image"));
+    let facts: Vec<&str> = report.lines().collect();
+    let expected = [
+        "set=ok",
+        "link_opens=false",
+        "argv=ok,cwd=<link>",
+        "executable=ok,cwd=<link>",
+        "raw_executable=ok,cwd=<link>",
+        "bare=ok,cwd=<link>",
+        "raw_relative=err=267",
+        "current_dir=err=267",
+    ];
+    assert_eq!(facts, expected, "full report:\n{report}");
 }
 
 #[cfg(windows)]

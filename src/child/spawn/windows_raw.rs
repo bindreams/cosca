@@ -81,7 +81,7 @@ use crate::lookup::env::{debug_assert_no_nul_wide, ensure_no_nul_wide, read_bloc
 use crate::lookup::windows::{
     api_string, complete_base, exact_in, find_in, windows_system_dirs, Completed, DriveDirs, DriveProbes,
 };
-use crate::lookup::Target;
+use crate::lookup::{NameKind, Target};
 use crate::os_process::windows::WindowsProcess;
 use crate::stdio::{Fd, ResolvedStdio};
 
@@ -120,12 +120,6 @@ pub(crate) fn spawn_raw(
     let req = cmd.contain_request();
     let plan = crate::command::flags::windows_spawn(&req, *cmd.flags_request(), spawn_env.is_root()).not_started()?;
 
-    // A Windows lookup always answers the directory it completed: a NULL `lpCurrentDirectory` would
-    // have `CreateProcessW` read this process's cwd again.
-    debug_assert!(
-        target.dir.is_some(),
-        "a Windows lookup answers its directory: {target:?}"
-    );
     let cwd_w = target
         .dir
         .as_deref()
@@ -426,7 +420,9 @@ fn spawn_step(
 }
 
 /// Which file the spawn will load and where the child runs: [`Target::file`] is
-/// `lpApplicationName` and [`Target::dir`] `lpCurrentDirectory`, [`SpawnEnv::run_dir`].
+/// `lpApplicationName`. [`Target::dir`] is `lpCurrentDirectory`: `current_dir`, or this process's
+/// directory when the program was completed from it, so both come from one reading. `None` (NULL)
+/// otherwise.
 ///
 /// A command with no program (neither setter, and no `argv[0]` or command-line first token) is
 /// refused here, so `lpApplicationName` is never NULL. A NULL makes `CreateProcessW` search for
@@ -450,7 +446,7 @@ fn spawn_step(
 pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<Target, Error> {
     let dir = || env.run_dir().map(Path::to_path_buf);
     let drive_dirs = env.drive_dirs();
-    match cmd.get_executable() {
+    let mut target = match cmd.get_executable() {
         Some(ExecutableSpec::Search(p)) => search(p, cmd, env, &drive_dirs, dir),
         Some(ExecutableSpec::Exact(p)) => exact_in(p, dir, &drive_dirs),
         None => search(
@@ -460,7 +456,12 @@ pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<Target, Error> {
             &drive_dirs,
             dir,
         ),
+    }?;
+    // No directory to hand over: the child inherits this process's, also when its name no longer opens.
+    if !env.named && target.kind != NameKind::Relative {
+        target.dir = None;
     }
+    Ok(target)
 }
 
 /// The refusal of a command with no `executable()` and no [`program_token`], naming which input

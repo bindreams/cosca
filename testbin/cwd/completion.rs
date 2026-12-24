@@ -7,7 +7,7 @@ use std::path::Path;
 #[path = "../../tests/common/subst.rs"]
 mod subst;
 
-pub(crate) use subst::{assert_undefined, Subst};
+use subst::Subst;
 
 use crate::probe::{canonical, cosca_output, outcome, set_cwd, spawned, std_output, verbatim_of, Render};
 

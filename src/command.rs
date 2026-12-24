@@ -233,9 +233,10 @@ impl Command {
     /// A relative or empty `PATH` element is skipped, as is, with a `warn` in the log, one whose spelling
     /// holds no program: see [`lookup`](crate::lookup).
     ///
-    /// The directory resolved against is the one the child runs in. `current_dir`, or this
-    /// process's cwd when none is set, is read once and handed to `CreateProcessW` completed, so a
-    /// concurrent `set_current_dir` cannot load one directory's file and run the child in another.
+    /// The directory resolved against is the one the child runs in: `current_dir`, or this
+    /// process's cwd when none is set. It is read once, and handed to `CreateProcessW` completed when the
+    /// program was read against it, so a concurrent `set_current_dir` cannot load one directory's file
+    /// and run the child in another.
     /// A `current_dir` that is empty is [`std::io::ErrorKind::InvalidFilename`]; one starting with two
     /// separators that names no share (`\\server`) is [`std::io::ErrorKind::InvalidInput`].
     ///
@@ -612,7 +613,8 @@ impl Command {
 
     /// The directory the child runs in, and the one a relative [`executable`](Self::executable) or
     /// [`raw_executable`](Self::raw_executable) program is read against. With none set it is this
-    /// process's.
+    /// process's. On Windows the child then inherits it as this process has it: in a `\\?\` directory
+    /// `cmd` runs in the Windows directory instead. A program read against it gets it as if set here.
     ///
     /// On Windows the value is fully qualified from this process's directory and the child's
     /// environment, by the same rule on every route (elevated included): a relative one is appended
@@ -628,7 +630,7 @@ impl Command {
     ///
     /// The child gets the plain spelling of a `\\?\` directory by the same rule as its program
     /// ([`executable`](Self::executable)). A directory longer than 258 UTF-16 units cannot be entered: the
-    /// spawn fails with Windows's error 267.
+    /// spawn fails with Windows's error 267, or 87 when it is this process's own and none is set.
     ///
     /// On Windows an empty value is refused at spawn as [`std::io::ErrorKind::InvalidFilename`], on
     /// every route.

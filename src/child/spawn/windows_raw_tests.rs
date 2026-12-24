@@ -1080,6 +1080,55 @@ fn fixture_a_drive_relative_executable_is_not_resolved_through_the_real_cwd() {
     );
 }
 
+/// `current_dir`, or this process's directory when the program was completed from it, is handed to the child.
+/// Otherwise none is, and the child inherits this process's.
+///
+/// Mutants: a directory is always handed over; none is unless `current_dir` is set; whether it is set is
+/// ignored; a bare `raw_executable()` counts as searched for.
+#[skuld::test]
+fn a_child_is_handed_a_directory_only_when_the_spawn_used_one() {
+    let (dir, t, other) = tool_in_a_directory();
+    let cwd = dir.path();
+    let tool = cwd.join("tool.exe");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let elsewhere = elsewhere.path();
+    let argv = |program: &Path| {
+        let mut cmd = crate::test_child::command(Console::Hidden);
+        cmd.args([program]);
+        cmd
+    };
+    let raw = |program: &str| {
+        let mut cmd = crate::test_child::command(Console::Hidden);
+        cmd.raw_executable(program).args(["x"]);
+        cmd
+    };
+    let mut searched = crate::test_child::command(Console::Hidden);
+    searched.executable(&tool).args(["x"]);
+    let mut bare = argv(Path::new("tool"));
+    bare.env("PATH", cwd);
+    let mut argv_in = argv(&tool);
+    argv_in.current_dir(elsewhere);
+    let mut raw_in = raw(tool.to_str().unwrap());
+    raw_in.current_dir(elsewhere);
+    for (what, cmd, want) in [
+        ("absolute argv", argv(&tool), None),
+        ("absolute executable()", searched, None),
+        ("absolute raw_executable()", raw(tool.to_str().unwrap()), None),
+        ("a bare name on PATH", bare, None),
+        ("relative argv", argv(Path::new(r".\tool.exe")), Some(cwd)),
+        ("raw bare", raw("tool.exe"), Some(cwd)),
+        ("raw rooted", raw(r"\tool.exe"), Some(cwd)),
+        ("raw on this drive", raw(&format!("{t}tool.exe")), Some(cwd)),
+        ("raw on another drive", raw(&format!("{other}tool.exe")), Some(cwd)),
+        ("argv with current_dir", argv_in, Some(elsewhere)),
+        ("raw_executable() with current_dir", raw_in, Some(elsewhere)),
+    ] {
+        let env = spawn_env_with(&cmd, || Ok(cwd.to_path_buf())).unwrap();
+        let got = target(&cmd, &env).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(got.dir.as_deref(), want, "{what}");
+    }
+}
+
 /// A completed name is a located name like any other: `X:rest`, `.\rest` and `<cwd>\rest` give the
 /// same image or the same kind of error. `tool.` is included: Win32 would trim its dot to `tool.exe`,
 /// which none of the three reads.

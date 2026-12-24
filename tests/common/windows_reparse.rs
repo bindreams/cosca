@@ -15,6 +15,7 @@ use windows::Win32::System::IO::DeviceIoControl;
 
 /// An app execution alias, as in `%LOCALAPPDATA%\Microsoft\WindowsApps`.
 pub const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
 
 /// The data of an app execution alias to `target`, under a made-up package.
@@ -31,6 +32,25 @@ pub fn app_exec_link_data(target: &OsStr) -> Vec<u8> {
         }
     }
     data
+}
+
+/// A junction (mount point) at `link`, a new directory, to `target`, set by `FSCTL_SET_REPARSE_POINT`
+/// so that a file target is allowed.
+pub fn junction(link: &Path, target: &Path) -> Result<(), String> {
+    std::fs::create_dir(link).map_err(|e| format!("create {link:?}: {e}"))?;
+    let mut substitute = OsStr::new(r"\??\").to_os_string();
+    substitute.push(target);
+    let sub: Vec<u16> = substitute.encode_wide().collect();
+    let print: Vec<u16> = target.as_os_str().encode_wide().collect();
+    let (sub_bytes, print_bytes) = (sub.len() as u16 * 2, print.len() as u16 * 2);
+    let mut data = Vec::new();
+    for field in [0, sub_bytes, sub_bytes + 2, print_bytes] {
+        data.extend_from_slice(&field.to_le_bytes());
+    }
+    for unit in sub.iter().chain(&[0]).chain(&print).chain(&[0]) {
+        data.extend_from_slice(&unit.to_le_bytes());
+    }
+    set_reparse(link, IO_REPARSE_TAG_MOUNT_POINT, &data)
 }
 
 /// Sets a reparse point with `tag` and `data` on the existing `path`.

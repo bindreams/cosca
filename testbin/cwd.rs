@@ -9,15 +9,15 @@
 //!   (`RtlAreLongPathsEnabled`, the manifest and the `LongPathsEnabled` policy together), then
 //!   the name a child sees that cosca started by a path in a directory over 300 characters, then
 //!   whether this process can enter that directory. If it can, one spawn per route and
-//!   child: cosca's raw backend (the cwd as `lpCurrentDirectory`), `std` with no `current_dir` (a
-//!   NULL `lpCurrentDirectory`, main's route) and `std` with the long `current_dir`. The children
+//!   child: cosca and `std` with no `current_dir` (each a NULL `lpCurrentDirectory`), and `std` with
+//!   the long `current_dir`. The children
 //!   are this binary (long-path aware) and `<unaware-child>` (`cosca_testbin_image`, which is not).
 //! - `verbatim <base> <image-child>`: enters `\\?\<d>`, then reports what Win32 and cosca make of
 //!   `tool.exe.`, `sub.` and `sub.\tool.exe` against that cwd, and of a rooted name and a `..` run
 //!   past its root. It then enters `\\.\<d>` and `//./<d>` and reports the rooted name on each.
 //! - `drive-dir`, `digit-drive` and `verbatim-unc`: see [`completion`].
 //! - `report-cwd`: prints `cwd=` and this process's cwd; the long-path-aware child.
-//! - `subst-cwd`, `verbatim-null` and `report-cwd-final`: see [`null_cwd`].
+//! - `gone-cwd` and `verbatim-null`: see [`null_cwd`].
 //! - `long-image`: see [`long_image`]; this binary is its long-path-aware half.
 //! - `with-env-block` and `full-path`: see `env_block` and `full_path`; the child is this binary, so
 //!   `full-path` measures a long-path-aware process.
@@ -39,8 +39,7 @@ fn main() {
         Some("digit-drive") => completion::digit_drive(&args[2], &args[3]),
         Some("verbatim-unc") => completion::verbatim_unc(&args[2], &args[3]),
         Some("report-cwd") => outln!("cwd={}", std::env::current_dir().unwrap().display()),
-        Some("report-cwd-final") => null_cwd::report_cwd_final(),
-        Some("subst-cwd") => null_cwd::subst_cwd(&args[2], &args[3]),
+        Some("gone-cwd") => null_cwd::gone_cwd(&args[2], &args[3]),
         Some("verbatim-null") => null_cwd::verbatim_null(&args[2], &args[3]),
         Some("long-image") => long_image::run(&args[2], &args[3]),
         Some("with-env-block") => env_block::with_block(&args[2..]),

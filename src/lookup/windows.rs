@@ -156,11 +156,15 @@ pub(crate) fn exact_in(
     dir: impl Fn() -> Result<PathBuf, Error>,
     drive_dirs: &DriveDirs<'_>,
 ) -> Result<Target, Error> {
-    let file = absolutise_exact_on(program, &dir, |drive| Ok(drive_dirs.get(drive)))?.path;
+    let file = absolutise_exact_on(program, &dir, |drive| Ok(drive_dirs.get(drive)))?;
     Ok(Target {
-        file,
+        // Never `Bare`: nothing is searched for.
+        kind: match file.origin {
+            Origin::Written => NameKind::Absolute,
+            Origin::ProcessCwd | Origin::DriveVar { .. } | Origin::DriveRoot { .. } => NameKind::Relative,
+        },
+        file: file.path,
         dir: Some(dir()?),
-        kind: name_kind(&parse(program.as_os_str())?),
     })
 }
 
@@ -171,9 +175,9 @@ pub(crate) fn exact_in(
 ///   `current_dir(r"\\server")` is refused.
 /// - With none, it is this process's cwd.
 ///
-/// `process_cwd` is called at most once. Leaving `lpCurrentDirectory` null instead would have
-/// `CreateProcessW` read the cwd again, so a `set_current_dir` in between could load one
-/// directory's file and run the child in another.
+/// `process_cwd` is called at most once. A spawn hands this directory on when it completed the program from
+/// it: with NULL, `CreateProcessW` would read the cwd again, and a `set_current_dir` in between could load
+/// one directory's file and run the child in another.
 pub(crate) fn complete_base(
     base: Option<&Path>,
     process_cwd: impl FnOnce() -> Result<PathBuf, Error>,

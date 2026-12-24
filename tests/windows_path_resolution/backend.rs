@@ -107,9 +107,8 @@ fn argv_of(stdout: &str, bin: &str) -> String {
     format!("{args:?}")
 }
 
-/// M13: a verbatim process cwd and no `current_dir`: a child given `NULL` (std's way), the cwd
-/// string explicitly (std's and cosca's), and cosca with no `current_dir`
-/// (`unset_raw`), which passes the cwd string, not `NULL`.
+/// M13: a verbatim process cwd: a child given `NULL` (std and cosca with no `current_dir`), and one given
+/// the cwd string (std's and cosca's `current_dir`).
 #[skuld::test]
 fn m13_a_verbatim_process_cwd_without_current_dir(#[fixture(path_probes)] _group: &Group) {
     survey_platform();
