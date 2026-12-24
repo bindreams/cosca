@@ -30,11 +30,11 @@
 //!
 //! # What the list does not cover
 //!
-//! - The std route (a command with no `executable()` and no fd >= 3) is `std::process::Command`: it
-//!   passes `bInheritHandles` TRUE with no list, so its child inherits every inheritable handle.
-//!   That is why `spawn_lock` is held on both routes. A raw child ignores the ends of another cosca spawn because it has a
-//!   list; a std-route spawn has none, and would take a raw spawn's ends if it ran in the window
-//!   below.
+//! - The std route (a command with no `executable()`, `raw_executable()`, `close_fds()` or fd >= 3)
+//!   is `std::process::Command`: it passes `bInheritHandles` TRUE with no list, so its child inherits
+//!   every inheritable handle. That is why `spawn_lock` is held on both routes. A raw child ignores
+//!   the ends of another cosca spawn because it has a list; a std-route spawn has none, and would take
+//!   a raw spawn's ends if it ran in the window below.
 //! - The ends are inheritable between the mark and the close. Another spawner in this process
 //!   that passes `bInheritHandles` TRUE with no list (an application's or library's own
 //!   `CreateProcessW`) can take them in that window unless its caller holds
@@ -82,7 +82,7 @@ use crate::child::spawn::{
     Classify, ResolvedStdioEnds, SpawnFailure,
 };
 use crate::child::Child;
-use crate::command::{Arguments, Command, ExecutableSpec};
+use crate::command::{Arguments, Command, EnvOp, ExecutableSpec};
 use crate::error::{win32_io_error, Error};
 use crate::lookup::env::{debug_assert_no_nul_wide, ensure_no_nul_wide, read_block, to_wide_nul, Env};
 use crate::lookup::windows::{
@@ -273,8 +273,8 @@ fn build_fd_table(child_ends: &BTreeMap<Fd, ChildEnd>) -> Result<crt_fds::FdTabl
 
 /// What a Windows spawn reads of this process once, before its routes split: the environment, the
 /// child's environment made from it, and the directory the child runs in. Every route takes these
-/// from here, so no two steps of one spawn see different readings; an unchanged child of the std route
-/// inherits from std instead ([`apply_to_std`](Self::apply_to_std)).
+/// from here, so no two steps of one spawn see different readings. What the std route takes from here is
+/// [`apply_to_std`](Self::apply_to_std)'s.
 pub(crate) struct SpawnEnv {
     /// Whether this process's environment carries the nesting marker: this process is inside a contained
     /// root's tree.
@@ -345,24 +345,42 @@ impl SpawnEnv {
             .map_err(Refusal::error)
     }
 
-    /// Give the std backend's command the child's environment, once per name, since std's `Command`
-    /// holds one entry of each: the first, the one the child reads. The child's block is then built from
-    /// this reading, sorted, and std does not read this process's environment again at `CreateProcessW`.
-    ///
-    /// A child whose environment nothing changes is left to inherit this process's as of
-    /// `CreateProcessW`, duplicates included, unless a decision was read from this reading: a contained
-    /// child's marker, or the `=X:` a drive-relative `current_dir` was completed from.
-    pub(crate) fn apply_to_std(&self, std_cmd: &mut std::process::Command) {
-        let completed_from_drive = matches!(
-            self.dir(),
-            Ok(Some(Completed {
-                origin: Origin::DriveVar { .. } | Origin::DriveRoot { .. },
-                ..
-            }))
-        );
-        if self.changed || self.contained || completed_from_drive {
+    /// Give the std backend's command the child's environment. A contained child gets the whole of it, so
+    /// std does not read this process's again at `CreateProcessW`. An uncontained one gets the command's
+    /// calls, then every variable but `PATH` as this reading has it: std searches a `PATH` it is handed, or
+    /// any after an `env_clear`, before the application's directory and `System32`, so handing it one no
+    /// call names would change which program runs. std then takes `PATH` from this process, the last entry
+    /// if there are two. A child whose environment nothing changes and whose directory came from no `=X:`
+    /// inherits this process's as it is.
+    pub(crate) fn apply_to_std(&self, calls: &[EnvOp], std_cmd: &mut std::process::Command) {
+        if self.contained {
             std_cmd.env_clear().envs(self.child.iter());
+            return;
         }
+        let drive = match self.dir() {
+            Ok(Some(Completed {
+                origin: Origin::DriveVar { var, .. } | Origin::DriveRoot { var },
+                ..
+            })) => Some(var),
+            _ => None,
+        };
+        if !self.changed && drive.is_none() {
+            return;
+        }
+        for call in calls {
+            match call {
+                EnvOp::Set(name, value) => _ = std_cmd.env(name, value),
+                EnvOp::Remove(name) => _ = std_cmd.env_remove(name),
+                EnvOp::Clear => _ = std_cmd.env_clear(),
+            }
+        }
+        // The directory was completed onto the drive's root because the reading has no `=X:`.
+        if let Some(var) = drive.filter(|var| self.child.get(var).is_none()) {
+            std_cmd.env_remove(var);
+        }
+        let mut pinned = self.child.clone();
+        pinned.remove("PATH");
+        std_cmd.envs(pinned.iter());
     }
 
     /// The `=X:` directories of the child's environment, resumed from completing `run_dir`.

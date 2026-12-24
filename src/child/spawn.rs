@@ -1017,7 +1017,7 @@ pub(crate) fn build_std_command(cmd: &Command, env: &windows_raw::SpawnEnv) -> R
     crate::lookup::windows::Name::new(&invocation.program)?;
     let cwd = cwd_for(&invocation, env)?;
     let mut std_cmd = invocation.std_command();
-    env.apply_to_std(&mut std_cmd);
+    env.apply_to_std(cmd.env_ops(), &mut std_cmd);
     if let Some(dir) = cwd {
         std_cmd.current_dir(dir);
     }

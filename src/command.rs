@@ -29,7 +29,11 @@ mod getters;
 ///
 /// On Windows a command with none of [`executable`](Command::executable),
 /// [`raw_executable`](Command::raw_executable), [`close_fds`](Command::close_fds) and an fd >= 3 is started
-/// by std, which sorts a changed environment and passes on only the first entry of each name.
+/// by std, which sorts a changed environment and passes on one entry of each name, the first. `PATH` is the
+/// exception: when this process holds it twice, a child that is not contained and whose command makes no
+/// call for `PATH` gets the last, because std searches a `PATH` it is handed before the system directories.
+/// Set `PATH` with `env`, or use `executable`, to choose. Without containment, a name removed and set again
+/// keeps its inherited spelling.
 ///
 /// # Programs started without cosca
 ///
@@ -244,7 +248,10 @@ impl Command {
     /// `executable`/`raw_executable`, no `close_fds`, no `fd` mapping a descriptor >= 3 — stays on the
     /// DEFAULT Windows backend, `std::process::Command`, and none of this applies.** `Command::new().arg("helper").spawn()` alone does not route through the
     /// raw backend, so it is resolved by `std::process::Command` itself, which — unlike the rule
-    /// above — DOES search the app directory.
+    /// above — DOES search the app directory. It searches the app directory, the system directories, then this
+    /// process's `PATH`. The child's own `PATH` comes before all of them when an env call names `PATH`, after
+    /// `env_clear`, and when the command is contained. So a contained and an uncontained spawn of one bare name
+    /// can run different programs; with `executable` both run the same one.
     ///
     /// A relative or empty `PATH` element is skipped, as is, with a `warn` in the log, one whose spelling
     /// holds no program: see [`lookup`](crate::lookup).

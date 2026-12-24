@@ -224,41 +224,54 @@ fn a_contained_roots_child_gets_the_marker_after_the_calls_and_every_entry() {
     );
 }
 
-/// A changed or contained child of the std route is handed the whole environment of the spawn's one
-/// reading, so std does not merge this process's again at `CreateProcessW`: each name once, with its first
-/// value. `get_envs` lists only what was set explicitly. The `env_clear` has no stable getter;
-/// `tests/windows_env_block.rs` pins it through a child.
+/// What the std route is handed from the spawn's one reading. A contained child gets all of it, `PATH`
+/// included; an uncontained one gets the command's calls and every variable but `PATH`, each name once
+/// with its first value. `get_envs` lists only what was set explicitly, a removal as a name with no value.
+/// The `env_clear` has no stable getter; `tests/windows_env_block.rs` pins it through a child.
 ///
-/// Mutants: std is handed the calls alone; it is handed every entry, of which it keeps the last.
+/// Mutants: std is handed the calls alone; `PATH` is pinned too; the `=X:` the reading lacks is not removed.
 #[skuld::test]
 fn a_changed_std_command_carries_the_readings_environment() {
-    let entries = ["COSCA_ONLY_IN_READING=r", "GONE=g", "COSCA_TWICE=a", "cosca_twice=b"];
+    let entries = [
+        "Path=p",
+        "COSCA_ONLY_IN_READING=r",
+        "GONE=g",
+        "COSCA_TWICE=a",
+        "cosca_twice=b",
+    ];
     let handed = |configure: &dyn Fn(&mut Command)| {
         let mut cmd = crate::test_child::command(Console::Hidden);
         configure(&mut cmd);
         let mut std_cmd = std::process::Command::new("unused");
-        env_over(&cmd, &entries).apply_to_std(&mut std_cmd);
+        env_over(&cmd, &entries).apply_to_std(cmd.env_ops(), &mut std_cmd);
         let envs: Vec<_> = std_cmd
             .get_envs()
-            .map(|(k, v)| {
-                format!(
-                    "{}={}",
-                    k.to_str().unwrap(),
-                    v.expect("a set variable").to_str().unwrap()
-                )
+            .map(|(k, v)| match v {
+                Some(v) => format!("{}={}", k.to_str().unwrap(), v.to_str().unwrap()),
+                None => format!("-{}", k.to_str().unwrap()),
             })
             .collect();
         envs
     };
-    let changed = ["A=1", "COSCA_ONLY_IN_READING=r", "COSCA_TWICE=a"];
-    let marked = [
-        "COSCA_ONLY_IN_READING=r",
-        "COSCA_TWICE=a",
-        "GONE=g",
-        "__COSCA_GROUP_ROOT=1",
-    ];
-    assert_eq!(handed(&|c| _ = c.env("A", "1").env_remove("GONE")), changed);
-    assert_eq!(handed(&|c| _ = c.contain()), marked);
+    assert_eq!(
+        handed(&|c| _ = c.env("A", "1").env_remove("GONE")),
+        ["A=1", "COSCA_ONLY_IN_READING=r", "COSCA_TWICE=a", "-GONE"]
+    );
+    assert_eq!(
+        handed(&|c| _ = c.contain()),
+        [
+            "COSCA_ONLY_IN_READING=r",
+            "COSCA_TWICE=a",
+            "GONE=g",
+            "Path=p",
+            "__COSCA_GROUP_ROOT=1",
+        ]
+    );
+    // The reading has no `=Q:`, so one set since must not reach the child.
+    assert_eq!(
+        handed(&|c| _ = c.current_dir("Q:sub")),
+        ["-=Q:", "COSCA_ONLY_IN_READING=r", "COSCA_TWICE=a", "GONE=g"]
+    );
     assert_eq!(handed(&|_| {}), [""; 0], "an unchanged child inherits from std");
 }
 
@@ -762,6 +775,68 @@ fn fixture_a_drive_relative_current_dir_is_one_directory_on_every_route() {
             assert_eq!(&got, want, "{how}, {route}");
         }
     }
+}
+
+/// Without containment, an env call for another name, or a `current_dir` completed from an `=X:`, leaves
+/// the program an argv-only spawn finds: std searches a `PATH` it is handed before the system directories,
+/// so it is handed none the command does not name. The re-executed fixture's `PATH` begins with a directory
+/// whose `whoami.exe` is no program; the control shows that a spawn which names `PATH` finds that file.
+///
+/// Mutants: `PATH` is pinned with the other variables; an `env_clear` follows the calls, which also drops the
+/// `PATH` they name.
+#[skuld::test]
+fn an_env_call_for_another_name_leaves_the_program_std_finds() {
+    let (dir, _, drive) = tool_in_a_directory();
+    std::fs::write(dir.path().join("whoami.exe"), b"").unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let mut path = dir.path().as_os_str().to_owned();
+    path.push(";");
+    path.push(std::env::var_os("PATH").expect("PATH"));
+    let fixture = crate::test_child::fixture_path!(fixture_an_env_call_for_another_name_leaves_the_program_std_finds);
+    let mut cmd = crate::test_child::fixture_command(fixture);
+    cmd.env(FIXTURE_PLANTED_MARKER, dir.path())
+        .env(FIXTURE_PLANTED_DRIVE, drive)
+        .env(format!("={drive}"), dir.path())
+        .env("PATH", path)
+        .current_dir(dir.path());
+    crate::test_child::run_fixture_command(fixture, cmd);
+}
+
+const FIXTURE_PLANTED_MARKER: &str = "COSCA_FIXTURE_STD_ROUTE_PLANTED";
+const FIXTURE_PLANTED_DRIVE: &str = "COSCA_FIXTURE_STD_ROUTE_PLANTED_DRIVE";
+
+/// The child half of [`an_env_call_for_another_name_leaves_the_program_std_finds`].
+#[skuld::test]
+fn fixture_an_env_call_for_another_name_leaves_the_program_std_finds() {
+    let Some(dir) = crate::test_child::expected_cwd(FIXTURE_PLANTED_MARKER) else {
+        return; // picked up by an ordinary suite run: deliberately inert
+    };
+    let drive = std::env::var(FIXTURE_PLANTED_DRIVE).unwrap();
+    // Whether the bare `whoami` ran to success, or why it did not spawn.
+    let whoami = |configure: &dyn Fn(&mut Command)| {
+        let mut cmd = crate::test_child::command(Console::Hidden);
+        cmd.args(["whoami"]);
+        configure(&mut cmd);
+        assert!(
+            !crate::child::spawn::routes_to_raw_backend(&cmd),
+            "precondition: the std route"
+        );
+        cmd.output()
+            .map(|out| out.status.success())
+            .map_err(|e| format!("{e:?}"))
+    };
+    assert_eq!(
+        whoami(&|c| _ = c.env("COSCA_UNRELATED", "1")),
+        Ok(true),
+        "an env call for another name"
+    );
+    assert_eq!(
+        whoami(&|c| _ = c.current_dir(format!("{drive}sub"))),
+        Ok(true),
+        "a drive-relative current_dir and no call"
+    );
+    let named = whoami(&|c| _ = c.env("PATH", &dir));
+    assert!(named.is_err(), "control: a named PATH goes first: {named:?}");
 }
 
 /// The uncontained std route, which std hands this process's environment as of `CreateProcessW`, is

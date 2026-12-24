@@ -330,8 +330,9 @@ In order:
    `current_dir` in the child's (`windows_raw::SpawnEnv`); every route, std, raw and elevated, runs
    the child there. On every platform the child's environment is that reading, an `Env`, with the
    command's calls and the nesting marker applied by `child::spawn::child_env`. The std route is handed
-   the whole of it (`SpawnEnv::apply_to_std`), except for an uncontained child whose environment
-   nothing changes and whose directory was not completed from an `=X:`, which std lets inherit. The raw
-   backend finds its program by `lookup::windows::find_in`, handed the child's environment, and
-   completes a `raw_executable()` program by `lookup::windows::exact_in`, both against that directory.
+   the whole of it for a contained child. An uncontained one is handed the calls and every variable but
+   `PATH`, which would change std's program search; one that nothing changes inherits
+   (`SpawnEnv::apply_to_std`). The raw backend finds its program by `lookup::windows::find_in`, handed
+   the child's environment, and completes a `raw_executable()` program by `lookup::windows::exact_in`,
+   both against that directory.
    A drive's `=X:` and the directory a relative program is read against are the child's in both.

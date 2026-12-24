@@ -67,7 +67,7 @@ fn raw_and_std_backends_give_a_child_the_same_environment_block() {
     // it names), and inherited entries it must not.
     let cases: [(Vec<&str>, Vec<&str>, Vec<&str>); 6] = [
         (vec!["set:PATH=x"], vec!["Path=x"], vec!["Path=inh"]),
-        (vec!["remove:PATH", "set:pAth=x"], vec!["pAth=x"], vec!["Path=inh"]),
+        (vec!["remove:PATH", "set:Path=x"], vec!["Path=x"], vec!["Path=inh"]),
         (vec!["set:ß=x"], vec!["SS=inh", "ß=x"], vec![]),
         (
             vec!["set:foo=1", "set:FOO=2", "set:New=1", "set:NEW=2"],
@@ -179,6 +179,7 @@ fn a_change_touches_only_the_name_it_gives() {
         ("set:ZZ=2", vec![root, "Path=a", "zz=2", "PATH=b", marker, "ß=1"]),
         ("set:PATH=c", vec![root, "Path=c", "zz=1", marker, "ß=1"]),
         ("remove:pATH", vec![root, "zz=1", marker, "ß=1"]),
+        ("remove:PATH set:pAth=x", vec!["pAth=x", root, "zz=1", marker, "ß=1"]),
         ("contain remove:zz", vec![root, "Path=a", "PATH=b", marker, "ß=1"]),
         (
             "set:New=1",
@@ -195,20 +196,41 @@ fn a_change_touches_only_the_name_it_gives() {
 
 #[cfg(windows)]
 /// std's `Command` holds one entry of a name, so a changed child of the std backend gets one: the first,
-/// which is the one a child of the raw backend reads. Uncontained, contained, and given a new variable.
+/// which is the one a child of the raw backend reads. `PATH` is the exception: an uncontained child whose
+/// command makes no call for it gets the last, as std takes it from its own environment. The inherited
+/// marker makes the contained spawn nested.
 ///
-/// Mutant: std is left to merge the ops into this process's environment, which keeps the last value.
+/// Mutants: std is handed the calls alone; `PATH` is pinned too; a contained child gets what an uncontained
+/// one does.
 #[skuld::test]
 fn a_changed_std_child_has_the_value_a_raw_one_reads() {
     let system_root = format!("SystemRoot={}", std::env::var("SystemRoot").expect("SystemRoot"));
-    let entries = [system_root.as_str(), "Path=a", "zz=1", "PATH=b", "__COSCA_GROUP_ROOT=1"];
-    for ops in ["contain", "set:New=1", "contain set:New=1"] {
+    let entries = [
+        system_root.as_str(),
+        "Path=a",
+        "Twice=a",
+        "zz=1",
+        "PATH=b",
+        "TWICE=b",
+        "__COSCA_GROUP_ROOT=1",
+    ];
+    for (ops, path) in [
+        ("contain", "a"),
+        ("set:New=1", "b"),
+        ("contain set:New=1", "a"),
+        ("set:PATH=c", "c"),
+    ] {
         let block = block_of_a_child_of(&entries, &format!("std {ops}"));
-        let paths: Vec<&OsString> = block
-            .iter()
-            .filter(|e| e.to_string_lossy().to_ascii_uppercase().starts_with("PATH="))
-            .collect();
-        assert_eq!(paths, [&OsString::from("Path=a")], "{ops}: {block:?}");
+        let of = |name: &str| -> Vec<OsString> {
+            let prefix = format!("{name}=");
+            block
+                .iter()
+                .filter(|e| e.to_string_lossy().to_ascii_uppercase().starts_with(&prefix))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(of("PATH"), [OsString::from(format!("Path={path}"))], "{ops}: {block:?}");
+        assert_eq!(of("TWICE"), [OsString::from("Twice=a")], "{ops}: {block:?}");
     }
 }
 
