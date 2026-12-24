@@ -42,6 +42,10 @@ mod forward_kernel;
 #[cfg_attr(target_os = "macos", path = "identity/macos.rs")]
 mod backend;
 
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[path = "identity/fake_rows.rs"]
+mod fake_rows;
+
 #[cfg(all(windows, test))]
 #[path = "identity/windows_fixture.rs"]
 pub(crate) mod windows_fixture;
@@ -326,13 +330,7 @@ impl OrderedRead {
 /// The backend's one read of `pid`, asking for its parent number when `ask_parent`. `expected`: see
 /// [`ProcessId::of_ordered_with`].
 fn read_ordered(kernel: &dyn Kernel, pid: RawPid, expected: Option<Key>, ask_parent: bool) -> OrderedRead {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let read = backend::ordered_read(kernel, pid, expected, ask_parent);
-    #[cfg(windows)]
-    let read = {
-        let _ = kernel;
-        backend::ordered_read(pid, expected, ask_parent)
-    };
     debug_assert!(
         match &read.read {
             Resolved::Found((_, order)) => order.is_some() == ORDER_AFTER_PARENT,
@@ -412,7 +410,7 @@ impl ProcessId {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let (read, cause) = start_token_explained(kernel, pid);
+            let (read, cause) = backend::start_token(kernel, pid);
             (read.map(|key| ProcessId { pid, key }), cause)
         }
     }
@@ -495,8 +493,8 @@ impl ProcessId {
     /// `Gone`; the [`UnknownCause`] says why when the read itself knows, as for
     /// [`of_with`](Self::of_with).
     #[cfg(windows)]
-    pub(crate) fn order_key(&self) -> (Resolved<OrderKey>, UnknownCause) {
-        backend::order_key(self.pid, self.key)
+    pub(crate) fn order_key(&self, kernel: &dyn Kernel) -> (Resolved<OrderKey>, UnknownCause) {
+        backend::order_key(kernel, self.pid, self.key)
     }
 
     /// The proof that this process still holds its pid, for the anchor of a walk: [`Resolved::Found`]
@@ -510,8 +508,7 @@ impl ProcessId {
     pub(crate) fn anchor_bound_with(&self, kernel: &dyn Kernel) -> (Resolved<Option<OrderKey>>, UnknownCause) {
         #[cfg(windows)]
         {
-            let _ = kernel;
-            let (read, cause) = self.order_key();
+            let (read, cause) = self.order_key(kernel);
             (read.map(Some), cause)
         }
         #[cfg(not(windows))]
@@ -610,7 +607,7 @@ impl ProcessId {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let (read, cause) = start_token_explained(kernel, self.pid);
+            let (read, cause) = backend::start_token(kernel, self.pid);
             (self.existence_from(read), cause)
         }
     }
@@ -883,7 +880,7 @@ pub(crate) struct UnknownCause {
     /// The `NTSTATUS` of the refused creator-pid query that left the read `Unknown`.
     #[cfg(windows)]
     creator_status: Option<windows::Win32::Foundation::NTSTATUS>,
-    /// The failed `GetProcessTimes` of a held handle that left the read `Unknown`.
+    /// The failed `GetProcessTimes` of a process handle that left the read `Unknown`.
     #[cfg(windows)]
     creation_token: Option<windows::core::Error>,
     /// The candidate's own failed read, when the proof of its parent failed too and decided the
@@ -932,7 +929,7 @@ impl UnknownCause {
         }
     }
 
-    /// The cause of a read of a held handle whose `GetProcessTimes` failed with `error` and left it
+    /// The cause of a read of a process handle whose `GetProcessTimes` failed with `error` and left it
     /// `Unknown`.
     #[cfg(windows)]
     pub(crate) fn of_creation_token_error(error: windows::core::Error) -> UnknownCause {
@@ -1009,7 +1006,7 @@ impl UnknownCause {
     /// The error for `subject`'s `Unknown` read when the read knows why: [`Error::Unsupported`] for
     /// a refusal ([`into_refusal`](Self::into_refusal)), else [`Error::Unassessable`] with the view's
     /// reason or the errno that failed; on Windows, `Error::Unassessable` naming the failed creation-time
-    /// read of a held handle, with its Win32 error as the source, else the refused sequence-number
+    /// read of a process handle, with its Win32 error as the source, else the refused sequence-number
     /// query, else the refused creator-pid query, with the query's `NTSTATUS` as its source as a Win32
     /// error ([`nt_io_error`](crate::error::nt_io_error)); on macOS, `Error::Unassessable` with the
     /// failed `proc_pidinfo` read as its source. `None` when nothing is known: `hidepid`, a
@@ -1059,19 +1056,6 @@ impl UnknownCause {
             let _ = (self, subject);
             None
         }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn start_token_explained(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<Key>, UnknownCause) {
-    #[cfg(target_os = "macos")]
-    {
-        backend::start_token(kernel, pid)
-    }
-    #[cfg(windows)]
-    {
-        let _ = kernel;
-        (backend::start_token(pid), UnknownCause::default())
     }
 }
 

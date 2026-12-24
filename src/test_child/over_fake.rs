@@ -203,8 +203,11 @@ pub(crate) fn walker_and_unreachable_member(kills: usize) -> (Mechanism, Process
     #[cfg(windows)]
     let (pid, kernel) = {
         let refused = windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_ACCESS_DENIED.0);
-        let kernel = (0..kills).fold(FakeKernel::new(), |kernel, _| kernel.on_creation_token(Err(refused)));
-        (std::process::id(), kernel)
+        let pid = std::process::id();
+        let kernel = (0..kills).fold(FakeKernel::new(), |kernel, _| {
+            kernel.on_creation_token(pid, Err(refused))
+        });
+        (pid, kernel)
     };
     #[cfg(target_os = "linux")]
     let (pid, kernel) = {
