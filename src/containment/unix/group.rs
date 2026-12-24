@@ -178,14 +178,20 @@ impl MemberOutcome {
         MemberOutcome::NotAssessed(Arc::new(cause))
     }
 
-    /// Takes in what a later look at the same process found. A delivered `SIGKILL` and an exit are final: the kill's
-    /// wait looks for the exit after the one, and nothing undoes the other. A look that could not assess the process
-    /// says nothing against an earlier refusal.
-    pub(super) fn update(&mut self, later: MemberOutcome) {
+    /// Takes in what a later look at the same process, `pid`, found. A delivered `SIGKILL` and an exit are final. A look
+    /// that could not assess the process says nothing against an earlier refusal. The error of the look that gives way
+    /// is logged here: the kill's record does not keep it.
+    pub(super) fn update(&mut self, pid: RawPid, later: MemberOutcome) {
         use MemberOutcome::{Delivered, Ended, NotAssessed, Refused};
-        match (&*self, &later) {
-            (Delivered | Ended, _) | (Refused(_), NotAssessed(_)) => {}
-            _ => *self = later,
+        let dropped = match (&*self, &later) {
+            (Delivered | Ended, _) | (Refused(_), NotAssessed(_)) => later,
+            _ => std::mem::replace(self, later),
+        };
+        if let Refused(cause) | NotAssessed(cause) = dropped {
+            log::debug!(
+                "containment::unix::group: another look at pid {pid} outweighs one that failed: {report}",
+                report = crate::error::Report(&*cause)
+            );
         }
     }
 }

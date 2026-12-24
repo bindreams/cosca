@@ -915,15 +915,19 @@ fn a_refused_macos_group_listing_says_what_the_send_reached() {
 
 /// What two passes of one kill find of a member makes one outcome, whatever pair it is: a pass that could not assess
 /// the member changes nothing an earlier one told, any other tells what holds now, and a delivered kill and an exit
-/// are final: the wait looks for the exit after a delivered kill, and an exit cannot be undone.
+/// are final: the wait looks for the exit after a delivered kill, and an exit cannot be undone. The error of the pass
+/// that gives way is one debug line, which names the member; a row with no such error logs nothing.
 ///
 /// Mutants: a later "not assessed" overwrites each of the others; a later outcome never replaces "not assessed"; a
-/// member found ended after its kill was delivered is not waited for; a refusal, or a delivered kill, replaces an exit.
+/// member found ended after its kill was delivered is not waited for; a refusal, or a delivered kill, replaces an exit;
+/// the dropped error is not logged; the kept one is logged.
 #[skuld::test]
 fn two_passes_make_one_outcome_of_a_member() {
     use super::MemberOutcome::{self, Delivered, Ended, NotAssessed, Refused};
 
-    let name = crate::identity::ProcessId::of(std::process::id())
+    crate::log_capture::install();
+    let own = std::process::id();
+    let name = crate::identity::ProcessId::of(own)
         .found()
         .expect("this process resolves")
         .into();
@@ -937,34 +941,72 @@ fn two_passes_make_one_outcome_of_a_member() {
         NotAssessed(why) => ("not assessed", crate::error::first_os_code(why)),
     };
     let (first, second) = (Some(1), Some(2));
+    // The last column: the code of the error that gives way.
     let rows = [
-        (Delivered, Delivered, ("delivered", None)),
-        (Delivered, Ended, ("delivered", None)),
-        (Delivered, refused(2), ("delivered", None)),
-        (Delivered, unassessed(2), ("delivered", None)),
-        (Ended, Delivered, ("ended", None)),
-        (Ended, Ended, ("ended", None)),
-        (Ended, refused(2), ("ended", None)),
-        (Ended, unassessed(2), ("ended", None)),
-        (refused(1), Delivered, ("delivered", None)),
-        (refused(1), Ended, ("ended", None)),
-        (refused(1), refused(2), ("refused", second)),
-        (refused(1), unassessed(2), ("refused", first)),
-        (unassessed(1), Delivered, ("delivered", None)),
-        (unassessed(1), Ended, ("ended", None)),
-        (unassessed(1), refused(2), ("refused", second)),
-        (unassessed(1), unassessed(2), ("not assessed", second)),
+        (Delivered, Delivered, ("delivered", None), None),
+        (Delivered, Ended, ("delivered", None), None),
+        (Delivered, refused(2), ("delivered", None), second),
+        (Delivered, unassessed(2), ("delivered", None), second),
+        (Ended, Delivered, ("ended", None), None),
+        (Ended, Ended, ("ended", None), None),
+        (Ended, refused(2), ("ended", None), second),
+        (Ended, unassessed(2), ("ended", None), second),
+        (refused(1), Delivered, ("delivered", None), first),
+        (refused(1), Ended, ("ended", None), first),
+        (refused(1), refused(2), ("refused", second), first),
+        (refused(1), unassessed(2), ("refused", first), second),
+        (unassessed(1), Delivered, ("delivered", None), first),
+        (unassessed(1), Ended, ("ended", None), first),
+        (unassessed(1), refused(2), ("refused", second), first),
+        (unassessed(1), unassessed(2), ("not assessed", second), first),
     ];
-    for (earlier, later, expected) in rows {
+    for (earlier, later, expected, gave_way) in rows {
         let row = format!("{earlier:?}, then {later:?}");
         let mut killed = super::KillReach::default();
+        let mark = crate::log_capture::mark();
         killed.record(name, earlier);
         killed.record(name, later);
+
+        let lines = crate::log_capture::records_since_on_current_thread(mark, "");
+        match gave_way {
+            None => assert!(lines.is_empty(), "{row}: {lines:?}"),
+            Some(code) => {
+                let said = std::io::Error::from_raw_os_error(code).to_string();
+                assert!(
+                    matches!(lines.as_slice(), [(log::Level::Debug, line)]
+                        if line.contains(&format!("pid {own} ")) && line.contains(&said)),
+                    "{row}: {lines:?}"
+                );
+            }
+        }
 
         let found: Vec<_> = killed.outcomes.iter().map(|(_, outcome)| kind(outcome)).collect();
         assert_eq!(found, [expected], "{row}");
         assert_eq!(killed.members().len(), usize::from(expected.0 == "delivered"), "{row}");
     }
+}
+
+/// Each member has an outcome of its own: what a later pass finds of one is not taken for another's, and the kill's
+/// wait waits for every member that was reached, in the order they were first seen.
+///
+/// Mutant: every name shares the first entry (the second member is not waited for).
+#[skuld::test]
+fn two_members_of_two_passes_keep_an_outcome_each() {
+    use super::MemberOutcome::{Delivered, Ended, NotAssessed};
+    use crate::containment::MemberName;
+
+    let child = crate::test_child::StdChild::spawn(&mut crate::test_child::member_command(0));
+    let [first, second]: [MemberName; 2] = [std::process::id(), child.id()].map(|pid| {
+        let id = crate::identity::ProcessId::of(pid).found();
+        id.expect("a live process resolves").into()
+    });
+    let mut killed = super::KillReach::default();
+    killed.record(first, Delivered);
+    killed.record(second, NotAssessed(member_cause(libc::EIO).into()));
+    killed.record(first, Ended);
+    killed.record(second, Delivered);
+
+    assert_eq!(killed.members(), [first, second], "{killed:?}");
 }
 
 /// What the passes of a kill found of its root makes one outcome, as for a member, and that is the kill's answer: a root

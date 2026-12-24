@@ -189,7 +189,7 @@ impl KillReach {
     pub(crate) fn record(&mut self, name: MemberName, outcome: MemberOutcome) {
         let place = *self.places.entry(name).or_insert(self.outcomes.len());
         match self.outcomes.get_mut(place) {
-            Some((_, found)) => found.update(outcome),
+            Some((_, found)) => found.update(name.pid(), outcome),
             None => self.outcomes.push((name, outcome)),
         }
     }
@@ -206,7 +206,7 @@ impl KillReach {
     /// Takes in what one look at the root `pid`, or one send to it, found.
     pub(crate) fn record_root(&mut self, pid: RawPid, outcome: MemberOutcome) {
         match &mut self.root {
-            Some((_, found)) => found.update(outcome),
+            Some((_, found)) => found.update(pid, outcome),
             None => self.root = Some((pid, outcome)),
         }
     }

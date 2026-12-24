@@ -545,32 +545,39 @@ fn a_pass_that_finds_the_root_elsewhere_leaves_what_an_earlier_pass_found_of_it(
     }
 }
 
-/// A pass of a kill that has reached the root already (a later pass of a marker's sweep) sends it nothing more.
+/// A pass of a kill that has reached the root already, by a delivered signal or by finding it ended (a later pass of a
+/// marker's sweep), sends it nothing more, though a read of it now would find it running in the group.
 ///
-/// Mutant: the root is resent the kill whatever reached it before.
+/// Mutants: the root is resent the kill whatever reached it before; only a delivered kill keeps it from being read
+/// again.
 #[skuld::test]
 fn a_root_already_reached_gets_no_resend() {
-    let (child, stdin) = held_root(None);
-    let pid = child.pid();
-    let root = child.proc.hold(pid);
-    let sends = Capture::start();
-    let mut killed = KillReach {
-        root: Some((pid, MemberOutcome::Delivered)),
-        ..KillReach::default()
-    };
+    for reached in [MemberOutcome::Delivered, MemberOutcome::Ended] {
+        let row = format!("{reached:?}");
+        let (child, stdin) = held_root(None);
+        let pid = child.pid();
+        let root = child.proc.hold(pid);
+        let sends = Capture::start();
+        let mut killed = KillReach {
+            root: Some((pid, reached)),
+            ..KillReach::default()
+        };
 
-    let state = state(
-        &kernel(Listed::Nothing, pid as i32),
-        pid as i32,
-        Signal::SIGKILL,
-        super::group_tests::TO_THE_GROUP,
-        Some(&root),
-        &mut killed,
-    );
+        let state = state(
+            &kernel(Listed::Nothing, pid as i32),
+            pid as i32,
+            Signal::SIGKILL,
+            super::group_tests::TO_THE_GROUP,
+            Some(&root),
+            &mut killed,
+        );
 
-    assert!(matches!(state, GroupState::Cleared), "{state:?}");
-    assert!(matches!(killed.root, Some((_, MemberOutcome::Delivered))), "{killed:?}");
-    assert_eq!(sends.entries(), [], "nothing more was sent");
-    drop(stdin);
-    assert!(child.wait().expect("the root exits on EOF").success());
+        assert_eq!(sends.entries(), [], "{row}: nothing more was sent");
+        drop(sends);
+        assert!(matches!(state, GroupState::Cleared), "{row}: {state:?}");
+        let found = killed.root.as_ref().map(|(_, outcome)| format!("{outcome:?}"));
+        assert_eq!(found.as_deref(), Some(&row[..]), "{killed:?}");
+        drop(stdin);
+        assert!(child.wait().expect("the root exits on EOF").success(), "{row}");
+    }
 }
