@@ -12,7 +12,6 @@
 use std::ffi::{CString, OsStr};
 use std::ops::Deref;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
 
 use super::Invocation;
 use crate::error::Error;
@@ -89,9 +88,9 @@ unsafe impl Send for Program {}
 unsafe impl Sync for Program {}
 
 impl Program {
-    /// The exec of `exec`'s file, with its argv and every entry of `env`, in order. `InvalidInput`
-    /// naming the path, the argument or the environment entry that holds a NUL.
-    pub(crate) fn of(exec: &Exec, env: &Env) -> Result<Program, Error> {
+    /// The exec of `exec`'s file, with its argv and every entry of `env`, in order. None of them
+    /// holds a NUL ([`cstring`]).
+    pub(crate) fn of(exec: &Exec, env: &Env) -> Program {
         Program::new(&exec.program, &exec.argv(), env)
     }
 
@@ -104,66 +103,51 @@ impl Program {
 
     /// The file `path`, which the child execs (a name with no `/` is read against the child's directory,
     /// not searched for), `argv` (its first element is `argv[0]`), and every entry of `env`, in
-    /// order. `Err` if any of them holds a NUL.
-    fn new(path: &OsStr, argv: &[&OsStr], env: &Env) -> Result<Program, Error> {
-        let path = cstring(path, "the program path")?;
-        let (argv, env) = argv_and_env(argv, env)?;
+    /// order.
+    fn new(path: &OsStr, argv: &[&OsStr], env: &Env) -> Program {
+        let path = cstring(path);
+        let argv: Vec<CString> = argv.iter().map(|arg| cstring(arg)).collect();
+        let env = entries(env);
         let argv_ptrs = null_terminated(&argv.iter().collect::<Vec<_>>());
         let envp = null_terminated(&env.iter().collect::<Vec<_>>());
         let path_ptr = path.as_ptr();
         let mut strings = vec![path];
         strings.extend(argv);
         strings.extend(env);
-        Ok(Program {
+        Program {
             path: path_ptr,
             argv: argv_ptrs,
             envp,
             _strings: strings,
             #[cfg(target_os = "macos")]
             suspended: None,
-        })
+        }
     }
 }
 
-/// `s` as the C string an exec or a `chdir` is given. `InvalidInput` saying that `what` holds a NUL if
-/// `s` does.
-fn cstring(s: &OsStr, what: impl std::fmt::Display) -> Result<CString, Error> {
-    CString::new(s.as_bytes()).map_err(|_| {
-        Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("{what} contains an embedded NUL"),
-        ))
-    })
+/// `s` as the C string an exec or a `chdir` is given.
+///
+/// # Panics
+///
+/// Panics if `s` holds a NUL: a spawn refuses one in what its caller wrote before it reads the command
+/// ([`ensure_deliverable`](super::ensure_deliverable)), and the elevation shim in what it is sent
+/// (`ShimArgs::parse`).
+pub(super) fn cstring(s: &OsStr) -> CString {
+    // Without the value: an environment entry may be a secret, and `NulError` prints its bytes.
+    CString::new(s.as_bytes()).unwrap_or_else(|_| panic!("a NUL in what a child is given, past the checks for one"))
 }
 
-/// `argv[index]` as the C string an exec is given.
-pub(crate) fn argument(index: usize, s: &OsStr) -> Result<CString, Error> {
-    cstring(s, format_args!("argument {index}"))
-}
-
-/// `current_dir()` as the C string the child's `chdir` is given.
-pub(crate) fn current_dir(dir: &Path) -> Result<CString, Error> {
-    cstring(dir.as_os_str(), "current_dir()")
-}
-
-/// `argv` and the `KEY=value` strings of `env`, as C strings.
-fn argv_and_env(argv: &[&OsStr], env: &Env) -> Result<(Vec<CString>, Vec<CString>), Error> {
-    let argv = argv
-        .iter()
-        .enumerate()
-        .map(|(index, arg)| argument(index, arg))
-        .collect::<Result<Vec<_>, _>>()?;
-    let env = env
-        .raw()
+/// The `KEY=value` strings of `env`, as C strings.
+fn entries(env: &Env) -> Vec<CString> {
+    env.raw()
         .iter()
         .map(|(name, value)| {
             let mut entry = name.clone();
             entry.push("=");
             entry.push(value);
-            cstring(&entry, format_args!("the environment entry {name:?}"))
+            cstring(&entry)
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((argv, env))
+        .collect()
 }
 
 fn null_terminated(list: &[&CString]) -> Vec<*const libc::c_char> {
