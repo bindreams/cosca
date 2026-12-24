@@ -2,9 +2,9 @@
 
 use super::super::fork_spawn_tests::{program_of, start_held_of, start_ordinary};
 use super::super::DIED_BEFORE_EXEC;
-use super::{assert_a_stop_signal_before_the_reset, stops_a_child, RAISED_STOPS};
+use super::{assert_a_stop_signal_before_the_reset, at_its_default, stops_a_child, RAISED_STOPS};
 use crate::child::spawn::fork_exec::signal_tests::platform::taken;
-use crate::child::spawn::fork_exec::signal_tests::{catch, fork_raising, ran_in_a_child, set_action};
+use crate::child::spawn::fork_exec::signal_tests::{catch, fork_raising, ran_in_a_child};
 use crate::child::spawn::fork_spawn::Started;
 use crate::child::spawn::hold::hold_tests::{require_syscall_readable, POLLS};
 use crate::child::spawn::in_child::exit_code;
@@ -12,13 +12,6 @@ use crate::child::spawn::program::Program;
 use crate::os_process::linux::fork::{fork_with_pidfd, ForkFn};
 use crate::test_own_process::{own_process, test_path};
 use crate::test_support::blocked_in;
-
-/// Leaves `signal` at its default in this process. The pipe is one no handler writes to.
-fn at_its_default(signal: libc::c_int) -> std::io::PipeReader {
-    let caught = catch(signal);
-    set_action(signal, libc::SIG_DFL);
-    caught
-}
 
 /// Starts `program` held through `fork`, and releases it.
 fn start_held_and_release(fork: ForkFn, program: &Program) -> Started {
