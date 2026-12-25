@@ -34,8 +34,8 @@ pub(crate) trait Waits: StopWaits {
     /// Runs the child's stop action on `target`: the sync driver calls it, the async driver awaits it.
     async fn stop(&self, target: &StopTarget<'_>) -> Result<(), Error>;
 
-    /// Until every member of the tree has exited (not reaped), or `grace`, cut to `deadline`, is over: the
-    /// public `wait_tree_timeout`, through the tree's drain edge, or `Unsupported` where the mechanism has none.
+    /// Until the tree's drain edge answers, or `grace`, cut to `deadline`, is over; `Unsupported` where the
+    /// mechanism has no edge. It waits for the edge alone, and says nothing of the root.
     async fn tree_drained(&self, grace: Duration, deadline: Option<Deadline>) -> Result<TreeDrain, Error>;
 
     /// The sweep's answer once every member its kill reached has exited, or `deadline` has passed.
