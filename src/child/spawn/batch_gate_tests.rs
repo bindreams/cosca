@@ -1,5 +1,6 @@
-//! Unit tests for the batch gate: which strings it refuses, and what the refusal advises. That each
-//! of them starts cmd.exe, or does not, is shown against Windows in `windows_raw_tests.rs`.
+//! Unit tests for the batch gate: which strings it refuses, and what the refusal advises. Which
+//! spellings start cmd.exe is checked against Windows by `tests/windows_batch_launch.rs`, for every kind of
+//! name here but a share's.
 
 use super::reject_batch_path;
 use crate::error::Error;

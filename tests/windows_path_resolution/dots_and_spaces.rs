@@ -368,8 +368,7 @@ fn a_trailing_dot_or_space_reaches_the_batch_file_only_when_plain(#[fixture(path
 /// them: `y\x.bat\...\..` is `y\x.bat`. Every dots-and-spaces segment but `.` and `..` is such a
 /// name, ending in a period or a space alike. Both spellings, at one and two segments from the end,
 /// behave alike. This differs from the FINAL-component rule
-/// ([`a_final_dots_and_spaces_component_drops_out_and_pops_nothing`]), so a model of path
-/// normalisation needs both.
+/// ([`a_final_dots_and_spaces_component_drops_out_and_pops_nothing`]).
 #[skuld::test]
 fn an_interior_segment_loses_only_a_single_trailing_period(#[fixture(path_probes)] _group: &Group) {
     // (segment, what it becomes when not final)

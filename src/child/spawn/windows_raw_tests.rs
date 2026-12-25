@@ -451,8 +451,8 @@ fn spawn_refusal(what: &str, cmd: &mut Command) -> Error {
     crate::child::spawn::failure::expect_not_started(cmd.spawn().map(drop).expect_err(what))
 }
 
-/// Every spelling `CreateProcessW` starts cmd.exe on (measured) is refused, however the caller names
-/// the program. One that ends in a `.` or `..` component is refused as a name of no file, before the gate.
+/// Every spelling `CreateProcessW` starts cmd.exe on (`tests/windows_batch_launch.rs`) is refused,
+/// however the caller names the program. One that ends in a `.` or `..` component is refused as a name of no file, before the gate.
 ///
 /// Mutants: the gate lets one of the spellings through; `raw_executable()` is not gated;
 /// `refuse_nameless` lets a final `.` through.
@@ -508,6 +508,21 @@ fn a_missing_batch_is_not_found_unless_the_program_is_exact() {
         } else {
             expect_io(&refused, std::io::ErrorKind::NotFound, via);
         }
+    }
+}
+
+/// The lookup needs the directory the child runs in, so a refused `current_dir` is reported before the
+/// script.
+///
+/// Mutant: `target` asks the gate before the directory.
+#[skuld::test]
+fn a_script_with_a_refused_directory_is_the_directorys_error() {
+    let dir = batch_dir();
+    for (via, mut c) in commands_with_token(&dir.path().join("x.bat").into_os_string()) {
+        c.current_dir("a\0b");
+        let refused = spawn_refusal(via, &mut c);
+        let e = expect_io(&refused, std::io::ErrorKind::InvalidInput, via);
+        assert!(e.to_string().contains("working directory"), "{via}: {e}");
     }
 }
 
@@ -576,7 +591,7 @@ fn a_bare_batch_name_runs_the_exe_it_finds() {
     child.wait().expect("wait");
 }
 
-/// Windows starts nothing for another stream of a batch file, whatever it holds: the gate leaves these to
+/// Windows starts nothing for these stream names, whatever they hold: the gate leaves them to
 /// `CreateProcessW`, whose own error comes back.
 ///
 /// Mutant: the gate refuses a batch name before a `:`.

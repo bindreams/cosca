@@ -290,8 +290,7 @@ impl Command {
     ///
     /// A bare name with a non-`.exe`/`.com` dot, such as `python3.11`, resolves to
     /// `python3.11.exe` — matching how `cmd.exe` and both PowerShell editions use PATHEXT
-    /// to resolve it, which `CreateProcessW` itself does not do. So does `setup.bat`: a bare name
-    /// never finds a script.
+    /// to resolve it, which `CreateProcessW` itself does not do.
     ///
     /// On Windows, under the default [`on_lookup_error`](Self::on_lookup_error), a system or `PATH`
     /// directory whose candidate cannot be examined (access denied, an unreachable share) ends a bare
@@ -373,8 +372,7 @@ impl Command {
     /// `current_dir` or an argument with an embedded NUL) is `InvalidInput` too.
     ///
     /// On Windows a `.bat`/`.cmd` that was found is refused with [`Error::Unsupported`]
-    /// (CVE-2024-24576), as is one that only Win32's normalisation exposes, such as
-    /// `C:\t\setup.bat.` (trailing dot) and `C:\t\setup.bat ` (one trailing space). One that is
+    /// (CVE-2024-24576), trailing dots and spaces ignored (`C:\t\setup.bat.`). One that is
     /// missing is [`std::io::ErrorKind::NotFound`]. A bare `setup.bat` never finds a script: it is
     /// searched for as `setup.bat.exe`, so it is `NotFound` even with the script on `PATH`, and the
     /// error says how to run one.

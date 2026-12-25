@@ -226,7 +226,7 @@ fn with_fd_3(token: &std::path::Path) -> [(&'static str, cosca::Command); 3] {
 
 #[cfg(windows)]
 /// A batch file that only Win32's normalisation exposes resolves (the file exists) and must still
-/// be refused: `Path::extension()` reads `""`, `"bat "` and `None` for these three.
+/// be refused.
 ///
 /// Mutant: the gate passes over a `commandline()`.
 #[skuld::test]

@@ -10,13 +10,14 @@ use crate::error::Error;
 
 /// Refuse `file`, the `lpApplicationName` of a spawn, when it ends in `.bat` or `.cmd`.
 ///
-/// Measured on Windows 11 (26100), with a script in each file and stream named: `CreateProcessW` starts
-/// cmd.exe on a path that, once Win32 has trimmed it, ends in either, in any case, plain or verbatim
-/// (`\\?\`). That includes a stream (`y.exe:payload.bat`). It fails, starting nothing, on every other
-/// name of a script: `x.bat:s`, `x.bat:`, `x.bat::$DATA`, `x.bat:y.exe`.
+/// Measured, each name below holding a script: `CreateProcessW` starts cmd.exe on a path that, once Win32
+/// has trimmed it, ends in either, in any case, plain or verbatim (`\\?\`). That includes a stream
+/// (`y.exe:payload.bat`). It fails, starting nothing, on every other name of a script: `x.bat:s`, `x.bat:`,
+/// `x.bat::$DATA`, `x.bat:y.exe`. `tests/windows_batch_launch.rs` checks this on Windows 11 (26100) and on
+/// Server 2022.
 ///
-/// `file` must not end in a `.` or `..` component: `x.bat\.` and `x.bat\y\..` start cmd.exe too (measured),
-/// and their ending does not say so. The lookup and the completion of a `raw_executable()` path refuse
+/// `file` must not end in a `.` or `..` component: `x.bat\.` and `x.bat\y\..` start cmd.exe too (the
+/// same test), and their ending does not say so. The lookup and the completion of a `raw_executable()` path refuse
 /// such a name before this gate.
 pub(crate) fn reject_batch_path(file: &Path) -> Result<(), Error> {
     debug_assert!(
@@ -31,7 +32,8 @@ pub(crate) fn reject_batch_path(file: &Path) -> Result<(), Error> {
 
 /// Whether `name` ends in `.bat` or `.cmd`, without the trailing dots and spaces Win32 trims from a plain
 /// path. It keeps them in a verbatim one, which is refused all the same: handed such a name in a command
-/// line alone, `CreateProcessW` starts cmd.exe on the `x.bat` beside it (measured).
+/// line alone, `CreateProcessW` starts cmd.exe on the `x.bat` beside it (measured once,
+/// on Windows 11 26100).
 pub(crate) fn is_batch_name(name: &str) -> bool {
     let name = name.trim_end_matches([' ', '.']).to_ascii_lowercase();
     name.ends_with(".bat") || name.ends_with(".cmd")

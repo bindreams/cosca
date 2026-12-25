@@ -9,10 +9,9 @@
 //! A bare name is looked up in the system directories (System32, then the Windows directory) and then
 //! `PATH`, through `name.exe` alone; neither the app directory (the directory this process's own image
 //! loaded from) nor the current directory is ever searched. A name containing a separator is not
-//! searched: it is tried as written, then as `name.exe` only when it carries no extension. This is not
-//! `CreateProcessW`'s whole search: it keeps `.bat`/`.cmd` out of the lookup, so refusing a batch
-//! program stays a separate concern. Which directories count as system directories: see
-//! [`windows_system_dirs`].
+//! searched: it is tried as written, then as `name.exe` only when it carries no extension. The lookup
+//! judges no script: a spawn refuses a batch file it found (`batch_gate`). Which directories count as
+//! system directories: see [`windows_system_dirs`].
 
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};

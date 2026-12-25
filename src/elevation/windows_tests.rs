@@ -565,8 +565,8 @@ fn a_search_exe_or_com_program_plans_a_launch() {
     }
 }
 
-/// The batch gate applies to every arm, before the planner, and judges the name Win32 normalises
-/// the token to — a stream piece included, on a token ending in `.exe`/`.com`.
+/// Every arm refuses a batch name before the planner, trailing dots and spaces ignored, and in any
+/// `:` piece, on a token ending in `.exe`/`.com` too.
 #[skuld::test]
 fn a_search_batch_reached_through_normalisation_is_refused_regardless_of_privilege() {
     let probes = [
@@ -1094,7 +1094,9 @@ fn a_poisoned_program_path_is_named_before_a_poisoned_argument_or_directory() {
     }
 }
 
-/// The program is judged first, as by the `CreateProcessW` spawn.
+/// The elevated launch looks nothing up, so it refuses a script before it asks for the directory. The
+/// `CreateProcessW` spawn, whose lookup needs the directory, reports that first
+/// (`a_script_with_a_refused_directory_is_the_directorys_error`).
 #[skuld::test]
 fn the_batch_gate_is_named_before_a_poisoned_working_directory() {
     for elevated in [false, true] {

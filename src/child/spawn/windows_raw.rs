@@ -259,8 +259,8 @@ pub(crate) struct SpawnEnv {
     pub(crate) child: Env,
     /// Where the child runs: `current_dir` completed by [`complete_base`] against `child`, else this
     /// process's cwd, from this spawn's one read of it. A refusal is reported by each route where it
-    /// judges the directory, after the program, so a request with several bad fields names the same
-    /// one on every route.
+    /// asks for the directory, after the program's NUL and shape checks. A script is refused after it by an
+    /// ordinary spawn, whose lookup needs the directory, and before it by the elevated launch.
     run_dir: Result<Completed, Refusal>,
     /// Whether `current_dir` is set.
     named: bool,

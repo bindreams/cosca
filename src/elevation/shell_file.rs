@@ -32,8 +32,8 @@ use crate::error::Error;
 /// path grammar cannot read.
 ///
 /// [`reject_elevated_program`] admits no name that ends in either, but it admits a stream of a batch file,
-/// `C:\x.bat:y.exe`. `CreateProcessW` starts no cmd.exe on that (measured); what `ShellExecuteEx`'s consent
-/// launch does with it is unmeasured, so it is refused.
+/// `C:\x.bat:y.exe`. `CreateProcessW` starts no cmd.exe on that (`tests/windows_batch_launch.rs`); what
+/// `ShellExecuteEx`'s consent launch does with it is unmeasured, so it is refused.
 pub(crate) fn reject_batch_piece(program: &Path) -> Result<(), Error> {
     let path = crate::lookup::windows::parse(program.as_os_str())?;
     if path

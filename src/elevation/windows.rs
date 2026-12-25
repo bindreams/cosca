@@ -467,14 +467,15 @@ pub(crate) fn plan_runas(cmd: &Command, env: &SpawnEnv, host: &Host) -> Result<R
     // already elevated — the exact "depends which path ran" divergence these checks exist to
     // remove.
 
-    // Judged in the ordinary spawn's order (program, working directory, arguments), so a request wrong
-    // in several fields names the same one on either route.
+    // The NULs are judged in the ordinary spawn's order (program, working directory, arguments), so a
+    // request with several names the same one on either route. A script is refused here before the
+    // directory is asked for, and by the ordinary spawn after its lookup, which needs the directory.
     //
     // A `.bat`/`.cmd` spelled in argv[0] is refused. `ShellExecuteEx`'s `runas` resolves the `batfile`
     // association, which routes through `cmd.exe` and substitutes `lpParameters` into `%*` UNESCAPED —
     // and `join_wide` quotes only for whitespace, never for cmd metacharacters, so
     // `args(["setup.bat", "a&calc"])` is command injection into an ELEVATED cmd.exe. That is
-    // CVE-2024-24576, which the ordinary spawn refuses outright too.
+    // CVE-2024-24576.
     let program_path = std::path::Path::new(program);
     ensure_no_nul_wide("program path", program)?;
     shell_file::reject_batch_piece(program_path)?;
