@@ -87,8 +87,11 @@ pub enum Containment {
     /// has not sent to, so a process that joined the group between passes is killed too. Before each pass
     /// uses the group's number, it checks that the root has not been reaped, since an unreaped root keeps that
     /// number from being given to another group. If other code in the program reaps the root while the kill runs, the
-    /// group is not listed again, and `Err` says so when its last listing had found a new process, whose own
-    /// children may be left running. `terminate_tree` (SIGTERM, catchable and ignorable) takes exactly one
+    /// group is not listed again, and `Err` says so when a listing after the kill's first had just found a new
+    /// process, whose own children may be left running. It is no error right after the first listing: the group's
+    /// signal had gone out to its processes before it. So in a program that reaps its own children (`SIGCHLD` set
+    /// to `SIG_IGN`, or a `waitpid(-1)` loop), a process forked into the group around the first listing may be left
+    /// running under an `Ok`. `terminate_tree` (SIGTERM, catchable and ignorable) takes exactly one
     /// pass and does not chase forks. In that pass, and in a chosen signal sent to a tree, the signal
     /// goes to the tree's process group, where it has one, and once by its identity to each member the
     /// walk or the marker scan finds; a member of the group that the walk or the scan also finds is sent
