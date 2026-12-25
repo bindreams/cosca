@@ -6,7 +6,7 @@ use super::{
 };
 use crate::containment::{unix, MemberName, Root};
 use crate::error::Error;
-use crate::identity::{Kernel, Liveness, ProcessId, RawPid};
+use crate::identity::{Existence, Kernel, Liveness, RawPid};
 
 /// A pid of the group that no identity could be made for: none, as the kernel's listing gives every member one.
 #[derive(Debug)]
@@ -50,25 +50,15 @@ impl Handle {
     /// The re-verify and the `kill` are not atomic: a pid recycled between them, or before the later session read, is
     /// misreported. Neither sends a signal.
     pub(super) fn probe(&self, pass: &Pass<'_>) -> Option<MemberOutcome> {
-        use crate::identity::Resolved;
         let pid = self.pid();
         // Root first: the listing is the root's group only while the number is still the root's.
         if let Err(stopped) = root_check_before_send(pass.root, pid, None) {
             return stopped;
         }
-        let (read, cause) = ProcessId::of_with(pass.kernel, pid);
-        match read {
-            Resolved::Found(live) if live == self.0.id => {}
-            Resolved::Found(_) => {
-                log::debug!(
-                    "containment::unix::group: pid {pid} now names a different process (recycled \
-                     mid-teardown) — not the listed member, so not a survivor"
-                );
-                return Some(MemberOutcome::Ended);
-            }
-            Resolved::Gone => return Some(MemberOutcome::Ended),
-            // Unlike another process's identity, an unread one says nothing of who holds the pid.
-            Resolved::Unknown => return Some(MemberOutcome::not_assessed(unread(pid, cause))),
+        match self.0.id.exists_with(pass.kernel) {
+            (Existence::Present, _) => {}
+            (Existence::Gone, _) => return Some(MemberOutcome::Ended),
+            (Existence::Unknown, cause) => return Some(MemberOutcome::not_assessed(unread(pid, cause))),
         }
         let Some(target) = crate::identity::probe::signal_target(pid) else {
             // Unreachable: a kernel-reported pid is never 0 or overflowing.
