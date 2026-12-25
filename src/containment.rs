@@ -436,7 +436,6 @@ pub(crate) use dispatch::ChildHandle;
     reason = "not every re-exported name here is consumed on every target/feature combination; re-exporting uniformly beats per-item cfg_attr gating"
 )]
 pub(crate) use dispatch::{attach, Attachment, Prepared, TreeKilled};
-#[cfg(unix)]
 pub(crate) use dispatch::{child_marker_op, MarkerOp};
 #[cfg(unix)]
 pub(crate) use dispatch::{prepare, DropView};

@@ -76,6 +76,7 @@ use crate::child::spawn::{
 };
 use crate::child::Child;
 use crate::command::{Arguments, Command, ExecutableSpec};
+use crate::containment::{child_marker_op, MarkerOp};
 use crate::error::{win32_io_error, Error};
 use crate::lookup::env::{debug_assert_no_nul_wide, ensure_no_nul_wide, read_block, to_wide_nul, Env};
 use crate::lookup::windows::{
@@ -351,21 +352,15 @@ fn spawn_env_over(
     inherited: Vec<u16>,
     process_cwd: impl FnOnce() -> Result<PathBuf, Error>,
 ) -> Result<SpawnEnv, Error> {
-    let mut child = Env::from_block(&inherited);
-    let marker_present = child.get(crate::containment::NESTED_ENV).is_some();
+    let (child, marker_present) = child_env::child_env_of(cmd, Env::from_block(&inherited));
     let req = cmd.contain_request();
     let is_root = crate::containment::dispatch::is_root_spawn(marker_present, req.mode);
-    let marks = crate::containment::dispatch::windows_contain_setup(&req, is_root).marker_env;
-    let changed = marks || !cmd.env_ops().is_empty();
+    let unchanged = cmd.env_ops().is_empty() && child_marker_op(&req, marker_present) == MarkerOp::Keep;
     // An unchanged child is handed the block as it was read, an entry that names no variable included.
-    let block = if changed {
-        child_env::apply(&mut child, cmd.env_ops());
-        if marks {
-            child_env::mark(&mut child);
-        }
-        env_block::block_of(&child)
-    } else {
+    let block = if unchanged {
         inherited
+    } else {
+        env_block::block_of(&child)
     };
     let drive_dirs = DriveDirs::with_probe(&child, Path::is_dir);
     let run_dir = complete_base(cmd.get_current_dir(), process_cwd, &drive_dirs).map_err(Refusal::of);
