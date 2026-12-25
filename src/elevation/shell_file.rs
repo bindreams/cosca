@@ -28,17 +28,18 @@ use cosca_path::PurePath;
 use crate::child::spawn::{batch_refusal, is_batch_name};
 use crate::error::Error;
 
-/// Refuse a program whose file name, or any piece of it between `:`, names a `.bat`/`.cmd`.
+/// Refuse a program whose file name, or any piece of it between `:`, names a `.bat`/`.cmd`, and one the
+/// path grammar cannot read.
 ///
 /// [`reject_elevated_program`] admits no name that ends in either, but it admits a stream of a batch file,
 /// `C:\x.bat:y.exe`. `CreateProcessW` starts no cmd.exe on that (measured); what `ShellExecuteEx`'s consent
 /// launch does with it is unmeasured, so it is refused.
 pub(crate) fn reject_batch_piece(program: &Path) -> Result<(), Error> {
-    let batch = cosca_path::windows::PathBuf::from_std_path(program).is_ok_and(|path| {
-        path.file_name()
-            .is_some_and(|name| name.to_string_lossy().split(':').any(is_batch_name))
-    });
-    if batch {
+    let path = crate::lookup::windows::parse(program.as_os_str())?;
+    if path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().split(':').any(is_batch_name))
+    {
         return Err(batch_refusal(program));
     }
     Ok(())

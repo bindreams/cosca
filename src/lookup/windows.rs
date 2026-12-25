@@ -33,8 +33,8 @@ mod name;
 mod search;
 
 use drive_relative::DriveBase;
-use name::{name_kind, names_root, parse, refuse_nameless, refused};
-pub(crate) use name::{reject_unloadable_image, Name};
+use name::{name_kind, names_root, refuse_nameless, refused};
+pub(crate) use name::{parse, reject_unloadable_image, Name};
 use search::{check_base, is_read_in, rooted_on_device, search, ResolveInput};
 
 // The lookup =====

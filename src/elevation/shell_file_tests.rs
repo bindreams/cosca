@@ -185,3 +185,34 @@ fn a_percent_is_refused_in_the_directory() {
     }
     super::reject_percent_in_directory(Path::new(r"C:\work"), &written(r"C:\work")).expect("no % here");
 }
+
+/// No other gate has to run first for a program the path grammar cannot read to be refused.
+///
+/// Mutant: `reject_batch_piece` drops the parse error.
+#[skuld::test]
+fn the_batch_piece_gate_refuses_a_program_it_cannot_read() {
+    for program in [r"\\?\C:\t/x.bat:y.exe", r"\\?\C:\t\..\x.bat:y.exe"] {
+        match super::reject_batch_piece(Path::new(program)) {
+            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{program:?}: {e}"),
+            other => panic!("{program:?}: expected InvalidInput, got {other:?}"),
+        }
+    }
+}
+
+/// Only a whole piece of the file name counts: not a directory, nor a batch extension inside a piece.
+///
+/// Mutants: the whole path is split instead of the file name; a piece that holds `.bat` anywhere is
+/// refused.
+#[skuld::test]
+fn the_batch_piece_gate_passes_a_program_that_only_looks_like_a_batch_file() {
+    for program in [
+        r"C:\t.bat\x.exe",
+        // The directory `t.bat` by its NTFS stream name.
+        r"C:\t.bat::$INDEX_ALLOCATION\x.exe",
+        r"C:\t\x.bat.exe",
+        r"C:\x.exe:p.exe",
+    ] {
+        let judged = super::reject_batch_piece(Path::new(program));
+        assert!(judged.is_ok(), "{program:?}: {judged:?}");
+    }
+}

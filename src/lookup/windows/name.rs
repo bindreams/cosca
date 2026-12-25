@@ -59,7 +59,7 @@ pub(super) fn name_kind(path: &windows::Path) -> NameKind {
 /// `program` as a path. Refused: a verbatim name with a `/`, `.` or `..` in it, or an empty name that no
 /// local volume reads through. No launch loads one, with one gap: that Windows opens nothing on a server
 /// named `.` (`\\?\UNC\.\s\x.exe`) is not measured.
-pub(super) fn parse(program: &OsStr) -> Result<windows::PathBuf, Error> {
+pub(crate) fn parse(program: &OsStr) -> Result<windows::PathBuf, Error> {
     windows::PathBuf::from_std_path(Path::new(program))
         .map_err(|e| refused(format!("{program:?} cannot be read as a Windows path"), e))
 }
