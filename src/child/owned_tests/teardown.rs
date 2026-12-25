@@ -91,7 +91,7 @@ pub(crate) fn held_owned_blocker_reporting(
 ) -> (OwnedChild, crate::PipeWriter) {
     let (mut child, stdin) = crate::test_child::held_uncontained_blocker_reporting(true, report);
     child.proc.script_over(script);
-    child.kill_on_drop = false;
+    child.armed = false;
     let owned = child.proc.take().expect("the child holds its root");
     (owned, stdin)
 }

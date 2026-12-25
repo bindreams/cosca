@@ -12,9 +12,9 @@ use crate::error::Error;
 use crate::identity::{Liveness, ProcessId};
 use crate::test_child::{held_uncontained_blocker_async, ExitGuard};
 
-/// A live blocker whose containment is a job that refuses `disarm`; `kill_on_drop` is the command's.
-async fn refusing_child(kill_on_drop: bool) -> (Child, ExitGuard, ProcessId) {
-    let (mut child, stdin) = held_uncontained_blocker_async(kill_on_drop).await;
+/// A live, armed blocker whose containment is a job that refuses `disarm`.
+async fn refusing_child() -> (Child, ExitGuard, ProcessId) {
+    let (mut child, stdin) = held_uncontained_blocker_async(true).await;
     let id = child.id().expect(crate::test_child::IDENTITY_READ);
     let exit = ExitGuard::new(Some(stdin), id);
     // The job holds its root, as every job a spawn makes does.
@@ -34,12 +34,12 @@ fn assert_access_denied(error: &Error) {
 /// A `detach` whose disarm is refused returns the refusal, and the child, which `detach` has not
 /// touched, is still armed: dropping it kills it, and the drop waits for the kill.
 ///
-/// Mutants: `detach` logs the refusal and returns `Ok`; it clears `kill_on_drop` before it knows the
+/// Mutants: `detach` logs the refusal and returns `Ok`; it clears `armed` before it knows the
 /// disarm worked.
 #[skuld::test]
 async fn a_refused_detach_is_returned_and_leaves_the_child_armed() {
     crate::tokio::test_runtime::assert_current_thread();
-    let (mut child, _exit, id) = refusing_child(true).await;
+    let (mut child, _exit, id) = refusing_child().await;
 
     let error = child.detach().expect_err("the disarm was refused");
 
@@ -49,14 +49,15 @@ async fn a_refused_detach_is_returned_and_leaves_the_child_armed() {
     assert_eq!(id.is_alive(), Liveness::Dead);
 }
 
-/// A `detach` of a child the spawn already disarmed has nothing to clear: `Ok`, and the job is not
+/// A `detach` of a child that is already disarmed has nothing to clear: `Ok`, and the job is not
 /// asked again, so a job that would refuse changes nothing.
 ///
-/// Mutant: `detach` clears the job's flag whatever `kill_on_drop` says.
+/// Mutant: `detach` clears the job's flag whatever `armed` says.
 #[skuld::test]
 async fn detaching_a_child_that_is_already_disarmed_is_ok_without_asking_the_job() {
     crate::tokio::test_runtime::assert_current_thread();
-    let (mut child, exit, id) = refusing_child(false).await;
+    let (mut child, exit, id) = refusing_child().await;
+    child.inner.armed = false;
 
     child.detach().expect("the child was already disarmed");
 

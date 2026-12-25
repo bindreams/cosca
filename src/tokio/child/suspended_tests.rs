@@ -460,7 +460,7 @@ mod on_windows {
                 .await
                 .expect("resume");
 
-            assert_eq!(child.inner.kill_on_drop, kill_on_drop);
+            assert_eq!(child.inner.armed, kill_on_drop);
             let Some(job) = child.inner.tree.job_for_test() else {
                 panic!("expected a job, got {:?}", child.inner.tree);
             };
@@ -543,7 +543,7 @@ mod on_windows {
     }
 
     /// The command's `kill_on_drop` decides what dropping the resumed `Child` does: a resumed child
-    /// that kept the frozen spawn's forced `true` would be killed by a command that opted out.
+    /// that stayed armed, as the frozen one is, would be killed by a command that opted out.
     ///
     /// The `true` leg's child dies with the kill's exit code, its stdin released only after the drop
     /// (see [`drop_and_expect_it_killed`]). The `false` leg proves the child alive after the drop with a
@@ -559,7 +559,7 @@ mod on_windows {
                 .resume()
                 .await
                 .expect("resume");
-            assert_eq!(child.inner.kill_on_drop, kill_on_drop);
+            assert_eq!(child.inner.armed, kill_on_drop);
 
             if kill_on_drop {
                 drop_and_expect_it_killed(child, writer, "uncontained");
@@ -583,7 +583,7 @@ mod on_windows {
                     .resume()
                     .await
                     .expect("resume");
-                assert_eq!(child.inner.kill_on_drop, kill_on_drop, "{mode:?}");
+                assert_eq!(child.inner.armed, kill_on_drop, "{mode:?}");
 
                 if kill_on_drop {
                     drop_and_expect_it_killed(child, writer, &format!("{mode:?}"));
@@ -597,7 +597,7 @@ mod on_windows {
     // Refusals before anything exists =====
 
     /// A program that does not exist fails as the same command's `spawn` does, and the command is as
-    /// it was: the borrowed `kill_on_drop` and suspended request are put back.
+    /// it was: its `kill_on_drop` is not changed, and the borrowed suspended request is put back.
     #[skuld::test]
     async fn spawn_suspended_of_a_nonexistent_program_fails_as_spawn_does_and_leaves_the_command_as_it_was() {
         fn io_kind(err: &Error) -> Option<std::io::ErrorKind> {
@@ -856,12 +856,12 @@ mod on_windows {
 
     /// A disarm the job refused, whose teardown the runtime's shutdown cancels, fails as a refused
     /// disarm does when its teardown ran: the cause is the refusal itself, the cancellation is noted
-    /// beside it, and the child is dropped by the cancelled task as its handle's drop does. This
-    /// child asked for `kill_on_drop(false)`, but its disarm was refused, so the job still holds it
-    /// armed: it is armed before the hop, so that the drop kills it as the teardown would have.
+    /// beside it, and the child is dropped by the cancelled task as its handle's drop does. The
+    /// command said `kill_on_drop(false)`, but the refused disarm leaves the child armed, so that drop
+    /// kills it as the teardown would have.
     ///
-    /// Mutants: the cancelled arm wraps the refusal in a `Containment` cause of its own; the child
-    /// is moved into the hop with `kill_on_drop` still false, so the drop leaves it running.
+    /// Mutants: the cancelled arm wraps the refusal in a `Containment` cause of its own; a refused disarm
+    /// clears `armed`, so the drop leaves the child running.
     #[skuld::test]
     fn a_refused_disarm_whose_teardown_is_cancelled_has_the_refusal_for_its_cause() {
         let rt = crate::tokio::test_runtime::single_thread_pool_runtime();
@@ -894,8 +894,7 @@ mod on_windows {
     /// drop's does: the error is the refusal alone, with the fate the teardown found, and the child
     /// is dead.
     ///
-    /// Mutant: `resume` drops the child on the calling thread with `kill_on_drop` false, so it is
-    /// left running, and the fate says nothing.
+    /// Mutant: a refused disarm clears `armed`, so the teardown leaves the child running.
     #[skuld::test]
     fn a_refused_disarm_outside_a_runtime_is_torn_down_on_the_calling_thread() {
         let rt = crate::tokio::test_runtime::single_thread_pool_runtime();
@@ -1198,7 +1197,7 @@ mod on_windows {
 
     // The command =====
 
-    /// The spawn borrows `kill_on_drop` and the suspended request for its duration only.
+    /// The spawn borrows the suspended request for its duration only, and leaves `kill_on_drop` alone.
     #[skuld::test]
     async fn spawn_suspended_leaves_kill_on_drop_and_flags_as_they_were() {
         for kill_on_drop in [true, false] {
@@ -1503,7 +1502,7 @@ mod on_macos {
     /// Async twin of the sync `resumed_drop_with_kill_on_drop_off_leaves_the_child_running`, under
     /// `Strongest`.
     ///
-    /// Mutant: the async `resume` leaves the frozen spawn's forced `kill_on_drop` on.
+    /// Mutant: the async `resume` commits the child with `true`.
     #[skuld::test]
     async fn resumed_drop_with_kill_on_drop_off_leaves_the_child_running() {
         use ::tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
@@ -1674,7 +1673,7 @@ mod on_linux {
             let mut held = runtime()
                 .block_on(touch(&marker).spawn_suspended())
                 .expect("the held spawn");
-            held.child.inner.kill_on_drop = false;
+            held.child.inner.armed = false;
             let pidfd = pidfd_of(&held);
 
             lacking.assert_refuses("resume", held.resume());

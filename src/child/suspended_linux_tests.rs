@@ -79,8 +79,7 @@ fn assert_died_before_exec(resumed: Result<crate::Child, Error>) {
 /// is killed and reaped, unrun.
 ///
 /// Mutants: the hold does not close the close-on-exec descriptors (the held child keeps a copy of `cat`'s
-/// stdin writer); the held spawn does not force `kill_on_drop` (the drop leaves the child to end
-/// unreaped).
+/// stdin writer); the held child is not armed (the drop leaves it to end unreaped).
 #[skuld::test]
 fn another_spawns_output_finishes_while_a_child_is_held() {
     require_syscall_readable();
@@ -400,7 +399,7 @@ fn assert_a_failed_held_spawn_is_not_started(force: fn(bool)) {
 /// `kill_on_drop(false)`, set before the held spawn, is the resumed child's: dropping it leaves the
 /// child running.
 ///
-/// Mutant: `resume` leaves the held spawn's forced `kill_on_drop` on.
+/// Mutant: `resume` commits the child with `true`.
 #[skuld::test]
 fn a_resumed_childs_drop_with_kill_on_drop_off_leaves_it_running() {
     use std::io::{BufRead as _, Write as _};

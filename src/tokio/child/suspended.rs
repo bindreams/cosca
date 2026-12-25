@@ -4,9 +4,10 @@
 use super::Child;
 use crate::child::drop_teardown::Torn;
 use crate::child::owned::teardown::{Disposition, LET_GO};
-use crate::child::refused_commit;
+use crate::child::spawn::failed_after_teardown;
 use crate::child::suspended::platform::{release, resolve, spawn_held, ExecWait, Hold};
 use crate::child::suspended::{exec_outcome, resume_failed, spawn_frozen, ResumeFailure};
+use crate::containment::dispatch::TeardownCaller;
 use crate::error::Error;
 use crate::identity::ProcessId;
 use crate::os_process::drive;
@@ -36,7 +37,7 @@ mod platform;
 #[derive(Debug)]
 pub struct SuspendedChild {
     child: Child,
-    /// The command's `kill_on_drop`, applied by `resume`. The child itself was made with `true`.
+    /// The command's `kill_on_drop`, which `resume` commits the child with. Until then the child is armed.
     wanted_kill_on_drop: bool,
     suspension: Suspension,
     /// The platform's `Hold`, which `release` takes.
@@ -91,7 +92,8 @@ pub(crate) async fn spawn_suspended_with_kernel<K: crate::identity::Kernel + Sen
     // Before the runtime is asked for: a refusal is the same verdict inside and outside one.
     let suspension = resolve(cmd.as_sync_mut(), mode)?;
     let policy = async_policy();
-    let ((child, hold), wanted_kill_on_drop) = on_pool(
+    let wanted_kill_on_drop = cmd.get_kill_on_drop();
+    let (child, hold) = on_pool(
         cmd.as_sync_mut(),
         "cosca::tokio::Command::spawn_suspended_with",
         move |cmd| spawn_frozen(cmd, suspension, |cmd| spawn_held(cmd, policy, kernel)),
@@ -159,7 +161,7 @@ impl SuspendedChild {
     /// Likewise when the runtime's shutdown cancels the hop (see [`spawn`](Command::spawn)'s
     /// "Runtime shutdown" for which thread drops the closure): the child's drop stands in for the
     /// teardown, and the error says so with `fate` [`ChildFate::Unknown`]. A refused disarm's child
-    /// is armed first, so the drop kills it.
+    /// is still armed, so the drop kills it.
     ///
     /// # Errors
     ///
@@ -211,32 +213,23 @@ impl SuspendedChild {
                 torn_down.map_err(dropped_instead),
             ));
         }
-        child.inner.kill_on_drop = wanted_kill_on_drop;
-        let Err(refusal) = child.inner.try_commit_kill_on_drop() else {
+        let Err(refusal) = child.inner.commit_in_place(wanted_kill_on_drop) else {
             return Ok(child);
+        };
+        // The refusal left the child armed, so a hop that the runtime's shutdown cancels, which drops this
+        // closure and the child in it, kills the child as the teardown would.
+        let tear_down = move || {
+            child
+                .inner
+                .tear_down_or_hand_back(TeardownCaller::FailedRun, Disposition::HandBack)
         };
         let torn_down = match Hop::enter(RESUME) {
             // No pool to hop to: the teardown blocks this thread, as the child's drop would, and
             // reports the fate it found.
-            Err(_) => Ok(child
-                .inner
-                .tear_down_refused_commit(crate::containment::dispatch::TeardownCaller::FailedRun)),
-            Ok(hop) => {
-                // The disarm was refused, so the job still holds the child armed, whatever the
-                // command asked for. Arm the drop too before the child moves into the hop: a hop
-                // the runtime's shutdown cancels drops its closure, and the child with it, and that
-                // drop must kill it as the teardown would.
-                child.inner.kill_on_drop = true;
-                hop.run(move || {
-                    child
-                        .inner
-                        .tear_down_refused_commit(crate::containment::dispatch::TeardownCaller::FailedRun)
-                })
-                .await
-                .map_err(dropped_instead)
-            }
+            Err(_) => Ok(tear_down()),
+            Ok(hop) => hop.run(tear_down).await.map_err(dropped_instead),
         };
-        Err(Error::from(refused_commit(refusal, behind_front, torn_down)))
+        Err(Error::from(failed_after_teardown(refusal, behind_front, torn_down)))
     }
 }
 

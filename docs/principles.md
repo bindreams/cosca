@@ -122,7 +122,7 @@ calling thread. So a resume that needs no teardown needs no runtime. Only a tear
 runtime a refused disarm is torn down on the calling thread, as the child's drop would be, and
 reports the teardown's real fate. Otherwise, with no runtime or when the runtime is shutting down and
 cancels the hop, the teardown does not run: its closure is dropped, and the child it held is dropped
-as its handle's drop does (a refused disarm's child is armed first, so the drop kills it). Only a
+as its handle's drop does (a refused disarm's child is still armed, so the drop kills it). Only a
 `spawn_blocking` call made after the shutdown began drops the closure on the calling thread; a task
 already queued is dropped by the pool's shutdown, on a pool or shutdown thread. The error says so,
 and its fate is `Unknown`, since nothing reports what the drop did.

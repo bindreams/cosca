@@ -1289,10 +1289,10 @@ impl Command {
     /// the front does not hand its own directory to the program), and it carries `report`.
     ///
     /// It carries the stdio (moved out of this command: `ResolvedStdio::File` is not `Clone`), the
-    /// containment, kill-on-drop, `close_fds`, the creation flags and the lookup policy. It leaves
-    /// the elevation request off, so spawning it cannot elevate again, and the executable, the held files
-    /// and the fd-marker suppression at their defaults: an elevation refuses a caller's `executable`, and
-    /// only a wrapper's command is given the others.
+    /// containment, `close_fds`, the creation flags and the lookup policy. It leaves the elevation request
+    /// off, so spawning it cannot elevate again, and the executable, held files and fd-marker suppression
+    /// at their defaults (an elevation refuses a caller's `executable`; only a wrapper's command is given the
+    /// other two). Kill-on-drop stays at its default too: the spawn's commit reads this command's.
     pub(crate) fn derive_for_elevation(
         &mut self,
         arguments: Option<Arguments>,
@@ -1306,7 +1306,7 @@ impl Command {
             fds: std::mem::take(&mut self.fds),
             env_ops,
             cwd,
-            kill_on_drop: self.kill_on_drop,
+            kill_on_drop: true,
             contain: self.contain,
             closes_fds: self.closes_fds,
             elevation: crate::elevation::ElevationRequest::default(),

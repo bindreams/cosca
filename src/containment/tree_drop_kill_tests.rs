@@ -191,7 +191,7 @@ fn an_unvouched_tree_is_in_the_cleanup() {
             .answering_kills([TreeKillOutcome::Ran(Err(seen_running))])
             .reaching_the_root();
         let mut child = child_with(&root, fake);
-        child.kill_on_drop = true;
+        child.armed = true;
 
         let mark = crate::log_capture::mark();
         let (fate, cleanup, handed_back) = tear_down(child);
@@ -481,7 +481,7 @@ fn a_drop_whose_walk_was_not_made_says_what_it_killed_instead() {
         );
 
         let (_root, mut child) = unwalked();
-        child.kill_on_drop = true;
+        child.armed = true;
         let (_, _, detail, _) = crate::test_child::tear_down_holding_parts(child, (), Disposition::Leave);
         let detail = detail.unwrap_or_default();
         // The report joins it to the tree's own words.

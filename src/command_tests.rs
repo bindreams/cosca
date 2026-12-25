@@ -773,7 +773,7 @@ fn read_of_invalid_utf8_behind_a_front_keeps_the_wrapper_flag() {
 }
 
 /// The command an elevated spawn runs in the caller's place carries the caller's stdio (moved out),
-/// containment, kill-on-drop, `close_fds`, creation flags and lookup policy and the report it is
+/// containment, `close_fds`, creation flags and lookup policy and the report it is
 /// given, and starts with no elevation request, executable or fd-marker suppression. Its argument source,
 /// environment and cwd are the ones passed in, not the caller's.
 ///
@@ -788,7 +788,6 @@ fn a_command_derived_for_elevation_carries_the_spawn_settings_and_nothing_else()
     cmd.stdout(Stdio::pipe_out()).expect("stdout pipe");
     cmd.current_dir("some-dir");
     cmd.contain_with(ContainMode::Strongest).nesting(Nesting::Opaque);
-    cmd.kill_on_drop(false);
     cmd.no_window();
     cmd.on_lookup_error(crate::lookup::ErrorPolicy::PASS_OVER_ANY);
     cmd.close_fds();
@@ -820,7 +819,6 @@ fn a_command_derived_for_elevation_carries_the_spawn_settings_and_nothing_else()
     assert_eq!(derived.contain_request(), cmd.contain_request());
     assert_eq!(derived.get_contain_mode(), Some(ContainMode::Strongest));
     assert_eq!(derived.get_nesting(), Nesting::Opaque);
-    assert!(!derived.get_kill_on_drop());
     assert!(derived.get_close_fds(), "the program gets the caller's close_fds");
     assert_eq!(derived.flags_request(), cmd.flags_request());
     assert!(derived.get_no_window());

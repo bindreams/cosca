@@ -1575,7 +1575,6 @@ fn an_already_elevated_spawn_leaves_the_callers_command_without_a_report() {
     let child = super::spawn_already_elevated(
         &mut cmd,
         &env,
-        true,
         crate::child::spawn::policy::SpawnPolicy::SYNC,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
     )
@@ -1616,7 +1615,6 @@ fn an_already_elevated_close_fds_spawn_runs_and_reports_itself_elevated() {
     let child = super::spawn_already_elevated(
         &mut cmd,
         &env,
-        true,
         crate::child::spawn::policy::SpawnPolicy::SYNC,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
     )
@@ -1656,7 +1654,6 @@ fn an_already_elevated_spawn_runs_in_the_completed_current_dir() {
     let child = super::spawn_already_elevated(
         &mut cmd,
         &env,
-        true,
         crate::child::spawn::policy::SpawnPolicy::SYNC,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
     )

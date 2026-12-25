@@ -344,9 +344,7 @@ fn graceful_shutdown_of_a_front_that_exits_before_its_escalation() {
 /// A failed password write to a front someone else already reaped is `Gone`, and not handed back.
 #[skuld::test]
 fn a_failed_password_write_to_a_front_someone_else_reaped_is_gone() {
-    let mut cmd = cat();
-    cmd.kill_on_drop(false);
-    let (child, stdin) = spawn_as(cmd, ElevatedVia::Wrapped(Backend::Sudo));
+    let (child, stdin) = spawn_as(cat(), ElevatedVia::Wrapped(Backend::Sudo));
     let pid = child.pid();
     drop(stdin);
     crate::test_child::wait_until_zombie(pid);

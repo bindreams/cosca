@@ -26,7 +26,7 @@ pub(crate) async fn spawn_with<K: crate::identity::Kernel + Send + 'static>(
 ) -> Result<Child, SpawnFailure> {
     let policy = async_policy();
     on_pool(cmd, "cosca::tokio::Command::spawn", move |cmd| {
-        crate::child::spawn::spawn_uncommitted(cmd, policy, kernel)?.commit_kill_on_drop()
+        crate::child::spawn::spawn_committed(cmd, policy, kernel)
     })
     .await
     .map_err(spawn_failure)?

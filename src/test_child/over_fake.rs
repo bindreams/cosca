@@ -29,11 +29,10 @@ pub(crate) fn child_over(fake: &FakeProcess) -> Child {
 
 /// [`child_over`], with the elevation `report` its spawn would have kept.
 fn child_reported(fake: &FakeProcess, report: Option<crate::elevation::ElevationReport>) -> Child {
-    Child::from_parts(
+    let mut child = Child::from_parts(
         OwnedChild::new(Box::new(fake.clone().with_pid(ABSENT_PID)), report),
         Some(ProcessId::from_parts_for_test(ABSENT_PID, Key::for_test(1))),
         BTreeMap::new(),
-        false,
         Attachment {
             tree: Tree::none(),
             #[cfg(windows)]
@@ -43,7 +42,9 @@ fn child_reported(fake: &FakeProcess, report: Option<crate::elevation::Elevation
         stop_over_a_fake(),
         #[cfg(windows)]
         Default::default(),
-    )
+    );
+    child.armed = false;
+    child
 }
 
 /// The stop of a child over a fake. Unix: the default, which sends through the fake's tables. Windows: the

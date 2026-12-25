@@ -276,7 +276,7 @@ fn a_walk_that_left_only_the_root_is_settled_by_a_root_someone_else_reaped() {
         crate::containment::dispatch::TeardownCaller::FailedRun,
         crate::child::owned::teardown::Disposition::Leave,
     );
-    child.kill_on_drop = false;
+    child.armed = false;
 
     assert_eq!(fake.signal_calls(), [crate::signal::Sig::Kill], "the walk's kill alone");
     assert_eq!(torn.fate, crate::error::ChildFate::Killed);

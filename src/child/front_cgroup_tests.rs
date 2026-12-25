@@ -1058,13 +1058,10 @@ fn cgroup_kill_tree_of_a_front_in_its_cgroup_is_accepted(#[fixture(cgroup)] _gro
 }
 
 /// A failed password write's teardown kills a front in its cgroup through the cgroup and reaps it,
-/// for the same reason, and the front reads running at every read as above. The handle opts out of
-/// the drop, whose own teardown would kill again.
+/// for the same reason, and the front reads running at every read as above.
 #[skuld::test]
 fn cgroup_a_failed_password_write_kills_a_front_through_its_cgroup(#[fixture(cgroup)] _group: &Group) {
-    let mut cmd = in_cgroup(cat());
-    cmd.kill_on_drop(false);
-    let (mut child, stdin) = spawn_as(cmd, SUDO);
+    let (mut child, stdin) = spawn_as(in_cgroup(cat()), SUDO);
     read_running_at_every_read(&mut child);
     let release = release_after_cgroup_kill(stdin);
     release.observe(child.pid());

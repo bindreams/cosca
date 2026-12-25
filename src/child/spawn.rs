@@ -48,11 +48,23 @@ pub(crate) fn spawn_with<K: crate::identity::Kernel + Send + 'static>(
     cmd: &mut Command,
     kernel: K,
 ) -> Result<Child, SpawnFailure> {
-    spawn_uncommitted(cmd, SpawnPolicy::SYNC, kernel)?.commit_kill_on_drop()
+    spawn_committed(cmd, SpawnPolicy::SYNC, kernel)
 }
 
-/// [`spawn_with`] up to the handle it returns, whose containment resource still tears the tree down
-/// on drop whatever `kill_on_drop` says. `policy` is every teardown's of the child it makes: a
+/// The spawn, sync and async: [`spawn_uncommitted`], then [`commit`](Child::commit) with the `kill_on_drop`
+/// of `cmd`.
+pub(crate) fn spawn_committed<K: crate::identity::Kernel + Send + 'static>(
+    cmd: &mut Command,
+    policy: SpawnPolicy,
+    kernel: K,
+) -> Result<Child, SpawnFailure> {
+    // Read from the caller's command: an elevation spawns a derived one.
+    let kill_on_drop = cmd.get_kill_on_drop();
+    spawn_uncommitted(cmd, policy, kernel)?.commit(kill_on_drop)
+}
+
+/// [`spawn_committed`] up to its [`commit`](Child::commit): the child is armed whatever `cmd`'s
+/// `kill_on_drop` says, so dropping it tears it down. `policy` is every teardown's of the child it makes: a
 /// failed spawn's, the handle's own, its cgroup leaf's drain, and the `Unreaped` they hand back.
 pub(crate) fn spawn_uncommitted<K: crate::identity::Kernel + Send + 'static>(
     cmd: &mut Command,
@@ -142,7 +154,6 @@ fn spawn_over(
     assert_spawn_lock_not_held();
     // Once, before the routes split (elevated or not, then the backends).
     ensure_deliverable(cmd).not_started()?;
-    let kill_on_drop = cmd.get_kill_on_drop();
     // One reading before the routes split; see `windows_raw::SpawnEnv`.
     #[cfg(windows)]
     let env = windows_raw::spawn_env(cmd).not_started()?;
@@ -157,7 +168,7 @@ fn spawn_over(
     if cmd.get_elevate() {
         #[cfg(windows)]
         {
-            return crate::elevation::windows::spawn_elevated(cmd, &env, kill_on_drop, policy, kernel);
+            return crate::elevation::windows::spawn_elevated(cmd, &env, policy, kernel);
         }
         #[cfg(unix)]
         {
@@ -172,7 +183,7 @@ fn spawn_over(
             // BackendUnavailable ONLY when the backend path is the culprit (the bad cwd of a
             // sudo, doas or pkexec yields the same kind and stays a plain Io). An already-elevated derived
             // (sanitized original) has no backend path, so it is never remapped.
-            let r = spawn_unelevated(&mut derived, kill_on_drop, policy, kernel, inherited);
+            let r = spawn_unelevated(&mut derived, policy, kernel, inherited);
             let child = match backend_path.as_deref() {
                 Some(bp) => r.map_err(|f| f.map(|e| crate::elevation::remap_derived_spawn_error(e, bp)))?,
                 None => r?,
@@ -194,7 +205,6 @@ fn spawn_over(
     }
     spawn_unelevated(
         cmd,
-        kill_on_drop,
         policy,
         kernel,
         #[cfg(unix)]
@@ -206,9 +216,8 @@ fn spawn_over(
 
 /// Finish a POSIX elevated spawn whose deferred password write returned `written`.
 ///
-/// On a failed write the child is torn down ([`Child::tear_down_refused_commit`]), a
-/// `kill_on_drop(false)` child too, since the spawn never committed. The write's failure is the error's
-/// cause.
+/// On a failed write the child is torn down: it never committed, so it is still armed. The write's
+/// failure is the error's cause.
 ///
 /// The backend has run by now, so the program may have started: a backend that needed no password
 /// runs it without reading one.
@@ -217,8 +226,15 @@ pub(crate) fn finish_elevated(child: Child, written: Result<(), Error>) -> Resul
     let Err(write_err) = written else {
         return Ok(child);
     };
+    debug_assert!(
+        child.armed,
+        "finish_elevated takes an uncommitted child, which is still armed"
+    );
     let behind_front = child.proc.tracked_kind().front().is_some();
-    let torn = child.tear_down_refused_commit(crate::containment::dispatch::TeardownCaller::FinishElevated);
+    let torn = child.tear_down_or_hand_back(
+        crate::containment::dispatch::TeardownCaller::FinishElevated,
+        crate::child::owned::teardown::Disposition::HandBack,
+    );
     Err(failed_after_the_spawn(write_err, torn, behind_front))
 }
 
@@ -260,7 +276,6 @@ fn refused_with_elevation(cmd: &Command) -> bool {
 /// On Windows `env` is the spawn's one reading, with `current_dir` completed ([`windows_raw::spawn_env`]).
 pub(crate) fn spawn_unelevated(
     cmd: &mut Command,
-    kill_on_drop: bool,
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
     #[cfg(unix)] inherited: crate::Env,
@@ -271,7 +286,6 @@ pub(crate) fn spawn_unelevated(
     let behind_front = TrackedKind::of(elevation.as_ref()).front().is_some();
     spawn_reported(
         cmd,
-        kill_on_drop,
         policy,
         elevation,
         kernel,
@@ -296,11 +310,9 @@ pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
     assert_spawn_lock_not_held();
     debug_assert!(!cmd.get_elevate(), "a held spawn is never elevated");
     ensure_deliverable(cmd).not_started()?;
-    let kill_on_drop = cmd.get_kill_on_drop();
     let elevation = cmd.elevation_report().cloned();
     spawn_reported(
         cmd,
-        kill_on_drop,
         policy,
         elevation,
         crate::identity::spawn_kernel(kernel),
@@ -364,7 +376,6 @@ impl Start for Ordinary {
 /// started as `start` says.
 fn spawn_reported<S: Start>(
     cmd: &mut Command,
-    kill_on_drop: bool,
     policy: SpawnPolicy,
     elevation: Option<crate::elevation::ElevationReport>,
     kernel: crate::identity::SpawnKernel,
@@ -394,8 +405,7 @@ fn spawn_reported<S: Start>(
     #[cfg(windows)]
     if to_raw_backend {
         // An already-elevated `close_fds()` spawn arrives here with its report.
-        return windows_raw::spawn_raw(cmd, env, fds, kill_on_drop, policy, elevation, kernel)
-            .map(|child| (child, start.unheld()));
+        return windows_raw::spawn_raw(cmd, env, fds, policy, elevation, kernel).map(|child| (child, start.unheld()));
     }
     #[cfg(unix)]
     let mut steps = in_child::InChild::default();
@@ -696,7 +706,6 @@ fn spawn_reported<S: Start>(
         owned,
         id_read,
         parent_ends,
-        kill_on_drop,
         attachment,
         policy,
         cmd.stop_action(),

@@ -87,14 +87,14 @@ impl Child {
     /// whose teardown could not end it, a refused kill or an elevation front (which is sent none), is
     /// given back too if it still runs.
     ///
-    /// Only a `kill_on_drop(false)` child is left whatever `disposition` says. The containment is
+    /// Only a disarmed child is left whatever `disposition` says. The containment is
     /// torn down as `self` drops, before this returns. On Windows a refused root kill gets the
     /// single look.
     pub(crate) fn tear_down_or_hand_back(mut self, caller: TeardownCaller, disposition: Disposition) -> Torn {
-        if !self.kill_on_drop {
+        if !self.armed {
             return Torn::left(self.fate_of_a_disarmed_child());
         }
-        self.kill_on_drop = false;
+        self.armed = false;
         let pid = self.pid();
         let remains = self.tear_down(caller, disposition);
         let unreaped = disposition.hands_back(&remains).then(|| self.into_unreaped());
@@ -106,18 +106,18 @@ impl Child {
     /// Dropped mid-teardown, the future settles as the drop does, and warns of the report.
     #[cfg(feature = "tokio")]
     pub(crate) async fn tear_down_or_hand_back_awaiting(mut self, disposition: Disposition) -> Torn {
-        if !self.kill_on_drop {
+        if !self.armed {
             return Torn::left(self.fate_of_a_disarmed_child());
         }
         // Before the waits, so the handle's own drop does nothing more if this future is dropped.
-        self.kill_on_drop = false;
+        self.armed = false;
         let pid = self.pid();
         let remains = self.tear_down_awaiting(TeardownCaller::FailedRun, disposition).await;
         let unreaped = disposition.hands_back(&remains).then(|| self.into_unreaped());
         Torn::of(pid, remains, unreaped)
     }
 
-    /// What became of a child whose teardown a `kill_on_drop(false)` leaves, from a peek at the root:
+    /// What became of a disarmed child, which a teardown leaves, from a peek at the root:
     /// an exit is the handle's to consume at its drop (`Reaped`), but where that drop consumes only
     /// an exit its own wait saw, an exit it did not see stays a zombie, dead and uncollected
     /// (`Killed`). Another's reap is `Gone`; a root that shows no exit may still run, and so may
@@ -143,14 +143,14 @@ impl Child {
 
     /// The root, as an [`Unreaped`]. `self` has already torn its containment down by dropping.
     pub(super) fn into_unreaped(mut self) -> Unreaped {
-        debug_assert!(!self.kill_on_drop, "a handed-back child is no longer killed on drop");
+        debug_assert!(!self.armed, "a handed-back child is no longer killed on drop");
         let root = self.proc.take().expect("a child handed back still holds its root");
         Unreaped::new(root, self.id, self.policy.unreaped_drop)
     }
 
     /// The armed drop: the teardown, and its one warn, as no call returns the [`Remains`], which this answers.
     pub(crate) fn tear_down_dropped(&mut self) -> Remains {
-        self.kill_on_drop = false;
+        self.armed = false;
         let remains = self.tear_down(TeardownCaller::Drop, Disposition::Leave);
         remains.warn_dropped(Disposition::Leave);
         remains

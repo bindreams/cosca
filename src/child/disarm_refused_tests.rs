@@ -11,17 +11,16 @@ use crate::error::{ChildFate, Error};
 use crate::identity::{Liveness, ProcessId};
 use crate::test_child::{expect_may_have_started_parts, held_uncontained_blocker_reporting, ExitGuard};
 
-/// A live blocker whose containment is a job that refuses `disarm`; `kill_on_drop` is the command's.
-fn refusing_child(kill_on_drop: bool) -> (Child, ExitGuard, ProcessId) {
-    refusing_child_reporting(kill_on_drop, None)
+/// A live, armed blocker whose containment is a job that refuses `disarm`.
+fn refusing_child() -> (Child, ExitGuard, ProcessId) {
+    refusing_child_reporting(None)
 }
 
 /// [`refusing_child`] spawned as the launch `report` describes.
-fn refusing_child_reporting(
-    kill_on_drop: bool,
-    report: Option<crate::elevation::ElevationReport>,
-) -> (Child, ExitGuard, ProcessId) {
-    let (mut child, stdin) = held_uncontained_blocker_reporting(kill_on_drop, report);
+fn refusing_child_reporting(report: Option<crate::elevation::ElevationReport>) -> (Child, ExitGuard, ProcessId) {
+    let (mut child, stdin) = held_uncontained_blocker_reporting(true, report);
+    // Armed whatever the commit under test does.
+    child.armed = true;
     // The job holds its root, as every job a spawn makes does.
     let job = JobHandle::create_without_set_access_for_test(&[child.process_handle()]);
     child.tree = Tree::contained(Mechanism::Job(job));
@@ -44,7 +43,7 @@ fn assert_access_denied(error: &Error) {
 /// `Ok`.
 #[skuld::test]
 fn a_refused_detach_returns_the_child_and_the_error() {
-    let (child, _exit, id) = refusing_child(true);
+    let (child, _exit, id) = refusing_child();
 
     let (child, error) = child.detach().expect_err("the disarm was refused");
 
@@ -55,10 +54,10 @@ fn a_refused_detach_returns_the_child_and_the_error() {
 
 /// The child a refused `detach` gave back is still armed: dropping it kills it.
 ///
-/// Mutant: `detach` clears `kill_on_drop` before it knows the disarm worked.
+/// Mutant: `detach` clears `armed` before it knows the disarm worked.
 #[skuld::test]
 fn the_child_a_refused_detach_gave_back_is_killed_on_drop() {
-    let (child, _exit, id) = refusing_child(true);
+    let (child, _exit, id) = refusing_child();
     let (child, _error) = child.detach().expect_err("the disarm was refused");
 
     drop(child);
@@ -66,13 +65,14 @@ fn the_child_a_refused_detach_gave_back_is_killed_on_drop() {
     assert_eq!(id.is_alive(), Liveness::Dead);
 }
 
-/// A `detach` of a child the spawn already disarmed has nothing to clear: `Ok`, and the job is not
+/// A `detach` of a child that is already disarmed has nothing to clear: `Ok`, and the job is not
 /// asked again, so a job that would refuse changes nothing.
 ///
-/// Mutant: `detach` clears the job's flag whatever `kill_on_drop` says.
+/// Mutant: `detach` clears the job's flag whatever `armed` says.
 #[skuld::test]
 fn detaching_a_child_that_is_already_disarmed_is_ok_without_asking_the_job() {
-    let (child, exit, id) = refusing_child(false);
+    let (mut child, exit, id) = refusing_child();
+    child.armed = false;
 
     child.detach().expect("the child was already disarmed");
 
@@ -87,9 +87,9 @@ fn detaching_a_child_that_is_already_disarmed_is_ok_without_asking_the_job() {
 /// child running; it hands the child back.
 #[skuld::test]
 fn a_refused_disarm_fails_a_kill_on_drop_false_spawn_and_kills_the_child() {
-    let (child, exit, id) = refusing_child(false);
+    let (child, exit, id) = refusing_child();
 
-    let failure = child.commit_kill_on_drop().expect_err("the disarm was refused");
+    let failure = child.commit(false).expect_err("the disarm was refused");
 
     let (cause, fate, handed_back) = expect_may_have_started_parts(failure.into(), exit);
     assert_access_denied(&cause);
@@ -101,15 +101,15 @@ fn a_refused_disarm_fails_a_kill_on_drop_false_spawn_and_kills_the_child() {
 /// The failed commit of a child reported as a launch that leaves no front does not say it is a
 /// front's.
 ///
-/// Mutants: `commit_kill_on_drop` sets the flag from `report.is_some()` or from
+/// Mutants: `commit` sets the flag from `report.is_some()` or from
 /// `TrackedKind::runs_as_another_user`.
 #[skuld::test]
 fn a_refused_disarm_of_a_child_without_a_front_sets_no_wrapper_flag() {
     use crate::elevation::elevation_tests::{report, VIAS_WITHOUT_A_FRONT};
     for via in VIAS_WITHOUT_A_FRONT {
-        let (child, exit, _id) = refusing_child_reporting(false, Some(report(via.clone())));
+        let (child, exit, _id) = refusing_child_reporting(Some(report(via.clone())));
 
-        let error = Error::from(child.commit_kill_on_drop().expect_err("the disarm was refused"));
+        let error = Error::from(child.commit(false).expect_err("the disarm was refused"));
 
         assert!(
             matches!(
@@ -132,9 +132,9 @@ fn a_refused_disarm_of_a_child_without_a_front_sets_no_wrapper_flag() {
 /// Mutant: the commit disarms whatever `kill_on_drop` says.
 #[skuld::test]
 fn a_kill_on_drop_spawn_is_not_disarmed() {
-    let (child, _exit, id) = refusing_child(true);
+    let (child, _exit, id) = refusing_child();
 
-    let child = child.commit_kill_on_drop().expect("nothing was asked of the job");
+    let child = child.commit(true).expect("nothing was asked of the job");
 
     assert_eq!(id.is_alive(), Liveness::Alive);
     drop(child);

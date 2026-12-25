@@ -516,16 +516,16 @@ fn a_uac_child_lends_the_handle_its_launch_returned() {
     let Ok(RunasOutcome::Launched { owned, id }) = adopted else {
         panic!("a UAC child is adopted")
     };
-    let child = crate::child::Child::from_parts(
+    let mut child = crate::child::Child::from_parts(
         owned,
         id,
         Default::default(),
-        false,
         crate::containment::Attachment::uac_elevated(),
         SpawnPolicy::SYNC,
         Default::default(),
         Default::default(),
     );
+    child.armed = false;
     let handle = HANDLE(child.as_handle().as_raw_handle());
 
     // SAFETY (all three): `child` owns the handle for the call.
