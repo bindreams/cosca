@@ -59,11 +59,9 @@ impl CtrlEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ProxyArgs {
     /// The pid of the process whose console gets the event, and the key that names it among the
-    /// processes that have had that pid (a [`ProcessIdRecord`]'s `pid` and `token`): the proxy
-    /// opens the target by both before it attaches, so a pid reissued since the caller read it is
+    /// processes that have had that pid (the two parts of its [`ProcessId`](crate::identity::ProcessId)): the
+    /// proxy opens the target by both before it attaches, so a pid reissued since the caller read it is
     /// not attached to.
-    ///
-    /// [`ProcessIdRecord`]: crate::identity::ProcessIdRecord
     pub(crate) target: u32,
     pub(crate) target_key: u64,
     pub(crate) event: CtrlEvent,
@@ -215,8 +213,6 @@ impl ProxyAnswer {
 #[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows proxy fails a step"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// The target's identity record was refused (not a missing process).
-    TargetIdentity = 1,
     /// The target could not be opened, or its identity could not be read to check it.
     OpenTarget = 2,
     /// `FreeConsole` before the attach.
@@ -245,8 +241,7 @@ pub(crate) enum Step {
 #[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows proxy fails a step"))]
 impl Step {
     /// Every step, in the order of its number.
-    pub(crate) const ALL: [Step; 12] = [
-        Step::TargetIdentity,
+    pub(crate) const ALL: [Step; 11] = [
         Step::OpenTarget,
         Step::FreeConsole,
         Step::AttachConsole,
@@ -263,7 +258,6 @@ impl Step {
     /// The step in words, as an error says where the proxy failed.
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Step::TargetIdentity => "reading the target's identity record",
             Step::OpenTarget => "opening the target or reading its identity",
             Step::FreeConsole => "FreeConsole before the attach",
             Step::AttachConsole => "AttachConsole",
@@ -281,8 +275,7 @@ impl Step {
     /// Whether the event had been generated when this step failed: only the wait after the generate.
     pub(crate) fn event_generated(self) -> bool {
         match self {
-            Step::TargetIdentity
-            | Step::OpenTarget
+            Step::OpenTarget
             | Step::FreeConsole
             | Step::AttachConsole
             | Step::ReenableCtrlC
@@ -312,7 +305,7 @@ impl Step {
 /// bit 31, 30     clear: a positive i32, and no NTSTATUS or crash status
 /// bit 29         set: the customer bit, which no system exit status sets
 /// bits 28 to 24  clear
-/// bits 23 to 17  the step's number, 1 to 12
+/// bits 23 to 17  the step's number, 2 to 12
 /// bit 16         an OS code is present
 /// bits 15 to 0   the Win32 code, 1 to 0xFFFF, or 0 when bit 16 is clear
 /// ```
