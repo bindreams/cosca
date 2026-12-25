@@ -330,7 +330,9 @@ impl KillReach {
         };
         let entries = self.outcomes.into_iter().map(|(name, outcome)| (name.pid(), outcome));
         let (root_entry, root_left) = match self.root {
-            Some((pid, outcome)) if root.is_some() => (Some((pid, Some(outcome))), None),
+            Some((pid, outcome)) if root.is_some() || red("the_sweep_could_not_ask_again") => {
+                (Some((pid, Some(outcome))), None)
+            }
             Some((pid, outcome)) => {
                 let left = outcome
                     .into_failure()
@@ -422,6 +424,11 @@ fn refusal_first(failures: impl Iterator<Item = Error>) -> Option<Error> {
     let mut left = left.into_iter();
     let first = left.next()?;
     Some(first.with_peers(left.map(Arc::new)))
+}
+
+/// RED, never merge: whether this process runs a test whose name holds `mutant`.
+pub(crate) fn red(mutant: &str) -> bool {
+    std::env::args().any(|arg| arg.contains(mutant))
 }
 
 /// Hard-kill the whole process group, then confirm the group actually came

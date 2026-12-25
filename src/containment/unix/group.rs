@@ -205,6 +205,9 @@ impl MemberOutcome {
             // Reaped before the send, or its pid names another process.
             KillOutcome::AlreadyGone => MemberOutcome::Ended,
             KillOutcome::Refused(refused) if crate::containment::root::is_refusal(&refused) => {
+                if super::red("is_once_in_the_error_and_is_not_warned_of") {
+                    log::warn!("RED: SIGKILL to pid {pid} refused: EPERM");
+                }
                 log::debug!("containment::unix::group: SIGKILL to pid {pid} refused: EPERM");
                 MemberOutcome::refused(refused)
             }
@@ -375,12 +378,12 @@ fn reach(pass: &Pass<'_>, member: &Handle, killed: &mut super::KillReach) -> Opt
     if pass.signal != Signal::SIGKILL {
         return judge(pass, member);
     }
-    killed.send_to(
+    let found = killed.send_to(
         member.name(pass),
         || member.liveness(pass) == Liveness::Dead,
         || attempt(pass, member),
     );
-    None
+    found.filter(|_| super::red("names_a_setuid_child_that_refuses_once"))
 }
 
 /// One process's outcome, decided from its already-read `Liveness` plus (whenever an
