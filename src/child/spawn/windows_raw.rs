@@ -103,12 +103,8 @@ pub(crate) fn spawn_raw(
     let cmd = &*cmd;
 
     let target = target(cmd, spawn_env).not_started()?;
-    debug_assert_no_nul_wide("program image", target.file.as_os_str());
     let long_paths = long_paths_enabled();
-    let app = api_string(&target.file, long_paths).not_started()?;
-    // On the string `CreateProcessW` is handed, which names the file whatever the caller wrote.
-    reject_batch_path(&app).not_started()?;
-    let app_name = to_wide_nul(app.as_os_str());
+    let app = ApplicationName::new(&target.file, long_paths).not_started()?;
     let mut cmdline = raw_program_and_line(cmd).not_started()?; // each token NUL-checked
     cmdline.push(0);
 
@@ -158,7 +154,7 @@ pub(crate) fn spawn_raw(
         spawn_step(
             off,
             &all_handles,
-            &app_name,
+            &app,
             &mut cmdline,
             &mut startup.si,
             &spawn_env.block,
@@ -374,6 +370,24 @@ fn spawn_env_over(
     })
 }
 
+/// The `lpApplicationName` of a spawn, NUL-terminated: a name the batch gate has passed, and never NULL.
+///
+/// `proc::create_process` takes an `Option` because it is the thin, faithful Win32 wrapper; the policy
+/// that a spawn never passes NULL lives here. See [`target`] for why NULL is a security boundary and not
+/// a convenience.
+struct ApplicationName(Vec<u16>);
+
+impl ApplicationName {
+    /// The name `CreateProcessW` is handed for `file`, the program [`target`] found. The gate judges that
+    /// string, which names the file whatever the caller wrote.
+    fn new(file: &Path, long_paths: bool) -> Result<Self, Error> {
+        debug_assert_no_nul_wide("program image", file.as_os_str());
+        let name = api_string(file, long_paths)?;
+        reject_batch_path(&name)?;
+        Ok(Self(to_wide_nul(name.as_os_str())))
+    }
+}
+
 /// Mark each listed handle inheritable, then spawn. Returns a Result WITHOUT `?`-ing so the caller
 /// can close the child ends + attribute list before releasing the spawn lock on either arm.
 // `CreateProcessW`'s own parameter list, plus the request its failure is classified against.
@@ -385,7 +399,7 @@ fn spawn_env_over(
 fn spawn_step(
     off: &proc::ErrorBoxOff,
     handles: &[HANDLE],
-    app: &[u16],
+    app: &ApplicationName,
     cmdline: &mut [u16],
     si: &mut STARTUPINFOEXW,
     env: &[u16],
@@ -403,13 +417,9 @@ fn spawn_step(
     }
     // Only the syscall's own Result is classified — the inherit loop above stays outside, since
     // an access-denied from `SetHandleInformation` is not a breakaway denial.
-    // `Some`, never `None`: `app` is non-optional here precisely so a NULL `lpApplicationName`
-    // cannot be expressed at this layer. `proc::create_process` keeps the `Option` because it is
-    // the thin, faithful Win32 wrapper; the policy that a spawn never passes NULL lives here.
-    // See [`target`] for why NULL is a security boundary and not a convenience. `env` is
-    // non-optional for the same reason: a NULL block would give the child this process's
+    // `env` is non-optional as `app` is: a NULL block would give the child this process's
     // environment as of NOW, not the snapshot its image was resolved against.
-    proc::create_process(off, Some(app), cmdline, si, Some(env), cwd, flags)
+    proc::create_process(off, Some(&app.0), cmdline, si, Some(env), cwd, flags)
         .map_err(|e| crate::command::flags::classify_spawn_syscall_error(e, request))
 }
 
@@ -435,7 +445,7 @@ fn spawn_step(
 /// - neither setter — [`program_token`] supplies `argv[0]` or the command line's first token, and THAT
 ///   is looked up as `Search` is.
 ///
-/// The file may be a batch file: [`spawn_raw`] refuses it by [`reject_batch_path`].
+/// The file may be a batch file: [`ApplicationName::new`] refuses it.
 pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<SpawnTarget, Error> {
     let token = cmd
         .get_executable()
