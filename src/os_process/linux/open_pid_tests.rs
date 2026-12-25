@@ -1,14 +1,15 @@
 //! Tests for `open_pid_with`: the process holding a pid is opened through the pidfd its identity read
 //! opens, and a read that the pid's next holder overtakes is made again.
 
-use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::fd::OwnedFd;
 
 use rustix::io::Errno;
-use rustix::process::{getpid, pidfd_open, Pid, PidfdFlags};
+use rustix::process::{pidfd_open, Pid, PidfdFlags};
 
+use super::open_tests::own_before_pidfs;
 use crate::error::Error;
 use crate::identity::stat_parse::{stat_fixture, stat_fixture_with_threads};
-use crate::identity::{FakeKernel, HolderChange, HostKernel, ProcessId};
+use crate::identity::{FakeKernel, HolderChange, HostKernel, Key, ProcessId};
 use crate::os_process::OpenFailure;
 use crate::Process;
 
@@ -17,28 +18,12 @@ fn real_pidfd(pid: u32) -> OwnedFd {
     pidfd_open(Pid::from_raw(pid as i32).expect("a live pid"), PidfdFlags::empty()).expect("the live pid's pidfd")
 }
 
-/// `pid`'s `stat` as the kernel gives it now.
-fn real_stat(pid: u32) -> Vec<u8> {
-    std::fs::read(format!("/proc/{pid}/stat")).expect("the live pid's stat")
-}
-
 /// [`super::open_pid_with`] of `pid` through `kernel`: the id, or the error `Process::open_pid`
 /// returns.
 fn open_pid(kernel: &FakeKernel<'_>, pid: u32) -> Result<Option<ProcessId>, Error> {
     super::open_pid_with(kernel, pid)
         .map(|opened| opened.map(|(id, _)| id))
         .map_err(OpenFailure::into_open_error)
-}
-
-/// This process on a host before Linux 6.9, whose `pidfd_open` gives its own pidfd; and the path of
-/// that pidfd's fdinfo.
-fn own_before_pidfs() -> (FakeKernel<'static>, String) {
-    let pidfd = pidfd_open(getpid(), PidfdFlags::empty()).expect("pidfd_open of this process");
-    let fdinfo = format!("thread-self/fdinfo/{}", pidfd.as_raw_fd());
-    (
-        FakeKernel::over(&HostKernel).live_without_pidfs(std::process::id(), pidfd),
-        fdinfo,
-    )
 }
 
 /// `result` is `Unassessable` with every one of `needles` in its message.
@@ -214,101 +199,63 @@ fn open_pid_answers_the_failed_inode_read_of_the_pid_opened_again_after_the_thre
     assert_eq!(one_read(&kernel), Answer::Io);
 }
 
-/// Before Linux 6.9 the `stat` the open reads the start time from is the process its pidfd names: a
-/// pid whose later `stat` reads show another start time (its holder was reaped and the number
-/// reused) opens as the holder whose `stat` came first. Mutant: "`open_pid` reads the `stat` again to
-/// prove the pidfd": the second read's start time is not the id's, and the open is `Ok(None)` while
-/// a process holds the pid.
+/// Before Linux 6.9, a pid whose two `stat` reads around the open show two start times changed holder during the
+/// read, so the read is made again and opens the new holder.
+///
+/// Mutant: the two start times are not compared (one read answers, after two `stat` reads and not four).
 #[skuld::test]
-fn open_pid_before_pidfs_opens_the_holder_of_its_one_stat_read() {
+fn open_pid_before_pidfs_opens_the_next_holder_when_the_start_time_changes_during_the_read() {
     let (child, id) = crate::test_child::live_exiting_member();
     let pid = id.pid();
+    let stat = format!("{pid}/stat");
+    let next = ProcessId::from_parts_for_test(pid, Key::Ticks(crate::identity::ticks_id(pid).key().ticks() + 1));
     let kernel = FakeKernel::over(&HostKernel)
         .live_without_pidfs(pid, real_pidfd(pid))
-        .on_read_after(
-            &format!("{pid}/stat"),
-            1,
-            Ok(&crate::test_child::stat_of_a_new_owner(pid)),
-        );
-    let opened = Process::open_pid_with(kernel, pid)
-        .expect("the open is not an error")
-        .expect("a process holds the pid");
-    assert_eq!(opened.id(), crate::identity::ticks_id(pid));
-    drop(opened);
+        .on_read_after(&stat, 1, Ok(&crate::test_child::stat_of_a_new_owner(pid)));
+    let opened = open_pid(&kernel, pid).expect("the open is not an error");
+    assert_eq!(opened, Some(next));
+    assert_eq!(kernel.reads_of(&stat), 4, "the read was made again");
     crate::test_child::release_unsignalled(child);
 }
 
-/// Before Linux 6.9, a pidfd whose process is reaped while the open reads its `stat` says nothing of
-/// who holds the pid now, so the open opens the pid again: the first pidfd's fdinfo shows it reaped,
-/// and the `stat` read with it is an earlier holder's. Mutant: "a pidfd reaped during the read is
-/// `Gone`": the open is `Ok(None)` while a process holds the pid.
+/// Before Linux 6.9 the pidfd the open answers is the one opened between its two `stat` reads: only that one is
+/// shown to be of the process they are of. Each open's pidfd is a pipe of its own.
+///
+/// Mutant: the first open's pidfd is answered.
 #[skuld::test]
-fn open_pid_before_pidfs_opens_the_next_holder_when_its_pidfd_is_reaped_during_the_read() {
-    let (child, id) = crate::test_child::live_exiting_member();
-    let pid = id.pid();
-    let pidfd = real_pidfd(pid);
-    let fdinfo = format!("thread-self/fdinfo/{}", pidfd.as_raw_fd());
-    let stat = format!("{pid}/stat");
+fn open_pid_before_pidfs_answers_the_pidfd_opened_between_its_stat_reads() {
+    let (first, _first_writer) = std::io::pipe().expect("a pipe");
+    let (second, _second_writer) = std::io::pipe().expect("a pipe");
+    let second: OwnedFd = second.into();
+    let second_pipe = rustix::fs::fstat(&second).expect("fstat of a pipe").st_ino;
     let kernel = FakeKernel::over(&HostKernel)
-        .live_without_pidfs(pid, pidfd)
-        .on_read(&stat, Ok(&crate::test_child::stat_of_a_new_owner(pid)))
-        .on_read_after(&stat, 1, Ok(&real_stat(pid)))
-        .on_read(&fdinfo, Ok(b"Pid:\t-1\n"))
-        .on_read_after(&fdinfo, 1, Ok(format!("Pid:\t{pid}\n").as_bytes()));
-    let opened = Process::open_pid_with(kernel, pid)
+        .same_view()
+        .live_without_pidfs(PID, first.into())
+        .on_pidfd_open_after_reads(PID, STAT, 1, Ok(second))
+        .on_read(STAT, Ok(&stat_fixture("S", TICKS)));
+    let (id, fd) = super::open_pid_with(&kernel, PID)
+        .map_err(OpenFailure::into_open_error)
         .expect("the open is not an error")
         .expect("a process holds the pid");
-    assert_eq!(opened.id(), crate::identity::ticks_id(pid));
-    drop(opened);
-    crate::test_child::release_unsignalled(child);
+    assert_eq!(id, ProcessId::from_parts_for_test(PID, Key::Ticks(TICKS)));
+    assert_eq!(rustix::fs::fstat(&fd).expect("fstat of a pipe").st_ino, second_pipe);
 }
 
-/// Before Linux 6.9, a pidfd whose fdinfo does not show its target as the pid (another number, or
-/// `0`: not shown at all) leaves the `/proc` it was read through unproven, and an fdinfo that cannot
-/// be read leaves it unread: `Unassessable` naming why, whether the `stat` read succeeded or was
-/// refused. Mutants: "the fdinfo's number is not checked" (the open answers this process); "a
-/// refused `stat` read answers its own cause" (the last row names no namespace).
+/// Before Linux 6.9, a `/proc` of an outer pid namespace leaves the open `Unassessable` naming it, though its
+/// `stat` reads show one start time.
+///
+/// Mutant: the view is not asked (the open answers this process).
 #[skuld::test]
-fn open_pid_before_pidfs_is_unassessable_through_a_proc_its_pidfd_does_not_prove() {
-    /// An fdinfo read's answer, whether the `stat` read is refused, and what the error names.
-    type Row<'a> = (Result<Vec<u8>, i32>, bool, &'a [&'a str]);
-
-    let own = std::process::id();
-    let other = format!("numbers the target {}", own + 1);
-    let rows: [Row<'_>; 4] = [
-        (
-            Ok(format!("Pid:\t{}\n", own + 1).into_bytes()),
-            false,
-            &["outer pid namespace", &other],
-        ),
-        (
-            Ok(b"Pid:\t0\n".to_vec()),
-            false,
-            &["outer pid namespace", "numbers the target 0"],
-        ),
-        (Err(libc::EACCES), false, &["fdinfo could not be read"]),
-        (
-            Ok(format!("Pid:\t{}\n", own + 1).into_bytes()),
-            true,
-            &["outer pid namespace", &other],
-        ),
-    ];
-    for (fdinfo, stat_refused, needles) in rows {
-        let (kernel, path) = own_before_pidfs();
-        let mut kernel = kernel.on_read(&path, fdinfo.as_deref().map_err(|errno| *errno));
-        if stat_refused {
-            kernel = kernel.on_read(&format!("{own}/stat"), Err(libc::EACCES));
-        }
-        assert_unassessable(open_pid(&kernel, own), needles);
-    }
+fn open_pid_before_pidfs_is_unassessable_through_an_outer_namespaces_proc() {
+    let kernel = own_before_pidfs().diverged_view();
+    assert_unassessable(open_pid(&kernel, std::process::id()), &["outer pid namespace"]);
 }
 
 /// Before Linux 6.9, a `/proc` that cannot be opened leaves a live process's open `Unassessable`.
 /// Mutant: "an unopenable `/proc` is `Gone`": `Ok(None)`.
 #[skuld::test]
 fn open_pid_before_pidfs_of_a_live_process_through_an_unopenable_proc_is_an_error() {
-    let (kernel, _) = own_before_pidfs();
-    let kernel = kernel.open_proc_fails(Errno::MFILE);
+    let kernel = own_before_pidfs().open_proc_fails(Errno::MFILE);
     assert_unassessable(open_pid(&kernel, std::process::id()), &["/proc could not be opened"]);
 }
 
@@ -318,25 +265,11 @@ fn open_pid_before_pidfs_of_a_live_process_through_an_unopenable_proc_is_an_erro
 #[skuld::test]
 fn open_pid_before_pidfs_through_an_unopenable_proc_of_a_pid_kill_finds_free_is_gone() {
     let own = std::process::id();
-    let (kernel, _) = own_before_pidfs();
-    let kernel = kernel
+    let kernel = own_before_pidfs()
         .open_proc_fails(Errno::MFILE)
         .on_signal_probe(Pid::from_raw(own as i32).expect("a live pid"), Err(Errno::SRCH));
     let result = open_pid(&kernel, own);
     assert!(matches!(result, Ok(None)), "got {result:?}");
-}
-
-/// Before Linux 6.9, a read whose pidfd is shown reaped is made again for that, whatever its `stat`
-/// read found. Mutant: the observation is another change of holder.
-#[skuld::test]
-fn open_pid_before_pidfs_reads_again_because_its_pidfd_is_reaped() {
-    let pidfd = stand_in();
-    let fdinfo = format!("thread-self/fdinfo/{}", pidfd.as_raw_fd());
-    let kernel = FakeKernel::over(&HostKernel)
-        .live_without_pidfs(PID, pidfd)
-        .on_read(STAT, Ok(&stat_fixture("S", TICKS)))
-        .on_read(&fdinfo, Ok(b"Pid:\t-1\n"));
-    assert_eq!(one_read(&kernel), Answer::Restart(HolderChange::Reaped));
 }
 
 /// Each read the open makes again is one `debug` line that names the pid and what the read saw.
@@ -368,8 +301,11 @@ fn open_pid_logs_each_read_it_makes_again() {
 /// What a `pidfd_open` of the pid answers in a row of the table.
 #[derive(Clone, Copy, Debug)]
 enum Open {
-    /// A pidfd, which has no inode of its own (before Linux 6.9).
+    /// The pidfd of a running process, which has no inode of its own (before Linux 6.9).
     Took,
+    /// [`Took`](Open::Took), of a process that has exited. For the second open alone: no answer is of the first
+    /// one's pidfd.
+    Exited,
     /// `EINVAL` before Linux 6.9: a thread leading no group holds the pid.
     Einval,
     /// `EINVAL` on a host with pidfs: no task holds the pid.
@@ -387,7 +323,7 @@ enum Stat {
     Task,
     /// A running task with another start time.
     Other,
-    /// A task that started at `TICKS` and has exited (state `Z`): a ptraced zombie thread.
+    /// A task that started at `TICKS` and has exited (state `Z`): a zombie, or a ptraced zombie thread.
     Dead,
     /// `ESRCH`: the task the read found was released.
     Exited,
@@ -446,9 +382,10 @@ const PID: u32 = 4242;
 const STAT: &str = "4242/stat";
 const TICKS: u64 = 100;
 
-/// A descriptor to stand for a pidfd: no row reaches the process it would name.
-fn stand_in() -> OwnedFd {
-    OwnedFd::from(std::fs::File::open("/dev/null").expect("/dev/null opens"))
+/// A pipe to stand for a pidfd, and its writer: it reads as a running process's until the writer is gone.
+fn stand_in() -> (OwnedFd, std::io::PipeWriter) {
+    let (pidfd, writer) = std::io::pipe().expect("a pipe");
+    (pidfd.into(), writer)
 }
 
 /// What `stat` reads as, a hidden read failing with `hidden`.
@@ -472,37 +409,39 @@ fn kill_answer(kill: Kill) -> Result<(), Errno> {
     }
 }
 
-/// The kernel of `row` before Linux 6.9, its hidden reads failing with `hidden`.
-fn row_kernel(row: &Row, hidden: i32) -> FakeKernel<'static> {
+/// The kernel of `row` before Linux 6.9, its hidden reads failing with `hidden`, and the writers that keep the
+/// pidfds of its running processes so.
+fn row_kernel(row: &Row, hidden: i32) -> (FakeKernel<'static>, Vec<std::io::PipeWriter>) {
     let (open, first, kill, reopen, second, second_kill, _) = *row;
     let target = Pid::from_raw(PID as i32).expect("a positive pid");
+    let mut running = Vec::new();
+    let mut took = || {
+        let (pidfd, writer) = stand_in();
+        running.push(writer);
+        pidfd
+    };
     let mut kernel = crate::identity::ticks_host(std::process::id());
     kernel = match first {
         Some(Stat::NoView) => kernel.unreadable_view(),
         _ => kernel.same_view(),
     };
     kernel = match open {
-        Open::Took => {
-            let pidfd = stand_in();
-            let fdinfo = format!("thread-self/fdinfo/{}", pidfd.as_raw_fd());
-            kernel
-                .on_pidfd_open(PID, Ok(pidfd))
-                .on_pidfs_ino(PID, Ok(None))
-                .on_read(&fdinfo, Ok(format!("Pid:\t{PID}\n").as_bytes()))
-        }
+        Open::Took => kernel.on_pidfd_open(PID, Ok(took())).on_pidfs_ino(PID, Ok(None)),
+        Open::Exited => panic!("no answer is of the first open's pidfd"),
         Open::Einval => kernel.on_pidfd_open(PID, Err(Errno::INVAL)),
         Open::EinvalOnPidfs => kernel.on_pidfd_open(PID, Err(Errno::INVAL)).on_pidfs_kept(Some(true)),
         Open::Esrch => kernel.on_pidfd_open(PID, Err(Errno::SRCH)),
         Open::Emfile => kernel.on_pidfd_open(PID, Err(Errno::MFILE)),
     };
-    // The second open follows the view's one read of `self/status`. `EINVAL` is the first open's row.
-    let reopened = match reopen {
-        None | Some(Open::Einval) => None,
-        Some(Open::Took) => Some(Ok(stand_in())),
-        Some(Open::Esrch) => Some(Err(Errno::SRCH)),
-        Some(Open::Emfile) => Some(Err(Errno::MFILE)),
-        Some(Open::EinvalOnPidfs) => panic!("a host does not gain pidfs between two opens"),
-    };
+    // The second open follows the view's one read of `self/status`.
+    let reopened = reopen.map(|reopen| match reopen {
+        Open::Took => Ok(took()),
+        Open::Exited => Ok(stand_in().0),
+        Open::Einval => Err(Errno::INVAL),
+        Open::Esrch => Err(Errno::SRCH),
+        Open::Emfile => Err(Errno::MFILE),
+        Open::EinvalOnPidfs => panic!("a host does not gain pidfs between two opens"),
+    });
     if let Some(answer) = reopened {
         kernel = kernel.on_pidfd_open_after_reads(PID, "self/status", 1, answer);
     }
@@ -519,7 +458,7 @@ fn row_kernel(row: &Row, hidden: i32) -> FakeKernel<'static> {
     if let Some(kill) = second_kill {
         kernel = kernel.on_signal_probe_after_reads(target, STAT, 2, kill_answer(kill));
     }
-    kernel
+    (kernel, running)
 }
 
 /// What `open_pid` makes of one identity read of `PID` through `kernel`.
@@ -540,26 +479,26 @@ fn one_read(kernel: &FakeKernel<'_>) -> Answer {
 
 /// Before Linux 6.9, one identity read of a pid answers every combination of its opens, `stat` reads
 /// and `kill(pid, 0)` probes by one rule: it is made again only on a change of holder it observes (an
-/// `Exited` read while `kill` finds a task, a second open that takes the pid after a first refused
+/// `Exited` read while `kill` finds a task, two opens of which one takes the pid and the other refuses
 /// it, two start times); a read that finds nothing while `kill` says released is `Gone`; a read that
-/// cannot tell still makes the second open; anything else is the answer. Combinations the table
+/// cannot tell still makes the second open, and is `Gone` when the process that open's pidfd names has exited;
+/// anything else is the answer. Combinations the table
 /// leaves out are unreachable:
-/// - an open that takes the pid is followed by one `stat` read and no second open: the pidfd's fdinfo
-///   (here numbering the pid) says whether the holder changed, and it establishes no view by
-///   `self/status` (`NoView`);
 /// - an open that neither takes the pid nor refuses it with `EINVAL` before 6.9 is followed by nothing;
 /// - `kill` is asked only after a read that found nothing, never after `Task`, `Other`, `Dead` or
 ///   `Garbled`;
 /// - an `Exited` read, and any read whose `kill` says released, is followed by nothing;
-/// - a second open that does not refuse with `EINVAL` is followed by nothing;
-/// - a first read that cannot tell, then a refused second open, is followed by nothing: no second
-///   read could show a change against it;
+/// - a second open that does not answer as the first is followed by nothing;
+/// - a first read that cannot tell, then a second open that answers as the first, is followed by nothing:
+///   no second read could show a change against it;
 /// - the second read goes through the first one's view, so it is never `NoView`.
 ///
-/// Mutants: "a hidden first read is the answer" restarts no row whose second open takes the pid after
-/// a cannot-tell read; "an `ENOENT` read finds no task" restarts a task then a hidden `ENOENT` read;
+/// Mutants: "a hidden first read is the answer" restarts no row whose second open answers otherwise
+/// than the first after a cannot-tell read; "an `ENOENT` read finds no task" restarts a task then a
+/// hidden `ENOENT` read;
 /// "an `Exited` read while `kill` finds a task is no task" answers `Unassessable` for both `Exited`
-/// rows whose `kill` says held; two changes of holder swapped.
+/// rows whose `kill` says held; two changes of holder swapped; the second open's pidfd is not polled after a first
+/// read that cannot tell, or after such a second one.
 #[skuld::test]
 fn open_pid_before_pidfs_answers_each_combination_of_opens_stat_reads_and_kills() {
     use Answer as A;
@@ -574,17 +513,56 @@ fn open_pid_before_pidfs_answers_each_combination_of_opens_stat_reads_and_kills(
         (O::Esrch,         None,              None,              None,            None,              None,              A::Gone),
         (O::Emfile,        None,              None,              None,            None,              None,              A::Io),
         (O::EinvalOnPidfs, None,              None,              None,            None,              None,              A::Gone),
-        // The first open takes the pid: one read.
-        (O::Took,          Some(S::Task),     None,              None,            None,              None,              A::Opened),
+        // Took the pid, then a task.
+        (O::Took,          Some(S::Task),     None,              Some(O::Einval), None,              None,              A::Restart(H::Kind)),
+        (O::Took,          Some(S::Task),     None,              Some(O::Esrch),  None,              None,              A::Gone),
+        (O::Took,          Some(S::Task),     None,              Some(O::Emfile), None,              None,              A::Io),
+        (O::Took,          Some(S::Task),     None,              Some(O::Took),   Some(S::Task),     None,              A::Opened),
+        (O::Took,          Some(S::Task),     None,              Some(O::Took),   Some(S::Dead),     None,              A::Opened),
+        (O::Took,          Some(S::Task),     None,              Some(O::Exited), Some(S::Dead),     None,              A::Opened),
+        (O::Took,          Some(S::Dead),     None,              Some(O::Took),   Some(S::Dead),     None,              A::Opened),
+        (O::Took,          Some(S::Task),     None,              Some(O::Took),   Some(S::Other),    None,              A::Restart(H::StartTime)),
+        (O::Took,          Some(S::Task),     None,              Some(O::Exited), Some(S::Other),    None,              A::Restart(H::StartTime)),
+        (O::Took,          Some(S::Task),     None,              Some(O::Took),   Some(S::Exited),   Some(K::Released), A::Gone),
+        (O::Took,          Some(S::Task),     None,              Some(O::Took),   Some(S::Exited),   Some(K::Held),     A::Restart(H::StatReplaced)),
+        (O::Took,          Some(S::Task),     None,              Some(O::Exited), Some(S::Exited),   Some(K::Held),     A::Restart(H::StatReplaced)),
+        (O::Took,          Some(S::Task),     None,              Some(O::Took),   Some(S::Hidden),   Some(K::Released), A::Gone),
+        (O::Took,          Some(S::Task),     None,              Some(O::Took),   Some(S::Hidden),   Some(K::Held),     A::Unassessable),
+        (O::Took,          Some(S::Task),     None,              Some(O::Exited), Some(S::Hidden),   Some(K::Held),     A::Gone),
+        (O::Took,          Some(S::Task),     None,              Some(O::Took),   Some(S::Refused),  Some(K::Released), A::Gone),
+        (O::Took,          Some(S::Task),     None,              Some(O::Took),   Some(S::Refused),  Some(K::Held),     A::Unsupported),
+        (O::Took,          Some(S::Task),     None,              Some(O::Exited), Some(S::Refused),  Some(K::Held),     A::Gone),
+        (O::Took,          Some(S::Task),     None,              Some(O::Took),   Some(S::Garbled),  None,              A::Unassessable),
+        (O::Took,          Some(S::Task),     None,              Some(O::Exited), Some(S::Garbled),  None,              A::Gone),
+        // Took the pid, then no task.
         (O::Took,          Some(S::Exited),   Some(K::Released), None,            None,              None,              A::Gone),
         (O::Took,          Some(S::Exited),   Some(K::Held),     None,            None,              None,              A::Restart(H::StatReplaced)),
+        // Took the pid, then a read that cannot tell.
         (O::Took,          Some(S::Hidden),   Some(K::Released), None,            None,              None,              A::Gone),
-        (O::Took,          Some(S::Hidden),   Some(K::Held),     None,            None,              None,              A::Unassessable),
+        (O::Took,          Some(S::Hidden),   Some(K::Held),     Some(O::Einval), None,              None,              A::Restart(H::Kind)),
+        (O::Took,          Some(S::Hidden),   Some(K::Held),     Some(O::Esrch),  None,              None,              A::Gone),
+        (O::Took,          Some(S::Hidden),   Some(K::Held),     Some(O::Emfile), None,              None,              A::Io),
+        (O::Took,          Some(S::Hidden),   Some(K::Held),     Some(O::Took),   None,              None,              A::Unassessable),
+        (O::Took,          Some(S::Hidden),   Some(K::Held),     Some(O::Exited), None,              None,              A::Gone),
         (O::Took,          Some(S::Refused),  Some(K::Released), None,            None,              None,              A::Gone),
-        (O::Took,          Some(S::Refused),  Some(K::Held),     None,            None,              None,              A::Unsupported),
-        (O::Took,          Some(S::Garbled),  None,              None,            None,              None,              A::Unassessable),
+        (O::Took,          Some(S::Refused),  Some(K::Held),     Some(O::Einval), None,              None,              A::Restart(H::Kind)),
+        (O::Took,          Some(S::Refused),  Some(K::Held),     Some(O::Esrch),  None,              None,              A::Gone),
+        (O::Took,          Some(S::Refused),  Some(K::Held),     Some(O::Emfile), None,              None,              A::Io),
+        (O::Took,          Some(S::Refused),  Some(K::Held),     Some(O::Took),   None,              None,              A::Unsupported),
+        (O::Took,          Some(S::Refused),  Some(K::Held),     Some(O::Exited), None,              None,              A::Gone),
+        (O::Took,          Some(S::Garbled),  None,              Some(O::Einval), None,              None,              A::Restart(H::Kind)),
+        (O::Took,          Some(S::Garbled),  None,              Some(O::Esrch),  None,              None,              A::Gone),
+        (O::Took,          Some(S::Garbled),  None,              Some(O::Emfile), None,              None,              A::Io),
+        (O::Took,          Some(S::Garbled),  None,              Some(O::Took),   None,              None,              A::Unassessable),
+        (O::Took,          Some(S::Garbled),  None,              Some(O::Exited), None,              None,              A::Gone),
+        (O::Took,          Some(S::NoView),   Some(K::Released), None,            None,              None,              A::Gone),
+        (O::Took,          Some(S::NoView),   Some(K::Held),     Some(O::Einval), None,              None,              A::Restart(H::Kind)),
+        (O::Took,          Some(S::NoView),   Some(K::Held),     Some(O::Esrch),  None,              None,              A::Gone),
+        (O::Took,          Some(S::NoView),   Some(K::Held),     Some(O::Emfile), None,              None,              A::Io),
+        (O::Took,          Some(S::NoView),   Some(K::Held),     Some(O::Took),   None,              None,              A::Unassessable),
+        (O::Took,          Some(S::NoView),   Some(K::Held),     Some(O::Exited), None,              None,              A::Gone),
         // Refused, then a task.
-        (O::Einval,        Some(S::Task),     None,              Some(O::Took),   None,              None,              A::Restart(H::Opened)),
+        (O::Einval,        Some(S::Task),     None,              Some(O::Took),   None,              None,              A::Restart(H::Kind)),
         (O::Einval,        Some(S::Task),     None,              Some(O::Esrch),  None,              None,              A::Gone),
         (O::Einval,        Some(S::Task),     None,              Some(O::Emfile), None,              None,              A::Io),
         (O::Einval,        Some(S::Task),     None,              Some(O::Einval), Some(S::Task),     None,              A::NotLeader),
@@ -603,21 +581,21 @@ fn open_pid_before_pidfs_answers_each_combination_of_opens_stat_reads_and_kills(
         (O::Einval,        Some(S::Exited),   Some(K::Held),     None,            None,              None,              A::Restart(H::StatReplaced)),
         // Refused, then a read that cannot tell.
         (O::Einval,        Some(S::Hidden),   Some(K::Released), None,            None,              None,              A::Gone),
-        (O::Einval,        Some(S::Hidden),   Some(K::Held),     Some(O::Took),   None,              None,              A::Restart(H::Opened)),
+        (O::Einval,        Some(S::Hidden),   Some(K::Held),     Some(O::Took),   None,              None,              A::Restart(H::Kind)),
         (O::Einval,        Some(S::Hidden),   Some(K::Held),     Some(O::Esrch),  None,              None,              A::Gone),
         (O::Einval,        Some(S::Hidden),   Some(K::Held),     Some(O::Emfile), None,              None,              A::Io),
         (O::Einval,        Some(S::Hidden),   Some(K::Held),     Some(O::Einval), None,              None,              A::Unassessable),
         (O::Einval,        Some(S::Refused),  Some(K::Released), None,            None,              None,              A::Gone),
-        (O::Einval,        Some(S::Refused),  Some(K::Held),     Some(O::Took),   None,              None,              A::Restart(H::Opened)),
+        (O::Einval,        Some(S::Refused),  Some(K::Held),     Some(O::Took),   None,              None,              A::Restart(H::Kind)),
         (O::Einval,        Some(S::Refused),  Some(K::Held),     Some(O::Esrch),  None,              None,              A::Gone),
         (O::Einval,        Some(S::Refused),  Some(K::Held),     Some(O::Emfile), None,              None,              A::Io),
         (O::Einval,        Some(S::Refused),  Some(K::Held),     Some(O::Einval), None,              None,              A::Unsupported),
-        (O::Einval,        Some(S::Garbled),  None,              Some(O::Took),   None,              None,              A::Restart(H::Opened)),
+        (O::Einval,        Some(S::Garbled),  None,              Some(O::Took),   None,              None,              A::Restart(H::Kind)),
         (O::Einval,        Some(S::Garbled),  None,              Some(O::Esrch),  None,              None,              A::Gone),
         (O::Einval,        Some(S::Garbled),  None,              Some(O::Emfile), None,              None,              A::Io),
         (O::Einval,        Some(S::Garbled),  None,              Some(O::Einval), None,              None,              A::Unassessable),
         (O::Einval,        Some(S::NoView),   Some(K::Released), None,            None,              None,              A::Gone),
-        (O::Einval,        Some(S::NoView),   Some(K::Held),     Some(O::Took),   None,              None,              A::Restart(H::Opened)),
+        (O::Einval,        Some(S::NoView),   Some(K::Held),     Some(O::Took),   None,              None,              A::Restart(H::Kind)),
         (O::Einval,        Some(S::NoView),   Some(K::Held),     Some(O::Esrch),  None,              None,              A::Gone),
         (O::Einval,        Some(S::NoView),   Some(K::Held),     Some(O::Emfile), None,              None,              A::Io),
         (O::Einval,        Some(S::NoView),   Some(K::Held),     Some(O::Einval), None,              None,              A::Unassessable),
@@ -630,7 +608,8 @@ fn open_pid_before_pidfs_answers_each_combination_of_opens_stat_reads_and_kills(
             &[libc::EIO]
         };
         for &errno in hidden {
-            let got = one_read(&row_kernel(row, errno));
+            let (kernel, _running) = row_kernel(row, errno);
+            let got = one_read(&kernel);
             if got != row.6 {
                 wrong.push(format!("{row:?} (hidden as errno {errno}): {got:?}"));
             }

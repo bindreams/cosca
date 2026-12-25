@@ -33,8 +33,9 @@ pub struct Process {
 
 impl Process {
     /// Open the process `id` names. `Ok(None)`: no process has this identity (it is fully gone, or
-    /// its pid now names another process). A process that has exited but is not yet reaped, or
-    /// whose handle someone else still holds, opens as `Some` and reads [`Liveness::Dead`].
+    /// its pid now names another process). On Linux before 6.9 also a process that has exited, when
+    /// its `/proc` entry cannot be read, for whatever reason. Any other process that has exited but is
+    /// not yet reaped, or whose handle someone else still holds, opens as `Some` and reads [`Liveness::Dead`].
     ///
     /// # Errors
     ///
@@ -44,7 +45,8 @@ impl Process {
     /// - [`Error::NotThreadGroupLeader`]: on Linux, `id` names a live thread that is not its
     ///   process's leader.
     /// - [`Error::Io`]: the open failed otherwise (on Linux a failed pidfd call: `pidfd_open`, the
-    ///   pidfd's inode read, or its `poll`, named for the call below the `Io`). macOS opens no kqueue:
+    ///   pidfd's inode read, or its `poll`, named for the call below the `Io`; a `poll` that fails after a
+    ///   failed `/proc` read is in that failure's `source`). macOS opens no kqueue:
     ///   the first look at the process does ([`wait`](Self::wait)).
     pub fn open(id: ProcessId) -> Result<Option<Process>, Error> {
         Self::open_with(crate::identity::HostKernel, id)
@@ -61,9 +63,10 @@ impl Process {
     }
 
     /// [`open`](Self::open) the process holding `pid` now. `Ok(None)` if no process has the pid;
-    /// an exited but unreaped one opens as for [`open`](Self::open). Errors as for `open`: a pid
-    /// whose identity cannot be read is an `Err`, not `Ok(None)`; usually [`Error::Unassessable`],
-    /// and on Linux a refused or failed pidfd call is [`Error::Unsupported`] or [`Error::Io`].
+    /// an exited but unreaped one opens as for [`open`](Self::open), so before Linux 6.9 `Ok(None)` does not
+    /// prove the number free. Errors as for `open`: a running process whose identity cannot be read is an
+    /// `Err`, not `Ok(None)`; usually [`Error::Unassessable`], and on Linux a refused or failed pidfd call is
+    /// [`Error::Unsupported`] or [`Error::Io`].
     pub fn open_pid(pid: RawPid) -> Result<Option<Process>, Error> {
         Self::open_pid_with(crate::identity::HostKernel, pid)
     }

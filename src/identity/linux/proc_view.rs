@@ -8,17 +8,12 @@
 //! unrelated process, so what it says about `<pid>` must not be read as an answer about the
 //! caller's `<pid>`, `Gone` included.
 //!
-//! Two ways to establish that the mounted `/proc` describes a given target, each through ONE
-//! [`ProcDir`] so nothing re-resolves `/proc` by path between the check and the read:
-//!
-//! - **With a pidfd** ([`pidfd_pid_in`]): a pidfd's fdinfo `Pid:` line is printed
-//!   unconditionally, relative to the pid namespace of the procfs that printed it (`0` when the
-//!   target is not visible there, `-1` when it was reaped). Equal to the pid the caller holds
-//!   means this procfs names the target under that number.
-//! - **Without one** ([`proc_view_with`]): the `NSpid` line of `self/status`, which has one entry per
-//!   pid namespace from the procfs's down to the reader's. One entry means the same namespace.
-//!   Where `NSpid` is absent but pid namespaces exist (gVisor), the procfs's pid 1 namespace
-//!   link must name this process's own pid namespace ([`cross_check_with_init_ns`]).
+//! The mounted `/proc` is shown to be this namespace's own ([`proc_view_with`]) through ONE
+//! [`ProcDir`], so nothing re-resolves `/proc` by path between the check and the read: the `NSpid`
+//! line of `self/status`, which has one entry per pid namespace from the procfs's down to the reader's.
+//! One entry means the same namespace. Where `NSpid` is absent but pid namespaces exist (gVisor), the
+//! procfs's pid 1 namespace link must name this process's own pid namespace
+//! ([`cross_check_with_init_ns`]).
 //!
 //! [`ProcDir`] is proven procfs's root and reads only with `openat2` (Linux 5.6), so a mount
 //! placed over `/proc`, or over a file below it, after the check is refused, not read. It and
@@ -320,35 +315,6 @@ pub(crate) fn pidfd_pid_in(
         .map_err(|own| ViewUnreadable::of_failure(UNREADABLE, own))?;
     let fdinfo = utf8(bytes).map_err(|e| ViewUnreadable::new(UNREADABLE, Some(e)))?;
     parse_fdinfo_pid(&fdinfo).ok_or_else(|| ViewUnreadable::new("the pidfd's fdinfo has no parseable Pid line", None))
-}
-
-/// What a pidfd's fdinfo, read through a procfs, says of whether that procfs numbers the target as
-/// the pid the caller holds.
-#[derive(Debug)]
-pub(crate) enum Numbering {
-    /// The procfs numbers the target as the pid: its `{pid}/...` files are the target's.
-    Matches,
-    /// The target was reaped.
-    Reaped,
-}
-
-/// Whether the procfs at `dir` numbers `pidfd`'s target as `pid`, so that what it says of `pid` can be
-/// believed of the target. A target numbered otherwise (`0`: not shown there) makes the procfs an
-/// outer pid namespace's: the view is unreadable, naming the number.
-pub(crate) fn pidfd_numbers(
-    kernel: &dyn Kernel,
-    dir: &ProcDir,
-    pidfd: BorrowedFd<'_>,
-    pid: u32,
-) -> Result<Numbering, ViewUnreadable> {
-    match pidfd_pid_in(kernel, dir, pidfd)? {
-        PidfdTarget::Pid(shown) if shown == pid => Ok(Numbering::Matches),
-        PidfdTarget::Reaped => Ok(Numbering::Reaped),
-        PidfdTarget::Pid(shown) => Err(ViewUnreadable::new(
-            format!("the mounted /proc numbers the target {shown} (0 = invisible), so it is an outer pid namespace's"),
-            None,
-        )),
-    }
 }
 
 /// The `Pid:` the kernel prints for a pidfd whose target no longer has a task (`pidfd_show_fdinfo`).
