@@ -110,7 +110,14 @@ fn members_left_under_a_reused_pid_are_held_each_by_its_own_identity() {
         .0
         .expect_err("neither member could be opened");
 
-    let left_by: Vec<_> = left.members.iter().map(|member| member.id).collect();
+    let left_by: Vec<_> = left
+        .members
+        .iter()
+        .map(|member| match member {
+            super::MemberLeft::Refused { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
     assert_eq!(left_by, members.map(Some));
 }
 

@@ -3476,7 +3476,7 @@ fn a_failed_job_kill_is_a_containment_over_the_win32_error() {
         .outcome()
         .into_result()
         .expect_err("an event is not a job");
-    let [crate::containment::dispatch::MemberLeft { error, id: None }] = &left.members[..] else {
+    let [crate::containment::dispatch::MemberLeft::Other(error)] = &left.members[..] else {
         panic!("{left:?}");
     };
     assert!(matches!(error, crate::error::Error::Containment { .. }), "{error:?}");

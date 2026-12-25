@@ -331,19 +331,15 @@ fn refused(tree: &Tree, members: &[crate::identity::ProcessId]) {
     tree.settle(TreeKillOutcome::Ran(Err(Unkilled {
         members: members
             .iter()
-            .map(|&id| MemberLeft {
-                error: crate::error::Error::MemberNotKilled {
-                    pid: id.pid(),
-                    source: std::sync::Arc::new(crate::error::Error::Containment {
-                        detail: "the kill was refused".into(),
-                        source: None,
-                    }),
-                },
-                id: Some(id),
+            .map(|&id| MemberLeft::Refused {
+                id,
+                why: std::sync::Arc::new(crate::error::Error::Containment {
+                    detail: "the kill was refused".into(),
+                    source: None,
+                }),
             })
             .collect(),
         root: None,
-        process_unread: false,
     })))
     .answer
     .expect_err("the members were left");

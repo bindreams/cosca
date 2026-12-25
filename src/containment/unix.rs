@@ -52,7 +52,7 @@ use std::io;
 
 use nix::sys::signal::Signal;
 
-use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
+use crate::containment::dispatch::{MemberLeft, TreeKillOutcome, Unkilled};
 use crate::containment::drain_edge::DrainEdge;
 use crate::containment::mechanism::{Contains, Release};
 use crate::containment::root::{NotItsGroup, NumberLook, Refusal};
@@ -229,7 +229,7 @@ impl KillReach {
         let outcome = match outcome {
             TreeKillOutcome::Ran(ran) => {
                 let unkilled = ran.err().into_iter().flat_map(|unkilled| unkilled.members);
-                let mut left: Vec<Error> = unkilled.map(|member| member.error).chain(root_left).collect();
+                let mut left: Vec<Error> = unkilled.map(MemberLeft::into_error).chain(root_left).collect();
                 left.sort_by_key(|error| !matches!(error, Error::Containment { .. }));
                 let mut left = left.into_iter();
                 TreeKillOutcome::Ran(left.next().map_or(Ok(()), |first| {

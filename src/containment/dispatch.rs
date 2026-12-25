@@ -5,6 +5,7 @@ use crate::containment::mechanism::{Contains, Mechanism};
 use crate::containment::tree_kill::{Earlier, Placing};
 use crate::containment::{ContainMode, ContainRequest, Nesting, Skip, Tree};
 use crate::error::{Error, Failures};
+use crate::identity::RawPid;
 #[cfg(unix)]
 use crate::signal::RootState;
 use std::sync::Arc;
@@ -1009,27 +1010,58 @@ pub(crate) struct Unkilled {
     /// The root, when a walk left it. Only a `TreeWalk` walk can: the root's own death then settles it.
     /// Boxed so that a `Result` of an `Unkilled` stays small.
     pub(crate) root: Option<Box<Error>>,
-    /// Whether a `TreeWalk` walk met a process it could not read, which the members then name too.
-    pub(crate) process_unread: bool,
 }
 
 /// One of the [`Unkilled::members`].
 #[derive(Debug)]
-pub(crate) struct MemberLeft {
-    pub(crate) error: Error,
-    /// The member's identity, when a `TreeWalk` walk read it and its kill was refused: a later kill can
-    /// kill it again by it. `None` for one the walk could not read, and for an error that names no member.
-    pub(crate) id: Option<crate::identity::ProcessId>,
+pub(crate) enum MemberLeft {
+    /// The walk could not read the process under `pid`: it is named as not killed.
+    Unread { pid: RawPid, why: Arc<Error> },
+    /// What the process under `pid` started may not all have been found; the process itself is accounted for.
+    NotLookedBelow { pid: RawPid, why: Arc<Error> },
+    /// Read, and its kill sent nothing: held by `id` for the next kill.
+    Refused {
+        id: crate::identity::ProcessId,
+        why: Arc<Error>,
+    },
+    /// An error handed on as it is.
+    Other(Error),
 }
 
-/// With no identity.
+/// Handed on as it is, also a [`Error::MemberNotKilled`]: it says nothing of a process unread.
 impl From<Error> for MemberLeft {
     fn from(error: Error) -> MemberLeft {
-        MemberLeft { error, id: None }
+        MemberLeft::Other(error)
+    }
+}
+
+impl MemberLeft {
+    /// The error the call reports for it.
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            MemberLeft::Unread { pid, why } => Error::MemberNotKilled { pid, source: why },
+            MemberLeft::NotLookedBelow { pid, why } => Error::Unassessable {
+                detail: format!("the walk could not read pid {pid}, so whether what it started still runs is unknown"),
+                source: Some(why),
+            },
+            MemberLeft::Refused { id, why } => Error::MemberNotKilled {
+                pid: id.pid(),
+                source: why,
+            },
+            MemberLeft::Other(error) => error,
+        }
     }
 }
 
 impl Unkilled {
+    /// Whether a `TreeWalk` walk met a process it could not read, or look below: no later kill vouches for
+    /// the tree.
+    pub(crate) fn process_unread(&self) -> bool {
+        self.members
+            .iter()
+            .any(|member| matches!(member, MemberLeft::Unread { .. } | MemberLeft::NotLookedBelow { .. }))
+    }
+
     /// The first member left (a member before the root), owned. A kill that completed is not an
     /// `Unkilled`, so there is one.
     #[cfg(any(test, windows))]
@@ -1037,7 +1069,7 @@ impl Unkilled {
         self.members
             .into_iter()
             .next()
-            .map(|member| member.error)
+            .map(MemberLeft::into_error)
             .or(self.root.map(|root| *root))
             .expect("an incomplete kill left a member")
     }
@@ -1051,7 +1083,7 @@ impl Unkilled {
     /// `root_ended`: the root is not running, so a root the walk left is not left.
     pub(crate) fn unsettled(self, root_ended: bool) -> Result<(), Error> {
         let root = self.root.filter(|_| !root_ended).map(|root| *root);
-        let left = self.members.into_iter().map(|member| member.error).chain(root);
+        let left = self.members.into_iter().map(MemberLeft::into_error).chain(root);
         let (mut members, mut unnamed) = (Vec::new(), Vec::new());
         for error in left {
             if matches!(error, Error::MemberNotKilled { .. }) {
@@ -1095,7 +1127,6 @@ impl From<Error> for Unkilled {
         Unkilled {
             members: vec![error.into()],
             root: None,
-            process_unread: false,
         }
     }
 }
@@ -1644,7 +1675,7 @@ impl TreeKilled {
         // forked first. Only the answer follows the root's end.
         let running = (result.is_err() && !looked_for_no_member) || root_left.is_some();
         let root_seen_running = matches!(&result, Err(left) if left.root.is_some());
-        let process_unread = matches!(&result, Err(left) if left.process_unread);
+        let process_unread = matches!(&result, Err(left) if left.process_unread());
         let (vouching, held) = next(
             state,
             ran,
@@ -1770,7 +1801,6 @@ impl TreeKilled {
                     Unkilled {
                         members: members.into_iter().map(MemberLeft::from).collect(),
                         root: None,
-                        process_unread: false,
                     }
                     .unsettled(false),
                 )

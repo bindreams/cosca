@@ -227,16 +227,14 @@ fn a_released_tree_keeps_its_kind() {
     )));
     let left_running = || {
         TreeKillOutcome::Ran(Err(Unkilled {
-            members: vec![Error::MemberNotKilled {
+            members: vec![crate::containment::dispatch::MemberLeft::Unread {
                 pid: 8,
-                source: std::sync::Arc::new(Error::Unassessable {
+                why: std::sync::Arc::new(Error::Unassessable {
                     detail: "its identity could not be read".into(),
                     source: None,
                 }),
-            }
-            .into()],
+            }],
             root: None,
-            process_unread: true,
         }))
     };
     walk.settle(left_running()).answer.expect_err("a member is running");
