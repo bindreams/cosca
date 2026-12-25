@@ -716,7 +716,8 @@ fn a_failed_spawn_teardown_with_a_denied_terminate_reports_the_refusal_as_its_cl
             "{cleanup:?}"
         );
         assert!(
-            crate::error::said(&**cleanup.first()).starts_with(&crate::error::io_said("killing the child: ")),
+            crate::error::said(&**cleanup.first())
+                .starts_with(&crate::error::io_said(format!("killing child {}: ", owner.pid))),
             "{cleanup:?}"
         );
         let unnamed = format!("child {} could not be terminated", owner.pid);

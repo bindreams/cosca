@@ -6,7 +6,7 @@ use std::io;
 use crate::child::drop_teardown::Torn;
 use crate::child::owned::teardown::Disposition;
 use crate::child::spawn::policy::SpawnPolicy;
-use crate::child::spawn::{failed_after_teardown, SpawnFailure};
+use crate::child::spawn::{failed_after_teardown, NotStartedCause, SpawnFailure};
 use crate::child::Child;
 use crate::command::Command;
 use crate::containment::dispatch::TeardownCaller;
@@ -412,7 +412,10 @@ pub(crate) fn resume_failed(
                     fate
                 }
             };
-            return Error::from(SpawnFailure::NotStartedWithChild { cause, fate });
+            return Error::from(SpawnFailure::NotStartedWithChild {
+                cause: NotStartedCause::Other(cause),
+                fate,
+            });
         }
     };
     Error::from(failed_after_teardown(cause, behind_front, torn_down))

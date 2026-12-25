@@ -759,7 +759,8 @@ impl OwnedChild {
         disposition: Disposition,
     ) -> TeardownOutcome {
         let refused_kind = refusal_kind(&refused);
-        let mut torn = NotKilled::by(refused.in_step("killing the child")).word(
+        let step = format!("killing {}", child_named(self.pid()));
+        let mut torn = NotKilled::by(refused.in_step(&step)).word(
             self.pid(),
             LookedAt::Child,
             disposition,

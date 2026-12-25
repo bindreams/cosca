@@ -227,12 +227,10 @@ pub enum Backend {
     /// Requires Linux and polkit 121 or later (`pkexec --keep-cwd`); an older pkexec takes the flag
     /// for the program name. A spawn that would launch pkexec — `Auth::Gui`, not already root —
     /// first runs `pkexec --version` and refuses one it cannot show to be 121 or later with
-    /// [`crate::error::Error::Unsupported`]. One it cannot start fails as a launch of it does: with
-    /// [`crate::error::ElevationErrorKind::BackendUnavailable`] (source: the launch's error) when the
-    /// file is unusable, else with the error itself.
-    /// The pkexec on `PATH` is opened once, and both that
-    /// check and the launch exec the opened file (`/proc/self/fd/N`), so a pkexec replaced in
-    /// between is never run.
+    /// [`crate::error::Error::Unsupported`]. One that cannot be executed fails that check as it would
+    /// fail the launch; any other failure to ask is its own error. The pkexec on `PATH` is opened once,
+    /// and both that check and the launch exec the opened file (`/proc/self/fd/N`), so a pkexec
+    /// replaced in between is never run.
     Pkexec,
 }
 
@@ -456,70 +454,6 @@ pub(crate) fn already_elevated_report(stdio: ElevatedStdio) -> ElevationReport {
         via: ElevatedVia::AlreadyElevated,
         stripped_env: Vec::new(),
         stdio,
-    }
-}
-
-/// Whether `backend_path` is unusable as an elevation backend: missing, or (unix
-/// only) present but lacking the executable bit (cleared exec bit, `noexec` mount,
-/// SELinux denial). Non-unix has no portable executable-bit concept, so existence
-/// is the only check.
-// Reached from `remap_derived_spawn_error` on the unix sync spawn arm.
-#[cfg(unix)]
-fn backend_unusable(backend_path: &std::path::Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-
-    let Ok(cpath) = std::ffi::CString::new(backend_path.as_os_str().as_bytes()) else {
-        return true; // a NUL byte in the path can never name a real file
-    };
-    // SAFETY: `cpath` is a valid, NUL-terminated C string for the lifetime of the call.
-    unsafe { libc::faccessat(libc::AT_FDCWD, cpath.as_ptr(), libc::X_OK, libc::AT_EACCESS) != 0 }
-}
-
-// Dead on non-unix: `remap_derived_spawn_error` has no non-unix production caller.
-#[allow(
-    dead_code,
-    reason = "remap_derived_spawn_error, its only caller, has no non-unix production call site"
-)]
-#[cfg(not(unix))]
-fn backend_unusable(backend_path: &std::path::Path) -> bool {
-    !backend_path.exists()
-}
-
-/// Remap a DERIVED-backend spawn error honestly. The derived command's program IS the
-/// elevation backend, but for `sudo`, `doas` and `pkexec` it also carries the caller's
-/// `current_dir()`, and a bad one yields the same `NotFound`/`NotADirectory`/`PermissionDenied`
-/// kinds (osascript's carries none: root enters it, in the script). So only remap to
-/// `BackendUnavailable` when the backend path itself is unusable (missing, or on unix
-/// present-but-not-executable); otherwise the original `Io` survives. The remapped error names the
-/// backend path, and the underlying `io::Error` is its `source`.
-// Consumed by the unix sync spawn arm (`crate::child::spawn::spawn`); dead on non-unix,
-// where the Windows arm delegates straight to `windows::spawn_elevated`.
-#[cfg_attr(
-    not(unix),
-    allow(
-        dead_code,
-        reason = "consumed only by the unix sync spawn arm; the Windows arm delegates straight to windows::spawn_elevated"
-    )
-)]
-pub(crate) fn remap_derived_spawn_error(
-    err: crate::error::Error,
-    backend_path: &std::path::Path,
-) -> crate::error::Error {
-    use crate::error::{ElevationErrorKind, Error};
-    match err {
-        Error::Io(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory | std::io::ErrorKind::PermissionDenied
-            ) && backend_unusable(backend_path) =>
-        {
-            Error::Elevation {
-                kind: ElevationErrorKind::BackendUnavailable,
-                detail: format!("elevation backend {} could not be executed", backend_path.display()),
-                source: Some(Error::io_cause(e)),
-            }
-        }
-        other => other,
     }
 }
 

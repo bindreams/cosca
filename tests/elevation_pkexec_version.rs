@@ -6,7 +6,7 @@
 //! and names the cause.
 //!
 //! Linux only: cosca launches pkexec on Linux alone, and that pkexec is never run elsewhere is
-//! pinned by `detect_opens_and_probes_only_for_a_request_that_launches_pkexec` and the planner.
+//! pinned by `detect_opens_pkexec_only_for_a_request_that_launches_it` and the planner.
 
 #[cfg(target_os = "linux")]
 #[path = "common/mod.rs"]

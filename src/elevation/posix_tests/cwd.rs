@@ -1,6 +1,6 @@
 //! Where an elevated POSIX child runs, and the program each backend is handed for it.
 
-use super::rewrite_tests::{derived_argv, elevated_sudo_host, rewrite_on, sudo_host};
+use super::rewrite_tests::{derived_argv, elevated_sudo_host, macos_gui_host, rewrite_asking, rewrite_on, sudo_host};
 use crate::command::Command;
 use crate::elevation::elevation_tests::{found_pkexec, polkit_121};
 use crate::elevation::pkexec::PkexecVersion;
@@ -34,19 +34,13 @@ fn under(mut c: Command, backend: Backend) -> Command {
     c
 }
 
-/// A Linux host offering every CLI backend, for a request that names one; its `pkexec` is polkit
-/// 121.
+/// A Linux host offering every CLI backend, for a request that names one.
 pub(super) fn every_backend_host() -> Host {
-    with_pkexec(polkit_121())
-}
-
-/// [`every_backend_host`] with a `pkexec` whose `--version` said `version`.
-fn with_pkexec(version: PkexecVersion) -> Host {
     Host {
         available: BackendSet {
             sudo: FrontState::Found(PathBuf::from("/usr/bin/sudo")),
             doas: FrontState::Found(PathBuf::from("/usr/bin/doas")),
-            pkexec: found_pkexec(version),
+            pkexec: found_pkexec(),
             osascript: FrontState::Absent,
         },
         os: Os::Linux,
@@ -115,9 +109,11 @@ fn pkexec_gets_every_other_program_as_written() {
     }
 }
 
-/// The launch execs the very file detection pinned and probed: `/proc/self/fd/N` for the pinned
-/// descriptor, with the canonical path as `argv[0]`. The derived command holds the descriptor
+/// The version probe and the launch exec the very file detection pinned: `/proc/self/fd/N` for the
+/// pinned descriptor, with the canonical path as `argv[0]`. The derived command holds the descriptor
 /// open until it is spawned.
+///
+/// Mutants: the launch, or the probe, execs the path; the derived command does not hold the pin.
 #[skuld::test]
 fn pkexec_is_launched_through_the_pinned_descriptor() {
     use std::os::fd::AsRawFd;
@@ -127,26 +123,24 @@ fn pkexec_is_launched_through_the_pinned_descriptor() {
     };
     let pin = pkexec.pin.clone();
     let mut c = under(argv0("/opt/tool"), Backend::Pkexec);
-    let rw = rewrite_on(&mut c, &host).expect("rewrite");
+    let mut asked = None;
+    let rw = rewrite_asking(&mut c, &host, |probe| {
+        asked = probe.get_executable().cloned();
+        polkit_121()
+    })
+    .expect("rewrite");
     let derived = &rw.derived;
     assert!(
         derived_argv(&rw).contains(&"--keep-cwd".into()),
         "{:?}",
         derived_argv(&rw)
     );
-    assert_eq!(
-        derived.get_executable(),
-        Some(&crate::command::ExecutableSpec::Exact(PathBuf::from(format!(
-            "/proc/self/fd/{}",
-            pin.as_raw_fd()
-        ))))
-    );
+    let pinned = crate::command::ExecutableSpec::Exact(PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd())));
+    assert_eq!(asked, Some(pinned.clone()));
+    assert_eq!(derived.get_executable(), Some(&pinned));
     assert_eq!(derived_argv(&rw)[0], OsString::from("/usr/bin/pkexec"));
-    // An exec failure is judged on the file exec'd, not on the canonical path.
-    assert_eq!(
-        rw.backend_path.as_deref(),
-        Some(Path::new(&format!("/proc/self/fd/{}", pin.as_raw_fd())))
-    );
+    // A failed exec names the pkexec by its canonical path, as the version probe's does.
+    assert_eq!(rw.backend_path.as_deref(), Some(Path::new("/usr/bin/pkexec")));
     drop(host);
     assert!(
         std::sync::Arc::strong_count(&pin) >= 2,
@@ -179,19 +173,53 @@ fn a_pkexec_older_than_121_is_refused() {
         },
         PkexecVersion::Unparsed("polkit 122\n".into()),
     ] {
-        let host = with_pkexec(version.clone());
+        let host = every_backend_host();
         let mut in_dir = argv0("/opt/tool");
         in_dir.current_dir("/work");
         for mut c in [
             under(argv0("/opt/tool"), Backend::Pkexec),
             under(in_dir, Backend::Pkexec),
         ] {
-            match rewrite_on(&mut c, &host) {
+            match rewrite_asking(&mut c, &host, |_| version.clone()) {
                 Err(Error::Unsupported { detail, .. }) => assert!(detail.contains("121"), "{detail}"),
                 Err(other) => panic!("{version:?}: expected Unsupported, got {other}"),
                 Ok(rw) => panic!("{version:?}: accepted as {:?}", derived_argv(&rw)),
             }
         }
+    }
+}
+
+/// Only a plan that launches pkexec asks its version: one that ends in another backend, in no backend or in a
+/// refusal does not, though the host has a pkexec.
+///
+/// Mutant: the version is asked before the plan is made.
+#[skuld::test]
+fn a_plan_that_launches_no_pkexec_never_asks_its_version() {
+    let cli = every_backend_host();
+    let root = Host {
+        elevated: true,
+        ..every_backend_host()
+    };
+    let mut gui = macos_gui_host(false);
+    gui.available.pkexec = found_pkexec();
+    for (host, backend, auth, planned) in [
+        (&cli, Backend::Sudo, Auth::NonInteractive, true),
+        (&cli, Backend::Doas, Auth::NonInteractive, true),
+        (&cli, Backend::Auto, Auth::NonInteractive, true),
+        (&root, Backend::Pkexec, Auth::Gui, true),
+        (&gui, Backend::Auto, Auth::Gui, true),
+        (&cli, Backend::Pkexec, Auth::NonInteractive, false),
+    ] {
+        let case = format!("{backend:?} {auth:?}, elevated {}, on {:?}", host.elevated, host.os);
+        let mut c = argv0("/opt/tool");
+        c.elevation_backend(backend).elevation_auth(auth);
+        let mut asked = false;
+        let rewritten = rewrite_asking(&mut c, host, |_| {
+            asked = true;
+            polkit_121()
+        });
+        assert_eq!(rewritten.is_ok(), planned, "{case}: {:?}", rewritten.err());
+        assert!(!asked, "{case}: asked pkexec its version");
     }
 }
 

@@ -1,4 +1,4 @@
-use super::{Classify, SpawnFailure};
+use super::{Classify, NotStartedCause, SpawnFailure};
 use crate::child::drop_teardown::Torn;
 use crate::error::{ChildFate, Error};
 use crate::test_child::over_fake::exited_unreaped;
@@ -157,11 +157,11 @@ fn after_the_spawn_with_a_child_carries_it_with_a_running_fate() {
     }
 }
 
-/// A failure keeps its child through `map`, `behind_front` and the conversion to an `Error`.
+/// A failure keeps its child through `behind_front` and the conversion to an `Error`.
 ///
-/// Mutants: any of the three drops `unreaped`; `started` invents one.
+/// Mutants: either of the two drops `unreaped`; `started` invents one.
 #[skuld::test]
-fn a_failure_carries_its_unreaped_child_through_map_behind_front_and_from() {
+fn a_failure_carries_its_unreaped_child_through_behind_front_and_from() {
     let id = crate::identity::ProcessId::current();
     let failure = SpawnFailure::started(
         io("attach"),
@@ -169,7 +169,7 @@ fn a_failure_carries_its_unreaped_child_through_map_behind_front_and_from() {
         Some(*exited_unreaped(id)),
     )
     .with_detail(Some("child left".into()));
-    let error = Error::from(failure.map(|_| io("mapped")).behind_front());
+    let error = Error::from(failure.behind_front());
     let Error::MayHaveStarted {
         unreaped: Some(child),
         wrapper_elevated: true,
@@ -256,25 +256,43 @@ fn classify_names_not_started() {
     assert!(matches!(not, Err(SpawnFailure::NotStarted(Error::Io(_)))), "{not:?}");
 }
 
+/// `map_exec` replaces the error of a failed exec, with that error in hand, and leaves every other failure,
+/// one with the same errno before the exec and one that may have started among them.
+///
+/// Mutants: a failure before the exec is mapped; one that may have started is.
 #[skuld::test]
-fn map_keeps_the_answer_the_fate_and_the_flag() {
-    let mapped = SpawnFailure::started(io("a"), ChildFate::Killed, None)
-        .behind_front()
-        .map(|_| io("b"));
-    assert!(
-        matches!(
-            mapped,
-            SpawnFailure::MayHaveStarted {
-                ref cause,
-                fate: ChildFate::Killed,
-                wrapper_elevated: true,
-                ..
-            } if matches!(&**cause, Error::Io(e) if e.to_string() == "b")
+fn map_exec_replaces_the_error_of_a_failed_exec_alone() {
+    let os = || std::io::Error::from_raw_os_error(2);
+    let with_child = |cause| SpawnFailure::NotStartedWithChild {
+        cause,
+        fate: ChildFate::Reaped,
+    };
+    let rows = [
+        ("the exec", with_child(NotStartedCause::Exec(os())), true),
+        ("a step", with_child(NotStartedCause::Other(Error::Io(os()))), false),
+        ("no child", SpawnFailure::NotStarted(Error::Io(os())), false),
+        (
+            "may have started",
+            SpawnFailure::started(Error::Io(os()), ChildFate::Killed, None),
+            false,
         ),
-        "{mapped:?}"
-    );
-    let mapped = SpawnFailure::NotStarted(io("a")).map(|_| io("b"));
-    assert!(matches!(mapped, SpawnFailure::NotStarted(Error::Io(ref e)) if e.to_string() == "b"));
+    ];
+    for (what, failure, maps) in rows {
+        let may_have_started = matches!(failure, SpawnFailure::MayHaveStarted { .. });
+        let mut seen = None;
+        let error = Error::from(failure.map_exec(|e| {
+            seen = e.raw_os_error();
+            io("mapped")
+        }));
+        assert_eq!(seen, maps.then_some(2), "{what}");
+        assert_eq!(
+            matches!(error, Error::MayHaveStarted { .. }),
+            may_have_started,
+            "{what}: {error:?}"
+        );
+        let first = (!maps).then_some(2);
+        assert_eq!(crate::error::first_os_code(&error), first, "{what}: {error:?}");
+    }
 }
 
 /// A note on a may-have-started error with no `detail` is its `detail`; the cause is left alone.

@@ -33,7 +33,7 @@ pub(crate) fn wait_error() -> String {
 
 /// What a log line says of the refused kill, beside the clause: the error the teardown holds, through `Report`.
 pub(crate) fn refusal() -> String {
-    crate::error::io_said(format!("killing the child: {REFUSED}"))
+    crate::error::io_said(format!("killing child {PID}: {REFUSED}"))
 }
 
 /// What the teardown's kill answered.

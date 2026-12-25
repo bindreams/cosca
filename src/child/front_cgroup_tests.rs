@@ -1989,6 +1989,52 @@ fn cgroup_a_front_whose_leaf_gives_no_id_is_refused_before_its_fork(#[fixture(cg
     assert_refused_unforked_naming(result, forked, "name_to_handle_at");
 }
 
+/// On a host that cannot place a task, a refused front's error is the one report of it: nothing is logged above
+/// `debug`, whatever the mode. A child that is no front goes on in its process group, and under `BestEffort`
+/// says so in one warn; under `Strongest` a process group is no degrade.
+///
+/// Mutants: the degrade is logged before the front is refused; the child that goes on says nothing; `Strongest`
+/// warns.
+#[skuld::test]
+fn cgroup_a_host_that_places_no_task_is_reported_once(#[fixture(cgroup)] _group: &Group) {
+    crate::log_capture::install();
+    for (mode, front, warns) in [
+        (ContainMode::BestEffort, true, 0),
+        (ContainMode::Strongest, true, 0),
+        (ContainMode::BestEffort, false, 1),
+        (ContainMode::Strongest, false, 0),
+    ] {
+        let row = format!("{mode:?}, front {front}");
+        let _no_id = crate::containment::cgroup::fault::fail_cgroup_id(libc::ENOSYS);
+        let mut cmd = cat();
+        cmd.contain_with(mode);
+        cmd.stdin(Stdio::null()).expect("stdin");
+        let mark = crate::log_capture::mark();
+        if front {
+            let (result, forked) = spawn_front_noting_fork(cmd, |cmd| cmd.spawn().map(drop));
+            assert_refused_unforked_naming(result, forked, "name_to_handle_at");
+        } else {
+            let child = cmd.spawn().expect("a child that is no front goes on");
+            assert_eq!(child.containment(), Containment::ProcessGroup, "{row}");
+            assert!(child.wait().expect("wait").success(), "{row}");
+        }
+        // An empty marker is in every record.
+        let levels = crate::log_capture::levels_since(mark, "");
+        let above_debug = levels.iter().filter(|level| **level < log::Level::Debug).count();
+        assert_eq!(
+            above_debug,
+            warns,
+            "{row}: {:?}",
+            crate::log_capture::records_since(mark, "")
+        );
+        assert_eq!(
+            crate::log_capture::levels_since(mark, "degrading to a process group"),
+            vec![log::Level::Warn; warns],
+            "{row}"
+        );
+    }
+}
+
 /// A host where neither `PIDFD_GET_INFO` (absent) nor `/proc` (an outer pid namespace's) places a task
 /// refuses an elevated, cgroup-contained spawn before anything is forked. The leaf's own check finds
 /// it first, where a spawn that is not elevated gets a process group.

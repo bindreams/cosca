@@ -1252,16 +1252,17 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
                 let row = format!("{held:?}, {channel:?}, refused {refused}");
                 let want = expected(held, channel, refused);
                 let got = verdict(PID, held.outcome(), channel.progress(), kind, refused, None);
-                match (&want, &got) {
+                match (want, got) {
                     (Expected::Started, Verdict::Started) => {}
                     (Expected::NotStarted(said, errno), Verdict::NotStarted(cause)) => {
-                        let text = Report(cause).to_string();
+                        let cause = Error::from(cause);
+                        let text = Report(&cause).to_string();
                         assert!(text.contains(said), "{row}: {text}");
                         if let Some(errno) = errno {
-                            assert_eq!(first_os_code(cause), Some(*errno), "{row}: {cause:?}");
+                            assert_eq!(first_os_code(&cause), Some(errno), "{row}: {cause:?}");
                         }
                     }
-                    _ => panic!("{row}: expected {want:?}, got {got:?}"),
+                    (want, got) => panic!("{row}: expected {want:?}, got {got:?}"),
                 }
             }
         }
@@ -1284,7 +1285,7 @@ fn a_failed_walk_of_close_fds_names_the_step_and_the_call() {
             kind: super::platform::mark_kind(call),
             value: errno as u16,
         });
-        super::failed(4_000_001, failure, None)
+        Error::from(super::failed(4_000_001, failure, None))
     };
     let calls = [
         (MarkCall::Openat2, "openat2"),
@@ -1322,7 +1323,7 @@ fn a_failed_signal_reset_or_mask_block_is_named_and_an_exec_errno_stays_raw() {
     use super::fork_exec::{Failure, SpawnError};
     use crate::error::{first_os_code, Report};
 
-    let of = |failure| super::failed(4_000_001, failure, None);
+    let of = |failure| Error::from(super::failed(4_000_001, failure, None));
     let rows = [
         (
             of(Failure::Reset(libc::EPERM)),

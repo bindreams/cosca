@@ -11,7 +11,9 @@ use std::sync::Arc;
 use crate::child::owned::OwnedChild;
 #[cfg(unix)]
 pub(crate) use crate::child::spawn::failure::failed_after_the_spawn;
-pub(crate) use crate::child::spawn::failure::{after_the_spawn, failed_after_teardown, Classify, SpawnFailure};
+pub(crate) use crate::child::spawn::failure::{
+    after_the_spawn, failed_after_teardown, Classify, NotStartedCause, SpawnFailure,
+};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::Child;
 use crate::command::{Arguments, Command, EnvOp, ExecutableSpec};
@@ -172,26 +174,8 @@ fn spawn_over(
         }
         #[cfg(unix)]
         {
-            let crate::elevation::posix::PosixRewrite {
-                mut derived,
-                password_write,
-                backend_path,
-            } = crate::elevation::posix::rewrite(cmd, inherited.get("PATH")).not_started()?;
-            // A failure from here is marked as a front's by `spawn_unelevated`, from the report the
-            // derived command carries, and by `finish_elevated`, from the report the child carries.
-            // The derived program IS the backend; remap an exec failure to
-            // BackendUnavailable ONLY when the backend path is the culprit (the bad cwd of a
-            // sudo, doas or pkexec yields the same kind and stays a plain Io). An already-elevated derived
-            // (sanitized original) has no backend path, so it is never remapped.
-            let r = spawn_unelevated(&mut derived, policy, kernel, inherited);
-            let child = match backend_path.as_deref() {
-                Some(bp) => r.map_err(|f| f.map(|e| crate::elevation::remap_derived_spawn_error(e, bp)))?,
-                None => r?,
-            };
-            let written = password_write.map_or(Ok(()), |pw| pw.write_after_spawn());
-            // The child already carries the report, so a failed password write's teardown words a
-            // front's refused kill as `Unkillable`.
-            return finish_elevated(child, written);
+            let rewrite = crate::elevation::posix::rewrite(cmd, inherited.get("PATH"), policy).not_started()?;
+            return spawn_derived(rewrite, policy, kernel, inherited);
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -212,6 +196,36 @@ fn spawn_over(
         #[cfg(windows)]
         &env,
     )
+}
+
+/// Spawns the command an elevated one was rewritten to, and writes its password.
+///
+/// Its program is the backend, so a failed exec is the error
+/// [`exec_failed`](crate::elevation::posix::exec_failed) makes of it. Any other failure, a bad `current_dir`
+/// among them, is not the backend's. The command of an already elevated caller has no backend.
+#[cfg(unix)]
+pub(crate) fn spawn_derived(
+    rewrite: crate::elevation::posix::PosixRewrite,
+    policy: SpawnPolicy,
+    kernel: crate::identity::SpawnKernel,
+    inherited: crate::Env,
+) -> Result<Child, SpawnFailure> {
+    let crate::elevation::posix::PosixRewrite {
+        mut derived,
+        password_write,
+        backend_path,
+    } = rewrite;
+    // A failure from here is marked as a front's by `spawn_unelevated`, from the report the
+    // derived command carries, and by `finish_elevated`, from the report the child carries.
+    let spawned = spawn_unelevated(&mut derived, policy, kernel, inherited);
+    let child = match backend_path.as_deref() {
+        Some(backend) => spawned.map_err(|f| f.map_exec(|e| crate::elevation::posix::exec_failed(e, backend)))?,
+        None => spawned?,
+    };
+    let written = password_write.map_or(Ok(()), |pw| pw.write_after_spawn());
+    // The child already carries the report, so a failed password write's teardown words a
+    // front's refused kill as `Unkillable`.
+    finish_elevated(child, written)
 }
 
 /// Finish a POSIX elevated spawn whose deferred password write returned `written`.
@@ -508,12 +522,8 @@ fn spawn_reported<S: Start>(
         )
         .not_started()?;
         // A front this host could not place after a cgroup kill is refused before it is spawned,
-        // whichever check found it: the leaf's own, or the front's.
-        if front.is_some() {
-            if let Some(found) = prepared.unplaceable.take() {
-                return Err(crate::containment::cgroup::front_refused(found)).not_started();
-            }
-        }
+        // whichever check found it: the leaf's own, or the front's. The error is then its one report.
+        prepared.settle_unplaceable(front.is_some()).not_started()?;
         if let Some(leaf) = prepared.cgroup_leaf.as_ref().filter(|_| front.is_some()) {
             crate::containment::cgroup::front_placement(
                 &kernel,
@@ -2425,6 +2435,10 @@ mod spawn_lock_tests;
 #[cfg(all(test, unix))]
 #[path = "spawn/exact_posix_tests.rs"]
 mod exact_posix_tests;
+
+#[cfg(all(test, unix))]
+#[path = "spawn/derived_tests.rs"]
+pub(crate) mod derived_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "spawn/identity_error_tests.rs"]

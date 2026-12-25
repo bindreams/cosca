@@ -39,6 +39,23 @@ pub fn deny_pidfd_send_signal_on_this_thread(errno: i32) {
     );
 }
 
+/// Make `pidfd_send_signal` answer success and send nothing, on the calling thread and every process it forks.
+pub fn swallow_pidfd_signals_on_this_thread() {
+    // An errno of 0 is the call's success.
+    deny_syscall_on_this_thread(libc::SYS_pidfd_send_signal, 0);
+    // SAFETY: the filter answers before the kernel looks at the descriptor.
+    let answer = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            -1,
+            0,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    assert_eq!(answer, 0, "pidfd_send_signal must be swallowed");
+}
+
 /// The refusals of `pidfd_open` a host can answer, as `(errno, its name)`: `ENOSYS` before Linux
 /// 5.3, and `EPERM`, `EACCES` or `ENODEV` under a seccomp profile or LSM that blocks it.
 pub const PIDFD_OPEN_REFUSALS: [(i32, &str); 4] = [

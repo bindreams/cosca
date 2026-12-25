@@ -491,19 +491,6 @@ impl Command {
         self
     }
 
-    /// Set the executable spec directly: the POSIX elevation rewrite points its derived command
-    /// at the pinned backend binary.
-    #[cfg_attr(
-        not(unix),
-        allow(
-            dead_code,
-            reason = "a setter for the POSIX derived command, built only by the unix elevation rewrite; dead off unix"
-        )
-    )]
-    pub(crate) fn set_executable_spec(&mut self, spec: Option<ExecutableSpec>) {
-        self.executable = spec;
-    }
-
     /// Keep `file` open for as long as this command, so a path through it stays valid until the
     /// spawn.
     #[cfg_attr(

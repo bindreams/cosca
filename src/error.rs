@@ -40,8 +40,10 @@ pub enum QuoteErrorKind {
 #[non_exhaustive]
 pub enum ElevationErrorKind {
     /// The requested (or auto-detected) backend is not on PATH, or the resolved
-    /// backend could not be executed, or the search for it could not be completed (source: the
-    /// lookup's error). See also [`Backend::Auto`](crate::elevation::Backend::Auto), which can
+    /// backend could not be executed (source: the exec's error), or the search for it could not be
+    /// completed (source: the lookup's error). An exec the host had no memory, process or descriptor
+    /// for is an [`Error::Io`], and one too long for it is [`CommandTooLong`](Self::CommandTooLong).
+    /// See also [`Backend::Auto`](crate::elevation::Backend::Auto), which can
     /// leave a request open for every caller.
     #[error("no usable elevation backend is available")]
     BackendUnavailable,
@@ -90,9 +92,10 @@ pub enum ElevationErrorKind {
     /// [`wait`](crate::Unreaped::wait) or [`leak`](crate::Unreaped::leak) settles it first.
     #[error("the elevation launch could not be tracked")]
     Untracked,
-    /// The composed elevation command exceeded this host's exec argument budget
-    /// (`kern.argmax` on macOS). A property of THIS command on THIS host, not of
-    /// the platform: a shorter command, or a host with a larger budget, succeeds.
+    /// Linux and macOS: the elevation command's arguments and environment exceeded this host's exec
+    /// budget: the backend's exec failed with `E2BIG` (the source), or, on macOS, the composed
+    /// AppleScript alone is over `kern.argmax` (no source). A property of THIS command on THIS host,
+    /// not of the platform: a shorter command, or a host with a larger budget, succeeds.
     #[error("the elevation command is too long for this host")]
     CommandTooLong,
 }
@@ -1038,6 +1041,10 @@ impl std::error::Error for IoContext {
 /// payload becomes one of the same kind over `e` (forwarding its `Display` and `source()`); a bare OS
 /// error is copied exactly. std forwards both through the `Arc` and the payload, so [`Report`] prints
 /// what `e` said and a coded `io::Error` below it stays a layer: the reason it must not rebuild.
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "called only by the POSIX holders of a shared error")
+)]
 pub(crate) fn shared_io(e: &Arc<std::io::Error>) -> std::io::Error {
     match e.raw_os_error() {
         Some(code) => std::io::Error::from_raw_os_error(code),

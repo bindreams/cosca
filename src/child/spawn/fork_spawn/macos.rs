@@ -38,7 +38,7 @@ use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
 use crate::child::spawn::{
     identity_check_error, kept_without_identity, leave_child_without_id, note_group_left_running, sweep_tree,
-    Diagnosis, SpawnFailure, SpawnLockGuard, TreeSweep, Unidentified,
+    Diagnosis, NotStartedCause, SpawnFailure, SpawnLockGuard, TreeSweep, Unidentified,
 };
 use crate::containment::mechanism::FrontReach;
 use crate::containment::Prepared;
@@ -269,7 +269,17 @@ pub(in crate::child::spawn) fn start_via(
                 let owned = adopt(armed, unique, elevation);
                 return Err(not_started(owned, cause, policy));
             }
-            return Err(leave_child_without_id(pid, cause, Unidentified::NeverStarted, policy));
+            // So the cause loses no mark of a failed exec as it becomes an `Error`.
+            debug_assert!(
+                !matches!(cause, NotStartedCause::Exec(_)),
+                "a child that never sent its id did not reach its exec: the send is its first step"
+            );
+            return Err(leave_child_without_id(
+                pid,
+                cause.into(),
+                Unidentified::NeverStarted,
+                policy,
+            ));
         }
         (MoveOutcome::Failed(why), unique) => (
             why.error(),
@@ -374,13 +384,13 @@ fn swept_and_torn_down(
     failed_after_steps(cause, Failures::collect(swept), torn_down)
 }
 
-/// The error of the child `pid`, which ended before its move, from what its channel says (`progress`). A
-/// channel that cannot be read may hold why it ended, so the read's failure is the error.
-pub(super) fn ended(pid: u32, progress: io::Result<Progress>) -> Error {
+/// Why the program of the child `pid`, which ended before its move, did not start, from what its channel says
+/// (`progress`). A channel that cannot be read may hold why it ended, so the read's failure is the cause.
+pub(super) fn ended(pid: u32, progress: io::Result<Progress>) -> NotStartedCause {
     match progress {
         Ok(Progress::Failed(failure)) => failed(pid, failure, NoContext),
         Ok(_) => died_before_exec(pid),
-        Err(e) => MoveFailed::Unknown(e).error(),
+        Err(e) => NotStartedCause::Other(MoveFailed::Unknown(e).error()),
     }
 }
 

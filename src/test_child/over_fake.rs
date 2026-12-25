@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use crate::child::owned::unreaped::DropKind;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::containment::fake::FakeContains;
@@ -255,11 +256,12 @@ pub(crate) fn ended_at_the_block(writer: crate::PipeWriter) -> (block_probe::Arm
 }
 
 pub(crate) fn unreaped_over(fake: &FakeProcess, id: Option<ProcessId>) -> Unreaped {
-    Unreaped::new(
-        OwnedChild::new(Box::new(fake.clone()), None),
-        id,
-        SpawnPolicy::SYNC.unreaped_drop,
-    )
+    unreaped_dropping(fake, id, SpawnPolicy::SYNC.unreaped_drop)
+}
+
+/// [`unreaped_over`] whose drop does what `drop_kind` says.
+pub(crate) fn unreaped_dropping(fake: &FakeProcess, id: Option<ProcessId>, drop_kind: DropKind) -> Unreaped {
+    Unreaped::new(OwnedChild::new(Box::new(fake.clone()), None), id, drop_kind)
 }
 
 /// A boxed `Unreaped` over a fake that has exited, so dropping it waits for nothing.

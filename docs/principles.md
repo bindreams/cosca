@@ -67,6 +67,11 @@ Each runs through [`wait_warning`](../src/wait/teardown_warn.rs), as the armed d
 drain do on Unix: it takes the wait as an argument and warns before it if what it waits for has not
 ended within the threshold.
 
+The child an elevated spawn asks `pkexec` its version with is spawned under the same policy. If that
+spawn fails, its waits are those above; if the child's output cannot be read, its armed drop waits, and
+warns, as principle 3 says. One that cannot be killed is given up, as a dropped `Unreaped` of a tokio
+call is.
+
 What the spawn waits for on the pool is bounded by the child's own progress. An ordinary Linux
 spawn's clone completes at the child's `exec` or exit (the kernel holds the parent until then), so a
 child stopped by `SIGSTOP`, or stuck in D state, between the clone and `exec` holds the pool thread.

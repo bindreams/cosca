@@ -14,6 +14,31 @@ use crate::child::owned::teardown::HANDED_BACK;
 use crate::error::{ChildFate, Error, Failures};
 use crate::Unreaped;
 
+/// Why the program of a child that a spawn made did not start.
+#[derive(Debug)]
+pub(crate) enum NotStartedCause {
+    /// The child's exec failed.
+    #[cfg_attr(
+        windows,
+        allow(
+            dead_code,
+            reason = "only the fork-exec core has an exec apart from the child's creation"
+        )
+    )]
+    Exec(std::io::Error),
+    /// Anything else.
+    Other(Error),
+}
+
+impl From<NotStartedCause> for Error {
+    fn from(cause: NotStartedCause) -> Error {
+        match cause {
+            NotStartedCause::Exec(e) => Error::Io(e),
+            NotStartedCause::Other(e) => e,
+        }
+    }
+}
+
 /// A failed spawn's error, and whether the program could have started.
 #[derive(Debug)]
 pub(crate) enum SpawnFailure {
@@ -24,11 +49,11 @@ pub(crate) enum SpawnFailure {
     /// and Windows (a child still suspended) produce it.
     NotStartedWithChild {
         /// What failed.
-        cause: Error,
+        cause: NotStartedCause,
         /// What the failed spawn did with the child it held.
         #[cfg_attr(
             windows,
-            allow(dead_code, reason = "read by `map`, which no Windows spawn calls, and by tests")
+            allow(dead_code, reason = "read by `map_exec`, which no Windows spawn calls, and by tests")
         )]
         fate: ChildFate,
     },
@@ -134,29 +159,18 @@ impl SpawnFailure {
         }
     }
 
-    /// Applies `f` to the error, keeping the answer.
+    /// This failure with `f` applied to the error of the child's failed exec. Any other failure is as it was.
     #[cfg(any(test, unix))]
-    pub(crate) fn map(self, f: impl FnOnce(Error) -> Error) -> SpawnFailure {
+    pub(crate) fn map_exec(self, f: impl FnOnce(std::io::Error) -> Error) -> SpawnFailure {
         match self {
-            SpawnFailure::NotStarted(e) => SpawnFailure::NotStarted(f(e)),
-            SpawnFailure::NotStartedWithChild { cause, fate } => {
-                SpawnFailure::NotStartedWithChild { cause: f(cause), fate }
-            }
-            SpawnFailure::MayHaveStarted {
-                cause,
+            SpawnFailure::NotStartedWithChild {
+                cause: NotStartedCause::Exec(e),
                 fate,
-                wrapper_elevated,
-                detail,
-                unreaped,
-                cleanup,
-            } => SpawnFailure::MayHaveStarted {
-                cause: Box::new(f(*cause)),
+            } => SpawnFailure::NotStartedWithChild {
+                cause: NotStartedCause::Other(f(e)),
                 fate,
-                wrapper_elevated,
-                detail,
-                unreaped,
-                cleanup,
             },
+            other => other,
         }
     }
 
@@ -254,7 +268,10 @@ pub(crate) fn failed_attach(
             "a child that never ran has nothing to hand back, detail or clean up after the attach, and \
              its teardown's failures were said in the spawn's warn"
         );
-        return SpawnFailure::NotStartedWithChild { cause, fate: torn.fate };
+        return SpawnFailure::NotStartedWithChild {
+            cause: NotStartedCause::Other(cause),
+            fate: torn.fate,
+        };
     }
     failed_after_steps(cause, attach_cleanup, torn)
 }
@@ -297,7 +314,7 @@ impl SpawnFailure {
     #[track_caller]
     pub(crate) fn expect_not_started_with_child(self) -> (Error, ChildFate) {
         match self {
-            SpawnFailure::NotStartedWithChild { cause, fate } => (cause, fate),
+            SpawnFailure::NotStartedWithChild { cause, fate } => (cause.into(), fate),
             other => panic!("expected `not started` with a child's fate, got {other:?}"),
         }
     }
@@ -307,7 +324,7 @@ impl SpawnFailure {
     pub(crate) fn expect_not_started(self) -> Error {
         match self {
             SpawnFailure::NotStarted(e) => e,
-            SpawnFailure::NotStartedWithChild { cause, .. } => cause,
+            SpawnFailure::NotStartedWithChild { cause, .. } => cause.into(),
             SpawnFailure::MayHaveStarted { cause, fate, .. } => {
                 panic!("expected `not started`, got `may have started` ({fate:?}): {cause:?}")
             }
@@ -389,7 +406,8 @@ impl SpawnFailure {
                 );
                 error
             }
-            SpawnFailure::NotStartedWithChild { cause: error, .. } => {
+            SpawnFailure::NotStartedWithChild { cause, .. } => {
+                let error = Error::from(cause);
                 debug_assert!(
                     !matches!(error, Error::MayHaveStarted { .. }),
                     "a spawn answered both `not started` and `may have started`: {}",
