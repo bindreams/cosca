@@ -296,3 +296,124 @@ fn a_held_member_whose_descendants_cannot_be_looked_for_is_killed_and_the_tree_i
         release_with_a_signalled_root(row, child, libc::SIGKILL);
     }
 }
+
+/// Two members are held, and each process of their tree is read by up to two walks, one from each. A process that
+/// one walk could not read is unread only where the other did not read it either. A held member that is unread so
+/// still answers for its pid where its kill was refused: the send proves whose pid it is, and it is held for the
+/// next kill, which lists again. One that is gone, or that could not be opened, does not answer for the process
+/// that has its pid.
+///
+/// Mutants: a process stays unread though a walk from it was made, though the other walk found it, or though its
+/// kill was refused; a member's own failed walk counts though the other walk read it; any held member answers for
+/// the process under its pid; one that could not be opened does.
+#[skuld::test]
+fn a_process_one_walk_could_not_read_is_unread_only_where_nothing_else_read_it() {
+    /// The three processes of the tree, each the parent of the next.
+    type Tree = [ProcessId; 3];
+    struct Row {
+        name: &'static str,
+        held: fn(Tree) -> [ProcessId; 2],
+        kernel: fn(FakeKernel<'static>, ProcessId) -> FakeKernel<'static>,
+        kills_refused: bool,
+        killed: fn(Tree) -> Vec<ProcessId>,
+        /// The identity each entry of the error is held by.
+        left: fn(Tree) -> Vec<Option<ProcessId>>,
+        process_unread: bool,
+    }
+    /// The first walk to meet `id` below its root cannot open it. The walk from `id` opens nothing: it reads its
+    /// `stat`.
+    fn unopened_once(kernel: FakeKernel<'static>, id: ProcessId) -> FakeKernel<'static> {
+        kernel.refuse_next_pidfd_open(id.pid(), rustix::io::Errno::MFILE);
+        kernel
+    }
+    /// The table reads `id`'s `stat`. No later read of it can.
+    fn unread_after_the_table(kernel: FakeKernel<'static>, id: ProcessId) -> FakeKernel<'static> {
+        kernel.on_read_after(&format!("{}/stat", id.pid()), 1, Err(libc::EACCES))
+    }
+    /// The one read of `id`'s `stat` after the table's fails: with `id` held first, that of the walk from it.
+    fn unread_once_after_the_table(kernel: FakeKernel<'static>, id: ProcessId) -> FakeKernel<'static> {
+        let stat = std::fs::read(format!("/proc/{}/stat", id.pid())).expect("the live member's stat");
+        unread_after_the_table(kernel, id).on_read_after(&format!("{}/stat", id.pid()), 2, Ok(&stat))
+    }
+    let rows = [
+        Row {
+            name: "a held member that the walk from it read",
+            held: |[_, middle, lowest]| [middle, lowest],
+            kernel: unopened_once,
+            kills_refused: false,
+            killed: |[_, middle, lowest]| vec![middle, lowest],
+            left: |_| vec![],
+            process_unread: false,
+        },
+        Row {
+            name: "a process that the other walk found",
+            held: |[root, middle, _]| [root, middle],
+            kernel: unopened_once,
+            kills_refused: false,
+            killed: |tree| tree.to_vec(),
+            left: |_| vec![],
+            process_unread: false,
+        },
+        Row {
+            name: "a held member that the walk from it could not read, and the other did",
+            held: |[_, middle, lowest]| [lowest, middle],
+            kernel: unread_once_after_the_table,
+            kills_refused: false,
+            killed: |[_, middle, lowest]| vec![lowest, middle],
+            left: |_| vec![],
+            process_unread: false,
+        },
+        Row {
+            name: "a held member that neither walk read, and that refused its kill",
+            held: |[_, middle, lowest]| [lowest, middle],
+            kernel: |kernel, lowest| unopened_once(unread_once_after_the_table(kernel, lowest), lowest),
+            kills_refused: true,
+            killed: |_| vec![],
+            left: |[_, middle, lowest]| vec![Some(lowest), Some(middle)],
+            process_unread: false,
+        },
+        Row {
+            name: "a held member that nothing could read",
+            held: |[_, middle, lowest]| [lowest, middle],
+            kernel: unread_after_the_table,
+            kills_refused: false,
+            killed: |[_, middle, _]| vec![middle],
+            left: |[_, _, lowest]| vec![Some(lowest), None],
+            process_unread: true,
+        },
+        Row {
+            name: "a process under the pid of a held member that is gone",
+            held: |[_, middle, lowest]| [middle, ProcessId::from_parts_for_test(lowest.pid(), Key::for_test(1))],
+            kernel: unopened_once,
+            kills_refused: false,
+            killed: |[_, middle, _]| vec![middle],
+            left: |_| vec![None],
+            process_unread: true,
+        },
+    ];
+    for row in rows {
+        let name = row.name;
+        let mut tree = crate::test_child::foreign::tree_of(crate::test_child::TERM_IGNORING_TREE_ARGV);
+        let [middle, lowest] = tree.members[..] else {
+            panic!("{name}: the root has a child and a grandchild: {:?}", tree.members);
+        };
+        let members = [tree.process.id(), middle, lowest].map(|member| ticks_id(member.pid()));
+        let kernel = members.iter().fold(FakeKernel::over(&HostKernel), |kernel, member| {
+            kernel.live_without_pidfs(member.pid(), pidfd_of(member.pid()))
+        });
+        let kernel = (row.kernel)(kernel, members[2]);
+        let refusing = row.kills_refused.then(crate::signal::seams::refuse_kills);
+
+        let (answer, killed) = with_earlier(&kernel, (row.held)(members).map(Left::Termed).into(), Ok(()));
+
+        drop(refusing);
+        assert_eq!(killed, (row.killed)(members), "{name}: {answer:?}");
+        let left = answer.as_ref().err().map_or(&[][..], |unkilled| &unkilled.members);
+        let held_by: Vec<_> = left.iter().map(|member| member.id).collect();
+        assert_eq!(held_by, (row.left)(members), "{name}: {answer:?}");
+        let process_unread = answer.is_err_and(|unkilled| unkilled.process_unread);
+        assert_eq!(process_unread, row.process_unread, "{name}");
+        // Its wait closes the stdin first, which ends what was not killed.
+        tree.child.wait().expect("reap the root");
+    }
+}
