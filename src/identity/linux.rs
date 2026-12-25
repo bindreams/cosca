@@ -52,7 +52,7 @@ use self::refusal::FailedCall;
 use super::probe::{classify_unreadable, SignalProbe};
 use super::stat_parse::{parse_pgrp, parse_ppid, parse_starttime_jiffies, running_from_stat, Task};
 use super::{
-    log_read_again, Candidate, Existence, GroupRead, Liveness, OrderedRead, ParentRead, RawPid, Resolved, TokenKind,
+    log_read_again, Candidate, Existence, GroupRead, Liveness, OrderedRead, ParentRead, RawPid, Resolved, Session,
     UnknownCause,
 };
 use crate::error::Error;
@@ -184,23 +184,23 @@ pub(super) fn signal_says_no_such_process(kernel: &dyn Kernel, pid: RawPid) -> b
 /// What makes a Linux process: `pidfs`, the inode of its pidfd, or, below Linux 6.9 where pidfds
 /// have no inode of their own, the `starttime` ticks `/proc` shows, and which task they are of. Two ids
 /// of different kinds never compare equal.
+///
+/// The variants' names are in the stored form of an id: a rename or a new one needs another `SESSION_VERSION`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "kebab-case")
+)]
 pub(crate) enum Key {
-    Pidfs(u64),
+    Pidfs(#[cfg_attr(feature = "serde", serde(with = "super::decimal"))] u64),
     /// The `starttime` ticks of a thread group's leader.
-    Ticks(u64),
+    Ticks(#[cfg_attr(feature = "serde", serde(with = "super::decimal"))] u64),
     /// The `starttime` ticks of a thread that leads no group, which `pidfd_open` refused.
-    ThreadTicks(u64),
+    ThreadTicks(#[cfg_attr(feature = "serde", serde(with = "super::decimal"))] u64),
 }
 
 impl Key {
-    /// The value, whichever the kind.
-    pub(super) fn raw(self) -> u64 {
-        match self {
-            Key::Pidfs(v) | Key::Ticks(v) | Key::ThreadTicks(v) => v,
-        }
-    }
-
     /// The `Ticks` key of `ticks`, the start time of a `task`.
     fn of_task(task: Task, ticks: u64) -> Key {
         match task {
@@ -209,28 +209,13 @@ impl Key {
         }
     }
 
-    /// A key restored from a record's `token` of the kind the record names, which validation has
-    /// shown to be a kind this build knows. A record whose kind disagrees with its boot gives a key
-    /// of the other kind, which [`of_stat`]'s arms read as `Gone`.
-    pub(super) fn restored(token: u64, kind: Option<&TokenKind>) -> Key {
-        debug_assert!(
-            matches!(kind, Some(TokenKind::Pidfs | TokenKind::Ticks | TokenKind::ThreadTicks)),
-            "a validated record names a kind of token this build knows, not {kind:?}"
-        );
-        match kind {
-            Some(TokenKind::Pidfs) => Key::Pidfs(token),
-            Some(TokenKind::ThreadTicks) => Key::ThreadTicks(token),
-            _ => Key::Ticks(token),
+    /// Whether the number depends on the time namespace it was read in: `/proc` shows a start time as the reader's
+    /// boot time has it.
+    pub(super) fn depends_on_time_ns(self) -> bool {
+        match self {
+            Key::Ticks(_) | Key::ThreadTicks(_) => true,
+            Key::Pidfs(_) => false,
         }
-    }
-
-    /// The kind a record names for this key.
-    pub(super) fn wire_kind(self) -> Option<TokenKind> {
-        Some(match self {
-            Key::Pidfs(_) => TokenKind::Pidfs,
-            Key::Ticks(_) => TokenKind::Ticks,
-            Key::ThreadTicks(_) => TokenKind::ThreadTicks,
-        })
     }
 
     /// The `Ticks` key of `v`: this backend's default kind, for tests that run on every platform.
@@ -995,61 +980,94 @@ fn boot_time_secs() -> Option<u64> {
         .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
-// Persisted-identity session scope ====================================================
-
-use super::persist::{Scope, ScopeReadError};
-
-const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
-const PID_NS_PATH: &str = "/proc/self/ns/pid";
-
-/// This host's boot session, as the things a saved token is relative to.
-///
-/// `boot_id` scopes the token, which restarts at every boot (the jiffy counter, the pidfs inode
-/// counter); the `/proc/self/ns/pid` inode scopes the PID, because a container shares the host's
-/// `boot_id` (it is not namespaced) while numbering its processes independently. Either alone
-/// would let a saved token be compared against an unrelated process.
-///
-/// Both reads are of the caller's own `/proc` entries, which no `hidepid` mount hides from the
-/// task itself; a failure there means `/proc` is not mounted at all.
-pub(super) fn session_scope() -> Result<Scope, ScopeReadError> {
-    session_scope_at(std::path::Path::new(BOOT_ID_PATH), std::path::Path::new(PID_NS_PATH))
+/// Whether a `ProcessId` can have `pid`. Not whether it may be signalled: the send decides that. An open by pid
+/// takes neither 0 nor a number above `i32::MAX`.
+#[cfg(any(feature = "serde", test))]
+pub(super) fn can_be_held(pid: RawPid) -> bool {
+    super::probe::signal_target(pid).is_some()
 }
 
-/// [`session_scope`] with the two `/proc` paths as parameters, so a test can point them at paths
-/// that really do not exist and exercise the failure without mocking a syscall.
-pub(super) fn session_scope_at(
-    boot_id_path: &std::path::Path,
-    pid_ns_path: &std::path::Path,
-) -> Result<Scope, ScopeReadError> {
-    use std::os::unix::fs::MetadataExt;
+// The current session =====
 
-    let boot_id = std::fs::read_to_string(boot_id_path).map_err(|source| ScopeReadError {
-        path: boot_id_path.display().to_string(),
-        source,
-    })?;
-    // Trimmed: the kernel appends a newline, and an untrimmed value would never match a
-    // record written by anything else that reads this file.
-    let boot_id = boot_id.trim();
-    // A BLANK value is refused, not stored. A container runtime that masks this file by
-    // bind-mounting /dev/null over it makes the read SUCCEED and return "", which would be
-    // stored as `Some("")` and then compare equal to the next boot's `Some("")` — silently
-    // turning the boot-session check into a no-op, which is the exact aliasing this record
-    // exists to prevent. Failing here surfaces it as `ScopeUnreadable` instead.
-    if boot_id.is_empty() {
-        return Err(ScopeReadError {
-            path: boot_id_path.display().to_string(),
-            source: std::io::Error::new(std::io::ErrorKind::InvalidData, "boot_id is empty"),
-        });
-    }
-    let pid_ns = std::fs::metadata(pid_ns_path)
-        .map_err(|source| ScopeReadError {
-            path: pid_ns_path.display().to_string(),
-            source,
-        })?
+pub(super) const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
+pub(super) const PID_NS_PATH: &str = "/proc/thread-self/ns/pid";
+pub(super) const TIME_NS_PATH: &str = "/proc/thread-self/ns/time";
+
+/// The boot scopes the key, since the pidfs inodes and the clock ticks both start over with it. The pid namespace
+/// scopes the pid, since a container numbers its processes itself, and most have the host's boot id. The time
+/// namespace scopes a start time, since the namespace shifts the boot time it is counted from.
+///
+/// The namespaces are the calling thread's: `/proc/self` shows the leader thread's, which go when that thread
+/// exits, although others run on. No `hidepid` mount hides a task's own `/proc` entries from it.
+pub(super) fn session() -> Result<Session, Error> {
+    session_at(BOOT_ID_PATH.as_ref(), PID_NS_PATH.as_ref(), TIME_NS_PATH.as_ref())
+}
+
+/// [`session`] over the files named, so that a test can name one that does not exist.
+pub(super) fn session_at(
+    boot_id: &std::path::Path,
+    pid_ns: &std::path::Path,
+    time_ns: &std::path::Path,
+) -> Result<Session, Error> {
+    use super::session::unreadable;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let booted = booted_at(boot_id).map_err(|e| unreadable(boot_id.display(), e))?;
+    let pid_ns = std::fs::metadata(pid_ns)
+        .map_err(|e| unreadable(pid_ns.display(), e))?
         .ino();
-    Ok(Scope {
-        boot_id: Some(boot_id.to_owned()),
+    let time_ns = match std::fs::metadata(time_ns) {
+        Ok(file) => Some(file.ino()),
+        // A kernel without time namespaces (before 5.6, or built without them).
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(unreadable(time_ns.display(), e)),
+    };
+    Ok(Session {
         pid_ns: Some(pid_ns),
+        time_ns,
+        ..booted
+    })
+}
+
+/// A session with only the boot id in the file at `path`: its `boot` if that is the kernel's own file, which is on
+/// procfs, and its `mounted_boot` if it is one mounted over that, which is on the filesystem it came from. Both are
+/// asked of one open file.
+fn booted_at(path: &std::path::Path) -> std::io::Result<Session> {
+    use std::io::{Read as _, Seek as _};
+
+    let mut file = std::fs::File::open(path)?;
+    let mut read = || -> std::io::Result<String> {
+        let mut id = String::new();
+        file.rewind()?;
+        file.read_to_string(&mut id)?;
+        Ok(id)
+    };
+    let id = read()?;
+    // A container runtime can bind `/dev/null` over the file.
+    let Some(boot_id) = super::session::boot_id(&id) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the file is empty",
+        ));
+    };
+    // `uuid`, beside `boot_id` on procfs, gives another id at each read. Mounted over it, it names no boot.
+    if read()? != id {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the file gives another id at each read",
+        ));
+    }
+    let id = Some(boot_id.to_owned());
+    Ok(if rustix::fs::fstatfs(&file)?.f_type == rustix::fs::PROC_SUPER_MAGIC {
+        Session {
+            boot: id,
+            ..Session::unscoped()
+        }
+    } else {
+        Session {
+            mounted_boot: id,
+            ..Session::unscoped()
+        }
     })
 }
 

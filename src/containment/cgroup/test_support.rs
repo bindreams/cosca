@@ -534,6 +534,23 @@ impl FakeLeaf {
     }
 }
 
+/// The containment `prepare` makes of a root spawned as `mode` says, with `leaf` as its cgroup leaf. `None` is an
+/// uncontained spawn's.
+#[cfg(target_os = "linux")]
+pub(crate) fn prepared(
+    mode: Option<crate::ContainMode>,
+    leaf: Option<crate::containment::cgroup::CgroupLeaf>,
+) -> crate::containment::Prepared {
+    crate::containment::Prepared {
+        mode,
+        is_root: mode.is_some(),
+        cgroup_leaf: leaf,
+        unplaceable: None,
+        front: false,
+        kernel: crate::identity::spawn_kernel(crate::identity::HostKernel),
+    }
+}
+
 /// Writes another party's freeze to `leaf`, and returns once every member is frozen.
 #[cfg(target_os = "linux")]
 pub(crate) fn freeze_as_another_party(leaf: &crate::containment::cgroup::CgroupLeaf) {

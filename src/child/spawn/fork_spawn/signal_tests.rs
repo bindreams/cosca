@@ -12,6 +12,7 @@ use crate::child::spawn::fork_exec::fork_exec_tests::signals::{
 use crate::child::spawn::fork_exec::fork_exec_tests::{signal_mask, STATUS_DUMP_SCRIPT};
 use crate::child::spawn::hold::hold_tests::{require_syscall_readable, POLLS};
 use crate::child::spawn::program::Program;
+use crate::containment::cgroup::test_support::prepared;
 use crate::os_process::linux::fork::{fork_with_pidfd, ForkFn};
 use crate::test_own_process::{own_process, test_path};
 use crate::test_support::blocked_in;
@@ -130,7 +131,7 @@ fn start_held_and_release(fork: ForkFn, program: &Program) -> Started {
 
 /// Starts `program` as an ordinary spawn does, through `fork`.
 fn start_ordinary(fork: ForkFn, program: &Program) -> Started {
-    start_of(fork, program, None, false).unwrap_or_else(|failure| panic!("the spawn failed: {failure:?}"))
+    start_of(fork, program, &mut prepared(None, None)).unwrap_or_else(|failure| panic!("the spawn failed: {failure:?}"))
 }
 
 /// A stop signal this process catches does not stop a held child: the spawn returns it held, and its program
@@ -250,8 +251,7 @@ fn a_caught_terminating_signal_ends_an_ordinary_spawns_child_unrun() {
     let spawned = start_of(
         fork_raising::<{ libc::SIGTERM }>,
         &program_of("/bin/true", &["true"]),
-        None,
-        false,
+        &mut prepared(None, None),
     );
 
     assert!(!ran_in_a_child(&caught), "the child ran this process's handler");

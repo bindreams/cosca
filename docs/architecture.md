@@ -219,18 +219,25 @@ In order:
      (`OsChild::kill_refusal`) and whether a wait may fail (`OsChild::wait_may_fail`). On Linux and
      macOS a kill may be refused for any reason (`KillRefusal::Any`) and a wait may fail; on Windows a
      handle with `PROCESS_TERMINATE` is never refused a kill, and a wait on a child's handle does not
-     fail. Which rights a handle has is read from the handle, whoever opened it (`handle_rights`). Together they make the `Expect` that `warn_teardown`, which logs the teardown's warn,
-     asserts. No spawn starts a background reaping thread.
+     fail. Which rights a handle has is read from the handle, whoever opened it (`handle_rights`).
+     Together they make the `Expect` that `assert_contract` asserts of each teardown. No spawn starts a
+     background reaping thread.
      `Settlement` is the one
      classification of what a wait or look answered (the fate, and a clause for every answer: a
      child left uncollected has only a warn, so no clause of one can be built at another level);
      the teardowns and
-     `Unreaped` all ask it. A teardown that cannot end a child, a
+     `Unreaped` all ask it. A teardown logs nothing above `debug`: it answers `Remains` (the fate, the
+     failures, a `detail` of what those two do not say, and the one-line `report`). A call that returns an error
+     puts the first three there; whoever drops the answer (a `Drop`, a call whose future was dropped, a
+     not-started error, which has no place for them) warns of the report. Two warns of a failed call remain
+     beside its error: the macOS fd marker's sweep warns of each process it could not read or signal,
+     and a cgroup leaf warns when it is left behind, or when a kill that its own drop made is refused.
+     A teardown that cannot end a child, a
      refused kill or a running elevation front, hands it back as `Unreaped`, in
      `Error::MayHaveStarted`: the Linux and macOS spawns do; the
      `Command::{status, output, read}` do through `Child::tear_down_or_hand_back` (awaited, for the
      async ones), as does a failed password write (`finish_elevated`). The Windows
-     `kill_on_drop(false)` disarm refusal (`Child::commit_kill_on_drop`) and `SuspendedChild::resume`
+     `kill_on_drop(false)` disarm refusal (`Child::commit`) and `SuspendedChild::resume`
      run it too, and hand a child back only when the job's kill ended it but the wait for its exit
      failed.
    - macOS children with no box are stated limits.
@@ -323,8 +330,9 @@ In order:
    (the child's `PATH` only, the first file that exists, an entry that cannot be examined handled by the
    command's `Command::on_lookup_error`), and the child gets the file found. A name with a `/` goes to the
    child as written, and nothing looks it up: the child's `chdir` and exec give the error. A
-   spawn checks its command's environment pairs once, at its entry, and `find` checks the entries of the
-   `Env` it is handed, the public environment type, which also says what a read, a set and a removal of a
+   spawn checks what its caller wrote once, at its entry and before anything is opened or searched
+   (`child::spawn::ensure_deliverable`): the environment calls and, on Unix, a NUL in every field, named as the
+   caller named it. `find` checks the entries of the `Env` it is handed, the public environment type, which also says what a read, a set and a removal of a
    duplicated name do. Elevation's detection
    of its front (`sudo`, `doas`, `pkexec`) on this process's `PATH` calls `lookup::find` too: a miss
    is an absent front, and an entry that

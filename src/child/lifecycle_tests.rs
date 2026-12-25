@@ -514,11 +514,16 @@ fn drop_kills_and_reaps_the_child() {
 /// stdin is released once the drop's root kill returned, so a drop that sent nothing lets the
 /// root exit 0 and the grandchild print `eof`, and fails the assertions instead of hanging in the
 /// drop. Both members hold the stdout pipe, so its end is the moment both are gone. `contain` is
-/// the mechanism the caller asks for, and `expected` the one it must get.
+/// the mechanism the caller asks for, `spawn` starts the tree, and `expected` is the mechanism it must get.
 #[cfg(unix)]
-fn drop_kills_a_tree_contained_by(contain: impl FnOnce(&mut crate::Command), expected: crate::Containment) {
+fn drop_kills_a_tree_contained_by(
+    contain: impl FnOnce(&mut crate::Command),
+    spawn: impl FnOnce(&mut crate::Command) -> Result<crate::Child, crate::error::Error>,
+    expected: crate::Containment,
+) {
     use std::io::Read as _;
-    let (child, stdin, mut stdout) = crate::test_child::ready_tree(crate::test_child::CAT_TREE_ARGV, contain);
+    let (child, stdin, mut stdout) =
+        crate::test_child::ready_tree_spawned_by(crate::test_child::CAT_TREE_ARGV, contain, spawn);
     // Containment was established, so a tree that survives the drop is a missing kill and not a
     // missing mechanism.
     assert_eq!(child.containment(), expected);
@@ -539,6 +544,27 @@ fn drop_kills_a_tree_contained_by(contain: impl FnOnce(&mut crate::Command), exp
 fn drop_kills_a_contained_tree() {
     drop_kills_a_tree_contained_by(
         |cmd| _ = crate::test_child::contain_without_cgroup(cmd),
+        crate::Command::spawn,
+        crate::test_child::contain_without_cgroup_gives(),
+    );
+}
+
+/// The tree of a `kill_on_drop(false)` child dropped before its spawn commits is killed whole, through a
+/// process group (Linux) or the fd marker (macOS), which kill nothing by themselves.
+///
+/// Mutant: the child is made with the command's choice.
+#[cfg(unix)]
+#[skuld::test]
+fn dropping_an_uncommitted_kill_on_drop_false_child_kills_its_tree() {
+    drop_kills_a_tree_contained_by(
+        |cmd| _ = crate::test_child::contain_without_cgroup(cmd).kill_on_drop(false),
+        |cmd| {
+            Ok(crate::child::spawn::spawn_uncommitted(
+                cmd,
+                crate::child::spawn::policy::SpawnPolicy::SYNC,
+                crate::identity::HostKernel,
+            )?)
+        },
         crate::test_child::contain_without_cgroup_gives(),
     );
 }
@@ -549,13 +575,21 @@ fn drop_kills_a_contained_tree() {
 #[skuld::test]
 fn drop_kills_a_process_group_contained_tree() {
     let (mode, _forced) = crate::child::spawn::identity_group_tests::Container::Leafless.arm();
-    drop_kills_a_tree_contained_by(|cmd| _ = cmd.contain_with(mode), crate::Containment::ProcessGroup);
+    drop_kills_a_tree_contained_by(
+        |cmd| _ = cmd.contain_with(mode),
+        crate::Command::spawn,
+        crate::Containment::ProcessGroup,
+    );
 }
 
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn drop_kills_a_cgroup_contained_tree(#[fixture(cgroup)] _group: &Group) {
-    drop_kills_a_tree_contained_by(|cmd| _ = cmd.contain(), crate::Containment::CgroupV2);
+    drop_kills_a_tree_contained_by(
+        |cmd| _ = cmd.contain(),
+        crate::Command::spawn,
+        crate::Containment::CgroupV2,
+    );
 }
 
 // A zombie launchd holds =====
@@ -615,18 +649,15 @@ mod settlement {
     use std::process::ExitStatus;
 
     use crate::child::lifecycle::{Settlement, Wording};
-    use crate::child::owned::owned_tests::teardown_lines::{HANDED_BACK, LEFT};
+    use crate::child::owned::owned_tests::teardown_lines::LEFT;
     use crate::child::owned::teardown::{Disposition, TeardownOutcome};
     use crate::child::owned::ChildWaitOutcome;
-    use crate::child::spawn::FrontFate;
     use crate::error::{ChildFate, Error};
     use crate::identity::ProcessId;
     use crate::os_process::child::{ExitRecord, Foreign};
 
     const PID: u32 = 4242;
-    /// Every disposition a caller words a child under, and none: a caller that says where the child
-    /// goes itself.
-    const EVERY: [Option<Disposition>; 3] = [None, Some(Disposition::Leave), Some(Disposition::HandBack)];
+    const EVERY: [Disposition; 2] = [Disposition::Leave, Disposition::HandBack];
     const RUNNING: &str = "the caller's running clause";
 
     fn id() -> ProcessId {
@@ -653,10 +684,10 @@ mod settlement {
         Ok(ChildWaitOutcome::DeadlinePassed)
     }
 
-    /// The three facts every row states besides the wording: the fate, whether the wording is the
-    /// warn of an uncollected child, and the fate of a front.
+    /// The two facts every row states besides the wording: the fate, and whether the wording is the
+    /// warn of an uncollected child.
     #[track_caller]
-    fn assert_row(settlement: &Settlement, fate: ChildFate, uncollected: bool, front: FrontFate) {
+    fn assert_row(settlement: &Settlement, fate: ChildFate, uncollected: bool) {
         assert_eq!(settlement.fate(Some(id())), fate, "{settlement:?}");
         for disposition in EVERY {
             assert_eq!(
@@ -665,17 +696,16 @@ mod settlement {
                 "{settlement:?} {disposition:?}"
             );
         }
-        assert_eq!(settlement.front_fate(), front, "{settlement:?}");
     }
 
     /// What the settlement says of the child "S" under `disposition`, with the running clause
     /// [`RUNNING`].
-    fn worded_as_is(settlement: &Settlement, disposition: Option<Disposition>) -> Wording {
+    fn worded_as_is(settlement: &Settlement, disposition: Disposition) -> Wording {
         settlement.wording("S", Some(RUNNING), disposition)
     }
 
     /// [`worded_as_is`], as its level and text.
-    fn worded(settlement: &Settlement, disposition: Option<Disposition>) -> (log::Level, String) {
+    fn worded(settlement: &Settlement, disposition: Disposition) -> (log::Level, String) {
         let said = worded_as_is(settlement, disposition);
         (said.level(), said.text().to_owned())
     }
@@ -688,7 +718,7 @@ mod settlement {
     fn an_exit_with_a_status_is_reaped_and_said_at_debug() {
         for (killed, said) in [(false, "S: reaped it"), (true, "S: reaped it after the kill")] {
             let settlement = Settlement::new(exited(), killed);
-            assert_row(&settlement, ChildFate::Reaped, false, FrontFate::Reaped);
+            assert_row(&settlement, ChildFate::Reaped, false);
             for disposition in EVERY {
                 assert_eq!(
                     worded(&settlement, disposition),
@@ -708,7 +738,7 @@ mod settlement {
         for foreign_reap in [Foreign::Gone, Foreign::Other] {
             for (killed, fate) in [(false, ChildFate::Gone), (true, ChildFate::Killed)] {
                 let settlement = Settlement::new(foreign(foreign_reap), killed);
-                assert_row(&settlement, fate, false, FrontFate::Unaccounted);
+                assert_row(&settlement, fate, false);
                 for disposition in EVERY {
                     assert_eq!(
                         worded(&settlement, disposition),
@@ -727,7 +757,7 @@ mod settlement {
     fn a_zombie_launchd_holds_is_gone_or_killed_and_warned_of() {
         for (killed, fate) in [(false, ChildFate::Gone), (true, ChildFate::Killed)] {
             let settlement = Settlement::new(foreign(Foreign::Orphaned), killed);
-            assert_row(&settlement, fate, false, FrontFate::Unaccounted);
+            assert_row(&settlement, fate, false);
             for disposition in EVERY {
                 assert_eq!(
                     worded(&settlement, disposition),
@@ -747,26 +777,18 @@ mod settlement {
     #[skuld::test]
     fn a_failed_wait_after_a_kill_is_killed_uncollected_and_warned_of() {
         let settlement = Settlement::new(failed(), true);
-        assert_row(&settlement, ChildFate::Killed, true, FrontFate::Unaccounted);
+        assert_row(&settlement, ChildFate::Killed, true);
         assert_failed_wait_worded(&settlement);
     }
 
-    /// A failed wait is a warn that says where the uncollected child goes: nothing for a caller that
-    /// says so itself, "left unreaped" for one that leaves it, handed back for one that hands it back.
-    /// The no-disposition caller returns the text, with the failure in its error (`failure`), so it
-    /// does not repeat it; the others log it (chain).
+    /// A failed wait is a warn that says where the uncollected child goes: "left unreaped" for a caller that
+    /// leaves it, and nothing for any other. It does not have the wait's error, which is the failure.
     #[track_caller]
     fn assert_failed_wait_worded(settlement: &Settlement) {
-        let returned = "S: the wait failed";
-        let logged = format!("S: the wait failed: {}", crate::error::io_said("cosca-wait-e5a1"));
-        for (disposition, said, goes) in [
-            (None, returned, ""),
-            (Some(Disposition::Leave), logged.as_str(), LEFT),
-            (Some(Disposition::HandBack), logged.as_str(), HANDED_BACK),
-        ] {
+        for (disposition, goes) in [(Disposition::Leave, LEFT), (Disposition::HandBack, "")] {
             assert_eq!(
                 worded(settlement, disposition),
-                (log::Level::Warn, format!("{said}{goes}")),
+                (log::Level::Warn, format!("S: the wait failed{goes}")),
                 "{disposition:?}"
             );
         }
@@ -779,23 +801,18 @@ mod settlement {
     #[skuld::test]
     fn a_failed_wait_without_a_kill_is_unknown_uncollected_and_warned_of() {
         let settlement = Settlement::new(failed(), false);
-        assert_row(&settlement, ChildFate::Unknown, true, FrontFate::Unaccounted);
+        assert_row(&settlement, ChildFate::Unknown, true);
         assert_failed_wait_worded(&settlement);
     }
 
-    /// A deadline that passed, with no kill having reached the child: it is running, uncollected, a
-    /// front left unreaped, and the caller's running clause is the warn, as it is.
+    /// A deadline that passed, with no kill having reached the child: it is running and uncollected, and the
+    /// caller's running clause is the warn, as it is.
     ///
     /// Mutants: the fate keeps no identity; it is collected; the clause is prefixed.
     #[skuld::test]
     fn a_deadline_that_passed_is_running_uncollected_and_the_callers_clause() {
         let settlement = Settlement::new(passed(), false);
-        assert_row(
-            &settlement,
-            ChildFate::Running { id: Some(id()) },
-            true,
-            FrontFate::LeftUnreaped,
-        );
+        assert_row(&settlement, ChildFate::Running { id: Some(id()) }, true);
         assert_eq!(settlement.fate(None), ChildFate::Running { id: None });
         for disposition in EVERY {
             assert_eq!(worded(&settlement, disposition), (log::Level::Warn, RUNNING.to_owned()));
@@ -841,9 +858,8 @@ mod settlement {
     /// has one.
     #[skuld::test]
     fn a_failed_wait_is_the_failure_of_its_settlement_and_of_the_teardown_built_from_it() {
-        let outcome = |answer| {
-            TeardownOutcome::of_settlement(&Settlement::new(answer, false), None, "S", None, Disposition::Leave)
-        };
+        let outcome =
+            |answer| TeardownOutcome::of_settlement(&Settlement::new(answer, false), None, "S", Disposition::Leave);
         let failure = Settlement::new(failed(), false).failure().expect("the failed wait");
         let step = crate::error::io_said("waiting for the child: cosca-wait-e5a1");
         assert_eq!(crate::error::said(&*failure), step);
@@ -859,40 +875,27 @@ mod settlement {
         assert!(outcome(passed()).remains().failures.is_none());
     }
 
-    /// A clause at warn is the outcome's warn text for the caller's one warn, and is logged by
-    /// nobody; one below it is logged at its level, led by the caller's label and a colon, and
-    /// returns nothing. Either way the clause is taken, and what is left is the fate and whether the
-    /// child is uncollected. A caller whose error has no place for the teardown's failures takes a
-    /// clause below warn that carries one as its warn too, and logs one that carries none.
+    /// A clause at warn, with the teardown's failures, is the outcome's warn text for the caller's one warn, and
+    /// is logged by nobody; one below it is logged at its level, led by the caller's label and a colon, and
+    /// returns nothing. Either way the clause is taken, and what is left is the fate, whether the
+    /// child is uncollected, the failures, and a clause at warn as the `detail`.
     ///
     /// Mutants: a debug clause is returned; a warn is logged; the label is dropped; the remains
-    /// lose the uncollected child; a clause with a failure is logged at its level for every caller;
-    /// every clause below warn is the warn of a caller that warns every failure.
+    /// lose the uncollected child; the warn loses the failure, or the `detail` has it.
     #[skuld::test]
     fn a_clause_at_warn_is_the_warn_and_anything_below_is_logged() {
         use crate::containment::dispatch::TeardownCaller;
         crate::log_capture::install();
-        let outcome = |answer| {
-            TeardownOutcome::of_settlement(&Settlement::new(answer, false), None, "S", None, Disposition::Leave)
-        };
-        let failing = |answer| {
-            outcome(answer).failing([
-                std::sync::Arc::new(Error::Io(io::Error::other("cosca-refused-1"))),
-                std::sync::Arc::new(Error::Io(io::Error::other("cosca-refused-2"))),
-            ])
-        };
+        let outcome =
+            |answer| TeardownOutcome::of_settlement(&Settlement::new(answer, false), None, "S", Disposition::Leave);
 
         let mark = crate::log_capture::mark();
         let (warn, remains) = outcome(foreign(Foreign::Gone)).take_warn(TeardownCaller::FailedRun);
-        assert_eq!(warn, None);
+        assert_eq!((warn, remains.detail), (None, None));
         assert!(!remains.uncollected);
-        let (warn, remains) = outcome(exited()).take_warn(TeardownCaller::FailedRun);
-        assert_eq!(warn, None);
+        let (warn, remains) = outcome(exited()).take_warn(TeardownCaller::Drop);
+        assert_eq!((warn, remains.detail), (None, None));
         assert!(!remains.uncollected);
-        let (warn, _) = failing(foreign(Foreign::Gone)).take_warn(TeardownCaller::FailedRun);
-        assert_eq!(warn, None, "a caller whose error holds the failures");
-        let (warn, _) = outcome(exited()).take_warn(TeardownCaller::NotStartedResume);
-        assert_eq!(warn, None, "a clause with no failure");
         assert_eq!(
             crate::log_capture::records_since_on_current_thread(mark, "S:"),
             vec![
@@ -900,31 +903,17 @@ mod settlement {
                     log::Level::Debug,
                     "teardown after a failed run: S: reaped by someone else".to_owned()
                 ),
-                (
-                    log::Level::Debug,
-                    "teardown after a failed run: S: reaped it".to_owned()
-                ),
-                (
-                    log::Level::Debug,
-                    "teardown after a failed run: S: reaped by someone else".to_owned()
-                ),
-                (
-                    log::Level::Debug,
-                    "teardown after a resume whose program did not start: S: reaped it".to_owned()
-                ),
+                (log::Level::Debug, "Child::drop: S: reaped it".to_owned()),
             ]
         );
 
         let mark = crate::log_capture::mark();
         let (warn, remains) = outcome(failed()).take_warn(TeardownCaller::FailedRun);
-        assert_eq!(
-            warn.as_deref(),
-            Some(format!("S: the wait failed: {}{LEFT}", crate::error::io_said("cosca-wait-e5a1")).as_str())
-        );
+        let failure = crate::error::io_said("waiting for the child: cosca-wait-e5a1");
+        assert_eq!(warn, Some(format!("S: the wait failed{LEFT} ({failure})")));
         assert!(remains.uncollected);
-        let (warn, remains) = failing(foreign(Foreign::Gone)).take_warn(TeardownCaller::NotStartedResume);
-        assert_eq!(warn.as_deref(), Some("S: reaped by someone else"));
-        assert_eq!(remains.failures.map(|f| f.iter().count()), Some(2));
+        assert_eq!(remains.detail, Some(format!("S: the wait failed{LEFT}")));
+        assert_eq!(remains.failures.map(|failures| failures.iter().count()), Some(1));
         assert_eq!(
             crate::log_capture::records_since_on_current_thread(mark, "S:"),
             Vec::<(log::Level, String)>::new()

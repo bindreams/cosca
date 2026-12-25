@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use super::owned::teardown::Disposition;
 use super::owned::{ChildWaitOutcome, OwnedChild};
-use super::spawn::FrontFate;
 use super::Child;
 use crate::containment::TreeDrain;
 use crate::error::{ChildFate, Error};
@@ -40,34 +39,27 @@ pub(super) fn status_of_outcome(pid: Option<u32>, outcome: ChildWaitOutcome) -> 
 /// What became of a child after a wait, or a look at the present moment, answered `answer`
 /// (`killed`: a kill reached the child, delivered by this handle or by a containment kill that
 /// reached it). The one classification of that answer, which every teardown and
-/// `Unreaped` asks for the fate, the fate of an elevation front, and what to say. Whether the child
+/// `Unreaped` asks for the fate and what to say. Whether the child
 /// is left uncollected (still this process's: neither reaped by it nor shown reaped elsewhere, so a
 /// caller can hand it back) is the [`Wording`] variant, which is what the clause is built from.
 ///
-/// | answer                       | [`fate`](Self::fate)  | uncollected                        | [`front_fate`](Self::front_fate) | [`wording`](Self::wording)                                  |
-/// | ---------------------------- | --------------------- | ---------------------------------- | -------------------------------- | ----------------------------------------------------------- |
-/// | `Exited(Status)`             | `Reaped`              | no                                 | `Reaped`                         | debug "reaped it" ("after the kill" only if `killed`)       |
-/// | `Foreign(Gone, Other)`       | `f.fate(killed)`      | no                                 | `Unaccounted`                    | debug "reaped by someone else"                              |
-/// | `Foreign(Orphaned)`          | `f.fate(killed)`      | no                                 | `Unaccounted`                    | warn "not ours to reap (launchd holds its zombie, ...)"     |
-/// | `Err(e)`, `killed`           | `Killed`              | yes                                | `Unaccounted`                    | warn "the wait failed: e", and where the child goes         |
-/// | `Err(e)`, not `killed`       | `Unknown`             | yes                                | `Unaccounted`                    | as above                                                    |
-/// | `DeadlinePassed`, not killed | `Running { id }`      | yes                                | `LeftUnreaped`                   | warn: the caller's running clause, or "its wait ended with no exit" for a wait with no deadline |
-/// | `DeadlinePassed`, `killed`   | none: a kill is followed by a wait with no deadline, and [`new`](Self::new) asserts it | | |                                                  |
+/// | answer                       | [`fate`](Self::fate)  | uncollected | [`wording`](Self::wording)                                  |
+/// | ---------------------------- | --------------------- | ----------- | ----------------------------------------------------------- |
+/// | `Exited(Status)`             | `Reaped`              | no          | debug "reaped it" ("after the kill" only if `killed`)       |
+/// | `Foreign(Gone, Other)`       | `f.fate(killed)`      | no          | debug "reaped by someone else"                              |
+/// | `Foreign(Orphaned)`          | `f.fate(killed)`      | no          | warn "not ours to reap (launchd holds its zombie, ...)"     |
+/// | `Err(_)`, `killed`           | `Killed`              | yes         | warn "the wait failed", and where the child goes            |
+/// | `Err(_)`, not `killed`       | `Unknown`             | yes         | as above                                                    |
+/// | `DeadlinePassed`, not killed | `Running { id }`      | yes         | warn: the caller's running clause, or "its wait ended with no exit" for a wait with no deadline |
+/// | `DeadlinePassed`, `killed`   | none: a kill is followed by a wait with no deadline, and [`new`](Self::new) asserts it | | |
 ///
 /// Every row has a clause, and every line leads with the caller's subject, a zombie launchd holds
 /// included.
 #[derive(Debug)]
 pub(crate) struct Settlement {
-    answer: Result<ChildWaitOutcome, FailedWait>,
+    /// A wait that failed names its step.
+    answer: Result<ChildWaitOutcome, std::sync::Arc<Error>>,
     killed: bool,
-}
-
-/// A wait that failed: the failure as the teardown reports it, naming its step, and as the wait's own
-/// error said it, for the clause.
-#[derive(Debug)]
-struct FailedWait {
-    failure: std::sync::Arc<Error>,
-    said: String,
 }
 
 impl Settlement {
@@ -77,10 +69,7 @@ impl Settlement {
             "a kill is followed by a wait with no deadline"
         );
         Settlement {
-            answer: answer.map_err(|e| FailedWait {
-                said: crate::error::Report(&e).to_string(),
-                failure: std::sync::Arc::new(e.in_step("waiting for the child")),
-            }),
+            answer: answer.map_err(|e| std::sync::Arc::new(e.in_step("waiting for the child"))),
             killed,
         }
     }
@@ -88,7 +77,7 @@ impl Settlement {
     /// The failure of the wait, if it failed: the error a failed spawn's teardown reports beside
     /// its cause.
     pub(crate) fn failure(&self) -> Option<std::sync::Arc<Error>> {
-        self.answer.as_ref().err().map(|failed| failed.failure.clone())
+        self.answer.as_ref().err().cloned()
     }
 
     /// What became of the child, whose identity the caller read as `id`, if it did.
@@ -99,16 +88,6 @@ impl Settlement {
             Err(_) if self.killed => ChildFate::Killed,
             Err(_) => ChildFate::Unknown,
             Ok(ChildWaitOutcome::DeadlinePassed) => ChildFate::Running { id },
-        }
-    }
-
-    /// What became of an elevation front, which is sent nothing.
-    #[cfg_attr(windows, allow(dead_code, reason = "no Windows spawn words a front it looked at"))]
-    pub(crate) fn front_fate(&self) -> FrontFate {
-        match &self.answer {
-            Ok(ChildWaitOutcome::Exited(_)) => FrontFate::Reaped,
-            Ok(ChildWaitOutcome::Foreign(_)) | Err(_) => FrontFate::Unaccounted,
-            Ok(ChildWaitOutcome::DeadlinePassed) => FrontFate::LeftUnreaped,
         }
     }
 
@@ -128,10 +107,9 @@ impl Settlement {
     /// What to say of the child, and at what level: a clause for every answer, which the caller logs
     /// at that level or folds into its own warn. `subject` leads it. `running` is the whole line for
     /// a child still running; `None` for a wait with no deadline, which says it ended with no exit.
-    /// `disposition` adds where an uncollected child goes; `None` for a caller that says so itself and
-    /// returns the text in an error, which holds a failed wait itself ([`failure`](Self::failure)): the
-    /// text then says only that it failed.
-    pub(crate) fn wording(&self, subject: &str, running: Option<&str>, disposition: Option<Disposition>) -> Wording {
+    /// `disposition` adds where an uncollected child goes ([`Disposition::suffix`]). Of a wait that failed the
+    /// clause says only that: the error is [`failure`](Self::failure)'s.
+    pub(crate) fn wording(&self, subject: &str, running: Option<&str>, disposition: Disposition) -> Wording {
         let after = if self.killed { " after the kill" } else { "" };
         match &self.answer {
             Ok(ChildWaitOutcome::Exited(ExitRecord::Status(_))) => {
@@ -147,14 +125,7 @@ impl Settlement {
             Ok(ChildWaitOutcome::Foreign(_)) => {
                 Wording::Collected(log::Level::Debug, format!("{subject}: reaped by someone else"))
             }
-            Err(failed) => Wording::Uncollected(match disposition {
-                Some(disposition) => format!(
-                    "{subject}: the wait failed: {}{}",
-                    failed.said,
-                    disposition.suffix(true)
-                ),
-                None => format!("{subject}: the wait failed"),
-            }),
+            Err(_) => Wording::Uncollected(format!("{subject}: the wait failed{}", disposition.suffix())),
             Ok(ChildWaitOutcome::DeadlinePassed) => Wording::Uncollected(
                 running.map_or_else(|| format!("{subject}: its wait ended with no exit"), str::to_owned),
             ),

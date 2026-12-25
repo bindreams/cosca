@@ -119,7 +119,7 @@ fn the_wait_for_the_programs_start_is_the_failure_its_answer_says() {
 /// Mutants: the `NotStarted` arm warns the teardown's failures, or a fate other than an end, again;
 /// it drops the warn of a teardown that did not run.
 #[skuld::test]
-fn a_not_started_resume_warns_only_a_teardown_that_did_not_run() {
+fn a_not_started_resume_warns_once_of_its_teardown_or_that_it_did_not_run() {
     use std::io;
     use std::sync::Arc;
 
@@ -142,19 +142,19 @@ fn a_not_started_resume_warns_only_a_teardown_that_did_not_run() {
     ] {
         let at = mark();
         let torn = Torn {
-            fate,
-            unreaped: None,
             cleanup: Failures::collect([
                 Arc::new(Error::Io(io::Error::other("the kill was refused (marker)"))),
                 Arc::new(Error::Io(io::Error::other("the wait failed (marker)"))),
             ]),
+            report: Some("the teardown's report (marker)".to_owned()),
+            ..Torn::left(fate)
         };
         let err = resume_failed(not_started(), PID, false, Ok(torn));
         assert!(bare_cause(&err), "{fate:?}: {err:?}");
         assert_eq!(
             warns_since(at, ""),
-            Vec::<String>::new(),
-            "{fate:?}: the teardown's own warn said it"
+            ["the teardown's report (marker)"],
+            "{fate:?}: the bare cause has no place for it, and the report says it all"
         );
     }
 
@@ -176,11 +176,11 @@ fn a_not_started_resume_warns_only_a_teardown_that_did_not_run() {
 }
 
 /// The teardown of a not-started resume's child says every failure it had in its one warn, under
-/// its own name: a refused kill and the failed look after it, and a refused kill whose look found
-/// the child reaped elsewhere, which another caller says at `debug` only. Nothing else warns.
+/// its own name: a refused kill and the failed look after it. A refused kill whose look found the child reaped
+/// elsewhere is no failure, and nothing is warned of. Nothing else warns.
 ///
-/// Mutants: `teardown_caller` answers `FailedRun` for `NotStarted`; `take_warn` logs a clause with a
-/// failure at the clause's own level for every caller.
+/// Mutants: `teardown_caller` answers `FailedRun` for `NotStarted`; `resume_failed` drops the report; a moot refusal
+/// is warned of.
 #[skuld::test]
 fn a_not_started_resumes_teardown_says_every_failure_in_its_one_warn() {
     use std::io;
@@ -194,16 +194,18 @@ fn a_not_started_resumes_teardown_says_every_failure_in_its_one_warn() {
     const REFUSED: &str = "cosca-refused-31c7";
     const LABEL: &str = "teardown after a resume whose program did not start: ";
     crate::log_capture::install();
-    for (look, fate, said) in [
+    for (look, fate, said, warned) in [
         (
             ReapAnswer::Err(io::ErrorKind::Other),
             ChildFate::Unknown,
             "the wait failed",
+            true,
         ),
         (
             ReapAnswer::Foreign(Foreign::Gone),
             ChildFate::Gone,
             "reaped by someone else",
+            false,
         ),
     ] {
         let (stdin, writer) = crate::test_child::held_writer_stdin();
@@ -229,10 +231,12 @@ fn a_not_started_resumes_teardown_says_every_failure_in_its_one_warn() {
             "{said}: {err:?}"
         );
         let warns = crate::log_capture::warns_since(at, "");
-        assert_eq!(warns.len(), 1, "{said}: one warn: {warns:#?}");
-        assert!(warns[0].starts_with(LABEL), "{said}: {warns:#?}");
-        for part in [format!("child {pid}"), REFUSED.to_owned(), said.to_owned()] {
-            assert!(warns[0].contains(&part), "{said}: the warn names {part:?}: {warns:#?}");
+        assert_eq!(warns.len(), usize::from(warned), "{said}: {warns:#?}");
+        for warn in &warns {
+            assert!(warn.starts_with(LABEL), "{said}: {warns:#?}");
+            for part in [format!("(child {pid}: {fate})"), REFUSED.to_owned(), said.to_owned()] {
+                assert!(warn.contains(&part), "{said}: the warn names {part:?}: {warns:#?}");
+            }
         }
         drop(exit);
     }
@@ -754,7 +758,7 @@ mod on_windows {
                 .resume()
                 .expect("resume");
 
-            assert_eq!(child.kill_on_drop, kill_on_drop);
+            assert_eq!(child.armed, kill_on_drop);
             let Some(job) = child.tree.job_for_test() else {
                 panic!("expected a job, got {:?}", child.tree);
             };
@@ -766,7 +770,7 @@ mod on_windows {
     }
 
     /// The command's `kill_on_drop` decides what dropping the resumed `Child` does, for every
-    /// containment: a resumed child that kept the frozen spawn's forced `true` would be killed by a
+    /// containment: a resumed child that stayed armed, as the frozen one is, would be killed by a
     /// command that opted out.
     ///
     /// The `true` leg releases the child's stdin only once the drop's kill returned, so it dies with
@@ -799,7 +803,7 @@ mod on_windows {
                     .expect("spawn suspended")
                     .resume()
                     .expect("resume");
-                assert_eq!(child.kill_on_drop, kill_on_drop, "{shape}");
+                assert_eq!(child.armed, kill_on_drop, "{shape}");
                 let remote = Remote::open(child.pid());
 
                 drop(child);
@@ -822,7 +826,7 @@ mod on_windows {
     // Refusals before anything exists =====
 
     /// A program that does not exist is the plain spawn error, not `MayHaveStarted`, and the command
-    /// is as it was: the borrowed `kill_on_drop` and suspended request are put back.
+    /// is as it was: its `kill_on_drop` is not changed, and the borrowed suspended request is put back.
     #[skuld::test]
     fn spawn_suspended_of_a_nonexistent_program_returns_the_plain_error_and_leaves_the_command_as_it_was() {
         for raw in BACKENDS {
@@ -979,9 +983,11 @@ mod on_windows {
         let (_, fate, handed_back) = crate::test_child::expect_may_have_started_parts(err, release);
         assert_eq!(fate, ChildFate::Running { id: Some(id) });
         assert!(handed_back.is_none(), "resume hands nothing back");
-        let warns = crate::log_capture::records_since_on_current_thread(mark, "leaving it running");
-        assert_eq!(warns.len(), 1, "{warns:?}");
-        assert!(warns[0].1.starts_with("teardown after a failed run: "), "{warns:?}");
+        assert_eq!(
+            crate::log_capture::warns_since(mark, ""),
+            Vec::<String>::new(),
+            "the error holds the refusal, and names the child"
+        );
         // The frozen thread runs and the blocker's stdin closes, so the blocker exits.
         drop(handed_back);
         remote.wait_for_death();
@@ -1123,7 +1129,7 @@ mod on_windows {
 
     // The command =====
 
-    /// The spawn borrows `kill_on_drop` and the suspended request for its duration only.
+    /// The spawn borrows the suspended request for its duration only, and leaves `kill_on_drop` alone.
     #[skuld::test]
     fn spawn_suspended_leaves_kill_on_drop_and_flags_as_they_were() {
         for kill_on_drop in [true, false] {

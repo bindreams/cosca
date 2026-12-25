@@ -4,7 +4,6 @@
 use super::cwd::every_backend_host;
 use super::rewrite_tests::{derived_argv, macos_gui_host, rewrite_on};
 use crate::command::Command;
-use crate::elevation::pkexec::PkexecVersion;
 use crate::elevation::plan::{FrontState, Host};
 use crate::elevation::{ArgvRefusals, Auth, Backend};
 use crate::error::Error;
@@ -13,7 +12,7 @@ use crate::Secret;
 use crate::Stdio;
 
 /// Each backend a host can plan, as `(name, backend, auth, host, the words it refuses in)`.
-fn backends(elevated: bool) -> Vec<(&'static str, Backend, Auth, Host, &'static ArgvRefusals)> {
+pub(super) fn backends(elevated: bool) -> Vec<(&'static str, Backend, Auth, Host, &'static ArgvRefusals)> {
     // A root caller launches no pkexec, so detection leaves it absent.
     let cli = || {
         let mut host = Host {
@@ -41,36 +40,26 @@ fn backends(elevated: bool) -> Vec<(&'static str, Backend, Auth, Host, &'static 
 }
 
 /// A second reason to refuse the request, which the setter refusal must come ahead of: it edits
-/// the command or the host, for the backend named. Where it has no meaning for that backend it
-/// leaves both alone.
-type Fault = fn(&mut Command, &mut Host, Backend);
+/// the command, for the backend named. Where it has no meaning for that backend it leaves it alone.
+type Fault = fn(&mut Command, Backend);
 
 /// Each [`Fault`]. A leading-dash program under pkexec is a `programs` entry instead.
 const FAULTS: &[(&str, Fault)] = &[
-    ("no other fault", |_, _, _| {}),
+    ("no other fault", |_, _| {}),
     // Refused by the macOS gate alone.
-    ("a relative current_dir", |c, _, _| {
+    ("a relative current_dir", |c, _| {
         c.current_dir("sub");
     }),
-    ("fd 3", |c, _, _| {
+    ("fd 3", |c, _| {
         c.fd(3, Stdio::pipe_out()).unwrap();
     }),
-    ("env_clear", |c, _, _| {
+    ("env_clear", |c, _| {
         c.env_clear();
     }),
-    ("Auth::Stdin with a caller-set stdin", |c, _, backend| {
+    ("Auth::Stdin with a caller-set stdin", |c, backend| {
         if backend == Backend::Sudo {
             c.elevation_auth(Auth::Stdin(Secret::new("pw")));
             c.stdin(Stdio::pipe()).unwrap();
-        }
-    }),
-    // Refused by the planner, after the gate.
-    ("a pkexec too old for --keep-cwd", |_, host, _| {
-        if let FrontState::Found(pkexec) = &mut host.available.pkexec {
-            pkexec.version = PkexecVersion::Parsed {
-                version: "0.105".into(),
-                release: None,
-            };
         }
     }),
 ];
@@ -89,8 +78,7 @@ fn assert_refused(setter: &str, set: fn(&mut Command, &str), programs: &[&str]) 
                         .elevation_backend(backend)
                         .elevation_auth(auth.clone());
                     set(&mut c, program);
-                    let mut host = host.clone();
-                    apply(&mut c, &mut host, backend);
+                    apply(&mut c, backend);
                     let at = format!("{name}, elevated={elevated}, {setter}({program:?}), {fault}");
                     match rewrite_on(&mut c, &host) {
                         Err(Error::Unsupported {

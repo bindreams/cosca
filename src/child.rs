@@ -173,7 +173,11 @@ pub struct Child {
     /// See [`Child::id`].
     pub(crate) id: Option<ProcessId>,
     pub(crate) pipes: BTreeMap<Fd, ParentEnd>,
-    pub(crate) kill_on_drop: bool,
+    /// This handle's drop still has a teardown to do: `true` from the start. It does not say that the
+    /// containment resource is armed. [`disarm`](Self::disarm) clears both, but a teardown clears this one
+    /// and leaves the resource armed on purpose: a cgroup leaf's drop then drains and removes the leaf, and
+    /// a job's close ends what a refused kill left.
+    pub(crate) armed: bool,
     /// The tree this handle owns, and where it stands after its kills; see [`crate::containment::Tree`].
     pub(crate) tree: crate::containment::Tree,
     /// What the child's cooperative stop does: the caller's own, or [`stop::default`](crate::stop::default).
@@ -188,27 +192,11 @@ pub struct Child {
     pub(crate) policy: SpawnPolicy,
 }
 
-/// What a commit fails with when the disarm of `kill_on_drop` was refused, sync and async alike: the
-/// refusal is the cause, and `torn_down` is the teardown that followed it (see
-/// [`failed_after_teardown`](crate::child::spawn::failed_after_teardown)).
-pub(crate) fn refused_commit(
-    refusal: std::io::Error,
-    behind_front: bool,
-    torn_down: Result<drop_teardown::Torn, Error>,
-) -> crate::child::spawn::SpawnFailure {
-    crate::child::spawn::failed_after_teardown(Error::Io(refusal), behind_front, torn_down)
-}
-
 impl Child {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the one construction of a child: each fact a spawn leaves is a parameter, as at every spawn route"
-    )]
     pub(crate) fn from_parts(
         mut proc: OwnedChild,
         id: Option<ProcessId>,
         pipes: BTreeMap<Fd, ParentEnd>,
-        kill_on_drop: bool,
         attachment: crate::containment::Attachment,
         policy: SpawnPolicy,
         stop: crate::stop::StopAction,
@@ -225,7 +213,7 @@ impl Child {
             proc: ChildSlot::new(proc),
             id,
             pipes,
-            kill_on_drop,
+            armed: true,
             tree: attachment.tree,
             stop,
             #[cfg(windows)]
@@ -243,45 +231,40 @@ impl Child {
         self.as_handle().as_raw_handle()
     }
 
-    /// Commit the spawn: apply `kill_on_drop` to the containment resource (see
-    /// [`Tree::honor_kill_on_drop`](crate::containment::Tree::honor_kill_on_drop)).
+    /// Commit the spawn, whose command said `kill_on_drop`: `false` disarms the child.
+    ///
+    /// The disarm waits for the commit because a spawn that fails once it has a child must still tear the
+    /// tree down. It does not wait for the handle's `Drop`: a supervisor that exits without destructors
+    /// still has its job closed by the OS, and `KILL_ON_JOB_CLOSE` is the kill.
     ///
     /// A refused disarm (Windows) fails the commit: the still-armed child is torn down as a failed
     /// run's is, with the refusal as the cause. Only a job refuses a disarm: where the job's kill is
     /// refused too, its close ends the child. A child is handed back in the error only when the job's
     /// kill ended it but the wait for its exit failed.
-    pub(crate) fn commit_kill_on_drop(mut self) -> Result<Child, crate::child::spawn::SpawnFailure> {
-        match self.try_commit_kill_on_drop() {
+    pub(crate) fn commit(mut self, kill_on_drop: bool) -> Result<Child, crate::child::spawn::SpawnFailure> {
+        match self.commit_in_place(kill_on_drop) {
             Ok(()) => Ok(self),
             Err(refusal) => {
                 let behind_front = self.proc.tracked_kind().front().is_some();
-                Err(refused_commit(
+                let torn = self.tear_down_or_hand_back(TeardownCaller::FailedRun, Disposition::HandBack);
+                Err(crate::child::spawn::failed_after_teardown(
                     refusal,
                     behind_front,
-                    Ok(self.tear_down_refused_commit(crate::containment::dispatch::TeardownCaller::FailedRun)),
+                    Ok(torn),
                 ))
             }
         }
     }
 
-    /// The disarm half of [`commit_kill_on_drop`](Self::commit_kill_on_drop): what it asks of the
-    /// containment resource, which is bounded work that waits for nothing. A refusal leaves the child
-    /// armed, for [`tear_down_refused_commit`](Self::tear_down_refused_commit).
-    pub(crate) fn try_commit_kill_on_drop(&mut self) -> std::io::Result<()> {
-        self.tree.honor_kill_on_drop(self.kill_on_drop)
-    }
-
-    /// Tears down a child whose spawn did not commit (a refused disarm, see
-    /// [`commit_kill_on_drop`](Self::commit_kill_on_drop), or a failed password write) as a failed run's
-    /// is, whatever `kill_on_drop` says. `caller` leads the warn. Waits for a child the kill reached to be
-    /// reaped.
-    pub(crate) fn tear_down_refused_commit(
-        mut self,
-        caller: crate::containment::dispatch::TeardownCaller,
-    ) -> drop_teardown::Torn {
-        // The teardown leaves a `kill_on_drop(false)` child.
-        self.kill_on_drop = true;
-        self.tear_down_or_hand_back(caller, crate::child::owned::teardown::Disposition::HandBack)
+    /// [`commit`](Self::commit) without the teardown of a refused disarm: bounded work that waits for
+    /// nothing. A refusal leaves the child armed.
+    pub(crate) fn commit_in_place(&mut self, kill_on_drop: bool) -> Result<(), Error> {
+        debug_assert!(self.armed, "a commit takes an uncommitted child, which is still armed");
+        if kill_on_drop {
+            Ok(())
+        } else {
+            self.disarm()
+        }
     }
 
     /// The achieved elevation state, or `None` if elevation was not requested
@@ -573,11 +556,10 @@ impl Child {
     /// **A root reaped by something else.** A process group, and a macOS fd marker's group and
     /// walk, are named by the root's pid. If the root's own handle shows it was reaped by another
     /// reaper in the process, that pid may name another process: nothing is sent by it, and the call
-    /// returns [`Error::Unassessable`], with a `warn` naming what
-    /// it skipped, or the error of a failed marker holders' sweep (below), such as
-    /// [`Error::Containment`]. A root whose handle cannot say is
-    /// answered the same way, except that on Linux the root itself is still signalled through its
-    /// pidfd, which names it exactly, and the `warn` says so: `kill_tree` kills it,
+    /// returns [`Error::Unassessable`] naming what it skipped. If the marker holders' sweep failed
+    /// (below), it returns that sweep's error instead, such as [`Error::Containment`]. A root whose
+    /// handle cannot say is answered the same way, except that on Linux the root itself is still signalled through its
+    /// pidfd, which names it exactly, and the error says so: `kill_tree` kills it,
     /// [`terminate_tree`](Child::terminate_tree) sends it the `SIGTERM`, and
     /// [`graceful_shutdown_tree`](Child::graceful_shutdown_tree) sends the `SIGTERM`, then the kill if
     /// it is still running after the grace; on macOS it is answered as in the paragraph above. An fd
@@ -950,7 +932,7 @@ impl Child {
     /// that still has a member is signalled as usual through the root's pidfd, and the call is
     /// `Ok`. Otherwise the root is sent the `SIGTERM` through its pidfd, which names it exactly,
     /// nothing goes out by its number, and the call returns
-    /// [`Error::Unassessable`], with one `warn` saying so.
+    /// [`Error::Unassessable`], saying so.
     ///
     /// **`TreeWalk`: a root whose exit has begun** (reaped, a zombie, or still exiting), or whose exit
     /// flag cannot be read, and whose walk finds no member, is
@@ -1080,11 +1062,11 @@ impl Child {
 
     /// [`detach`](Self::detach) in place: the disarm, which leaves the handle armed if it is refused.
     pub(crate) fn disarm(&mut self) -> Result<(), Error> {
-        if !self.kill_on_drop {
+        if !self.armed {
             return Ok(());
         }
         self.tree.disarm().map_err(Error::Io)?;
-        self.kill_on_drop = false;
+        self.armed = false;
         Ok(())
     }
 
@@ -1267,8 +1249,8 @@ impl Child {
 /// running, is left running and unreaped, with a warning.
 impl Drop for Child {
     fn drop(&mut self) {
-        if self.kill_on_drop {
-            _ = self.tear_down(TeardownCaller::Drop, Disposition::Leave);
+        if self.armed {
+            self.tear_down_dropped();
         }
     }
 }

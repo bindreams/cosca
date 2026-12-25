@@ -1,6 +1,7 @@
 use super::*;
 use crate::lookup::lookup_tests::{assert_missed, assert_refused_on_shape, assert_unexamined};
 use crate::lookup::windows::name::name_tests::{held, TRAILING_DOT_OR_SPACE_NAMES};
+use crate::test_child::expect_io;
 
 /// [`ResolveInput::child_drive_dir`] for a child with no directory on any drive.
 pub(crate) fn no_drive_dir(_: &OsStr) -> Option<OsString> {
@@ -673,10 +674,8 @@ fn a_rooted_name_on_a_verbatim_or_device_base_is_refused() {
             normalise: &never,
             child_drive_dir: &no_drive_dir,
         });
-        match got {
-            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{cwd:?}: {e}"),
-            other => panic!("{cwd:?}: must be refused, got {other:?}"),
-        }
+        let refused = got.expect_err(cwd);
+        expect_io(&refused, std::io::ErrorKind::InvalidInput, cwd);
     }
 }
 
@@ -818,10 +817,8 @@ fn a_normalised_candidate_that_names_no_file_is_refused() {
             normalise: &normalise,
             child_drive_dir: &no_drive_dir,
         });
-        match got {
-            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{completed:?}: {e}"),
-            other => panic!("{completed:?} must be refused, got {other:?}"),
-        }
+        let refused = got.expect_err(completed);
+        expect_io(&refused, std::io::ErrorKind::InvalidInput, completed);
     }
 }
 

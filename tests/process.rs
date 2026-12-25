@@ -543,8 +543,9 @@ fn death_watch_accept_or_die_also_reports_a_gone_descendant_as_dead() {
 }
 
 /// A pid now running a DIFFERENT process (a live one, with the identity forged to differ in its
-/// start token, which is what a reissued pid looks like) is reported as the descendant being gone,
+/// key, which is what a reissued pid looks like) is reported as the descendant being gone,
 /// never watched.
+#[cfg(feature = "serde")]
 #[skuld::test]
 fn death_watch_accept_or_die_also_does_not_watch_a_reissued_pid() {
     use std::net::TcpListener;
@@ -563,9 +564,21 @@ fn death_watch_accept_or_die_also_does_not_watch_a_reissued_pid() {
     let real = cosca::identity::ProcessId::of(stranger.id())
         .found()
         .expect("the stranger resolves");
-    let mut record = real.to_record().expect("persistable identity");
-    record.token += 1;
-    let forged = cosca::identity::ProcessId::try_from(&record).expect("a well-formed record");
+    let mut stored = serde_json::to_value(real).expect("serialize");
+    // On Linux the number is under the name of its kind.
+    let number = match &mut stored["key"] {
+        serde_json::Value::Object(kind) => kind.values_mut().next().expect("a key has a kind"),
+        number => number,
+    };
+    let later = number
+        .as_str()
+        .and_then(|n| n.parse::<u64>().ok())
+        .expect("a decimal string")
+        + 1;
+    *number = later.to_string().into();
+    let forged = serde_json::from_value::<cosca::identity::UncheckedProcessId>(stored)
+        .expect("a well-formed id")
+        .assume_current_session();
     assert_ne!(forged, real);
 
     let message = panic_message_of(|| common::accept_or_die_also(&listener, &mut target, Some(forged)));

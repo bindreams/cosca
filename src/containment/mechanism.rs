@@ -226,9 +226,10 @@ impl<'a> AwaitableRelease<'a> {
     }
 
     /// Take the steps. A future dropped mid-await leaves the rest to the resource's release. `child`
-    /// names it in debug lines.
-    pub(crate) async fn wait(&self, child: u32) {
-        self.leaf.step_and_await_drain(child).await;
+    /// names it in debug lines. Returns the leaf's kill that the steps made and the kernel refused, which
+    /// nothing else reports.
+    pub(crate) async fn wait(&self, child: u32) -> Option<std::sync::Arc<crate::error::Error>> {
+        self.leaf.step_and_await_drain(child).await
     }
 }
 
@@ -550,7 +551,37 @@ pub(crate) struct FrontReach(
     #[cfg(target_os = "linux")] pub(crate) Result<Option<crate::containment::cgroup::Subtree>, crate::error::Error>,
 );
 
-/// The end of a mechanism's resource, which [`wait`](Self::wait) completes by dropping it: a cgroup
+#[cfg(unix)]
+impl FrontReach {
+    /// The reach of a front in no leaf.
+    pub(crate) fn none() -> FrontReach {
+        #[cfg(target_os = "linux")]
+        {
+            FrontReach(Ok(None))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            FrontReach()
+        }
+    }
+
+    /// Makes `look` with this reach, as
+    /// [`begin_look_at_front`](crate::child::owned::OwnedChild::begin_look_at_front) takes it.
+    pub(crate) fn look<T>(
+        self,
+        look: impl FnOnce(Result<Option<&dyn crate::child::owned::teardown::Reach>, crate::error::Error>) -> T,
+    ) -> T {
+        #[cfg(target_os = "linux")]
+        return match &self.0 {
+            Ok(subtree) => look(Ok(subtree.as_ref().map(|subtree| subtree as _))),
+            Err(_) => look(self.0.map(|_| None)),
+        };
+        #[cfg(not(target_os = "linux"))]
+        look(Ok(None))
+    }
+}
+
+/// The end of a mechanism's resource, which [`wait`](Self::wait) completes: a cgroup
 /// leaf is killed through, drained and removed. [`front_reach`](Self::front_reach) reads what places
 /// an elevation front before that, since the first step may remove the leaf.
 #[cfg(unix)]
@@ -559,7 +590,7 @@ pub(crate) struct Release {
     held: Held,
 }
 
-/// The resource a [`Release`] owns until its wait drops it.
+/// The resource a [`Release`] owns until its wait ends it.
 #[cfg(unix)]
 enum Held {
     Nothing,
@@ -584,47 +615,43 @@ impl Release {
     /// at a front asks, and it asks before the first step of the teardown.
     pub(crate) fn front_reach(&self) -> FrontReach {
         match &self.held {
-            Held::Nothing => {
-                #[cfg(target_os = "linux")]
-                {
-                    FrontReach(Ok(None))
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    FrontReach()
-                }
-            }
+            Held::Nothing => FrontReach::none(),
             #[cfg(target_os = "linux")]
             Held::Leaf(leaf) => FrontReach(leaf.subtree().map(Some)),
         }
     }
 
-    /// Drop the resource: a cgroup leaf is killed through if it is armed and occupied, drained
+    /// End the resource: a cgroup leaf is killed through if it is armed and occupied, drained
     /// (blocking, warned past the leaf's threshold) and removed. After `wait_async`
-    /// it finds nothing left to wait for. It has no deadline: no caller needs one yet.
-    pub(crate) fn wait(self) {
+    /// it finds nothing left to wait for. It has no deadline: no caller needs one yet. Returns the
+    /// refusal of the kill that this made, which nothing else reports.
+    #[must_use = "nothing else reports the refused kill"]
+    pub(crate) fn wait(self) -> Option<std::sync::Arc<crate::error::Error>> {
         match self.held {
-            Held::Nothing => {}
+            Held::Nothing => None,
             #[cfg(target_os = "linux")]
-            Held::Leaf(leaf) => drop(leaf),
+            Held::Leaf(leaf) => leaf.tear_down_answering(),
         }
     }
 
     /// The awaitable steps of [`wait`](Self::wait), through the resource's
     /// `awaitable_release`; a future dropped mid-await leaves the rest
-    /// to `wait`. `child` names it in debug lines.
+    /// to `wait`. `child` names it in debug lines. Returns the resource's kill that the steps made and the
+    /// kernel refused, which nothing else reports.
     #[cfg(feature = "tokio")]
     #[cfg_attr(
         not(target_os = "linux"),
         allow(unused_variables, reason = "only a Linux cgroup leaf has steps to await")
     )]
-    pub(crate) async fn wait_async(&self, child: u32) {
+    pub(crate) async fn wait_async(&self, child: u32) -> Option<std::sync::Arc<crate::error::Error>> {
         #[cfg(target_os = "linux")]
         if let Held::Leaf(leaf) = &self.held {
-            leaf.awaitable_release()
+            return leaf
+                .awaitable_release()
                 .expect("a cgroup leaf always has awaitable steps")
                 .wait(child)
                 .await;
         }
+        None
     }
 }

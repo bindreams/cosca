@@ -9,7 +9,6 @@
 //! backported.
 
 use crate::error::Error;
-use std::path::Path;
 use std::sync::Arc;
 
 /// The first polkit release whose pkexec has `--keep-cwd`: polkit NEWS lists "add option
@@ -24,16 +23,11 @@ pub struct Pkexec {
     /// The canonical path: `argv[0]` of the probe and the launch.
     pub real: std::path::PathBuf,
     pub pin: Arc<std::fs::File>,
-    pub version: PkexecVersion,
 }
 
 /// What `pkexec --version` said.
 #[derive(Debug, Clone)]
 pub enum PkexecVersion {
-    /// The pkexec could not be started to run `--version`.
-    SpawnFailed(Arc<std::io::Error>),
-    /// It started, but waiting for it or reading its output failed.
-    RunFailed(Arc<std::io::Error>),
     /// It exited unsuccessfully; both streams are kept, lossily decoded.
     Failed {
         status: String,
@@ -76,21 +70,12 @@ pub(crate) fn parse(stdout: &[u8]) -> PkexecVersion {
 }
 
 impl PkexecVersion {
-    /// `None` if this pkexec has `--keep-cwd`, else the error to launch it with: `Unsupported` for a
-    /// pkexec not shown to be 121 or later. One that could not be started, or whose run failed, is
-    /// no polkit verdict: its error is what a launch of `pkexec` (the file launched, at `path`)
-    /// gives, as [`crate::elevation::remap_derived_spawn_error`] has it.
-    pub(crate) fn refusal(&self, path: &Path) -> Option<Error> {
+    /// `None` if this pkexec is shown to be 121 or later (it has `--keep-cwd`), else the `Unsupported` that
+    /// refuses it.
+    pub(crate) fn refusal(&self) -> Option<Error> {
         let why = match self {
             PkexecVersion::Parsed { release: Some(n), .. } if *n >= KEEP_CWD_SINCE => return None,
             PkexecVersion::Parsed { version, .. } => format!("pkexec reports version {version}"),
-            PkexecVersion::SpawnFailed(error) => {
-                return Some(super::remap_derived_spawn_error(
-                    Error::Io(crate::error::shared_io(error)),
-                    path,
-                ))
-            }
-            PkexecVersion::RunFailed(error) => return Some(Error::Io(crate::error::shared_io(error))),
             PkexecVersion::Failed { status, stdout, stderr } => {
                 format!("`pkexec --version` exited with {status}, printing {stdout:?} and, to stderr, {stderr:?}")
             }

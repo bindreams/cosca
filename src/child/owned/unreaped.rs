@@ -4,7 +4,7 @@
 use std::process::ExitStatus;
 
 use super::slot::ChildSlot;
-use super::teardown::{Disposition, LEFT};
+use super::teardown::{with_failures, Disposition, LEFT};
 use super::OwnedChild;
 #[cfg(feature = "tokio")]
 use crate::child::lifecycle::unbounded_status;
@@ -115,6 +115,16 @@ impl Unreaped {
         }
     }
 
+    /// Drop the child after a teardown in which `torn` failed, for a caller that returns no error to hold it:
+    /// the drop's one line says it too, at `warn`.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "called by the probe of pkexec, which is POSIX")
+    )]
+    pub(crate) fn drop_after(mut self, torn: Option<String>) {
+        self.settle_dropped(torn);
+    }
+
     /// Give the child up without killing or waiting for it. Logs nothing. The end of its handle
     /// reaps an exited child as [`Child::detach`](crate::Child::detach) says; one that still runs is
     /// left, and is a zombie once it exits.
@@ -141,45 +151,58 @@ pub(crate) fn let_go_line(pid: Option<u32>, look: &Settlement) -> (log::Level, S
         return (log::Level::Warn, format!("{dropped}: {}", reaped_it(status)));
     }
     let running = format!("{dropped}; it had not exited yet{LEFT}");
-    let said = look.wording(&dropped, Some(&running), Some(Disposition::Leave));
-    (said.level(), said.text().to_owned())
+    let said = look.wording(&dropped, Some(&running), Disposition::Leave);
+    (said.level(), with_failures(said.text(), &look.failure()))
 }
 
 impl Unreaped {
-    /// The [`LetGo`](DropKind::LetGo) drop. It sends no kill: that was the teardown's, which handed
-    /// the child back.
-    fn let_go(&self, child: &OwnedChild) {
-        let look = Settlement::new(child.wait(Some(crate::wait::now())), false);
-        let (level, line) = let_go_line(child.pid(), &look);
-        log::log!(level, "{line}");
+    /// What a drop does with a child that is still here, and its one line. `torn` is what failed in the
+    /// teardown before it, if the line is to say it.
+    fn settle_dropped(&mut self, torn: Option<String>) {
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        let (level, line) = if self.drop_kind == DropKind::LetGo {
+            let_go(&child)
+        } else {
+            wait_out(&child)
+        };
+        match torn {
+            None => log::log!(level, "{line}"),
+            Some(torn) => log::warn!("{line}; its teardown failed: {torn}"),
+        }
     }
+}
+
+/// The [`LetGo`](DropKind::LetGo) drop, and its line. It sends no kill: that was the teardown's, which
+/// handed the child back.
+fn let_go(child: &OwnedChild) -> (log::Level, String) {
+    let look = Settlement::new(child.wait(Some(crate::wait::now())), false);
+    let_go_line(child.pid(), &look)
+}
+
+/// The [`Wait`](DropKind::Wait) drop, and its line.
+fn wait_out(child: &OwnedChild) -> (log::Level, String) {
+    let dropped = dropped(&child_named(child.pid()));
+    // A destructor that blocks on a child during unwinding can hang the panic for good.
+    if std::thread::panicking() {
+        let line = format!("{dropped} while the thread is panicking; gave it up, not waited for");
+        return (log::Level::Warn, line);
+    }
+    let settlement = Settlement::new(wait_to_exit(child, None), false);
+    // The drop's own warn for a status, which the table words at debug: it names the status.
+    if let Some(status) = settlement.status() {
+        return (
+            log::Level::Warn,
+            format!("{dropped}; waited for it and {}", reaped_it(status)),
+        );
+    }
+    let said = settlement.wording(&dropped, None, Disposition::Leave);
+    (said.level(), with_failures(said.text(), &settlement.failure()))
 }
 
 impl Drop for Unreaped {
     fn drop(&mut self) {
-        let Some(child) = self.child.take() else {
-            return;
-        };
-        if self.drop_kind == DropKind::LetGo {
-            self.let_go(&child);
-            return;
-        }
-        let who = child_named(child.pid());
-        // A destructor that blocks on a child during unwinding can hang the panic for good.
-        if std::thread::panicking() {
-            log::warn!(
-                "{} while the thread is panicking; gave it up, not waited for",
-                dropped(&who)
-            );
-            return;
-        }
-        let settlement = Settlement::new(wait_to_exit(&child, None), false);
-        // The drop's own warn for a status, which the table words at debug: it names the status.
-        if let Some(status) = settlement.status() {
-            log::warn!("{}; waited for it and {}", dropped(&who), reaped_it(status));
-            return;
-        }
-        let said = settlement.wording(&dropped(&who), None, Some(Disposition::Leave));
-        log::log!(said.level(), "{}", said.text());
+        self.settle_dropped(None);
     }
 }

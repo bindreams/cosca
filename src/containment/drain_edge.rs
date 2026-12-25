@@ -366,7 +366,7 @@ struct Snapshot(Result<Vec<crate::containment::windows::Found>, Error>);
 
 #[cfg(all(feature = "tokio", windows))]
 impl crate::tokio::wait::HopValue for Snapshot {
-    fn into_failure(self) -> (Option<Error>, impl Send + 'static) {
+    fn into_failure(self) -> (Option<String>, impl Send + 'static) {
         (None, self)
     }
 }

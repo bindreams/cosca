@@ -32,6 +32,8 @@ use windows::Win32::System::WindowsProgramming::PUBLIC_OBJECT_BASIC_INFORMATION;
 
 use super::{Key, Liveness, OrderKey, OrderedRead, ParentRead, RawPid, Resolved, UnknownCause};
 
+#[path = "windows/boot.rs"]
+mod boot;
 #[path = "windows/kernel.rs"]
 pub(crate) mod kernel;
 #[path = "windows/nt_query.rs"]
@@ -41,7 +43,13 @@ pub(crate) mod peb;
 #[path = "windows/processes.rs"]
 pub(crate) mod processes;
 
+pub(super) use self::boot::session;
 use self::kernel::Kernel;
+
+/// Whether a `ProcessId` can have `pid`, a whole `DWORD`: no process opens as pid 0.
+pub(super) fn can_be_held(pid: RawPid) -> bool {
+    pid != 0
+}
 
 /// 100 ns intervals between 1601-01-01 (FILETIME epoch) and 1970-01-01 (Unix).
 const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
@@ -548,9 +556,3 @@ pub(super) fn is_running(kernel: &dyn super::Kernel, pid: RawPid, start: Key) ->
 #[cfg(test)]
 #[path = "windows_tests.rs"]
 mod windows_tests;
-
-/// Windows creation `FILETIME` is an absolute count of 100 ns ticks since 1601-01-01 UTC:
-/// recorded once, at creation, and unchanged by a reboot. There is nothing to scope it by.
-pub(super) fn session_scope() -> Result<super::persist::Scope, super::persist::ScopeReadError> {
-    Ok(super::persist::Scope::none())
-}

@@ -46,8 +46,9 @@ fn skip() -> Skip {
     }
 }
 
-/// The `Unassessable` the call ends in names the skip: what it left undone and why.
-fn assert_names_the_skip(err: &Error) {
+/// The call's own `Unassessable` names the skip: what it left undone and why. Answers its words.
+#[track_caller]
+fn assert_names_the_skip(err: &Error) -> &str {
     let Error::Unassessable { detail, .. } = err else {
         panic!("{err:?}")
     };
@@ -58,6 +59,7 @@ fn assert_names_the_skip(err: &Error) {
     assert!(detail.starts_with(&said), "{detail}");
     assert!(!detail.contains("forced"), "{detail}");
     assert!(crate::error::said(err).contains("forced"), "{err:?}");
+    detail
 }
 
 /// What the box of a [`run`] is: the rule's answer to a `SIGTERM` or a kill follows from it.
@@ -152,9 +154,9 @@ fn a_front_the_sigterm_may_not_reach_is_refused_with_nothing_sent() {
 }
 
 /// A failed grace wait kills the root at once, and its failure is in the answer: below the call's
-/// `Unassessable`, after the refusal's cause.
+/// `Unassessable`, after the refusal's cause. The answer says what was sent, so nothing is warned of.
 ///
-/// Mutant: the failure is logged and dropped.
+/// Mutants: the failure is logged and dropped; the skip is warned of beside the answer.
 #[skuld::test]
 fn a_failed_grace_wait_kills_the_root_at_once_and_is_in_the_answer() {
     let (err, sent, warns) = run(
@@ -163,10 +165,10 @@ fn a_failed_grace_wait_kills_the_root_at_once_and_is_in_the_answer() {
         Some(Err(std::io::Error::other("forced wait failure"))),
         Ok(Sent::Delivered),
     );
-    assert_names_the_skip(&err);
+    let said = assert_names_the_skip(&err);
     assert_eq!(sent, ["term", "grace", "kill"]);
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(warns[0].contains(ROOT_KILLED_BY_PIDFD), "{warns:?}");
+    assert!(said.contains(ROOT_KILLED_BY_PIDFD), "{said}");
+    assert_eq!(warns, Vec::<String>::new(), "the error says it");
     let below = err.failures_below();
     assert!(
         matches!(&below[..], [cause, watch]
@@ -179,16 +181,17 @@ fn a_failed_grace_wait_kills_the_root_at_once_and_is_in_the_answer() {
 /// With the grace wait failed and the kill failed too, both are in the answer after the refusal's
 /// cause: the kill's, which is the call's failure, then the wait's, as at every graceful site.
 ///
-/// Mutant: the watch failure is dropped when the kill fails.
+/// Mutants: the watch failure is dropped when the kill fails; the failures are warned of beside the answer.
 #[skuld::test]
 fn a_failed_grace_wait_and_a_failed_kill_are_both_in_the_answer_in_order() {
-    let (err, sent, _) = run(
+    let (err, sent, warns) = run(
         LiveBox::Own,
         Ok(Sent::Delivered),
         Some(Err(std::io::Error::other("forced wait failure"))),
         Err(Error::Io(std::io::Error::other("forced kill failure"))),
     );
     assert_eq!(sent, ["term", "grace", "kill"]);
+    assert_eq!(warns, Vec::<String>::new(), "the error says it");
     assert!(
         matches!(&err, Error::Unassessable { detail, .. }
             if detail.contains("then the kill of the root through its pidfd failed")
@@ -207,9 +210,10 @@ fn a_failed_grace_wait_and_a_failed_kill_are_both_in_the_answer_in_order() {
 }
 
 /// The escalation's kill of a live front outside a cgroup goes through the box's rule, which refuses
-/// it and sends nothing.
+/// it and sends nothing. The refusal is the answer, and the call's own `Unassessable` its peer: it alone says what
+/// was skipped and that the `SIGTERM` went out.
 ///
-/// Mutant: the escalation's kill bypasses the rule and sends the front its kill.
+/// Mutants: the escalation's kill bypasses the rule and sends the front its kill; the refusal loses what was skipped.
 #[skuld::test]
 fn a_front_the_kill_may_not_reach_is_refused_after_the_grace() {
     let (err, sent, warns) = run(
@@ -221,40 +225,37 @@ fn a_front_the_kill_may_not_reach_is_refused_after_the_grace() {
     assert!(
         matches!(&err, Error::Elevation { kind: ElevationErrorKind::Unkillable, detail, .. }
             if detail.contains("sudo")
-                && detail.contains("no kill was sent.")
+                && detail.contains("it was sent no kill of its own.")
                 && detail.contains("Only a cgroup (Linux containment) that holds it reaches the program.")),
         "{err:?}"
     );
     assert_eq!(sent, ["term", "grace"]);
-    assert_eq!(warns.len(), 1, "{warns:?}");
+    let below = err.failures_below();
+    let said = assert_names_the_skip(below.last().expect("the refusal has the skip as its peer"));
+    assert!(said.contains(ROOT_TERMED_BY_PIDFD), "{said}");
     assert!(
-        warns[0].contains("then the kill of the root through its pidfd failed"),
-        "{warns:?}"
+        said.contains("then the kill of the root through its pidfd failed"),
+        "{said}"
     );
+    assert_eq!(warns, Vec::<String>::new(), "the error says it");
 }
 
 #[skuld::test]
 fn a_failed_sigterm_waits_no_grace_and_is_the_error() {
-    let forced = || std::io::Error::other("forced term failure");
-    let (err, sent, warns) = run(LiveBox::Own, Err(forced()), None, Ok(Sent::Delivered));
+    let forced = std::io::Error::other("forced term failure");
+    let (err, sent, warns) = run(LiveBox::Own, Err(forced), None, Ok(Sent::Delivered));
     // An `Io` is a leaf with no slot for peers: the call's `Unassessable` holds it, after the refusal's cause.
+    let said = assert_names_the_skip(&err);
     assert!(
-        matches!(&err, Error::Unassessable { detail, .. }
-            if detail.contains("the SIGTERM to the root through its pidfd failed")
-                && !detail.contains("forced term failure")),
-        "the failure is below the answer, not in its words: {err:?}"
+        said.ends_with("sent nothing: the SIGTERM to the root through its pidfd failed"),
+        "the failure is below the answer, not in its words: {said}"
     );
     assert!(
         matches!(err.failures_below().get(1), Some(Error::Io(e)) if e.to_string() == "forced term failure"),
         "{err:?}"
     );
     assert_eq!(sent, ["term"]);
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    let said = format!(
-        "sent nothing: the SIGTERM to the root through its pidfd failed ({})",
-        crate::error::said(&Error::Io(forced()))
-    );
-    assert!(warns[0].contains(&said), "{warns:?}");
+    assert_eq!(warns, Vec::<String>::new(), "the error says it");
 }
 
 /// A `SIGTERM` that finds the root gone, or whose exit has begun, waits no grace and sends no kill.
@@ -263,11 +264,11 @@ fn a_sigterm_that_finds_the_root_gone_waits_no_grace() {
     let says = "sent nothing: the root's pidfd shows it is gone";
     for found in [Sent::Gone, Sent::Exited] {
         let (err, sent, warns) = run(LiveBox::Own, Ok(found), None, Ok(Sent::Delivered));
-        assert_names_the_skip(&err);
+        let said = assert_names_the_skip(&err);
         assert_eq!(sent, ["term"], "{found:?}: {says}");
-        assert_eq!(warns.len(), 1, "{found:?}: {says}: {warns:?}");
-        assert!(warns[0].contains(says), "{found:?}: {warns:?}");
-        assert!(!warns[0].contains(ROOT_TERMED_BY_PIDFD), "{found:?}: {warns:?}");
+        assert!(said.contains(says), "{found:?}: {said}");
+        assert!(!said.contains(ROOT_TERMED_BY_PIDFD), "{found:?}: {said}");
+        assert_eq!(warns, Vec::<String>::new(), "{found:?}: the error says it");
     }
 }
 
@@ -275,14 +276,14 @@ fn a_sigterm_that_finds_the_root_gone_waits_no_grace() {
 fn a_kill_that_finds_the_root_gone_says_so() {
     for found in [Sent::Gone, Sent::Exited] {
         let (err, sent, warns) = run(LiveBox::Own, Ok(Sent::Delivered), Some(Ok(false)), Ok(found));
-        assert_names_the_skip(&err);
+        let said = assert_names_the_skip(&err);
         assert_eq!(sent, ["term", "grace", "kill"], "{found:?}");
-        assert_eq!(warns.len(), 1, "{found:?}: {warns:?}");
         assert!(
-            warns[0].contains("its pidfd showed it gone after the grace"),
-            "{found:?}: {warns:?}"
+            said.contains("its pidfd showed it gone after the grace"),
+            "{found:?}: {said}"
         );
-        assert!(!warns[0].contains(ROOT_KILLED_BY_PIDFD), "{found:?}: {warns:?}");
+        assert!(!said.contains(ROOT_KILLED_BY_PIDFD), "{found:?}: {said}");
+        assert_eq!(warns, Vec::<String>::new(), "{found:?}: the error says it");
     }
 }
 

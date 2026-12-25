@@ -9,7 +9,7 @@ use std::io::Read as _;
 
 use crate::PipeWriter;
 
-use crate::test_child::Console;
+use crate::test_child::{expect_io, Console};
 use std::os::unix::process::ExitStatusExt as _;
 use std::time::Duration;
 
@@ -107,10 +107,8 @@ fn kill_of_an_exited_front_returns_any_other_failure() {
     drop(stdin);
     crate::test_child::wait_until_zombie(child.pid());
     child.proc.script_over(|f| f.signals([failed_signal(libc::EINVAL)]));
-    match child.kill() {
-        Err(Error::Io(io)) => assert_eq!(io.kind(), std::io::ErrorKind::InvalidInput, "{io}"),
-        other => panic!("expected the kill's own failure, got {other:?}"),
-    }
+    let failed = child.kill().expect_err("the kill's own failure");
+    expect_io(&failed, std::io::ErrorKind::InvalidInput, "the kill's own failure");
     assert!(child.wait().expect("wait").success());
 }
 
@@ -331,10 +329,8 @@ fn graceful_shutdown_of_a_front_that_exits_before_its_escalation() {
         if errno == libc::EPERM {
             assert!(result.expect("a refused kill of an exited front is Ok").success());
         } else {
-            match result {
-                Err(Error::Io(io)) => assert_eq!(io.kind(), std::io::ErrorKind::InvalidInput, "{io}"),
-                other => panic!("expected the kill's own failure, got {other:?}"),
-            }
+            let failed = result.expect_err("the kill's own failure");
+            expect_io(&failed, std::io::ErrorKind::InvalidInput, "the kill's own failure");
             assert!(child.wait().expect("wait").success());
         }
         assert_eq!(
@@ -348,9 +344,7 @@ fn graceful_shutdown_of_a_front_that_exits_before_its_escalation() {
 /// A failed password write to a front someone else already reaped is `Gone`, and not handed back.
 #[skuld::test]
 fn a_failed_password_write_to_a_front_someone_else_reaped_is_gone() {
-    let mut cmd = cat();
-    cmd.kill_on_drop(false);
-    let (child, stdin) = spawn_as(cmd, ElevatedVia::Wrapped(Backend::Sudo));
+    let (child, stdin) = spawn_as(cat(), ElevatedVia::Wrapped(Backend::Sudo));
     let pid = child.pid();
     drop(stdin);
     crate::test_child::wait_until_zombie(pid);
@@ -722,11 +716,29 @@ pub(crate) fn reap(pid: u32) -> Option<std::process::ExitStatus> {
     Some(std::os::unix::process::ExitStatusExt::from_raw(raw))
 }
 
+/// `text`, a failed spawn's, says that the front `pid` still runs, that its program may be running, and whether the
+/// error hands it back (`handed_back`) or it is left.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[track_caller]
+pub(crate) fn assert_says_a_front_runs(text: &str, pid: u32, handed_back: bool) {
+    let (is, goes) = if handed_back {
+        ("is running and unreaped", "; handed back to the caller in the error")
+    } else {
+        ("is left running and unreaped", "")
+    };
+    assert!(
+        text.contains(&format!("elevation front pid {pid} {is}: "))
+            && text.contains("as it is what sudo left")
+            && text.contains(&format!("the elevated program may be running{goes}")),
+        "{text}"
+    );
+}
+
 /// The two failures' causes are an attach's `Containment` and an identity check's `Io`, and their
-/// `detail` carries the front's fate, `fate`.
+/// `detail` says that the front runs and is handed back.
 #[cfg(target_os = "linux")]
 #[track_caller]
-pub(crate) fn assert_noted(failures: &[(Error, String, u32, crate::test_child::HandedBack<()>); 2], fate: &str) {
+pub(crate) fn assert_noted(failures: &[(Error, String, u32, crate::test_child::HandedBack<()>); 2]) {
     let [(attach, attach_detail, attach_pid, _), (identity, identity_detail, identity_pid, _)] = failures;
     assert!(
         matches!(attach, Error::Containment { .. }),
@@ -737,8 +749,7 @@ pub(crate) fn assert_noted(failures: &[(Error, String, u32, crate::test_child::H
         "the identity failure's cause is an Io: {identity:?}"
     );
     for (text, pid) in [(attach_detail, attach_pid), (identity_detail, identity_pid)] {
-        assert!(text.contains(&format!("pid {pid} is what sudo left")), "{text}");
-        assert!(text.contains(fate), "{text}");
+        assert_says_a_front_runs(text, *pid, true);
     }
 }
 
@@ -750,10 +761,7 @@ pub(crate) fn assert_noted(failures: &[(Error, String, u32, crate::test_child::H
 #[skuld::test]
 fn a_failed_spawn_hands_back_an_elevation_front_and_says_so() {
     let failures = failed_front_spawns(None, |cmd| cmd.spawn().map(drop));
-    assert_noted(
-        &failures,
-        "the elevated program may be running; handed back to the caller in the error",
-    );
+    assert_noted(&failures);
     for (_, _, pid, handed_back) in failures {
         assert_eq!(handed_back.unreaped().pid(), Some(pid));
         // The failed spawn closed the front's stdin, so it exits by itself, unsignalled.
@@ -866,10 +874,7 @@ fn a_refused_escalation_of_a_child_that_cannot_run_as_another_user_is_the_io_and
     let err = child
         .graceful_shutdown(Duration::ZERO)
         .expect_err("the kill is refused");
-    match &err {
-        Error::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}"),
-        other => panic!("expected the raw Io(PermissionDenied), got {other:?}"),
-    }
+    expect_io(&err, std::io::ErrorKind::PermissionDenied, "the raw refusal");
     let logged = crate::log_capture::records_since_on_current_thread(mark, "forced grace-watch failure");
     let call = format!("graceful_shutdown({})", child.pid());
     assert!(
@@ -909,11 +914,10 @@ pub(crate) fn assert_attach_failure_left_the_front(err: &Error, text: &str, pid:
         matches!(err, Error::Containment { .. }),
         "the cause is a Containment: {err:?}"
     );
-    assert!(text.contains(&format!("pid {pid} is what sudo left")), "{text}");
-    assert!(text.contains("handed back to the caller in the error"), "{text}");
+    assert_says_a_front_runs(text, pid, true);
     assert!(
         crate::log_capture::contains_since(mark, "attach failed"),
-        "the warning says the attach failed"
+        "the log says the attach failed"
     );
     assert!(
         !crate::log_capture::contains_since(mark, "could not be read"),
@@ -1006,11 +1010,9 @@ fn macos_a_contained_front_whose_identity_is_refused_is_handed_back_and_noted() 
     );
     assert_eq!(fate, crate::error::ChildFate::Unknown, "the look at the front failed");
     assert!(
-        detail.contains(&format!("pid {} is what sudo left", id.pid())),
-        "{detail}"
-    );
-    assert!(
-        detail.contains("could not be waited on") && detail.contains("handed back to the caller in the error"),
+        detail.contains(&format!("elevation front pid {}: the wait failed", id.pid()))
+            && detail.contains("as it is what sudo left")
+            && detail.contains("handed back to the caller in the error"),
         "{detail}"
     );
 }

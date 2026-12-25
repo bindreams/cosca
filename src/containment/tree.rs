@@ -513,34 +513,13 @@ impl Tree {
         }
     }
 
-    /// Apply a handle's `kill_on_drop` decision to the containment resource, once its spawn is
-    /// committed.
-    ///
-    /// `Child::drop` returning early on `kill_on_drop == false` skips only ITS teardown. The
-    /// resource is a field of that handle and drops with it regardless — and a `CgroupLeaf`'s
-    /// `Drop` fires `cgroup.kill` over an occupied leaf, a Job Object's close fires
-    /// `KILL_ON_JOB_CLOSE`. So the opt-out has to reach the resource as well, which is what
-    /// [`disarm`](Self::disarm) is for.
-    ///
-    /// Called as spawn hands the handle over, not earlier (a later spawn failure must still tear the
-    /// tree down) and not in `Drop` (a supervisor exiting without destructors still has its Job
-    /// closed by the OS, and `KILL_ON_JOB_CLOSE` is the kill).
+    /// Neutralize the containment resource's own teardown, which runs when the resource drops with its
+    /// handle, whatever the handle's `Drop` does (see [`Contains::disarm`]). A tree that is none or delegated
+    /// owns nothing to neutralize.
     ///
     /// # Errors
     ///
-    /// The refusal of the disarm (Windows: `SetInformationJobObject`), when the handle opted out
-    /// of `kill_on_drop`: the resource is then still armed, and the caller must not hand the child
-    /// over as one cosca no longer kills.
-    pub(crate) fn honor_kill_on_drop(&self, kill_on_drop: bool) -> std::io::Result<()> {
-        if kill_on_drop {
-            Ok(())
-        } else {
-            self.disarm()
-        }
-    }
-
-    /// Neutralize teardown so `detach()` leaves the tree running (see [`Contains::disarm`]). A tree
-    /// that is none or delegated owns nothing to neutralize.
+    /// The refusal of the OS (Windows: `SetInformationJobObject`): the resource is then still armed.
     pub(crate) fn disarm(&self) -> std::io::Result<()> {
         match &self.holder {
             Holder::None | Holder::Delegated => {
@@ -592,11 +571,16 @@ impl Tree {
     }
 
     /// The awaitable steps of the mechanism's release ([`Contains::awaitable_release`]) with the
-    /// resource left in the tree; a no-op for a tree whose mechanism has none.
+    /// resource left in the tree; a no-op for a tree whose mechanism has none. The caller's own kill of the
+    /// tree wrote the resource's kill, and answered a refusal of it, so the steps make none.
     #[cfg(all(feature = "tokio", target_os = "linux"))]
     pub(crate) async fn await_release_steps(&self, child: u32) {
         if let Some(steps) = self.named_by().and_then(Contains::awaitable_release) {
-            steps.wait(child).await;
+            let refused = steps.wait(child).await;
+            debug_assert!(
+                refused.is_none(),
+                "the release made a kill of the tree, which was refused: {refused:?}"
+            );
         }
     }
 

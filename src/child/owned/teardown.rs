@@ -38,7 +38,7 @@
 //! reached it, since that kill bounds the wait; otherwise it is left running. [`FrontLook`] says how
 //! it went, as data, and is no [`TeardownOutcome`]: the caller knows why the child was not killed
 //! ([`NotKilled`]) and whether it hands a running child back ([`Disposition`]), and words the look
-//! into one ([`NotKilled::word`]).
+//! into one ([`NotKilled::word`]). A child that the other kill reached is worded as killed by it.
 
 use std::io;
 use std::sync::Arc;
@@ -46,7 +46,7 @@ use std::time::Duration;
 
 use super::OwnedChild;
 use crate::child::lifecycle::{wait_to_exit, Settlement, Wording};
-use crate::elevation::front::KillNeed;
+use crate::elevation::front::{what_it_is, Front, KillNeed, SENT_NO_KILL};
 use crate::error::{ChildFate, Error, Failures};
 use crate::identity::ProcessId;
 use crate::os_process::child::KillRefusal;
@@ -56,7 +56,9 @@ use crate::wait::teardown_warn::Due;
 
 /// What the caller does with a child that still runs after its kill was refused, or after it was
 /// sent none (an elevation front): `Leave` it running, or `HandBack` it as an
-/// [`Unreaped`](crate::Unreaped). It words the warn of the event; the caller does what it says.
+/// [`Unreaped`](crate::Unreaped). Whether anyone receives that child is known only where the teardown's
+/// answer ends, so a `HandBack` teardown does not say where it goes: the returned error adds
+/// [`HANDED_BACK`], and an answer that is dropped adds what then becomes of the child.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Disposition {
     Leave,
@@ -72,15 +74,12 @@ impl Disposition {
         self == Disposition::HandBack && torn.uncollected
     }
 
-    /// What a clause about a child adds, for where the child goes: handed back by a caller that
-    /// hands it back, left by one that leaves it. Nothing for a child the teardown
-    /// [collected](Remains::uncollected) (`uncollected` false): there is none to place.
-    /// The one wording of both: every note of a child handed back or left says it this way.
-    pub(crate) fn suffix(self, uncollected: bool) -> &'static str {
-        match (self, uncollected) {
-            (Disposition::HandBack, true) => "; handed back to the caller in the error",
-            (Disposition::Leave, true) => LEFT,
-            (_, false) => "",
+    /// What a clause about a child the teardown left [uncollected](Remains::uncollected) adds for where the
+    /// child goes: [`LEFT`] for a caller that leaves it, and nothing for one that hands it back.
+    pub(crate) fn suffix(self) -> &'static str {
+        match self {
+            Disposition::Leave => LEFT,
+            Disposition::HandBack => "",
         }
     }
 }
@@ -93,6 +92,14 @@ pub(crate) const LEFT: &str = if cfg!(unix) {
     "; nothing waits for it"
 };
 
+/// Where a child the teardown could not collect goes, after the semicolon, in the `detail` of the error that
+/// hands it back.
+pub(crate) const HANDED_BACK: &str = "; handed back to the caller in the error";
+
+/// The same of a child in an answer that no call returns: its [`Unreaped`](crate::Unreaped) is dropped.
+#[cfg(feature = "tokio")]
+pub(crate) const LET_GO: &str = "; no call returns it, so it is let go";
+
 /// What a caller that leaves a child running after its kill was refused says of it. Nothing reaps it
 /// afterwards, so on Unix it is a zombie once it exits; Windows has none.
 pub(crate) const LEAVING_RUNNING: &str = if cfg!(unix) {
@@ -101,10 +108,20 @@ pub(crate) const LEAVING_RUNNING: &str = if cfg!(unix) {
     "; leaving it running"
 };
 
-/// What every line about a refused kill says of the child, after its subject: it "could not be
-/// terminated", with the error.
-pub(crate) fn kill_refused(refused: &impl std::fmt::Display) -> String {
-    format!("could not be terminated ({refused})")
+/// What every line about a child that its cgroup's kill reached says of it, after its subject.
+pub(crate) const KILLED_THROUGH_ITS_CGROUP: &str = "was killed through its cgroup";
+
+/// The one line, for a log, of a clause and the failures behind it, which the clause does not hold.
+pub(crate) fn with_failures<'a>(clause: &str, failures: impl IntoIterator<Item = &'a Arc<Error>>) -> String {
+    let failures: Vec<String> = failures
+        .into_iter()
+        .map(|failure| crate::error::Report(&**failure).to_string())
+        .collect();
+    if failures.is_empty() {
+        clause.to_owned()
+    } else {
+        format!("{clause} ({})", failures.join("; "))
+    }
 }
 
 /// How [`OwnedChild::tear_down`] kills the child, then settles it as the module doc says.
@@ -130,11 +147,14 @@ pub(crate) trait Reach {
 /// of it: the caller knows why the front was not killed.
 #[derive(Debug)]
 pub(crate) enum LookOutcome {
-    /// The look, or the wait after a kill sent elsewhere reached it, ended, and the settlement
-    /// classifies how: reaped, reaped elsewhere, or failed.
+    /// The look itself ended, and the settlement classifies how: reaped, reaped elsewhere, or failed. What
+    /// ended the front is not known.
     Ended(Settlement),
+    /// The look found it running where a kill sent elsewhere had reached it, and the settlement classifies how
+    /// the wait for its exit ([`FrontWait`]) ended.
+    Reached(Settlement),
     /// It is running and no kill reached it: it is left running and unreaped, or handed back by a
-    /// caller that does ([`Disposition::HandBack`]).
+    /// [`Disposition::HandBack`] caller.
     LeftRunning,
     /// It is running and where it is could not be read, so whether a kill reached it is not known:
     /// it is left unreaped, or handed back by a caller that does ([`Disposition::HandBack`]).
@@ -154,11 +174,11 @@ pub(crate) struct FrontLook {
 }
 
 impl FrontLook {
-    /// The look that ended as `settlement` states, of a front whose identity the caller read as `id`.
-    pub(crate) fn ended(settlement: Settlement, id: Option<ProcessId>) -> FrontLook {
+    /// The look that went `how`, as `settlement` states, of a front whose identity the caller read as `id`.
+    fn settled(how: fn(Settlement) -> LookOutcome, settlement: Settlement, id: Option<ProcessId>) -> FrontLook {
         FrontLook {
             fate: settlement.fate(id),
-            look: LookOutcome::Ended(settlement),
+            look: how(settlement),
         }
     }
 }
@@ -168,52 +188,68 @@ impl FrontLook {
 pub(crate) enum LookedAt {
     /// An elevation front, which is sent nothing: a kill of it would orphan the elevated program.
     #[cfg_attr(windows, allow(dead_code, reason = "no Windows spawn tracks a front"))]
-    Front,
+    Front(Front),
     /// Any other child.
     Child,
 }
 
-/// Why a child that gets one look was not killed, or is not known to have been.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct NotKilled {
-    text: String,
-    /// The refusal of its kill, if that is why: a failure of the teardown ahead of the look's.
-    refusal: Option<Arc<Error>>,
+impl LookedAt {
+    /// What `child` is.
+    #[cfg(unix)]
+    pub(crate) fn of(child: &OwnedChild) -> LookedAt {
+        child.tracked_kind().front().map_or(LookedAt::Child, LookedAt::Front)
+    }
+
+    pub(crate) fn named(self, pid: Option<u32>) -> String {
+        match self {
+            LookedAt::Front(_) => crate::elevation::front::front_named(pid),
+            LookedAt::Child => child_named(pid),
+        }
+    }
+}
+
+/// Why a child that gets one look was not killed, or is not known to have been, as known when its teardown
+/// began: its cgroup may be killed after that, so a front's refusal denies only a kill of the front's own.
+#[derive(Debug, Clone)]
+pub(crate) enum NotKilled {
+    /// Its kill was refused.
+    Refused(Arc<Error>),
+    /// Not known to have been killed, for a reason that is words alone.
+    InWords(String),
 }
 
 impl NotKilled {
     /// Not killed as `refusal` says.
-    #[cfg_attr(
-        windows,
-        allow(dead_code, reason = "only a Unix drop's rule refuses a kill before the look")
-    )]
     pub(crate) fn by(refusal: Error) -> NotKilled {
-        NotKilled {
-            text: crate::error::Report(&refusal).to_string(),
-            refusal: Some(Arc::new(refusal)),
-        }
+        NotKilled::Refused(Arc::new(refusal))
     }
 
-    /// Not killed as `refusal` says, worded as `why`, its reason without the child's own description:
-    /// the look names the child itself.
-    #[cfg(unix)]
-    pub(crate) fn by_because(refusal: Error, why: String) -> NotKilled {
-        NotKilled {
-            text: why,
-            refusal: Some(Arc::new(refusal)),
-        }
+    /// Not known to have been killed, as `why` says.
+    pub(crate) fn in_words(why: impl Into<String>) -> NotKilled {
+        NotKilled::InWords(why.into())
     }
 
-    /// Not known to have been killed, for a reason that is words alone.
-    pub(crate) fn in_words(text: String) -> NotKilled {
-        NotKilled { text, refusal: None }
+    /// The refusal as a failure of the teardown that found the child, which `named` names, to have come to `fate`.
+    /// Of a child known to have ended it changes nothing: it is logged at `debug`, and this answers `None`.
+    pub(crate) fn refusal_after(&self, named: &str, fate: &ChildFate) -> Option<Arc<Error>> {
+        let NotKilled::Refused(refusal) = self else {
+            return None;
+        };
+        if !fate.is_end() {
+            return Some(refusal.clone());
+        }
+        log::debug!(
+            "{named} is known to have ended; discarding the refusal of its own kill: {}",
+            crate::error::Report(&**refusal)
+        );
+        None
     }
 
     /// Words how the look at `pid` (`None`: not known), which `at` says what it is, went, as the outcome
-    /// of its teardown, with the refusal, if there is one, ahead of the look's failures. A look that
-    /// ended is worded by its [`Settlement`]; a child seen running (left running, or with its place or
-    /// its leaf's subtree unreadable) is worded as handed back if `disposition` says the caller hands
-    /// it back, and as left otherwise; no other look depends on it.
+    /// of its teardown. The clause holds none of the errors: they are the failures, the refusal, if it is one
+    /// ([`refusal_after`](Self::refusal_after)), ahead of the look's. A child not known to have ended is said
+    /// with why it was not killed ([`reason`](Self::reason)), and as left if `disposition` is that of a caller
+    /// that leaves it.
     pub(crate) fn word(
         &self,
         pid: impl Into<Option<u32>>,
@@ -222,80 +258,114 @@ impl NotKilled {
         look: FrontLook,
     ) -> TeardownOutcome {
         let pid = pid.into();
-        let why = &self.text;
-        // The clause's subject, and its whole line for a child left running.
-        let (subject, running) = match at {
-            LookedAt::Front => {
-                let front = crate::elevation::front::front_named(pid);
-                let running = match disposition {
-                    Disposition::Leave => format!(
-                        "{front} is left running and unreaped: {why}, and a kill of the front would orphan \
-                         the elevated program"
-                    ),
-                    Disposition::HandBack => format!(
-                        "{front} is running and unreaped: {why}, and a kill of the front would orphan \
-                         the elevated program{}",
-                        Disposition::HandBack.suffix(true)
-                    ),
-                };
-                (front, running)
+        let named = at.named(pid);
+        let FrontLook { fate, look } = look;
+        let (said, failure) = match look {
+            LookOutcome::Reached(settlement) => {
+                let killed = format!("{named} {KILLED_THROUGH_ITS_CGROUP}");
+                (settlement.wording(&killed, None, disposition), settlement.failure())
             }
-            LookedAt::Child => {
-                let child = child_named(pid);
-                let subject = match &self.refusal {
-                    Some(_) => format!("{child} {}", kill_refused(why)),
-                    None => format!("the tree's kill is not known to have reached {child} ({why})"),
-                };
-                // Still running: the caller that leaves it says so, and that nothing reaps it.
-                let running = match disposition {
-                    Disposition::Leave => format!("{subject}{LEAVING_RUNNING}"),
-                    Disposition::HandBack => format!("{subject}{}", Disposition::HandBack.suffix(true)),
-                };
-                (subject, running)
+            // Why it was not killed does not matter of a child that has ended.
+            LookOutcome::Ended(settlement) if fate.is_end() => {
+                (settlement.wording(&named, None, disposition), settlement.failure())
             }
-        };
-        let named = match at {
-            LookedAt::Front => subject.clone(),
-            LookedAt::Child => child_named(pid),
-        };
-        // A child seen running whose reach cannot be read: it is not known whether the cgroup kill ended it.
-        let unreadable = |cause: String| match disposition {
-            Disposition::Leave => {
-                format!("{named} is left unreaped: {cause}, so it is not known whether the cgroup kill ended it")
+            LookOutcome::Ended(settlement) => {
+                let reason = self.reason(pid, at);
+                let said = match at {
+                    LookedAt::Front(_) => {
+                        let failed = settlement.wording(&named, None, disposition);
+                        Wording::Uncollected(format!("{}; {reason}", failed.text()))
+                    }
+                    LookedAt::Child => settlement.wording(&reason, None, disposition),
+                };
+                (said, settlement.failure())
             }
-            Disposition::HandBack => format!(
-                "{named} is running and unreaped: {cause}, so it is not known whether the cgroup kill \
-                 ended it{}",
-                Disposition::HandBack.suffix(true)
+            LookOutcome::LeftRunning => (self.running(pid, at, disposition, None), None),
+            LookOutcome::PlaceUnreadable(e) => (
+                self.running(pid, at, disposition, Some(PLACE_UNREAD)),
+                Some(Arc::new(e.with_note(&format!("where {named} is cannot be read")))),
+            ),
+            LookOutcome::SubtreeUnreadable(e) => (
+                self.running(pid, at, disposition, Some(SUBTREE_UNREAD)),
+                Some(Arc::new(
+                    e.with_note(&format!("the subtree of {named}'s leaf cannot be read")),
+                )),
             ),
         };
-        let FrontLook { fate, look } = look;
-        let left = |warn: String| TeardownOutcome::new(fate, Wording::Uncollected(warn));
-        let torn = match look {
-            LookOutcome::Ended(settlement) => {
-                TeardownOutcome::new(fate, settlement.wording(&subject, None, Some(disposition)))
-                    .failing(settlement.failure())
+        let refusal = self.refusal_after(&named, &fate);
+        TeardownOutcome::new(fate, said, refusal.into_iter().chain(failure))
+    }
+
+    /// Why the child `pid`, which `at` says what it is and which is not known to have ended, was not killed. Of a
+    /// front: that it was sent no kill of its own, why, unless a refusal among the failures says it, and that its
+    /// program may be running. Of any other child: a clause that names it.
+    pub(crate) fn reason(&self, pid: Option<u32>, at: LookedAt) -> String {
+        match (at, self) {
+            (LookedAt::Front(_), NotKilled::Refused(_)) => {
+                format!("{SENT_NO_KILL}; {PROGRAM_MAY_RUN}")
             }
-            LookOutcome::LeftRunning => left(running),
-            LookOutcome::PlaceUnreadable(e) => left(unreadable(format!(
-                "where it is cannot be read ({})",
-                crate::error::Report(&e)
-            )))
-            .failing([Arc::new(e.with_note(&format!("where {named} is cannot be read")))]),
-            LookOutcome::SubtreeUnreadable(e) => left(unreadable(format!(
-                "its leaf's subtree cannot be read ({})",
-                crate::error::Report(&e)
-            )))
-            .failing([Arc::new(
-                e.with_note(&format!("the subtree of {named}'s leaf cannot be read")),
-            )]),
-        };
-        torn.failing_first(self.refusal.clone())
+            (LookedAt::Front(front), NotKilled::InWords(why)) => format!(
+                "{why}, and {SENT_NO_KILL}, as it is {what}; {PROGRAM_MAY_RUN}",
+                what = what_it_is(front)
+            ),
+            (LookedAt::Child, NotKilled::Refused(_)) => format!("{} could not be terminated", child_named(pid)),
+            (LookedAt::Child, NotKilled::InWords(why)) => format!(
+                "the tree's kill is not known to have reached {} ({why})",
+                child_named(pid)
+            ),
+        }
+    }
+
+    /// The clause of a child the look saw running. `unread`: what could not be read, and what is then not known.
+    fn running(&self, pid: Option<u32>, at: LookedAt, disposition: Disposition, unread: Option<&str>) -> Wording {
+        let reason = self.reason(pid, at);
+        let unknown = unread.map_or_else(String::new, |unread| format!("; {unread}"));
+        Wording::Uncollected(match (at, disposition) {
+            (LookedAt::Front(_), Disposition::HandBack) => {
+                format!("{} is running and unreaped: {reason}{unknown}", at.named(pid))
+            }
+            (LookedAt::Front(_), Disposition::Leave) => {
+                let left = if unread.is_some() {
+                    "left unreaped"
+                } else {
+                    "left running and unreaped"
+                };
+                format!("{} is {left}: {reason}{unknown}", at.named(pid))
+            }
+            (LookedAt::Child, Disposition::HandBack) => format!("{reason}{unknown}"),
+            (LookedAt::Child, Disposition::Leave) => {
+                let left = if unread.is_some() { LEFT } else { LEAVING_RUNNING };
+                format!("{reason}{unknown}{left}")
+            }
+        })
     }
 }
 
+/// What a clause says of a child whose place cannot be read. The place is read only after a cgroup kill that landed.
+const PLACE_UNREAD: &str = "where it is cannot be read, so it is not known whether the cgroup kill ended it";
+
+/// What a clause says of a child whose leaf's subtree cannot be read. That is read before the kill, which can then
+/// fail.
+const SUBTREE_UNREAD: &str = "its leaf's subtree cannot be read, so it is not known whether it was still in its cgroup";
+
+/// What a clause says of a front not known to have ended.
+const PROGRAM_MAY_RUN: &str = "the elevated program may be running";
+
+/// What was known of a child when an unwinding thread gave it up with no look at it.
+#[cfg(feature = "tokio")]
+pub(crate) enum Known<'a> {
+    /// It is not known to have been killed.
+    #[cfg(unix)]
+    NotKilled(&'a NotKilled),
+    /// Its cgroup's kill reached it, after it was not killed on its own.
+    #[cfg(unix)]
+    KilledThroughItsCgroup(&'a NotKilled),
+    /// Its reap was pending, on this wait.
+    Reaping(&'a TeardownWait),
+}
+
 /// What a teardown of the root did: the child's fate, and what it said of it, for the event's one
-/// warn (a child it could not signal and left running, a reap that failed after the kill).
+/// report (a child it could not signal and left running, a reap that failed after the kill).
 ///
 /// A child the teardown left uncollected (still this process's, neither reaped by it nor shown
 /// reaped elsewhere: the child the caller can hand back, [`Disposition::hands_back`]) carries the
@@ -304,9 +374,9 @@ impl NotKilled {
 /// wait failed is `Killed`, and both are uncollected, while a `Killed` child someone else reaped is
 /// not.
 ///
-/// The teardown logs none of the clause: the caller logs it at its level or folds it into its own
-/// warn, and takes it out of the outcome to do so ([`take_warn`](Self::take_warn),
-/// [`say_as_failed_spawn`](Self::say_as_failed_spawn)), which leaves the [`Remains`].
+/// The clause holds none of the failures. An error takes the two apart, as its `detail` and its `cleanup`
+/// ([`remains`](Self::remains)); a log line has both ([`with_failures`]). The teardown logs neither: the caller
+/// takes the line ([`take_warn`](Self::take_warn), [`HandleTeardown::say_as_failed_spawn`]).
 #[derive(Debug)]
 pub(crate) struct TeardownOutcome {
     fate: ChildFate,
@@ -330,14 +400,39 @@ pub(crate) struct Remains {
     pub(crate) refused: Option<io::ErrorKind>,
     /// Every failure of the teardown, for the `cleanup` of the error of a failed spawn or run.
     pub(crate) failures: Option<Failures>,
+    /// What the fate and the failures do not say, for the `detail` of that error.
+    pub(crate) detail: Option<String>,
+    /// The event's one report, for a log: what is above, in a line its caller's label leads. `None` when
+    /// nothing is worth a warn, and for a failed spawn's teardown, which has its error to say it in.
+    pub(crate) report: Option<String>,
 }
 
 impl Remains {
-    /// With `failures`, the earlier tree kill's, ahead of the root's own.
-    pub(crate) fn after_tree_kill(mut self, failures: impl IntoIterator<Item = Error>) -> Remains {
+    /// With `failures` and `details` of the earlier steps ahead of the root's own.
+    pub(crate) fn after_tree_kill(
+        mut self,
+        failures: impl IntoIterator<Item = Error>,
+        details: impl IntoIterator<Item = Option<String>>,
+    ) -> Remains {
         self.failures = Failures::merged(Failures::collect(failures.into_iter().map(Arc::new)), self.failures);
+        self.detail = joined(details.into_iter().chain([self.detail]));
         self
     }
+
+    /// Drops what is left of a teardown made for `disposition`: no call returns it, so its report is the one
+    /// warn. A child the caller would have handed back is left.
+    pub(crate) fn warn_dropped(&self, disposition: Disposition) {
+        let left = if disposition.hands_back(self) { LEFT } else { "" };
+        if let Some(report) = &self.report {
+            log::warn!("{report}{left}");
+        }
+    }
+}
+
+/// The `Some` clauses, joined with "; ".
+pub(crate) fn joined(clauses: impl IntoIterator<Item = Option<String>>) -> Option<String> {
+    let clauses: Vec<String> = clauses.into_iter().flatten().collect();
+    (!clauses.is_empty()).then(|| clauses.join("; "))
 }
 
 impl TeardownOutcome {
@@ -357,52 +452,78 @@ impl TeardownOutcome {
         }
     }
 
-    /// The outcome of a child whose fate is `fate`, and which `said` says what became of.
-    pub(crate) fn new(fate: ChildFate, said: Wording) -> TeardownOutcome {
+    /// The outcome of a child whose fate is `fate`, which `said` says what became of, and whose teardown had
+    /// `failures`.
+    pub(crate) fn new(
+        fate: ChildFate,
+        said: Wording,
+        failures: impl IntoIterator<Item = Arc<Error>>,
+    ) -> TeardownOutcome {
+        let failures: Vec<_> = failures.into_iter().collect();
+        debug_assert!(
+            failures.is_empty() || said.level() == log::Level::Warn,
+            "a clause below warn has no failure: {said:?}, {failures:?}"
+        );
         TeardownOutcome {
             fate,
             said: Some(said),
             refused: None,
-            failures: Vec::new(),
+            failures,
         }
+    }
+
+    /// The outcome of the child `pid`, which `at` says what it is, given up unreaped with no look at it as an
+    /// unwinding thread drops its teardown. `known` is what the teardown knew of it by then.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn given_up(pid: Option<u32>, at: LookedAt, known: Known<'_>) -> TeardownOutcome {
+        let named = at.named(pid);
+        let (fate, known, refusal) = match known {
+            #[cfg(unix)]
+            Known::NotKilled(why) => {
+                let fate = ChildFate::Unknown;
+                (fate, Some(why.reason(pid, at)), why.refusal_after(&named, &fate))
+            }
+            #[cfg(unix)]
+            Known::KilledThroughItsCgroup(why) => {
+                let fate = ChildFate::Killed;
+                let killed = format!("it {KILLED_THROUGH_ITS_CGROUP}, and is not yet collected");
+                (fate, Some(killed), why.refusal_after(&named, &fate))
+            }
+            // The kill reached it, or found that it had exited: the wait does not tell which.
+            Known::Reaping(wait) if wait.pending.reached => {
+                let ended = "it was killed or had already exited, and is not yet collected";
+                (ChildFate::Killed, Some(ended.to_owned()), None)
+            }
+            Known::Reaping(_) => (ChildFate::Unknown, None, None),
+        };
+        let mut said = format!("{named} was given up unreaped: its teardown was dropped while the thread is panicking");
+        if let Some(known) = known {
+            said = format!("{said}; {known}");
+        }
+        TeardownOutcome::new(fate, Wording::Uncollected(said), refusal)
     }
 
     /// The outcome of the child `pid`, whose job's kill was refused: the job's close ends it, so nothing
     /// is left to look at, wait for or hand back. The refusal is the caller's to report.
     #[cfg(not(unix))]
     pub(crate) fn ended_by_job_close(pid: Option<u32>) -> TeardownOutcome {
-        TeardownOutcome::new(
-            ChildFate::Killed,
-            Wording::Collected(log::Level::Warn, format!("the job's close ends {}", child_named(pid))),
-        )
+        let said = format!("the job's close ends {}", child_named(pid));
+        TeardownOutcome::new(ChildFate::Killed, Wording::Collected(log::Level::Warn, said), None)
     }
 
-    /// This outcome, with `failures` among what failed in the teardown.
-    pub(crate) fn failing(mut self, failures: impl IntoIterator<Item = Arc<Error>>) -> TeardownOutcome {
-        self.failures.extend(failures);
-        self
-    }
-
-    /// This outcome, with `failure`, one that happened before the teardown's own, ahead of them.
-    pub(crate) fn failing_first(mut self, failure: Option<Arc<Error>>) -> TeardownOutcome {
-        self.failures.splice(0..0, failure);
-        self
-    }
-
-    /// The outcome `settlement` states: its fate, its clause, and its failed wait among the
-    /// failures. `subject`, `running` and `disposition` word it as [`Settlement::wording`] says.
+    /// The outcome `settlement` states: its fate, its clause, led by `subject`, and its failed wait as its
+    /// failure. `disposition` words it as [`Settlement::wording`] says.
     pub(crate) fn of_settlement(
         settlement: &Settlement,
         id: Option<ProcessId>,
         subject: &str,
-        running: Option<&str>,
         disposition: Disposition,
     ) -> TeardownOutcome {
         TeardownOutcome::new(
             settlement.fate(id),
-            settlement.wording(subject, running, Some(disposition)),
+            settlement.wording(subject, None, disposition),
+            settlement.failure(),
         )
-        .failing(settlement.failure())
     }
 
     /// Whether the teardown left the child uncollected.
@@ -410,39 +531,40 @@ impl TeardownOutcome {
         matches!(self.said, Some(Wording::Uncollected(_)))
     }
 
-    /// The fate and whether the child is uncollected, without taking the clause.
+    /// What is left once the clause is said. A clause worth a warn is its `detail`.
     pub(crate) fn remains(&self) -> Remains {
         Remains {
             fate: self.fate,
             uncollected: self.uncollected(),
             refused: self.refused,
             failures: Failures::collect(self.failures.iter().cloned()),
+            detail: self
+                .said
+                .as_ref()
+                .filter(|said| said.level() == log::Level::Warn)
+                .map(|said| said.text().to_owned()),
+            report: None,
         }
     }
 
-    /// Takes the clause for `caller`'s one warn: a clause at warn comes back to fold into that warn,
-    /// and so does one that carries a failure, for a caller that
-    /// [warns every failure](crate::containment::dispatch::TeardownCaller::warns_every_failure). Any
-    /// other is logged here at its level, led by the caller's label (the same one that leads the
-    /// caller's warn, so every line names its caller).
+    /// Takes the clause for `caller`'s one report: one at warn comes back, with the failures, to fold into
+    /// it. Any other is logged here at its level, led by the caller's label (the same one that leads the
+    /// caller's report, so every line names its caller).
     pub(crate) fn take_warn(self, caller: crate::containment::dispatch::TeardownCaller) -> (Option<String>, Remains) {
         let remains = self.remains();
-        let warn = match self.said {
-            Some(Wording::Uncollected(text) | Wording::Collected(log::Level::Warn, text)) => Some(text),
-            Some(Wording::Collected(_, text)) if caller.warns_every_failure() && !self.failures.is_empty() => {
-                Some(text)
+        let warn = self.said.and_then(|said| {
+            if said.level() == log::Level::Warn {
+                return Some(with_failures(said.text(), &self.failures));
             }
-            Some(Wording::Collected(level, text)) => {
-                log::log!(level, "{}: {text}", caller.label());
-                None
-            }
-            None => None,
-        };
+            log::log!(said.level(), "{}: {}", caller.label(), said.text());
+            None
+        });
         (warn, remains)
     }
 
-    /// The one line of a failed spawn's teardown, led by the caller's name: the clause, `why` (the
-    /// spawn's diagnosis, if still owed) leading it. It is the event's one warn if the clause is at
+    /// The one line of the teardown of a failed spawn whose error has no place for it (the program did
+    /// not start), led by the caller's name: the clause and the failures, `why` (the
+    /// spawn's diagnosis, if still owed) leading them. It is the event's one warn if the clause is at
     /// warn or `why` is owed (the diagnosis is then the warn, and says what became of the child in
     /// it, whatever the clause's level); the caller logs the returned line. Otherwise the clause is
     /// logged here at its level, on its own. An outcome with no clause (a child found collected)
@@ -450,26 +572,17 @@ impl TeardownOutcome {
     /// `why`'s drop, at `debug`.
     pub(crate) fn failed_spawn_line(self, why: &mut crate::child::spawn::Diagnosis) -> (Option<String>, Remains) {
         let label = crate::containment::dispatch::TeardownCaller::FailedSpawn.label();
-        let one_warn = self.said_in_the_one_warn(why);
         let remains = self.remains();
         let Some(said) = self.said else {
             // No clause to fold into: an owed diagnosis is the event's one warn alone; a carried check is not.
             return (why.take_owed().map(|owed| format!("{label}: {owed}")), remains);
         };
-        let text = said.text();
-        if one_warn {
-            return (Some(format!("{label}: {}", why.fold(text))), remains);
+        if said.level() == log::Level::Warn || why.is_owed() {
+            let line = why.fold(with_failures(said.text(), &self.failures));
+            return (Some(format!("{label}: {line}")), remains);
         }
-        log::log!(said.level(), "{label}: {text}");
+        log::log!(said.level(), "{label}: {}", said.text());
         (None, remains)
-    }
-
-    /// Whether [`failed_spawn_line`](Self::failed_spawn_line) returns this outcome's clause as the
-    /// event's one warn: it has a clause, and it is at warn or `why` is owed.
-    pub(crate) fn said_in_the_one_warn(&self, why: &crate::child::spawn::Diagnosis) -> bool {
-        self.said
-            .as_ref()
-            .is_some_and(|said| said.level() == log::Level::Warn || why.is_owed())
     }
 }
 
@@ -503,31 +616,42 @@ impl HandleTeardown {
         HandleTeardown { outcome, expect }
     }
 
-    /// Says the teardown as a failed spawn's
-    /// ([`failed_spawn_line`](TeardownOutcome::failed_spawn_line)): its warn, if it has one, is
-    /// logged through [`warn_teardown`], which asserts the teardown's contract.
+    /// Warns [`failed_spawn_line`](TeardownOutcome::failed_spawn_line), if any: for a failed spawn whose
+    /// error has no place for the teardown.
     pub(crate) fn say_as_failed_spawn(self, why: &mut crate::child::spawn::Diagnosis) -> Remains {
         let (line, remains) = self.outcome.failed_spawn_line(why);
-        warn_teardown(line.as_deref(), &remains, self.expect);
+        if let Some(line) = line {
+            log::warn!("{line}");
+        }
+        assert_contract(&remains, self.expect);
+        remains
+    }
+
+    /// What the teardown left, for the error a failed spawn returns: the `detail` is led by the
+    /// diagnosis `why` owes, which is then no longer owed. The clause is logged at `debug`.
+    pub(crate) fn returned(self, why: &mut crate::child::spawn::Diagnosis) -> Remains {
+        if let Some(said) = &self.outcome.said {
+            let label = crate::containment::dispatch::TeardownCaller::FailedSpawn.label();
+            log::debug!("{label}: {}", with_failures(said.text(), &self.outcome.failures));
+        }
+        let mut remains = self.outcome.remains();
+        remains.detail = joined([why.take_owed(), remains.detail]);
+        assert_contract(&remains, self.expect);
         remains
     }
 }
 
-/// The one place the warn of a handle teardown is logged: `line`, then the teardown's
-/// contract, asserted after the warn so that a panic does not lose it. That a child left
-/// uncollected has a warn is not asserted: an outcome of one cannot be built without it.
-/// `remains` is the teardown's ([`TeardownOutcome::remains`]); `expect` is its handle's.
-fn warn_teardown(line: Option<&str>, remains: &Remains, expect: Expect) {
+/// Asserts the contract of a handle teardown, after it was logged, so that a panic does not lose it.
+/// That a child left uncollected has a clause is not asserted: an outcome of one cannot be built without
+/// it. `remains` is the teardown's ([`TeardownOutcome::remains`]); `expect` is its handle's.
+fn assert_contract(remains: &Remains, expect: Expect) {
     let Remains {
         fate,
         uncollected,
         refused,
-        failures: _,
+        ..
     } = *remains;
     let Expect { refusal, wait_may_fail } = expect;
-    if let Some(line) = line {
-        log::warn!("{line}");
-    }
     debug_assert!(
         !uncollected || wait_may_fail || matches!(fate, ChildFate::Running { .. }),
         "a wait on a child's own handle failed: {fate:?}"
@@ -635,11 +759,8 @@ impl OwnedChild {
         disposition: Disposition,
     ) -> TeardownOutcome {
         let refused_kind = refusal_kind(&refused);
-        let why = NotKilled {
-            text: crate::error::Report(&refused).to_string(),
-            refusal: Some(Arc::new(refused.in_step("killing the child"))),
-        };
-        let mut torn = why.word(
+        let step = format!("killing {}", child_named(self.pid()));
+        let mut torn = NotKilled::by(refused.in_step(&step)).word(
             self.pid(),
             LookedAt::Child,
             disposition,
@@ -678,7 +799,7 @@ impl OwnedChild {
     ) -> BeginOutcome<FrontLook, FrontWait> {
         let looked = Settlement::new(self.wait(Some(crate::wait::now())), false);
         if looked.ended() {
-            return BeginOutcome::Done(FrontLook::ended(looked, id));
+            return BeginOutcome::Done(FrontLook::settled(LookOutcome::Ended, looked, id));
         }
         // The look saw it running; an unreadable reach leaves open only whether the kill reached it.
         let running = |look| FrontLook {
@@ -821,7 +942,7 @@ impl TeardownWait {
             // An unknown pid records as 0.
             crate::child::spawn::fault::record_teardown_reap(child.pid().unwrap_or(0), status);
         }
-        TeardownOutcome::of_settlement(settlement, self.id, &self.subject, None, self.disposition)
+        TeardownOutcome::of_settlement(settlement, self.id, &self.subject, self.disposition)
     }
 }
 
@@ -839,13 +960,13 @@ impl FrontWait {
     /// Blocks until `child`, the front the first half was made on, has exited and been reaped, and
     /// says how the look ended. With a threshold, warns once past it.
     pub(crate) fn settle(self, child: &OwnedChild) -> FrontLook {
-        FrontLook::ended(self.pending.settle(child), self.id)
+        FrontLook::settled(LookOutcome::Reached, self.pending.settle(child), self.id)
     }
 
     /// [`settle`](Self::settle) awaited, with no warn, by reference as [`TeardownWait::settle_async`].
     #[cfg(all(feature = "tokio", unix))]
     pub(crate) async fn settle_async(&self, child: &mut OwnedChild) -> FrontLook {
-        FrontLook::ended(self.pending.settle_async(child).await, self.id)
+        FrontLook::settled(LookOutcome::Reached, self.pending.settle_async(child).await, self.id)
     }
 }
 

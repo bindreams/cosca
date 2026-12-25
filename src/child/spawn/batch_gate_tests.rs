@@ -7,7 +7,7 @@ use crate::child::spawn::build_std_command;
 #[cfg(windows)]
 use crate::command::Command;
 use crate::error::Error;
-use crate::test_child::Console;
+use crate::test_child::{expect_io, Console};
 
 /// Why `is_batch_program` does not spell out the as-written reading beside the stream reading: the
 /// stream reading subsumes it.
@@ -249,7 +249,10 @@ fn the_refusal_advises_the_fix_for_the_reason_it_refused() {
     }
     // A name that names no file is refused on its shape, before any search: `InvalidInput`, as
     // `crate::lookup` refuses one.
-    let invalid = |probe: &str| invalid_input_message(super::reject_batch_path(Path::new(probe)));
+    let invalid = |probe: &str| {
+        let refused = super::reject_batch_path(Path::new(probe)).expect_err(probe);
+        expect_io(&refused, std::io::ErrorKind::InvalidInput, probe).to_string()
+    };
     // `\\.\x.bat\..` resolves to the bare `\\.\`: no file, and no batch file either.
     for probe in [r"x\..", ".", "C:", r"\\.\x.bat\..", ""] {
         assert!(
@@ -543,14 +546,6 @@ fn unsupported_op<T: std::fmt::Debug>(r: Result<T, Error>) -> String {
     }
 }
 
-/// The `Display` of an `Io(InvalidInput)` refusal; panics on anything else.
-fn invalid_input_message<T: std::fmt::Debug>(r: Result<T, Error>) -> String {
-    match r {
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => e.to_string(),
-        other => panic!("expected Io(InvalidInput), got {other:?}"),
-    }
-}
-
 /// An interior NUL is refused, on BOTH NUL/batch shapes — the derivation is in
 /// [`super::reject_batch_path`]'s doc. Neither may come back as the batch refusal: on
 /// `setup` + NUL + `.bat` Win32 loads `setup`, which carries no batch vector at all, and on
@@ -569,8 +564,8 @@ fn an_interior_nul_is_refused_as_a_nul() {
     assert_ne!(extension_of(&bat_then_nul), Some("bat".to_owned()));
 
     for token in [&nul_then_bat, &bat_then_nul] {
-        // An `Ok`, or the `Unsupported` batch refusal, panics in the helper.
-        let msg = invalid_input_message(super::reject_batch_path(std::path::Path::new(token)));
+        let refused = super::reject_batch_path(std::path::Path::new(token)).expect_err("a NUL in the program");
+        let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, "a NUL in the program").to_string();
         assert!(msg.contains("NUL"), "the refusal must name the NUL: {msg}");
         assert!(
             !msg.contains('\0'),
@@ -622,8 +617,9 @@ fn a_posix_host_runs_its_own_executable_named_bat() {
 fn the_std_backend_judges_the_program_token_the_caller_named() {
     let mut c = crate::test_child::command(Console::Hidden);
     c.args([with_interior_nul(r"C:\tools\setup.bat", "junk")]);
-    // An `Ok`, or the `Unsupported` batch refusal, panics in the helper.
-    let msg = invalid_input_message(crate::child::spawn::invocation(&c).map(|_| ()));
+    let what = "a NUL in the program token";
+    let refused = crate::child::spawn::invocation(&c).map(drop).expect_err(what);
+    let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, what).to_string();
     assert!(
         !msg.contains('\0'),
         "the refusal must not carry a raw NUL into logs: {msg:?}"
@@ -641,7 +637,9 @@ fn the_std_backend_judges_the_program_token_the_caller_named() {
 fn the_std_backend_does_not_blame_the_batch_vector_for_a_truncated_prefix() {
     let mut c = crate::test_child::command(Console::Hidden);
     c.args([with_interior_nul(r"C:\tools\setup", ".bat")]);
-    invalid_input_message(crate::child::spawn::invocation(&c).map(|_| ()));
+    let what = "a NUL before a batch extension";
+    let refused = crate::child::spawn::invocation(&c).map(drop).expect_err(what);
+    expect_io(&refused, std::io::ErrorKind::InvalidInput, what);
 }
 
 /// The alphabet that can spell the hazard: `x.bat`, `x.cmd`, both separators, the stream

@@ -391,18 +391,6 @@ fn the_derived_command_carries_no_elevation_request() {
 }
 
 #[skuld::test]
-fn kill_on_drop_reaches_the_derived_command() {
-    // The async spawn recurses and re-reads this flag off the derived command, so a
-    // caller opting out must not be silently overridden by the builder default.
-    for requested in [true, false] {
-        let mut c = gui_cmd();
-        c.kill_on_drop(requested);
-        let derived = build(&mut c, None).unwrap();
-        assert_eq!(derived.get_kill_on_drop(), requested);
-    }
-}
-
-#[skuld::test]
 fn kill_on_drop_warns_that_it_cannot_reach_the_payload() {
     // The builder default sets the flag, so this is the DEFAULT path: dropping the
     // child early leaves osascript and the root payload running, unobservable.

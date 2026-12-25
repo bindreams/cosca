@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use super::{absolutise_exact_on, complete_base, complete_on, find_with, Completed, DriveDirs, Host, Origin};
 use crate::error::Error;
 use crate::lookup::env::Env;
+use crate::test_child::expect_io;
 
 fn no_drive(_: &std::ffi::OsStr) -> Result<Option<OsString>, Error> {
     Ok(None)
@@ -586,12 +587,11 @@ fn the_base_refuses_a_share_less_unc_current_dir() {
         "//./unc/",
         r"\\.\C:\..",
     ] {
-        match base_on(Some(Path::new(dir)), &empty_env(), Path::is_dir, || {
+        let refused = base_on(Some(Path::new(dir)), &empty_env(), Path::is_dir, || {
             panic!("{dir:?} must not read the cwd")
-        }) {
-            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{dir:?}: {e}"),
-            other => panic!("{dir:?}: expected Io(InvalidInput), got {other:?}"),
-        }
+        })
+        .expect_err(dir);
+        expect_io(&refused, std::io::ErrorKind::InvalidInput, dir);
     }
 }
 

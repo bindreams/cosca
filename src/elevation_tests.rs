@@ -18,6 +18,7 @@ pub(crate) fn forwarding(backend: Backend, auth: Auth) -> super::plan::RequestFa
 }
 
 /// What polkit 121's `pkexec --version` says.
+#[cfg(unix)]
 pub(crate) fn polkit_121() -> super::pkexec::PkexecVersion {
     super::pkexec::PkexecVersion::Parsed {
         version: "121".into(),
@@ -25,12 +26,11 @@ pub(crate) fn polkit_121() -> super::pkexec::PkexecVersion {
     }
 }
 
-/// A pkexec found at `/usr/bin/pkexec` whose `--version` said `version`, pinned on a temporary file.
-pub(crate) fn found_pkexec(version: super::pkexec::PkexecVersion) -> super::plan::FrontState<super::pkexec::Pkexec> {
+/// A pkexec found at `/usr/bin/pkexec`, pinned on a temporary file.
+pub(crate) fn found_pkexec() -> super::plan::FrontState<super::pkexec::Pkexec> {
     super::plan::FrontState::Found(super::pkexec::Pkexec {
         real: "/usr/bin/pkexec".into(),
         pin: std::sync::Arc::new(tempfile::tempfile().expect("a temporary file to pin")),
-        version,
     })
 }
 
@@ -112,126 +112,8 @@ fn already_elevated_report_is_single_sourced() {
     assert_eq!(r.stdio, ElevatedStdio::Passthrough);
 }
 
-#[skuld::test]
-fn remap_backend_missing_is_backend_unavailable_with_cause() {
-    use crate::error::{ElevationErrorKind, Error};
-    let io = std::io::Error::new(std::io::ErrorKind::NotFound, "no such file");
-    let e = super::remap_derived_spawn_error(Error::Io(io), std::path::Path::new("/nonexistent/sudo"));
-    match e {
-        Error::Elevation {
-            kind: ElevationErrorKind::BackendUnavailable,
-            detail,
-            source,
-        } => {
-            assert!(
-                detail.contains("/nonexistent/sudo"),
-                "detail must name the backend path: {detail}"
-            );
-            assert!(
-                !detail.contains("no such file"),
-                "the cause is the source, not the detail: {detail}"
-            );
-            let source = source.expect("the cause is the source");
-            assert_eq!(crate::error::said(&*source), crate::error::io_said("no such file"));
-        }
-        other => panic!("expected BackendUnavailable, got {other:?}"),
-    }
-}
-
-/// A permission refusal (`ERROR_ACCESS_DENIED`, `EACCES`), the kind the mapper acts on.
+/// A permission refusal (`ERROR_ACCESS_DENIED`, `EACCES`).
 pub(crate) const OS_CODE: i32 = if cfg!(windows) { 5 } else { 13 };
-
-#[skuld::test]
-fn a_backend_unavailable_error_has_the_failed_exec_as_its_cause() {
-    use crate::error::Error;
-    let e = super::remap_derived_spawn_error(
-        Error::Io(std::io::Error::from_raw_os_error(OS_CODE)),
-        std::path::Path::new("/nonexistent/sudo"),
-    );
-    assert!(matches!(e, Error::Elevation { .. }), "{e:?}");
-    assert_eq!(crate::error::first_os_code(&e), Some(OS_CODE), "{e:?}");
-}
-
-/// A backend path that goes through a file fails in the child with `NotADirectory`: the backend is to blame.
-///
-/// Mutant: `NotADirectory` is not a kind the mapper acts on.
-#[skuld::test]
-fn remap_backend_under_a_file_is_backend_unavailable() {
-    use crate::error::{ElevationErrorKind, Error};
-    let file = tempfile::NamedTempFile::new().unwrap();
-    let io = std::io::Error::from(std::io::ErrorKind::NotADirectory);
-    let e = super::remap_derived_spawn_error(Error::Io(io), &file.path().join("sudo"));
-    assert!(
-        matches!(
-            e,
-            Error::Elevation {
-                kind: ElevationErrorKind::BackendUnavailable,
-                ..
-            }
-        ),
-        "{e:?}"
-    );
-}
-
-#[skuld::test]
-fn remap_preserves_a_non_backend_io_error() {
-    use crate::error::Error;
-    // The backend path exists (this test binary), so the error is NOT the backend's —
-    // it is attributable elsewhere (e.g. a bad current_dir()). The original Io survives.
-    let exe = std::env::current_exe().unwrap();
-    for kind in [std::io::ErrorKind::NotFound, std::io::ErrorKind::NotADirectory] {
-        let io = std::io::Error::new(kind, "a bad cwd");
-        let e = super::remap_derived_spawn_error(Error::Io(io), &exe);
-        assert!(
-            matches!(&e, Error::Io(io) if io.kind() == kind),
-            "a non-backend {kind:?} must not be remapped: {e:?}"
-        );
-    }
-}
-
-#[skuld::test]
-fn remap_passes_through_unrelated_errors() {
-    use crate::error::Error;
-    let e = super::remap_derived_spawn_error(
-        Error::Unsupported {
-            op: "x".into(),
-            platform: "unix",
-            detail: "y".into(),
-            source: None,
-        },
-        std::path::Path::new("/nonexistent/sudo"),
-    );
-    assert!(matches!(e, Error::Unsupported { .. }));
-}
-
-#[cfg(unix)]
-#[skuld::test]
-fn remap_backend_exists_but_not_executable_is_backend_unavailable() {
-    use crate::error::{ElevationErrorKind, Error};
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = tempfile::tempdir().unwrap();
-    let backend_path = dir.path().join("fake-sudo");
-    std::fs::write(&backend_path, b"#!/bin/sh\n").unwrap();
-    std::fs::set_permissions(&backend_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-    // A real exec attempt on a non-executable file yields PermissionDenied.
-    let io = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied");
-    let e = super::remap_derived_spawn_error(Error::Io(io), &backend_path);
-    match e {
-        Error::Elevation {
-            kind: ElevationErrorKind::BackendUnavailable,
-            detail,
-            ..
-        } => {
-            assert!(
-                detail.contains(backend_path.to_str().unwrap()),
-                "detail must name the backend path: {detail}"
-            );
-        }
-        other => panic!("expected BackendUnavailable for an existing-but-non-executable backend, got {other:?}"),
-    }
-}
 
 #[skuld::test]
 fn elevated_stdio_stdin_consumed_variant_exists() {

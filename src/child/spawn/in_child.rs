@@ -301,7 +301,11 @@ pub(super) fn start_uncontained(
     program: &super::program::Program,
     steps: InChild,
 ) -> Result<super::fork_spawn::Started, super::SpawnFailure> {
-    start_placed(program, steps, None)
+    start_contained(
+        program,
+        steps,
+        &mut crate::containment::cgroup::test_support::prepared(None, None),
+    )
 }
 
 /// Spawns `program` after `steps` by the platform's own start ([`super::fork_spawn::start`]), with no
@@ -332,13 +336,13 @@ pub(super) fn start_uncontained(
     super::fork_spawn::start(program, steps, prepared, kernel, own, on_failure, lock).map(|(started, _)| started)
 }
 
-/// Linux: [`start_uncontained`] for a child with a cgroup `leaf`, on which the spawn records the child's
+/// Linux: [`start_uncontained`] in the containment `prepared`, on whose leaf the spawn records the child's
 /// placement report.
 #[cfg(all(test, target_os = "linux"))]
-fn start_placed(
+fn start_contained(
     program: &super::program::Program,
     steps: InChild,
-    leaf: Option<&mut crate::containment::cgroup::CgroupLeaf>,
+    prepared: &mut crate::containment::Prepared,
 ) -> Result<super::fork_spawn::Started, super::SpawnFailure> {
     let lock = super::spawn_lock();
     super::fork_spawn::start(
@@ -348,8 +352,7 @@ fn start_placed(
         super::fork_spawn::OnFailure {
             policy: super::policy::SpawnPolicy::SYNC,
             elevation: None,
-            placement: leaf,
-            refusing_placement: false,
+            prepared,
         },
         lock,
     )
@@ -370,15 +373,15 @@ pub(crate) fn spawn_sh(script: &str, steps: InChild) -> io::Result<super::fork_s
     start_uncontained(&sh(script), steps).map_err(|failure| failure.expect_not_started().into_io())
 }
 
-/// Linux: [`spawn_sh`] for a child with a cgroup `leaf`, on which the spawn records the child's placement
+/// Linux: [`spawn_sh`] in the containment `prepared`, on whose leaf the spawn records the child's placement
 /// report.
 #[cfg(all(test, target_os = "linux"))]
-pub(super) fn spawn_sh_placed(
+pub(super) fn spawn_sh_contained(
     script: &str,
     steps: InChild,
-    leaf: &mut crate::containment::cgroup::CgroupLeaf,
+    prepared: &mut crate::containment::Prepared,
 ) -> io::Result<super::fork_spawn::Started> {
-    start_placed(&sh(script), steps, Some(leaf)).map_err(|failure| failure.expect_not_started().into_io())
+    start_contained(&sh(script), steps, prepared).map_err(|failure| failure.expect_not_started().into_io())
 }
 
 /// Waits for a child [`spawn_sh`] started and returns its exit code.

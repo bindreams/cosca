@@ -4,6 +4,7 @@ use crate::lookup::env::env_of;
 use crate::lookup::lookup_tests::{assert_missed, assert_refused_on_shape};
 use crate::lookup::windows::search::search_tests::no_system_dirs;
 use crate::lookup::{find, ErrorPolicy, NameKind, Target};
+use crate::test_child::expect_io;
 use std::cell::Cell;
 
 /// `system_dirs` for a test whose name is no bare name, so no system directory is queried.
@@ -301,14 +302,6 @@ fn unusable_base_is_its_own_error_for_a_rooted_name() {
     );
 }
 
-/// `got` is `InvalidInput`: refused, not the base's error.
-fn assert_invalid_input<T: std::fmt::Debug>(what: &str, got: Result<T, Error>) {
-    match got {
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => {}
-        other => panic!("{what}: must be refused as InvalidInput, got {other:?}"),
-    }
-}
-
 /// A rooted name on a verbatim base names no file whatever is on disk (Win32 completes it off the
 /// base's volume), so it is refused before the base is probed: a missing base does not turn it
 /// into the base's error.
@@ -316,10 +309,9 @@ fn assert_invalid_input<T: std::fmt::Debug>(what: &str, got: Result<T, Error>) {
 fn a_rooted_name_on_a_missing_verbatim_base_is_refused() {
     let root = tempfile::tempdir().unwrap();
     let missing = PathBuf::from(format!(r"\\?\{}\does-not-exist", root.path().display()));
-    assert_invalid_input(
-        &format!("{missing:?}"),
-        find_in(Path::new(r"\tool.exe"), &missing, &no_query, None),
-    );
+    let what = format!("{missing:?}");
+    let refused = find_in(Path::new(r"\tool.exe"), &missing, &no_query, None).expect_err(&what);
+    expect_io(&refused, std::io::ErrorKind::InvalidInput, &what);
 }
 
 /// A relative name whose `..` climbs past a verbatim share is refused before the base is probed:
@@ -327,10 +319,9 @@ fn a_rooted_name_on_a_missing_verbatim_base_is_refused() {
 #[skuld::test]
 fn a_climb_past_a_missing_verbatim_share_is_refused() {
     let base = Path::new(r"\\?\UNC\srv\shr\d");
-    assert_invalid_input(
-        &format!("{base:?}"),
-        find_in(Path::new(r"..\..\tool.exe"), base, &no_query, None),
-    );
+    let what = format!("{base:?}");
+    let refused = find_in(Path::new(r"..\..\tool.exe"), base, &no_query, None).expect_err(&what);
+    expect_io(&refused, std::io::ErrorKind::InvalidInput, &what);
 }
 
 /// A name `classify` refuses is `InvalidInput` whatever the base, before the base is completed: a
@@ -379,15 +370,15 @@ fn a_drive_relative_name_that_names_no_file_is_refused_before_anything_is_read()
 /// The public `find` refuses a NUL in an environment pair, as a spawn refuses it.
 #[skuld::test]
 fn find_refuses_a_nul_in_the_environment() {
-    match find(
+    let what = "a NUL in a pair";
+    let refused = find(
         OsStr::new("tool"),
         None,
         &env_of([("PATH", "a\0b")]),
         &ErrorPolicy::STOP,
-    ) {
-        Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}"),
-        other => panic!("expected Io(InvalidInput), got {other:?}"),
-    }
+    )
+    .expect_err(what);
+    expect_io(&refused, std::io::ErrorKind::InvalidInput, what);
 }
 
 /// The public `find` refuses a pair whose name is empty or holds `=` after its first character,
@@ -409,10 +400,8 @@ fn find_refuses_a_pair_a_child_cannot_be_given() {
         )
     };
     for (key, value) in [("PATH=/x", "y"), ("", "y")] {
-        match find_among(key, value) {
-            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{key:?}: {e}"),
-            other => panic!("{key:?}: expected Io(InvalidInput), got {other:?}"),
-        }
+        let refused = find_among(key, value).expect_err(key);
+        expect_io(&refused, std::io::ErrorKind::InvalidInput, &format!("{key:?}"));
     }
     let found = find_among("=C:", r"C:\").unwrap().expect("tool.exe is on PATH");
     assert_eq!(found.file, Path::new(bin).join("tool.exe"));
@@ -1224,10 +1213,9 @@ fn absolutise_exact_leaves_an_absolute_path_absolute() {
 /// NULL pointer, and whether `CreateProcessW` treats those alike is undocumented.
 #[skuld::test]
 fn absolutise_exact_refuses_an_empty_program() {
-    match exact_reading_nothing(Path::new("")) {
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => {}
-        other => panic!("an empty program must be Io(InvalidInput), got {other:?}"),
-    }
+    let what = "an empty program";
+    let refused = exact_reading_nothing(Path::new("")).expect_err(what);
+    expect_io(&refused, std::io::ErrorKind::InvalidInput, what);
 }
 
 /// Kills dropping EITHER of the two shape checks (see `check_exact` and `complete_exact`):
@@ -1246,10 +1234,12 @@ fn absolutise_exact_refuses_a_program_that_names_no_file() {
         r"C:\t\...",
         r"C:\t\. ",
     ] {
-        match exact_on(Path::new(n), r"C:\base") {
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => {}
-            other => panic!("{n:?} names no file and must be Io(InvalidInput), got {other:?}"),
-        }
+        let refused = exact_on(Path::new(n), r"C:\base").expect_err(n);
+        expect_io(
+            &refused,
+            std::io::ErrorKind::InvalidInput,
+            &format!("{n:?} names no file"),
+        );
     }
 }
 

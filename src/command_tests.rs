@@ -1,7 +1,7 @@
 use crate::command::{Arguments, Command, ExecutableSpec};
 use crate::containment::Nesting;
 use crate::stdio::{Stdio, StdioKind};
-use crate::test_child::Console;
+use crate::test_child::{expect_io, Console};
 use crate::{ContainMode, Fd};
 use std::ffi::OsString;
 use std::path::Path;
@@ -112,10 +112,7 @@ fn explicit_pipe_out_on_fd3_attaches() {
 fn fd_rejects_negative_slot_with_invalid_input() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     let err = cmd.fd(-1, Stdio::null()).expect_err("a negative fd must be rejected");
-    match err {
-        crate::error::Error::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput),
-        other => panic!("expected Io(InvalidInput), got {other:?}"),
-    }
+    expect_io(&err, std::io::ErrorKind::InvalidInput, "fd -1");
     // The rejection must not have inserted anything into the map.
     assert_eq!(cmd.get_fds().next(), None);
 }
@@ -126,10 +123,7 @@ fn fd_rejects_negative_slot_with_invalid_input() {
 fn fd_rejects_i32_min_slot_with_invalid_input() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     let err = cmd.fd(i32::MIN, Stdio::null()).expect_err("i32::MIN must be rejected");
-    match err {
-        crate::error::Error::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput),
-        other => panic!("expected Io(InvalidInput), got {other:?}"),
-    }
+    expect_io(&err, std::io::ErrorKind::InvalidInput, "fd i32::MIN");
 }
 
 #[skuld::test]
@@ -491,8 +485,8 @@ fn a_failure_after_the_spawn_notes_the_elevated_program_only_behind_a_front() {
 /// A run-to-completion helper whose child refuses the kill of its teardown (a setuid-root process
 /// the caller may not signal) hands the child back in the error, running, with the same identity.
 ///
-/// Mutants: the child is left running and dropped; the fate is `Unknown`; the warn says the child
-/// is left running.
+/// Mutants: the child is left running and dropped; the fate is `Unknown`; the refusal the error has is
+/// warned of too.
 #[cfg(unix)]
 #[skuld::test]
 fn a_failure_after_the_spawn_hands_back_a_child_whose_kill_is_refused(
@@ -521,18 +515,21 @@ fn a_failure_after_the_spawn_hands_back_a_child_whose_kill_is_refused(
     assert_eq!(fate, crate::error::ChildFate::Running { id: Some(id) });
     assert_eq!(handed_back.unreaped().pid(), Some(id.pid()));
     assert_eq!(id.is_alive(), crate::identity::Liveness::Alive);
-    let warns = crate::log_capture::records_since_on_current_thread(mark, "handed back to the caller");
-    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert_eq!(
+        crate::log_capture::warns_since(mark, ""),
+        Vec::<String>::new(),
+        "the error says it"
+    );
     let status = handed_back.wait();
     assert!(status.success(), "the helper exits on EOF: {status:?}");
 }
 
 /// Windows: a run-to-completion helper that fails after its spawn, and whose job's kill is refused, does not
 /// hand the child back: the job closes with the helper's handle and ends it. The error says it was killed and
-/// holds the refusal, and one warn says both.
+/// holds the refusal and that the job's close ends the child, and nothing is warned of.
 ///
 /// Mutants: the child is handed back as running; the job stays open, so the child runs to its end once its stdin
-/// closes; the warn omits the job's close, or says the refusal twice.
+/// closes; the `detail` omits the job's close, or says the refusal the `cleanup` has; the teardown warns too.
 #[cfg(windows)]
 #[skuld::test]
 fn a_failure_after_the_spawn_whose_job_kill_is_refused_says_the_jobs_close_ends_the_child() {
@@ -568,17 +565,20 @@ fn a_failure_after_the_spawn_whose_job_kill_is_refused_says_the_jobs_close_ends_
         panic!("expected MayHaveStarted, got {error:?}");
     };
     let cleanup = cleanup.clone().expect("the refused kill is in the cleanup");
+    assert_eq!(
+        crate::test_child::detail_of(&error),
+        format!("the job's close ends child {}", id.pid())
+    );
     let (_, fate, handed_back) = crate::test_child::expect_may_have_started_parts(error, writer);
     assert_eq!(fate, crate::error::ChildFate::Killed);
     assert!(handed_back.is_none(), "a child the job's close ends was handed back");
     assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
     assert_eq!(crate::error::first_os_code(&**cleanup.first()), Some(5), "{cleanup:?}");
-    let warns = crate::log_capture::warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    let ends = format!("the job's close ends child {}", id.pid());
-    assert!(warns[0].contains(&ends), "{warns:?}");
-    let refusal = crate::error::Report(&**cleanup.first()).to_string();
-    assert_eq!(warns[0].matches(&refusal).count(), 1, "{refusal:?} in {warns:?}");
+    assert_eq!(
+        crate::log_capture::warns_on_any_thread_since(mark),
+        Vec::<String>::new(),
+        "the error says it"
+    );
 
     // Closes the child's stdin: a close that killed nothing lets it run to its end.
     drop(handed_back);
@@ -773,7 +773,7 @@ fn read_of_invalid_utf8_behind_a_front_keeps_the_wrapper_flag() {
 }
 
 /// The command an elevated spawn runs in the caller's place carries the caller's stdio (moved out),
-/// containment, kill-on-drop, `close_fds`, creation flags and lookup policy and the report it is
+/// containment, `close_fds`, creation flags and lookup policy and the report it is
 /// given, and starts with no elevation request, executable or fd-marker suppression. Its argument source,
 /// environment and cwd are the ones passed in, not the caller's.
 ///
@@ -788,7 +788,6 @@ fn a_command_derived_for_elevation_carries_the_spawn_settings_and_nothing_else()
     cmd.stdout(Stdio::pipe_out()).expect("stdout pipe");
     cmd.current_dir("some-dir");
     cmd.contain_with(ContainMode::Strongest).nesting(Nesting::Opaque);
-    cmd.kill_on_drop(false);
     cmd.no_window();
     cmd.on_lookup_error(crate::lookup::ErrorPolicy::PASS_OVER_ANY);
     cmd.close_fds();
@@ -820,7 +819,6 @@ fn a_command_derived_for_elevation_carries_the_spawn_settings_and_nothing_else()
     assert_eq!(derived.contain_request(), cmd.contain_request());
     assert_eq!(derived.get_contain_mode(), Some(ContainMode::Strongest));
     assert_eq!(derived.get_nesting(), Nesting::Opaque);
-    assert!(!derived.get_kill_on_drop());
     assert!(derived.get_close_fds(), "the program gets the caller's close_fds");
     assert_eq!(derived.flags_request(), cmd.flags_request());
     assert!(derived.get_no_window());

@@ -2,9 +2,10 @@
 //! [`async_policy`]), whose child the async [`Child`] holds. Every platform, elevation and
 //! containment arm is the sync spawn's, and so is every wait in it: none runs on a runtime thread.
 
+use crate::child::owned::teardown::LET_GO;
 use crate::child::spawn::SpawnFailure;
 use crate::command::Command;
-use crate::error::{ChildFate, Error};
+use crate::error::ChildFate;
 
 use super::child::{async_policy, Child};
 use super::wait::{Hop, HopValue, Unjoined};
@@ -25,7 +26,7 @@ pub(crate) async fn spawn_with<K: crate::identity::Kernel + Send + 'static>(
 ) -> Result<Child, SpawnFailure> {
     let policy = async_policy();
     on_pool(cmd, "cosca::tokio::Command::spawn", move |cmd| {
-        crate::child::spawn::spawn_uncommitted(cmd, policy, kernel)?.commit_kill_on_drop()
+        crate::child::spawn::spawn_committed(cmd, policy, kernel)
     })
     .await
     .map_err(spawn_failure)?
@@ -34,7 +35,7 @@ pub(crate) async fn spawn_with<K: crate::identity::Kernel + Send + 'static>(
 
 /// The command, and what the work that took it made.
 impl<R: HopValue> HopValue for (Command, R) {
-    fn into_failure(self) -> (Option<Error>, impl Send + 'static) {
+    fn into_failure(self) -> (Option<String>, impl Send + 'static) {
         let (cmd, made) = self;
         let (failure, rest) = made.into_failure();
         (failure, (cmd, rest))
@@ -44,8 +45,9 @@ impl<R: HopValue> HopValue for (Command, R) {
 /// The failure is the whole error the caller would have got: what the teardown did with the child, and what
 /// failed in it, as well as the cause.
 impl<T: Send + 'static> HopValue for Result<T, SpawnFailure> {
-    fn into_failure(self) -> (Option<Error>, impl Send + 'static) {
-        self.map_err(Error::from).into_failure()
+    fn into_failure(self) -> (Option<String>, impl Send + 'static) {
+        self.map_err(|failure| failure.into_error_placing(LET_GO))
+            .into_failure()
     }
 }
 

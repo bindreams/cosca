@@ -7,6 +7,7 @@ use crate::error::Error;
 use crate::os_process::child::Foreign;
 use crate::os_process::fake::{FakeProcess, ReapAnswer};
 use crate::os_process::PIDLESS_CHILD;
+use crate::test_child::over_fake::unreaped_dropping;
 use crate::test_child::over_fake::unreaped_over as unreaped;
 
 // `Error` carries an `Unreaped`, and users move errors across threads.
@@ -412,7 +413,10 @@ fn the_let_go_line_is_pinned_for_every_look() {
     use log::Level::{Debug, Warn};
 
     let status = std::process::ExitStatus::default().to_string();
-    let boom = format!("the wait failed: {}", crate::error::io_said("boom"));
+    let boom = format!(
+        "the wait failed{LEFT} ({})",
+        crate::error::io_said("waiting for the child: boom")
+    );
     let not_exited = format!("child 4242 was dropped without wait or leak; it had not exited yet{LEFT}");
     let rows: [(Result<ChildWaitOutcome, Error>, log::Level, Vec<&str>); 5] = [
         (Ok(ChildWaitOutcome::Exited(exit())), Warn, vec!["reaped it", &status]),
@@ -422,11 +426,7 @@ fn the_let_go_line_is_pinned_for_every_look() {
             vec!["reaped by someone else"],
         ),
         (Ok(ChildWaitOutcome::Foreign(Foreign::Orphaned)), Warn, vec!["launchd"]),
-        (
-            Err(Error::Io(std::io::Error::other("boom"))),
-            Warn,
-            vec![boom.as_str(), LEFT],
-        ),
+        (Err(Error::Io(std::io::Error::other("boom"))), Warn, vec![boom.as_str()]),
         (Ok(ChildWaitOutcome::DeadlinePassed), Warn, vec![not_exited.as_str()]),
     ];
     for (look, level, says) in rows {
@@ -446,6 +446,61 @@ fn the_let_go_line_is_pinned_for_every_look() {
         if cfg!(windows) && ours {
             assert!(!line.contains("reap"), "{case}");
         }
+    }
+}
+
+/// A child whose teardown failed, dropped by a caller that returns no error the failure could go in: the drop's one
+/// line says the failure after what became of the child, and is a `warn` whatever that was.
+///
+/// Mutants: the failure is dropped; it is a line of its own; the line keeps the `debug` of a child reaped elsewhere.
+#[skuld::test]
+fn a_drop_after_a_failed_teardown_says_the_failure_in_its_one_warn() {
+    use crate::child::owned::teardown::LEFT;
+
+    crate::log_capture::install();
+    let dropped = "child 4242 was dropped without wait or leak";
+    let status = std::process::ExitStatus::default();
+    for (drop_kind, reap, said) in [
+        (
+            DropKind::LetGo,
+            ReapAnswer::Running,
+            format!("{dropped}; it had not exited yet{LEFT}"),
+        ),
+        (
+            DropKind::LetGo,
+            ReapAnswer::Exited(exit()),
+            format!("{dropped}: reaped it ({status})"),
+        ),
+        (
+            DropKind::Wait,
+            ReapAnswer::Exited(exit()),
+            format!("{dropped}; waited for it and reaped it ({status})"),
+        ),
+    ] {
+        let child = unreaped_dropping(&fake().reaps([reap]), Some(id()), drop_kind);
+        let mark = crate::log_capture::mark();
+        child.drop_after(Some("the kill was refused".to_owned()));
+        assert_eq!(
+            crate::log_capture::records_since_on_current_thread(mark, ""),
+            [(
+                log::Level::Warn,
+                format!("{said}; its teardown failed: the kill was refused")
+            )]
+        );
+    }
+
+    // Reaped elsewhere, which the drop says at `debug` when nothing failed.
+    let gone = || fake().reaps([ReapAnswer::Foreign(Foreign::Gone)]);
+    for (torn, level) in [(None, log::Level::Debug), (Some("refused"), log::Level::Warn)] {
+        let child = unreaped_dropping(&gone(), Some(id()), DropKind::LetGo);
+        let mark = crate::log_capture::mark();
+        child.drop_after(torn.map(str::to_owned));
+        let records = crate::log_capture::records_since_on_current_thread(mark, "");
+        assert!(
+            matches!(records.as_slice(), [(got, line)]
+                if *got == level && line.starts_with(dropped) && line.contains("its teardown failed: refused") == torn.is_some()),
+            "{torn:?}: {records:?}"
+        );
     }
 }
 

@@ -129,7 +129,7 @@ pub(super) fn start_and_supervise(shim: &mut Shim, args: &ShimArgs, owner: &Owne
             return Err(shim.not_executed(NotExecuted::ExecFailed(Errno(errno)), &why, &error));
         }
     };
-    let program = Program::of(&exec, &environment).expect("argv carries no NUL: ShimArgs::parse checked");
+    let program = Program::of(&exec, &environment);
     let gate_path = shim.hooks.and_then(|h| h.child_gate());
     let prepared = Prepared::new(
         inherited,

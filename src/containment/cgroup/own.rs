@@ -129,13 +129,9 @@ pub(crate) fn leaf_if_offered(
     };
     let e = match create_leaf_in(&own, kernel, teardown_warn_after) {
         Ok(leaf) => return Ok(Offer::Leaf(leaf)),
-        Err(LeafError::Unplaceable { path, source }) => {
-            log::debug!(
-                "cgroup v2: no task can be placed in the leaf {}: {report}",
-                path.display(),
-                report = crate::error::Report(&source)
-            );
-            return Ok(Offer::Unplaceable(source));
+        Err(e @ LeafError::Unplaceable { .. }) => {
+            log::debug!("cgroup v2: {report}", report = crate::error::Report(&e));
+            return Ok(Offer::Unplaceable(e));
         }
         Err(e) => e,
     };
@@ -166,9 +162,9 @@ pub(crate) enum Offer {
     Leaf(CgroupLeaf),
     /// No cgroup: the spawn gets a process group.
     NoCgroup,
-    /// A cgroup in which no task can be placed: the check's [`CheckFailure::HostCannot`] error. A
+    /// A cgroup in which no task can be placed: the [`LeafError::Unplaceable`]. A
     /// spawn gets a process group; an elevated one is refused (see [`front_refused`]).
-    Unplaceable(crate::error::Error),
+    Unplaceable(LeafError),
 }
 
 #[cfg(test)]

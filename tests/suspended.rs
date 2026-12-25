@@ -461,7 +461,7 @@ const MODES: [Option<ContainMode>; 3] = [Some(ContainMode::Session), Some(Contai
 /// A suspended child dropped before `resume` is killed and reaped, under each of `modes` and
 /// whatever its command's `kill_on_drop`, and its program never runs.
 ///
-/// Mutant: the suspended spawn keeps the command's `kill_on_drop(false)` instead of forcing it on.
+/// Mutant: the held child is made with the command's choice, not armed.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn assert_unresumed_drop_kills_and_reaps(modes: &[Option<ContainMode>]) {
     for &mode in modes {
@@ -505,7 +505,7 @@ fn linux_cgroup_unresumed_drop_kills_and_reaps(#[fixture(cgroup)] _group: &Group
 /// A resumed child whose command had `kill_on_drop(false)` is left running by its drop, under
 /// every containment: it still echoes what it is sent. The test then kills and reaps it.
 ///
-/// Mutant: `resume` leaves the frozen spawn's forced `kill_on_drop` on.
+/// Mutant: `resume` commits the child with `true`.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn resumed_drop_with_kill_on_drop_off_leaves_the_child_running() {
@@ -1056,7 +1056,7 @@ fn parent_death_ends_two_held_children() {
 /// A held child its parent resumed with `kill_on_drop(false)`, then dropped, runs on after the parent
 /// exits: it is still blocked reading the test's pipe, and once that ends, it runs to its end.
 ///
-/// Mutant: `resume` leaves the held spawn's forced `kill_on_drop` on, so the parent's drop kills it.
+/// Mutant: `resume` commits the child with `true`, so the parent's drop kills it.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_released_child_runs_on_after_its_parent_exits() {

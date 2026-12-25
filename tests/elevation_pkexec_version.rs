@@ -6,7 +6,7 @@
 //! and names the cause.
 //!
 //! Linux only: cosca launches pkexec on Linux alone, and that pkexec is never run elsewhere is
-//! pinned by `detect_opens_and_probes_only_for_a_request_that_launches_pkexec` and the planner.
+//! pinned by `detect_opens_pkexec_only_for_a_request_that_launches_it` and the planner.
 
 #[cfg(target_os = "linux")]
 #[path = "common/mod.rs"]
@@ -29,11 +29,13 @@ struct Outcome {
 }
 
 #[cfg(target_os = "linux")]
-/// What the elevated spawn names: `/bin/true` as argv[0], or as `raw_executable()` too.
+/// What the elevated spawn names: `/bin/true` as argv[0], or as `raw_executable()` too; or `/bin/cat`,
+/// whose child is dropped.
 #[derive(Clone, Copy)]
 enum Launch {
     BinTrue,
     RawBinTrue,
+    DroppedCat { kill_on_drop: bool },
 }
 
 #[cfg(target_os = "linux")]
@@ -120,6 +122,8 @@ fn elevate_with_fake_pkexec(version_line: &str, launch: Launch, env: &[&str]) ->
     match launch {
         Launch::BinTrue => testbin.args(["argv0", "/bin/true"]),
         Launch::RawBinTrue => testbin.args(["raw", "/bin/true"]),
+        Launch::DroppedCat { kill_on_drop: true } => testbin.args(["drop-kills", "/bin/cat"]),
+        Launch::DroppedCat { kill_on_drop: false } => testbin.args(["drop-leaves", "/bin/cat"]),
     };
     testbin.args(env);
     if let Some((uid, gid)) = drop_to {
@@ -296,6 +300,23 @@ fn a_new_pkexec_is_launched_with_keep_cwd() {
     let o = elevate_with_fake_pkexec("pkexec version 121", Launch::BinTrue, &[]);
     assert_eq!(o.report, "OK stripped_env=[]", "the fake pkexec exits 0");
     assert_eq!(o.pkexec_argvs, probed_then_launched(&o));
+}
+
+#[cfg(target_os = "linux")]
+/// An elevated child follows the caller's `kill_on_drop`, though the spawn runs a command derived from the
+/// caller's: dropped, it is killed, or it runs on and echoes what it is sent.
+///
+/// Mutant: the commit does not read `kill_on_drop` of an elevated command.
+#[skuld::test]
+fn a_dropped_elevated_child_follows_the_callers_kill_on_drop() {
+    for (kill_on_drop, answer) in [(true, ""), (false, "still running")] {
+        let o = elevate_with_fake_pkexec("pkexec version 121", Launch::DroppedCat { kill_on_drop }, &[]);
+        assert_eq!(
+            o.report,
+            format!("DROPPED answer={answer:?}"),
+            "kill_on_drop({kill_on_drop})"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

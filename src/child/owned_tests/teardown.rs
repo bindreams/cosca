@@ -91,7 +91,7 @@ pub(crate) fn held_owned_blocker_reporting(
 ) -> (OwnedChild, crate::PipeWriter) {
     let (mut child, stdin) = crate::test_child::held_uncontained_blocker_reporting(true, report);
     child.proc.script_over(script);
-    child.kill_on_drop = false;
+    child.armed = false;
     let owned = child.proc.take().expect("the child holds its root");
     (owned, stdin)
 }
@@ -228,7 +228,7 @@ fn teardown_after_a_kill_that_found_nothing_to_signal_waits_too() {
     assert_eq!(fake.looks(), 2);
 }
 
-/// The warn clause of a teardown whose kill is refused and whose child still runs, under `disposition`.
+/// The warn of a teardown whose kill is refused and whose child still runs, under `disposition`.
 fn left_of_a_refused_kill_of_a_running_child(disposition: Disposition) -> String {
     let fake = fake()
         .reaps([ReapAnswer::Running])
@@ -243,9 +243,8 @@ fn left_of_a_refused_kill_of_a_running_child(disposition: Disposition) -> String
         None,
     );
     assert_eq!(torn.fate(), ChildFate::Running { id: Some(id()) }, "{torn:?}");
-    warn_of(&torn)
-        .expect("a refused kill of a running child is warned of")
-        .to_owned()
+    let (warn, _) = torn.take_warn(crate::containment::dispatch::TeardownCaller::Drop);
+    warn.expect("a refused kill of a running child is warned of")
 }
 
 /// A refusal is classified by what the OS refused with: an I/O error is its own kind, any other
@@ -272,15 +271,16 @@ fn a_refusal_is_classified_by_what_it_is() {
     }
 }
 
-/// A child to be handed back says so, and does not say it is left running.
+/// A child to be handed back is named with the refusal, and is said neither to be left running nor, before an
+/// error has it, to be handed back.
 ///
 /// Mutants: the text ignores the disposition; it drops the child or the refusal.
 #[skuld::test]
-fn a_refused_kill_of_a_child_to_be_handed_back_says_so() {
+fn a_refused_kill_of_a_child_to_be_handed_back_does_not_say_where_it_goes() {
     let refusal = std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string();
     let left = left_of_a_refused_kill_of_a_running_child(Disposition::HandBack);
     assert!(
-        left.contains(&PID.to_string()) && left.contains(&refusal) && left.contains("handed back to the caller"),
+        left.contains(&PID.to_string()) && left.contains(&refusal) && !left.contains("handed back"),
         "{left}"
     );
     assert!(!left.contains("leaving it running"), "{left}");
@@ -311,10 +311,11 @@ fn teardown_after_a_refused_kill_looks_once_and_never_waits() {
             .signals([Err(std::io::Error::new(kind, "refused for the test"))]);
         let (torn, _) = teardown(&fake);
         assert_eq!(torn.fate(), ChildFate::Running { id: Some(id()) }, "{kind:?}: {torn:?}");
-        let left = warn_of(&torn).unwrap_or_default();
+        let (left, _) = torn.take_warn(crate::containment::dispatch::TeardownCaller::Drop);
+        let left = left.unwrap_or_default();
         assert!(
             left.contains(&PID.to_string()) && left.contains("refused for the test"),
-            "{kind:?}: the warning names the child and the error: {torn:?}"
+            "{kind:?}: the warning names the child and the error: {left}"
         );
         assert_eq!(fake.looks(), 1, "{kind:?}: one look");
         assert_eq!(
@@ -326,12 +327,11 @@ fn teardown_after_a_refused_kill_looks_once_and_never_waits() {
 }
 
 /// A kill that failed on a child that has exited: the look collects it, and there is nothing to
-/// warn of: the clause is a `debug` one that names the refusal.
+/// warn of: the clause is a `debug` one.
 ///
 /// Mutant: the warning is returned whenever the kill failed.
 #[skuld::test]
 fn teardown_after_a_refused_kill_of_an_exited_child_reaps_it_at_debug() {
-    let refusal = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
     let fake = fake()
         .reaps([ReapAnswer::Exited(exit())])
         .signals([Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))]);
@@ -339,13 +339,7 @@ fn teardown_after_a_refused_kill_of_an_exited_child_reaps_it_at_debug() {
     assert_eq!(torn.fate(), ChildFate::Reaped);
     assert_eq!(
         said_of(&torn),
-        Some((
-            log::Level::Debug,
-            format!(
-                "child 4242 could not be terminated ({}): reaped it",
-                crate::error::io_said(&refusal)
-            )
-        ))
+        Some((log::Level::Debug, "child 4242: reaped it".to_owned()))
     );
     assert_eq!(fake.looks(), 1);
 }
@@ -363,18 +357,16 @@ fn teardown_after_a_refused_kill_with_a_failed_look_is_unknown() {
         .signals([Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))]);
     let (torn, _) = teardown(&fake);
     assert_eq!(torn.fate(), ChildFate::Unknown);
-    let left = warn_of(&torn).expect("a failed look is warned of");
-    assert!(
-        left.contains(&PID.to_string()) && left.contains(&look_error),
-        "{torn:?}"
-    );
-    assert!(!left.contains("leaving it running"), "{torn:?}");
+    let (left, remains) = torn.take_warn(crate::containment::dispatch::TeardownCaller::Drop);
+    let left = left.expect("a failed look is warned of");
+    assert!(left.contains(&PID.to_string()) && left.contains(&look_error), "{left}");
+    assert!(!left.contains("leaving it running"), "{left}");
     // The refused kill and the failed look are the teardown's failures, each naming its step.
-    let failures = torn.remains().failures.expect("the teardown's failures");
+    let failures = remains.failures.expect("the teardown's failures");
     let steps: Vec<_> = failures.iter().map(|failure| crate::error::said(&**failure)).collect();
     assert!(
         matches!(steps.as_slice(), [kill, wait]
-            if kill.starts_with(&crate::error::io_said("killing the child: "))
+            if kill.starts_with(&crate::error::io_said("killing child 4242: "))
             && wait.starts_with(&crate::error::io_said("waiting for the child: "))),
         "{steps:?}"
     );
@@ -387,7 +379,6 @@ fn teardown_after_a_refused_kill_with_a_failed_look_is_unknown() {
 /// that found the child reaped elsewhere is `Unknown`.
 #[skuld::test]
 fn teardown_after_a_refused_kill_of_a_child_reaped_elsewhere_is_gone_at_debug() {
-    let refusal = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
     let fake = fake()
         .reaps([ReapAnswer::Foreign(Foreign::Gone)])
         .signals([Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))]);
@@ -395,26 +386,17 @@ fn teardown_after_a_refused_kill_of_a_child_reaped_elsewhere_is_gone_at_debug() 
     assert_eq!(torn.fate(), ChildFate::Gone);
     assert_eq!(
         said_of(&torn),
-        Some((
-            log::Level::Debug,
-            format!(
-                "child 4242 could not be terminated ({}): reaped by someone else",
-                crate::error::io_said(&refusal)
-            )
-        ))
+        Some((log::Level::Debug, "child 4242: reaped by someone else".to_owned()))
     );
     assert_eq!(fake.looks(), 1);
 }
 
 /// A kill that failed on a child launchd holds the zombie of: the look finds `Orphaned`, the child is
-/// `Gone`, the launchd note comes back for the caller's one warn after the refusal it names, and
-/// nothing is logged above `debug`.
+/// `Gone`, the launchd note comes back for the caller's one warn, and nothing is logged above `debug`.
 ///
-/// Mutants: the look drops the launchd note, or logs it itself; the note replaces the refusal; the
-/// look reads the child as `Unknown`.
+/// Mutants: the look drops the launchd note, or logs it itself; the look reads the child as `Unknown`.
 #[skuld::test]
 fn teardown_after_a_refused_kill_of_a_child_launchd_holds_is_gone_and_returns_the_note() {
-    let refusal = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
     let fake = fake()
         .reaps([ReapAnswer::Foreign(Foreign::Orphaned)])
         .signals([Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))]);
@@ -422,14 +404,7 @@ fn teardown_after_a_refused_kill_of_a_child_launchd_holds_is_gone_and_returns_th
     assert_eq!(torn.fate(), ChildFate::Gone);
     assert_eq!(
         warn_of(&torn),
-        Some(
-            format!(
-                "child 4242 could not be terminated ({}): not ours to reap (launchd holds its zombie, because \
-                 its tracer died)",
-                crate::error::io_said(&refusal)
-            )
-            .as_str()
-        )
+        Some("child 4242: not ours to reap (launchd holds its zombie, because its tracer died)")
     );
     assert!(levels.iter().all(|level| *level >= log::Level::Debug), "{levels:?}");
     assert_eq!(fake.looks(), 1);

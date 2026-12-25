@@ -1,6 +1,6 @@
-//! One event, one warn: the sync `Child`'s drop and `finish_elevated` report an event once,
-//! however many steps (the unsettled root, the refused kill, the failed reap) each had to say. Each
-//! test forces the looks it counts on and asserts they were all made.
+//! One event, one report: the sync `Child`'s drop warns of it once, and `finish_elevated` puts it in its
+//! error, however many steps (the unsettled root, the refused kill, the failed reap) had to say. Each test
+//! forces the looks it counts on and asserts they were all made.
 
 use crate::log_capture::warns_since;
 use crate::test_child::Console;
@@ -110,13 +110,13 @@ fn a_roots_reap_is_said_under_the_name_of_the_caller_that_tore_it_down() {
 }
 
 /// A failed spawn's cleanup on an unknown root whose reap fails after the kill: the unknown state
-/// and the failed reap are one event, so one warn that names both. Spawned as on a kernel without
+/// and the failed reap are both in the spawn's error, and nothing is warned of. Spawned as on a kernel without
 /// `PIDFD_SIGNAL_PROCESS_GROUP`, so the failed peek skips the group's kill and the root is killed
 /// alone through its handle; with the flag the group's kill goes out, and the recorder stops it.
 ///
-/// Mutant: the failed reap warns on its own, besides the unknown state's.
+/// Mutants: the cleanup warns too; the unknown state, or the failed reap, is left out of the error.
 #[skuld::test]
-fn finish_elevated_with_an_unknown_root_and_a_failed_reap_warns_once() {
+fn finish_elevated_with_an_unknown_root_and_a_failed_reap_says_both_in_the_error() {
     crate::log_capture::install();
     let _recorder = crate::containment::unix::fault::record_kill_group();
     let (mut child, writer) = contained_blocker(ContainMode::Session, crate::test_child::spawn_without_group_signal);
@@ -136,14 +136,19 @@ fn finish_elevated_with_an_unknown_root_and_a_failed_reap_warns_once() {
     let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
 
     fake.assert_peeks_exhausted();
-    let (_, _, handed_back) = crate::test_child::expect_handed_back(failure.into(), ());
-    let warns = warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
+    let error = crate::error::Error::from(failure);
+    let cleanup = crate::test_child::cleanup_of(&error);
+    let detail = crate::test_child::detail_of(&error);
+    let (_, _, handed_back) = crate::test_child::expect_handed_back(error, ());
+    assert_eq!(warns_since(mark, ""), Vec::<String>::new(), "the error says it");
+    let failures: Vec<_> = cleanup.iter().map(|failure| crate::error::said(&**failure)).collect();
     assert!(
-        warns[0].starts_with("finish_elevated:")
-            && warns[0].contains("RootState::Unknown")
-            && warns[0].contains(&format!("child {pid}: the wait failed")),
-        "{warns:?}"
+        matches!(failures.as_slice(), [skip, _wait] if skip.contains("forced peek failure")),
+        "the unknown state, then the failed reap: {failures:?}"
+    );
+    assert_eq!(
+        detail,
+        format!("teardown of child {pid}: the wait failed; handed back to the caller in the error")
     );
     handed_back.wait();
 }
@@ -271,24 +276,24 @@ fn a_walk_that_left_only_the_root_is_settled_by_a_root_someone_else_reaped() {
         crate::containment::dispatch::TeardownCaller::FailedRun,
         crate::child::owned::teardown::Disposition::Leave,
     );
-    child.kill_on_drop = false;
+    child.armed = false;
 
     assert_eq!(fake.signal_calls(), [crate::signal::Sig::Kill], "the walk's kill alone");
     assert_eq!(torn.fate, crate::error::ChildFate::Killed);
-    let warns = warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(warns[0].contains("could not be vouched for"), "{warns:?}");
-    assert!(!warns[0].contains("members"), "{warns:?}");
+    assert_eq!(warns_since(mark, ""), Vec::<String>::new(), "the caller has it");
+    let report = torn.report.expect("an unvouched tree is reported");
+    assert!(report.contains("could not be vouched for"), "{report}");
+    assert!(!report.contains("members"), "{report}");
     assert!(!child.tree.is_killed(), "the walk saw the root running");
     drop(exit);
 }
 
 /// A failed spawn's cleanup whose root kill is refused, and whose root still runs, hands the root
 /// back in the error and disarms the handle: the caller owns the root now, and the handle's drop does
-/// not retry the kill. The cleanup's one warn is the refusal.
+/// not retry the kill. The refusal is the error's `cleanup`, and nothing is warned of.
 ///
 /// Mutants: the cleanup leaves the handle armed (the drop retries) and drops the root; the root is
-/// not handed back.
+/// not handed back; the cleanup warns of the refusal too.
 #[skuld::test]
 fn finish_elevated_hands_back_a_root_whose_kill_was_refused() {
     crate::log_capture::install();
@@ -298,7 +303,9 @@ fn finish_elevated_hands_back_a_root_whose_kill_was_refused() {
     let fake = child.proc.script_over(|f| f.signals([refused()]));
 
     let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
-    let (_, fate, handed_back) = crate::test_child::expect_handed_back(failure.into(), writer);
+    let error = crate::error::Error::from(failure);
+    let cleanup = crate::test_child::cleanup_of(&error);
+    let (_, fate, handed_back) = crate::test_child::expect_handed_back(error, writer);
 
     assert!(matches!(fate, crate::error::ChildFate::Running { .. }), "{fate:?}");
     assert_eq!(
@@ -307,9 +314,9 @@ fn finish_elevated_hands_back_a_root_whose_kill_was_refused() {
         "the cleanup's teardown alone: the handle's drop does not retry"
     );
     assert_eq!(fake.signal_calls().len(), 1, "the cleanup's kill alone");
-    let warns = warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(warns[0].contains(&refusal()), "{warns:?}");
+    assert_eq!(warns_since(mark, ""), Vec::<String>::new(), "the error says it");
+    let said = crate::error::said(&**cleanup.first());
+    assert!(said.contains(&refusal()), "{said}");
     let status = handed_back.wait();
     assert!(status.success(), "the root exits on EOF: {status:?}");
 }
@@ -342,14 +349,17 @@ fn finish_elevated_hands_back_a_root_whose_kill_was_refused_and_look_failed() {
     assert!(status.success(), "the root exits on EOF: {status:?}");
 }
 
-/// A root whose kill was refused and whose look failed: the look's failure is in the cleanup's one
-/// warn and in the error's cleanup, as the refusal is.
+/// A root whose kill was refused and whose look failed: the look's failure is in the error's cleanup,
+/// as the refusal is, and the `detail` names the root, without either, and says that it is handed back.
+/// Nothing is warned of.
 ///
-/// Mutant: the cleanup keeps the fate of the look and drops its error.
+/// Mutants: the cleanup keeps the fate of the look and drops its error; the `detail` repeats a failure;
+/// the pid is left out.
 #[skuld::test]
 fn finish_elevated_names_the_failure_of_the_look_after_a_refused_kill() {
     crate::log_capture::install();
     let (mut child, writer) = bare_blocker();
+    let pid = child.pid();
     let mark = crate::log_capture::mark();
     child.proc.script_over(|f| {
         f.signals([refused()])
@@ -359,14 +369,13 @@ fn finish_elevated_names_the_failure_of_the_look_after_a_refused_kill() {
     let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
     let error = crate::error::Error::from(failure);
     let cleanup = crate::test_child::cleanup_of(&error);
+    let detail = crate::test_child::detail_of(&error);
     let (_, _, handed_back) = crate::test_child::expect_handed_back(error, writer);
 
-    let failed_look = std::io::Error::from(std::io::ErrorKind::Other).to_string();
-    let warns = warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(
-        warns[0].contains(&format!("the wait failed: {}", crate::error::io_said(&failed_look))),
-        "{warns:?}"
+    assert_eq!(warns_since(mark, ""), Vec::<String>::new(), "the error says it");
+    assert_eq!(
+        detail,
+        format!("child {pid} could not be terminated: the wait failed; handed back to the caller in the error")
     );
 
     let codes: Vec<_> = cleanup
@@ -450,7 +459,7 @@ fn finish_elevated_hands_back_nothing_when_the_root_was_reaped_elsewhere_after_t
 /// A root whose reap someone else made after the kill is not a failed kill or reap: the cleanup says
 /// so at `debug` (principle 5) and warns of nothing.
 ///
-/// Mutant: the cleanup lists the foreign reap among the leftovers, which the one warn reports.
+/// Mutant: the foreign reap is among the failures of the error's `cleanup`.
 #[skuld::test]
 fn finish_elevated_logs_a_root_reaped_elsewhere_after_the_kill_at_debug() {
     crate::log_capture::install();
@@ -475,13 +484,28 @@ fn finish_elevated_logs_a_root_reaped_elsewhere_after_the_kill_at_debug() {
     );
 }
 
+/// The refusal of the kill of a root since known to have ended is no failure: `error` has no `cleanup`, and since
+/// `mark` nothing warned and one `debug` record says the refusal.
+#[track_caller]
+fn assert_refusal_discarded(error: &crate::error::Error, mark: usize) {
+    assert!(
+        matches!(error, crate::error::Error::MayHaveStarted { cleanup: None, .. }),
+        "{error:?}"
+    );
+    assert_eq!(warns_since(mark, ""), Vec::<String>::new());
+    let said = crate::log_capture::records_since_on_current_thread(mark, "discarding the refusal of its own kill");
+    assert!(
+        said.len() == 1 && said[0].0 == log::Level::Debug && said[0].1.contains(&refusal()),
+        "{said:?}"
+    );
+}
+
 /// A root whose kill was refused and which someone else had reaped when the look came: nothing is
-/// handed back, `debug` says so, and the refusal stays in the debug line and in the error's cleanup.
+/// handed back, the fate says so, and the refusal is no failure.
 ///
-/// Mutant: the refusal's note is replaced by the wording of the foreign reap, which has no
-/// refusal in it.
+/// Mutants: the refusal is in the error's cleanup; it is dropped unsaid.
 #[skuld::test]
-fn finish_elevated_keeps_the_refusal_when_the_look_finds_the_root_reaped_elsewhere() {
+fn finish_elevated_drops_the_refusal_when_the_look_finds_the_root_reaped_elsewhere() {
     crate::log_capture::install();
     let (mut child, writer) = bare_blocker();
     let mark = crate::log_capture::mark();
@@ -494,32 +518,23 @@ fn finish_elevated_keeps_the_refusal_when_the_look_finds_the_root_reaped_elsewhe
 
     let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
     let error = crate::error::Error::from(failure);
-    let cleanup = crate::test_child::cleanup_of(&error);
+    assert_refusal_discarded(&error, mark);
     let (_, fate, handed_back) = crate::test_child::expect_may_have_started_parts(error, writer);
 
     assert_eq!(fate, crate::error::ChildFate::Gone);
     assert!(handed_back.is_none());
-    assert_eq!(warns_since(mark, ""), Vec::<String>::new());
-    assert_eq!(
-        crate::error::first_os_code(&**cleanup.first()),
-        Some(libc::EPERM),
-        "{cleanup:?}"
-    );
-    let debug = crate::log_capture::records_since_on_current_thread(mark, "reaped by someone else");
-    assert!(
-        debug.len() == 1 && debug[0].0 == log::Level::Debug && debug[0].1.contains(&refusal()),
-        "{debug:?}"
-    );
 }
 
-/// A root whose kill was refused and whose zombie launchd held when the look came (macOS): the one
-/// warn says it is not ours to reap and keeps the refusal, which the error's cleanup has too.
+/// A root whose kill was refused and whose zombie launchd held when the look came (macOS): the
+/// error's `detail` says it is not ours to reap, and the refusal is no failure.
 ///
-/// Mutant: the launchd line replaces the refusal in the warn.
+/// Mutants: the refusal is in the error's cleanup; it is dropped unsaid; the `detail` is left out, or says that the
+/// root could not be terminated.
 #[skuld::test]
-fn finish_elevated_keeps_the_refusal_when_the_look_finds_launchd_holding_the_root() {
+fn finish_elevated_drops_the_refusal_when_the_look_finds_launchd_holding_the_root() {
     crate::log_capture::install();
     let (mut child, writer) = bare_blocker();
+    let pid = child.pid();
     let mark = crate::log_capture::mark();
     child.proc.script_over(|f| {
         f.signals([refused()])
@@ -530,27 +545,18 @@ fn finish_elevated_keeps_the_refusal_when_the_look_finds_launchd_holding_the_roo
 
     let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
     let error = crate::error::Error::from(failure);
-    let cleanup = crate::test_child::cleanup_of(&error);
+    let detail = crate::test_child::detail_of(&error);
+    assert_refusal_discarded(&error, mark);
     let (_, fate, handed_back) = crate::test_child::expect_may_have_started_parts(error, writer);
 
     assert_eq!(fate, crate::error::ChildFate::Gone);
     assert!(handed_back.is_none());
-    assert_eq!(
-        crate::error::first_os_code(&**cleanup.first()),
-        Some(libc::EPERM),
-        "{cleanup:?}"
-    );
-    let reported = format!(
-        "could not be terminated ({}): not ours to reap (launchd",
-        crate::error::io_said(refusal())
-    );
-    let warns = warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(warns[0].contains(&reported), "{warns:?}");
+    let reported = format!("child {pid}: not ours to reap (launchd");
+    assert!(detail.starts_with(&reported), "{detail}");
 }
 
-/// A root a delivered kill reached whose zombie launchd held when the wait came (macOS): the one
-/// warn says it is not ours to reap, led by the root's name, and the root is `Killed`.
+/// A root a delivered kill reached whose zombie launchd held when the wait came (macOS): the
+/// error's `detail` says it is not ours to reap, led by the root's name, and the root is `Killed`.
 ///
 /// Mutant: the launchd line is not led by the root's name.
 #[skuld::test]
@@ -567,14 +573,15 @@ fn finish_elevated_names_the_root_when_launchd_holds_it_after_a_delivered_kill()
     });
 
     let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
-    let (_, fate, handed_back) = crate::test_child::expect_may_have_started_parts(failure.into(), writer);
+    let error = crate::error::Error::from(failure);
+    let detail = crate::test_child::detail_of(&error);
+    let (_, fate, handed_back) = crate::test_child::expect_may_have_started_parts(error, writer);
 
     assert_eq!(fate, crate::error::ChildFate::Killed);
     assert!(handed_back.is_none());
     let clause = format!("child {pid}: not ours to reap (launchd");
-    let warns = warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(warns[0].contains(&clause), "{warns:?}");
+    assert!(detail.contains(&clause), "{detail}");
+    assert_eq!(warns_since(mark, ""), Vec::<String>::new(), "the error says it");
 }
 
 /// A failed spawn's cleanup whose reap fails after a delivered kill: the root is not shown
@@ -585,6 +592,7 @@ fn finish_elevated_names_the_root_when_launchd_holds_it_after_a_delivered_kill()
 fn finish_elevated_hands_back_a_root_whose_reap_failed_after_a_delivered_kill() {
     crate::log_capture::install();
     let (mut child, writer) = bare_blocker();
+    let pid = child.pid();
     let teardowns = crate::child::owned::seams::record_root_teardowns();
     let mark = crate::log_capture::mark();
     // The kill is scripted as delivered and sends nothing: the root exits when released, below.
@@ -594,7 +602,9 @@ fn finish_elevated_hands_back_a_root_whose_reap_failed_after_a_delivered_kill() 
     });
 
     let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
-    let (_, fate, handed_back) = crate::test_child::expect_handed_back(failure.into(), writer);
+    let error = crate::error::Error::from(failure);
+    let detail = crate::test_child::detail_of(&error);
+    let (_, fate, handed_back) = crate::test_child::expect_handed_back(error, writer);
 
     assert_eq!(fate, crate::error::ChildFate::Killed);
     assert_eq!(
@@ -603,11 +613,10 @@ fn finish_elevated_hands_back_a_root_whose_reap_failed_after_a_delivered_kill() 
         "the cleanup's teardown alone: the handle's drop does not retry"
     );
     assert_eq!(fake.signal_calls().len(), 1, "the cleanup's kill alone");
-    let warns = warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(
-        warns[0].contains(": the wait failed: ") && warns[0].ends_with("handed back to the caller in the error"),
-        "{warns:?}"
+    assert_eq!(warns_since(mark, ""), Vec::<String>::new(), "the error says it");
+    assert_eq!(
+        detail,
+        format!("teardown of child {pid}: the wait failed; handed back to the caller in the error")
     );
     let status = handed_back.wait();
     assert!(status.success(), "the root exits on EOF: {status:?}");
