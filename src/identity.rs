@@ -274,20 +274,6 @@ impl OrderedRead {
         }
     }
 
-    /// The read, as the answer about the process `expected` names (`None`: any): a key that is
-    /// another's is `Gone`, with the parent number it found left for [`judged`](Self::judged).
-    #[cfg(target_os = "macos")]
-    fn against(self, expected: Option<Key>) -> OrderedRead {
-        match (&self.read, expected) {
-            (Resolved::Found((key, _)), Some(expected)) if *key != expected => OrderedRead {
-                read: Resolved::Gone,
-                parent: self.parent,
-                cause: UnknownCause::default(),
-            },
-            _ => self,
-        }
-    }
-
     /// The read with no parent named: the id and order key of `pid`.
     fn unclaimed(self, pid: RawPid) -> Ordered {
         (
@@ -340,6 +326,13 @@ fn read_ordered(kernel: &dyn Kernel, pid: RawPid, expected: Option<Key>, ask_par
             _ => true,
         },
         "a backend reads an order key exactly where ORDER_AFTER_PARENT"
+    );
+    debug_assert!(
+        match (&read.read, expected) {
+            (Resolved::Found((key, _)), Some(expected)) => *key == expected,
+            _ => true,
+        },
+        "a read given a key never finds another process"
     );
     read
 }
@@ -409,16 +402,8 @@ impl ProcessId {
     /// It answers who has the number. A caller that holds a `ProcessId` and asks whether that process still has
     /// it calls [`exists_with`](Self::exists_with).
     pub(crate) fn of_with(kernel: &dyn Kernel, pid: RawPid) -> NumberRead {
-        #[cfg(target_os = "linux")]
-        {
-            let (read, cause) = backend::of(kernel, pid);
-            (read.map(|key| ProcessId { pid, key }), cause)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let (read, cause) = backend::start_token(kernel, pid);
-            (read.map(|key| ProcessId { pid, key }), cause)
-        }
+        let (read, cause) = backend::of(kernel, pid);
+        (read.map(|key| ProcessId { pid, key }), cause)
     }
 
     /// `Err(Gone)` if another process now holds `self`'s pid, `Err(Unknown)` (blaming the parent) if
@@ -436,7 +421,7 @@ impl ProcessId {
     /// [`parent`](Self::parent)'s second read of its own process.
     ///
     /// `expected`: the key of the process the caller means, when it has one. A pid whose key is read
-    /// and is another's is [`Resolved::Gone`], whatever else its read says, and so, on Linux, is one that
+    /// and is another's is [`Resolved::Gone`], whatever else its read says, and so is one that
     /// changed holder during the read. One whose key cannot be read is [`Resolved::Unknown`], as its
     /// holder may be the process meant.
     ///
@@ -607,25 +592,7 @@ impl ProcessId {
     /// [`exists`](Self::exists) through `kernel`, and why it was [`Existence::Unknown`] when the
     /// read itself knows; see [`of_with`](Self::of_with).
     pub(crate) fn exists_with(&self, kernel: &dyn Kernel) -> (Existence, UnknownCause) {
-        #[cfg(target_os = "linux")]
-        {
-            backend::exists(kernel, self.pid, self.key)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let (read, cause) = backend::start_token(kernel, self.pid);
-            (self.existence_from(read), cause)
-        }
-    }
-
-    /// What `read`, the key now at this pid, says about this process.
-    #[cfg(not(target_os = "linux"))]
-    fn existence_from(&self, read: Resolved<Key>) -> Existence {
-        match read {
-            Resolved::Found(t) if t == self.key => Existence::Present,
-            Resolved::Found(_) | Resolved::Gone => Existence::Gone,
-            Resolved::Unknown => Existence::Unknown,
-        }
+        backend::exists(kernel, self.pid, self.key)
     }
 
     /// Whether the process is currently *running* (has not exited). Answers out of the OS's own
@@ -849,12 +816,10 @@ pub(crate) use backend::proc_read::ProcOpenFailure;
 pub(crate) use backend::proc_read::{read_own, utf8, FileId, OpenFile, OwnUnreadable, ProcDir, ReadFailure};
 #[cfg(target_os = "linux")]
 pub(crate) use backend::proc_scan::ProcScan;
-#[cfg(target_os = "linux")]
-pub(crate) use backend::proc_view::{
-    pidfd_numbers, proc_view_in, proc_view_with, Numbering, ProcView, ViewUnreadable, DIVERGED_REASON,
-};
 #[cfg(all(target_os = "linux", test))]
 pub(crate) use backend::proc_view::{pidfd_pid_in, PidfdTarget};
+#[cfg(target_os = "linux")]
+pub(crate) use backend::proc_view::{proc_view_in, proc_view_with, ProcView, ViewUnreadable, DIVERGED_REASON};
 #[cfg(target_os = "linux")]
 pub(crate) use backend::Occupant;
 
@@ -1161,7 +1126,7 @@ impl ProcessId {
             },
             OfOpenedOutcome::Unopened { liveness } => OfOpenedOutcome::Unopened { liveness },
             OfOpenedOutcome::Gone => OfOpenedOutcome::Gone,
-            OfOpenedOutcome::Unknown(cause) => OfOpenedOutcome::Unknown(cause),
+            OfOpenedOutcome::Unknown { cause, opened } => OfOpenedOutcome::Unknown { cause, opened },
             OfOpenedOutcome::Overtaken(change) => OfOpenedOutcome::Overtaken(change),
         }
     }
@@ -1210,14 +1175,16 @@ pub(crate) use backend::kinfo;
 /// A kernel under which every by-pid identity read of `pid` answers `Unknown`: an access refusal
 /// (`hidepid` on Linux, a sandbox on macOS) for a live pid.
 ///
-/// Linux: a `stat` row for `pid` answering `EACCES`, which fails for every read through the kernel,
-/// a table scan's too. macOS: a row refusing every unique-id read of `pid`, so `ppid_of`,
-/// `is_running`, `exit_begun` and a process snapshot fail for `pid` too, not only the identity read.
-/// A snapshot therefore fails for `pid` first on macOS: a walk or sweep that reads `pid` after its
-/// snapshot takes [`unreadable_anchor`].
+/// Linux: a host before 6.9, `pid`'s own pidfd, and a `stat` row for `pid` answering `EACCES`, which
+/// fails for every read through the kernel, a table scan's too. macOS: a row refusing every unique-id
+/// read of `pid`, so `ppid_of`, `is_running`, `exit_begun` and a process snapshot fail for `pid` too,
+/// not only the identity read. A snapshot therefore fails for `pid` first on macOS: a walk or sweep
+/// that reads `pid` after its snapshot takes [`unreadable_anchor`].
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn unreadable(pid: RawPid) -> impl Kernel {
-    ticks_host(pid).on_read(&format!("{pid}/stat"), Err(libc::EACCES))
+    FakeKernel::over(&HostKernel)
+        .live_without_pidfs(pid, crate::child::front_cgroup_tests::pidfd_of(pid))
+        .on_read(&format!("{pid}/stat"), Err(libc::EACCES))
 }
 
 /// [`unreadable`] for the kernel of a children walk anchored at `pid`: the walk's own reads of the
@@ -1228,22 +1195,11 @@ pub(crate) fn unreadable_anchor(pid: RawPid) -> impl Kernel {
     unreadable(pid)
 }
 
-/// [`unreadable`] for an open by pid, which reads the `stat` only through a pidfd shown to be
-/// `pid`'s: Linux states the live process's own pidfd in place of the stand-in.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn unreadable_opened(pid: RawPid) -> impl Kernel {
-    let target = rustix::process::Pid::from_raw(pid as i32).expect("a live pid");
-    let pidfd =
-        rustix::process::pidfd_open(target, rustix::process::PidfdFlags::empty()).expect("the live pid's pidfd");
-    FakeKernel::over(&HostKernel)
-        .live_without_pidfs(pid, pidfd)
-        .on_read(&format!("{pid}/stat"), Err(libc::EACCES))
-}
-
 /// A kernel over the host's that states a host before Linux 6.9 for live `pid` (see
 /// [`FakeKernel::live_without_pidfs`]), its pidfd a stand-in that names no process: for a row about
-/// the `/proc` path of a read, whatever kernel runs the suite. A row whose kill must pass the pidfd
-/// proof gives `live_without_pidfs` the process's own pidfd instead.
+/// the `/proc` path of a read, whatever kernel runs the suite. An open that `/proc` cannot answer
+/// polls the pidfd, and the stand-in always reads as an exited process's: such a row, or one whose kill
+/// must reach the process, gives `live_without_pidfs` the process's own pidfd instead.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn ticks_host(pid: RawPid) -> FakeKernel<'static> {
     let stand_in = std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").expect("/dev/null opens"));
@@ -1277,12 +1233,6 @@ pub(crate) fn unreadable_anchor(pid: RawPid) -> FakeKernel<'static> {
         panic!("pid {pid} is live and has a record");
     };
     unreadable(pid).on_record(pid, unique.unique_id, record)
-}
-
-/// [`unreadable_opened`] on macOS: [`unreadable`], since an open by pid holds no descriptor there.
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) fn unreadable_opened(pid: RawPid) -> FakeKernel<'static> {
-    unreadable(pid)
 }
 
 /// The assert-free identity reads every `exit_only` check uses.

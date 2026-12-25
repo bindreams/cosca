@@ -164,6 +164,61 @@ fn the_exit_read_is_the_flavor_13_records() {
     assert!(kernel.all_rows_taken());
 }
 
+/// A unique id naming another process, first or second, settles `Gone`: later refusals do not make it `Unknown`.
+///
+/// Mutants: `exists`, or `ordered_read`, passes `read_identity` no key (the read goes on to the refusal: `Unknown`).
+#[skuld::test]
+fn a_pid_another_process_holds_is_gone_to_the_id_although_later_reads_are_refused() {
+    let then_refused = |kernel: FakeKernel<'static>| {
+        kernel
+            .on_every_unique_info(PID, || UniqRead::Refused(libc::EPERM))
+            .on_every_short_bsd(PID, || Ok(short_info(7, libc::SRUN)))
+    };
+    let at_the_first = || then_refused(FakeKernel::new().on_unique_info(PID, unique(200)));
+    let at_the_second = || {
+        then_refused(
+            FakeKernel::new()
+                .on_unique_info(PID, unique(100))
+                .on_unique_info(PID, unique(200)),
+        )
+    };
+    let id = ProcessId::from_parts(PID, 100);
+    let rows: [(&str, &dyn Fn() -> FakeKernel<'static>, usize); 2] =
+        [("first", &at_the_first, 1), ("second", &at_the_second, 2)];
+    for (which, stated, reads) in rows {
+        let kernel = stated();
+        assert_eq!(id.exists_with(&kernel).0, Existence::Gone, "the {which} unique id");
+        assert_eq!(kernel.unique_info_reads(PID), reads, "the {which} unique id");
+
+        let kernel = stated();
+        let (read, _) = ProcessId::of_ordered_with(&kernel, PID, None, Some(id.key()), None);
+        assert_eq!(read, Resolved::Gone, "the {which} unique id");
+        assert_eq!(kernel.unique_info_reads(PID), reads, "the {which} unique id");
+    }
+}
+
+/// A refused first read says nothing of who holds the pid: `Unknown` to a caller that names the process, with the
+/// refusal's errno as the cause.
+///
+/// Mutant: a refusal given a key is `Gone`, or loses its errno.
+#[skuld::test]
+fn a_refused_first_read_is_unknown_to_the_id_with_its_errno() {
+    let refused = || FakeKernel::new().on_unique_info(PID, UniqRead::Refused(libc::EPERM));
+    let errno_of = |cause: crate::identity::UnknownCause| {
+        let error = cause.into_error("the process").expect("the refusal is the cause");
+        crate::error::first_os_code(&error)
+    };
+    let id = ProcessId::from_parts(PID, 100);
+
+    let (existence, cause) = id.exists_with(&refused());
+    assert_eq!(existence, Existence::Unknown);
+    assert_eq!(errno_of(cause), Some(libc::EPERM));
+
+    let (read, cause) = ProcessId::of_ordered_with(&refused(), PID, None, Some(id.key()), None);
+    assert_eq!(read, Resolved::Unknown);
+    assert_eq!(errno_of(cause), Some(libc::EPERM));
+}
+
 /// `created_at` is the start time of the flavor-3 record read between two unique-id reads of the
 /// process: `None` when flavor 3 is refused (another user's process) and when the pid changes holder
 /// during the read.
@@ -242,6 +297,11 @@ fn a_partial_record_is_reported_once_with_its_sizes() {
 
         let mark = crate::log_capture::mark();
         assert_eq!(id.is_alive_with(&stated()), Liveness::Unknown);
+        let logged = reports(mark);
+        assert!(matches!(logged.as_slice(), [(log::Level::Debug, _)]), "{logged:?}");
+
+        let mark = crate::log_capture::mark();
+        assert_eq!(id.exists_with(&stated()).0, Existence::Unknown);
         let logged = reports(mark);
         assert!(matches!(logged.as_slice(), [(log::Level::Debug, _)]), "{logged:?}");
     }

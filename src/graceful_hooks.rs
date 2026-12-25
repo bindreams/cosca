@@ -1,9 +1,9 @@
-//! The test seam shared by the sync and tokio `graceful_shutdown_tree` / `graceful_shutdown`
-//! fault modules: where a hook runs, and the release that ends a held-stdin fixture there.
+//! The test seam of the graceful shutdowns' and the teardowns' steps, sync and tokio: where a hook runs,
+//! and the release that ends a held-stdin fixture there.
 
 use crate::oneshot_hook::{arm, fire, Armed, OneShotHook};
 
-/// Where in a graceful shutdown a test hook runs.
+/// Where in a graceful shutdown or a teardown a test hook runs.
 #[derive(Clone, Copy)]
 pub(crate) enum HookPoint {
     /// After `terminate_tree` (`graceful_shutdown`: `terminate`) returned `Ok` (or was held), or the
@@ -14,8 +14,10 @@ pub(crate) enum HookPoint {
     BeforeReap,
     /// `graceful_shutdown`: after the grace ran out, before the escalation.
     BeforeEscalation,
-    /// The kill-on-drop teardown: after the kill that ended the root, before the wait for it.
-    AfterDropKill,
+    /// A root's teardown (a drop's, a failed spawn's), before its wait: once the kill that ends the root
+    /// returned, whether the root's own, its tree's, or that of the cgroup leaf its front is in. Reached at
+    /// most once per teardown.
+    BetweenKillAndWait,
     /// A tree call (`kill_tree`, `terminate_tree`, `graceful_shutdown_tree`), a drop, a failed
     /// spawn's cleanup: after its one look at the root, before anything is sent.
     #[cfg(unix)]
@@ -26,7 +28,7 @@ thread_local! {
     static AFTER_TERMINATE: OneShotHook = const { OneShotHook::new() };
     static BEFORE_REAP: OneShotHook = const { OneShotHook::new() };
     static BEFORE_ESCALATION: OneShotHook = const { OneShotHook::new() };
-    static AFTER_DROP_KILL: OneShotHook = const { OneShotHook::new() };
+    static BETWEEN_KILL_AND_WAIT: OneShotHook = const { OneShotHook::new() };
     #[cfg(unix)]
     static AFTER_ROOT_LOOK: OneShotHook = const { OneShotHook::new() };
 }
@@ -36,18 +38,18 @@ fn slot(point: HookPoint) -> &'static std::thread::LocalKey<OneShotHook> {
         HookPoint::AfterTerminate => &AFTER_TERMINATE,
         HookPoint::BeforeReap => &BEFORE_REAP,
         HookPoint::BeforeEscalation => &BEFORE_ESCALATION,
-        HookPoint::AfterDropKill => &AFTER_DROP_KILL,
+        HookPoint::BetweenKillAndWait => &BETWEEN_KILL_AND_WAIT,
         #[cfg(unix)]
         HookPoint::AfterRootLook => &AFTER_ROOT_LOOK,
     }
 }
 
-/// Run `hook` when the shutdown reaches `point`.
+/// Run `hook` when the code under test reaches `point`.
 pub(crate) fn at(point: HookPoint, hook: impl FnOnce() + 'static) -> Armed {
     arm(slot(point), hook)
 }
 
-/// Drop `held` (a stdin a fixture blocks on) when the shutdown reaches `point`.
+/// Drop `held` (a stdin a fixture blocks on) when the code under test reaches `point`.
 ///
 /// A fixture whose only end is a real signal would otherwise hang the call's own blocking wait if
 /// the signal under test never came. Released here instead, it ends by itself with status 0, so the
@@ -57,8 +59,8 @@ pub(crate) fn release_at(point: HookPoint, held: impl Sized + 'static) -> Armed 
     arm(slot(point), move || drop(held))
 }
 
-/// [`at`] for a hook the test needs to have run: a hook the shutdown never reached is dropped
-/// without a trace, so call [`Checked::assert_fired`] after the shutdown.
+/// [`at`] for a hook the test needs to have run: a hook the code under test never reached is dropped
+/// without a trace, so call [`Checked::assert_fired`] after that code ran.
 #[cfg(windows)]
 pub(crate) fn at_checked(point: HookPoint, hook: impl FnOnce() + 'static) -> Checked {
     let fired = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -80,9 +82,9 @@ pub(crate) struct Checked {
 
 #[cfg(windows)]
 impl Checked {
-    /// Fail the test unless the shutdown reached the hook's point and the hook ran to its end.
+    /// Fail the test unless the code under test reached the hook's point and the hook ran to its end.
     pub(crate) fn assert_fired(&self) {
-        assert!(self.fired.get(), "the shutdown never reached the hook's point");
+        assert!(self.fired.get(), "the code under test never reached the hook's point");
     }
 }
 

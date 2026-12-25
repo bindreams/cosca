@@ -47,9 +47,12 @@ type RmdirHook = Box<dyn FnMut(&std::path::Path) -> Option<std::io::Result<()>>>
 
 /// While the guard lives, every `cgroup.kill` write on this thread fails with `EIO`, and kills
 /// nothing: a failed kill whose members may all still run. A teardown after a failed kill must not
-/// wait for the leaf's drain, nor block on its child (`set_between_kill_and_wait`) after taking as
-/// delivered a kill that wrote nothing; either fails by assertion. A look after a refused kill
-/// reaches the child-wait seam and is allowed.
+/// wait for the leaf's drain, nor block on its child (`HookPoint::BetweenKillAndWait`) after taking as
+/// delivered a kill that wrote nothing; either fails by assertion.
+///
+/// The second check's premise: every teardown on this thread under the guard, the root's own kill included,
+/// tries a `cgroup.kill` write before it reaches `BetweenKillAndWait`. One that does not fails the test, though
+/// it may be correct. A look after a refused kill reaches that point only if an earlier kill landed.
 pub(crate) fn fail_kill_writes() -> FailKillWrites {
     arm_fail_kill_writes(None)
 }
@@ -63,21 +66,21 @@ pub(crate) fn fail_kill_writes_releasing_on_unwritten_kill(release: impl FnOnce(
 
 /// [`fail_kill_writes`] that runs `release` whenever the teardown is about to block on its child,
 /// for a teardown that must not wait there: a wait ends what only a kill would, and the test sees
-/// it, instead of hanging. A look after a refused kill is a reach of this seam too, so this is not
-/// for a teardown that makes one.
+/// it, instead of hanging.
 pub(crate) fn fail_kill_writes_releasing_at_wait(release: impl FnOnce() + 'static) -> FailKillWrites {
     arm_fail_kill_writes(Some((Box::new(release), ReleaseAt::EveryWait)))
 }
 
-/// When [`arm_fail_kill_writes`] runs its release at the child-wait seam.
+/// When [`arm_fail_kill_writes`] runs its release at `BetweenKillAndWait`.
 enum ReleaseAt {
     /// Only when no `cgroup.kill` was attempted.
     UnwrittenKill,
-    /// At every reach of the seam.
+    /// At every reach of `BetweenKillAndWait`.
     EveryWait,
 }
 
 fn arm_fail_kill_writes(release: Option<(Box<dyn FnOnce()>, ReleaseAt)>) -> FailKillWrites {
+    use crate::graceful_hooks::{at, HookPoint};
     FAIL_KILL_WRITES.with(|f| f.set(true));
     REFUSED_KILL_WRITES.with(|n| n.set(0));
     FailKillWrites {
@@ -86,7 +89,7 @@ fn arm_fail_kill_writes(release: Option<(Box<dyn FnOnce()>, ReleaseAt)>) -> Fail
                 "a teardown whose cgroup.kill failed waited for the leaf's drain, which its members may never end",
             );
         }),
-        _no_unwritten_kill: crate::child::spawn::fault::set_between_kill_and_wait(move || {
+        _no_unwritten_kill: at(HookPoint::BetweenKillAndWait, move || {
             let unwritten = REFUSED_KILL_WRITES.with(Cell::get) == 0;
             if let Some((release, at)) = release {
                 if unwritten || matches!(at, ReleaseAt::EveryWait) {

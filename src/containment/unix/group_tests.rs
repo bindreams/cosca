@@ -2212,22 +2212,36 @@ const MEMBER: u32 = 2_000_000_000;
 const MEMBER_ID: u64 = 9401;
 
 /// A listed member whose pid another process holds, or none, right before its probe is no survivor, and the pid is not
-/// probed.
+/// probed. The first unique id read settles a new owner, whatever a later read would answer.
 ///
-/// Mutants: a pid with a new owner is probed; a free pid is probed.
+/// Mutants: a pid with a new owner is probed; a free pid is probed; the holder is read by number and compared
+/// (`ProcessId::of_with`), so the refused reads leave the member unassessed.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn a_member_whose_pid_changed_hands_before_its_probe_is_not_probed() {
+    use crate::identity::{ReadErr, UniqInfo, UniqRead};
+
     let unreaped = || crate::signal::RootState::Unreaped;
     let new_owner = pass_re_verifying(
         "a new owner",
-        |kernel| kernel.on_record(MEMBER, MEMBER_ID + 1, in_group(GROUP as u32, 0)),
+        |kernel| {
+            kernel
+                .on_unique_info(
+                    MEMBER,
+                    UniqRead::Found(UniqInfo {
+                        unique_id: MEMBER_ID + 1,
+                        id_version: 1,
+                    }),
+                )
+                .on_every_unique_info(MEMBER, || UniqRead::Refused(libc::EPERM))
+                .on_every_short_bsd(MEMBER, || Err(ReadErr::Refused(libc::EPERM)))
+        },
         unreaped,
     );
     assert!(matches!(new_owner, Ok(GroupState::Cleared)), "got {new_owner:?}");
     let free = pass_re_verifying(
         "a free pid",
-        |kernel| kernel.on_unique_info(MEMBER, crate::identity::UniqRead::Gone),
+        |kernel| kernel.on_unique_info(MEMBER, UniqRead::Gone),
         unreaped,
     );
     assert!(matches!(free, Ok(GroupState::Cleared)), "got {free:?}");

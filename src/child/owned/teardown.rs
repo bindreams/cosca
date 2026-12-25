@@ -708,7 +708,7 @@ impl OwnedChild {
         match self.signal_to(Sig::Kill, need == KillNeed::Exited) {
             Ok(sent) => {
                 #[cfg(test)]
-                crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::AfterDropKill);
+                crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::BetweenKillAndWait);
                 let wait = TeardownWait::new(
                     self,
                     warn_after,
@@ -740,7 +740,7 @@ impl OwnedChild {
         warn_after: Option<Duration>,
     ) -> TeardownWait {
         #[cfg(test)]
-        crate::child::spawn::fault::run_between_kill_and_wait();
+        crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::BetweenKillAndWait);
         TeardownWait::new(self, warn_after, true, id, subject, disposition)
     }
 
@@ -817,7 +817,7 @@ impl OwnedChild {
             // Dying: its kill is pending, so this wait ends.
             Ok(true) => {
                 #[cfg(test)]
-                crate::child::spawn::fault::run_between_kill_and_wait();
+                crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::BetweenKillAndWait);
                 BeginOutcome::Wait(FrontWait {
                     pending: Pending::new(self, warn_after, true),
                     id,

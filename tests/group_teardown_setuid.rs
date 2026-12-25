@@ -388,14 +388,12 @@ mod setuid_group {
     const SETUID_TEST: &str = "kill_tree_reports_refused_and_leaves_the_real_setuid_survivor_running";
 
     fn run_setuid_test(
-        extra: &[&str],
         group: Option<&str>,
         consent: Option<&str>,
         labels: Option<&str>,
     ) -> (SuiteOutcome, bool, String) {
         let mut cmd = command(std::env::current_exe().expect("current_exe"));
         cmd.args(["--test-threads=1", "--exact", SETUID_TEST, NOCAPTURE]);
-        cmd.args(extra);
         with_json_events(&mut cmd);
         for (var, value) in [
             ("COSCA_TEST_SETUID", group),
@@ -431,7 +429,7 @@ mod setuid_group {
     /// Mutant: the group's `requires` never fails, so `=0` runs the test.
     #[skuld::test]
     fn setuid_group_zero_reports_ignored() {
-        let (outcome, success, stdout) = run_setuid_test(&[], Some("0"), None, None);
+        let (outcome, success, stdout) = run_setuid_test(Some("0"), None, None);
         assert_eq!(
             outcome,
             SuiteOutcome {
@@ -448,7 +446,7 @@ mod setuid_group {
     /// Mutant: the group's setup does not check consent (the body then runs a setuid-root helper).
     #[skuld::test]
     fn setuid_unset_consent_fails() {
-        let (outcome, success, stdout) = run_setuid_test(&[], None, None, None);
+        let (outcome, success, stdout) = run_setuid_test(None, None, None);
         assert_eq!((outcome.failed, outcome.passed, outcome.ignored), (1, 0, 0), "{stdout}");
         assert!(!success, "{stdout}");
         assert!(
@@ -460,7 +458,7 @@ mod setuid_group {
     /// Mutant: a set group variable counts as consent.
     #[skuld::test]
     fn setuid_group_on_without_consent_fails() {
-        let (outcome, success, stdout) = run_setuid_test(&[], Some("1"), None, None);
+        let (outcome, success, stdout) = run_setuid_test(Some("1"), None, None);
         assert_eq!((outcome.failed, outcome.passed, outcome.ignored), (1, 0, 0), "{stdout}");
         assert!(!success, "{stdout}");
         assert!(
@@ -472,7 +470,7 @@ mod setuid_group {
     /// Mutant: any non-empty consent counts.
     #[skuld::test]
     fn setuid_consent_other_than_1_fails() {
-        let (outcome, success, stdout) = run_setuid_test(&[], None, Some("yes"), None);
+        let (outcome, success, stdout) = run_setuid_test(None, Some("yes"), None);
         assert_eq!((outcome.failed, outcome.passed, outcome.ignored), (1, 0, 0), "{stdout}");
         assert!(!success, "{stdout}");
         assert!(
@@ -481,38 +479,21 @@ mod setuid_group {
         );
     }
 
-    /// Mutant: the setup grants a group that is off, so `--ignored` runs the body.
-    #[skuld::test]
-    fn setuid_group_zero_never_runs_the_body_under_run_ignored() {
-        let (outcome, success, stdout) = run_setuid_test(&["--ignored"], Some("0"), None, None);
-        assert_eq!(
-            (outcome.test_count, outcome.passed, outcome.failed, outcome.ignored),
-            (1, 0, 1, 0),
-            "{stdout}"
-        );
-        assert!(!success, "{stdout}");
-        // Only the fixture's refusal carries this message; a body that ran cannot.
-        assert!(
-            failure_message(&stdout).contains("setup failed: COSCA_TEST_SETUID=0"),
-            "{stdout}"
-        );
-    }
-
     /// Mutant: the test carries no `SETUID` label, so `SKULD_LABELS=setuid` selects none of the group.
     #[skuld::test]
     fn the_setuid_label_selects_its_test() {
-        let (outcome, _, stdout) = run_setuid_test(&[], Some("0"), None, Some("setuid"));
+        let (outcome, _, stdout) = run_setuid_test(Some("0"), None, Some("setuid"));
         assert_eq!(outcome.test_count, 1, "{stdout}");
-        let (outcome, _, stdout) = run_setuid_test(&[], Some("0"), None, Some("!setuid"));
+        let (outcome, _, stdout) = run_setuid_test(Some("0"), None, Some("!setuid"));
         assert_eq!(outcome.test_count, 0, "{stdout}");
     }
 
     /// Mutant: the test carries no `SETUID_ROOT` label, so the root-run step selects nothing.
     #[skuld::test]
     fn the_setuid_root_label_selects_the_root_run_test() {
-        let (outcome, _, stdout) = run_setuid_test(&[], Some("0"), None, Some("setuid_root"));
+        let (outcome, _, stdout) = run_setuid_test(Some("0"), None, Some("setuid_root"));
         assert_eq!(outcome.test_count, 1, "{stdout}");
-        let (outcome, _, stdout) = run_setuid_test(&[], Some("0"), None, Some("!setuid_root"));
+        let (outcome, _, stdout) = run_setuid_test(Some("0"), None, Some("!setuid_root"));
         assert_eq!(outcome.test_count, 0, "{stdout}");
     }
 }

@@ -46,7 +46,7 @@ pub(crate) struct FakeKernel<'a> {
     /// The process-group rows, and the pid of every ask made.
     process_groups: Vec<ProcessGroupRow>,
     process_group_asks: Mutex<Vec<Pid>>,
-    pidfd_opens: Vec<PidfdOpenRow>,
+    pidfd_opens: Mutex<Vec<PidfdOpenRow>>,
     /// The opens to refuse, each once, before `pidfd_opens` answers.
     refused_opens: Mutex<Vec<(Pid, Errno)>>,
     pidfs_inos: Vec<PidfsRow>,
@@ -242,7 +242,7 @@ impl<'a> FakeKernel<'a> {
             signal_probe_calls: AtomicUsize::new(0),
             process_groups: Vec::new(),
             process_group_asks: Mutex::new(Vec::new()),
-            pidfd_opens: Vec::new(),
+            pidfd_opens: Mutex::new(Vec::new()),
             refused_opens: Mutex::new(Vec::new()),
             pidfs_inos: Vec::new(),
             opened: Mutex::new(Vec::new()),
@@ -627,6 +627,11 @@ impl<'a> FakeKernel<'a> {
         self.pidfd_open_row(pid, None, OpenWait::None, answer)
     }
 
+    /// [`on_pidfd_open`](Self::on_pidfd_open) after the kernel is shared.
+    pub(crate) fn state_pidfd_open(&self, pid: u32, answer: Result<OwnedFd, Errno>) {
+        self.push_pidfd_open(pid, None, OpenWait::None, answer);
+    }
+
     /// [`on_pidfd_open`](Self::on_pidfd_open) for opens with exactly `flags`.
     pub(crate) fn on_pidfd_open_flags(self, pid: u32, flags: PidfdFlags, answer: Result<OwnedFd, Errno>) -> Self {
         self.pidfd_open_row(pid, Some(flags), OpenWait::None, answer)
@@ -666,12 +671,17 @@ impl<'a> FakeKernel<'a> {
     }
 
     fn pidfd_open_row(
-        mut self,
+        self,
         pid: u32,
         flags: Option<PidfdFlags>,
         wait: OpenWait,
         answer: Result<OwnedFd, Errno>,
     ) -> Self {
+        self.push_pidfd_open(pid, flags, wait, answer);
+        self
+    }
+
+    fn push_pidfd_open(&self, pid: u32, flags: Option<PidfdFlags>, wait: OpenWait, answer: Result<OwnedFd, Errno>) {
         let target = Self::target(pid);
         let row = match answer {
             Ok(fd) => PidfdRow::Fd {
@@ -680,8 +690,10 @@ impl<'a> FakeKernel<'a> {
             },
             Err(errno) => PidfdRow::Errno(errno),
         };
-        self.pidfd_opens.push((target, flags, wait, row));
-        self
+        self.pidfd_opens
+            .lock()
+            .expect("no panic holds the rows")
+            .push((target, flags, wait, row));
     }
 
     /// A pidfd this kernel opened for `pid` has `pidfs_ino` `answer`: `Some(inode)` on pidfs, `None`
@@ -716,9 +728,10 @@ impl<'a> FakeKernel<'a> {
     /// `pid`'s opens as `pidfd` and has no inode of its own, so the process is told by its `/proc`
     /// `starttime`. Rows of its own that follow replace these.
     ///
-    /// `pidfd` is what a send or a pidfd proof reaches: a stand-in (`/dev/null`) fits a row that stops
-    /// before either; a row about what a proof reads of `pid`, or whom a signal hits, passes the
-    /// process's own.
+    /// `pidfd` is what a send or a poll reaches: a stand-in (`/dev/null`, which polls readable and so reads
+    /// as an exited process's) fits a row that stops before either. A row about whom a signal hits passes
+    /// the process's own pidfd. A row about whether it runs passes that or a pipe, which polls as an exited
+    /// process's once its writer is gone.
     pub(crate) fn live_without_pidfs(self, pid: u32, pidfd: OwnedFd) -> Self {
         self.on_pidfs_kept(Some(false))
             .on_pidfd_open(pid, Ok(pidfd))
@@ -794,8 +807,9 @@ impl Kernel for FakeKernel<'_> {
         let reads = self.read_counts.lock().expect("no panic holds the counts").clone();
         let mut opens = self.opened.lock().expect("no panic holds the opens");
         let earlier_opens = opens.iter().filter(|o| o.pid == target).count();
+        let pidfd_opens = self.pidfd_opens.lock().expect("no panic holds the rows");
         let rows = || {
-            self.pidfd_opens
+            pidfd_opens
                 .iter()
                 .rev()
                 .filter(|(p, row_flags, _, _)| *p == target && row_flags.is_none_or(|f| f == flags))

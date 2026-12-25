@@ -14,21 +14,6 @@ use crate::stop::{RootRecord, StopError, StopTarget, TreeRecord};
 /// failed before it sent.
 pub(crate) const STOP_ACTION: &str = "the stop action";
 
-/// The `crate::wait::fault` grace-watch seam, consumed HERE rather than inside a specific
-/// backend so it applies to the watches of `graceful_shutdown` and of `graceful_shutdown_tree`'s main path —
-/// root-only ([`OwnedChild::exited_by`](super::owned::OwnedChild::exited_by)) or whole-tree
-/// ([`DrainEdge::wait`](crate::containment::drain_edge::DrainEdge::wait)). The holders-only and root-through-pidfd
-/// paths do not take it: their grace waits are their own. Outside test builds the seam module does
-/// not exist at all, so this compiles to a constant `None`.
-#[cfg(test)]
-pub(crate) fn take_forced_watch_error() -> Option<Error> {
-    crate::wait::fault::take_force_watch_error().then(crate::wait::fault::forced_watch_error)
-}
-#[cfg(not(test))]
-pub(crate) fn take_forced_watch_error() -> Option<Error> {
-    None
-}
-
 /// The failure a test forced on the sweep of `graceful_shutdown_tree` (see
 /// [`fault::set_force_kill_tree_error`]), taken once; the sweep is not sent when it is `Some`. Outside test
 /// builds it is a constant `None`.
