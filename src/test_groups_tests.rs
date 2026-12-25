@@ -1,6 +1,6 @@
 //! Unit tests for the group rules, and re-exec tests that drive one real `NAMESPACES` test, one real `ROOT` test, one real `CGROUP` test and one real `TRACER` test under chosen environments. None of the bodies runs, so they are safe on any host. The re-exec tests, which exercise the macro's expansion, run on Linux only.
 
-use crate::test_groups::{check_group, require_consent, require_enabled};
+use crate::test_groups::{require_consent, require_enabled};
 use crate::test_harness::{
     CGROUP, CTRL_PROXY, DRIVE_MAPPING, ELEVATION_ROUTES, NAMESPACES, PATH_PROBES, ROOT, SETUID, SHELL_EXECUTE,
     SHELL_PROBES, STRAY_SIGNAL, TRACER, UID_SWITCH, UNPRIVILEGED, WM_CLOSE,
@@ -10,21 +10,10 @@ fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 
     move |name| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string())
 }
 
-/// Mutant: the group variable is required to be set.
-#[skuld::test]
-fn an_unset_group_variable_with_consent_runs() {
-    assert_eq!(
-        check_group("COSCA_TEST_TRACER", env(&[("COSCA_TEST_TRACER_CONSENT", "1")])),
-        Ok(true)
-    );
-}
-
 /// Mutant: a set group variable counts as consent.
 #[skuld::test]
 fn group_on_without_consent_fails_and_names_the_consent_variable() {
     for vars in [&[("COSCA_TEST_TRACER", "1")][..], &[("COSCA_TEST_TRACER", "2")]] {
-        let why = check_group("COSCA_TEST_TRACER", env(vars)).unwrap_err();
-        assert!(why.contains("COSCA_TEST_TRACER_CONSENT=1"), "{why}");
         let why = require_consent("COSCA_TEST_TRACER", "does a thing", env(vars))
             .err()
             .expect("no consent");
@@ -32,33 +21,12 @@ fn group_on_without_consent_fails_and_names_the_consent_variable() {
     }
 }
 
-/// Mutant: only `1` enables.
-#[skuld::test]
-fn any_group_value_but_0_runs() {
-    let vars = [("COSCA_TEST_TRACER", "2"), ("COSCA_TEST_TRACER_CONSENT", "1")];
-    assert_eq!(check_group("COSCA_TEST_TRACER", env(&vars)), Ok(true));
-}
-
-/// Mutant: `0` is ignored.
-#[skuld::test]
-fn group_0_turns_the_group_off() {
-    let vars = [("COSCA_TEST_TRACER", "0"), ("COSCA_TEST_TRACER_CONSENT", "1")];
-    assert_eq!(check_group("COSCA_TEST_TRACER", env(&vars)), Ok(false));
-}
-
-/// Consent is asked only of an enabled group. Mutant: consent is checked before `=0`.
-#[skuld::test]
-fn group_0_needs_no_consent() {
-    assert_eq!(
-        check_group("COSCA_TEST_TRACER", env(&[("COSCA_TEST_TRACER", "0")])),
-        Ok(false)
-    );
-}
-
 /// Mutant: consent defaults to given.
 #[skuld::test]
 fn unset_consent_fails_and_names_the_variables() {
-    let why = check_group("COSCA_TEST_TRACER", env(&[])).unwrap_err();
+    let why = require_consent("COSCA_TEST_TRACER", "does a thing", env(&[]))
+        .err()
+        .expect("no consent");
     assert!(
         why.contains("COSCA_TEST_TRACER_CONSENT=1") && why.contains("COSCA_TEST_TRACER=0"),
         "{why}"
@@ -71,7 +39,7 @@ fn consent_other_than_1_fails() {
     for value in ["0", "yes", "true", " 1", ""] {
         let vars = [("COSCA_TEST_TRACER_CONSENT", value)];
         assert!(
-            check_group("COSCA_TEST_TRACER", env(&vars)).is_err(),
+            require_consent("COSCA_TEST_TRACER", "does a thing", env(&vars)).is_err(),
             "consent {value:?} was accepted"
         );
     }
@@ -87,16 +55,21 @@ fn require_enabled_fails_only_for_0() {
     assert!(why.contains("COSCA_TEST_X=0"), "{why}");
 }
 
-/// Mutant: setup grants without consent.
+/// Mutants: setup grants without consent; the setup reads the group variable, which `requires` alone owns; it grants
+/// a disabled group, so its tests run without consent when ignored tests are asked for.
 #[skuld::test]
 fn require_consent_grants_only_on_exactly_1() {
     assert!(require_consent("COSCA_TEST_X", "does a thing", env(&[("COSCA_TEST_X_CONSENT", "1")])).is_ok());
     let off = [("COSCA_TEST_X", "0"), ("COSCA_TEST_X_CONSENT", "1")];
-    let why = require_consent("COSCA_TEST_X", "does a thing", env(&off))
-        .err()
-        .expect("a group that is off");
-    assert!(why.contains("COSCA_TEST_X=0"), "{why}");
-    for vars in [&[][..], &[("COSCA_TEST_X_CONSENT", "yes")]] {
+    if let Err(why) = require_consent("COSCA_TEST_X", "does a thing", env(&off)) {
+        panic!("the setup asked the off-switch again: {why}");
+    }
+    for vars in [
+        &[][..],
+        &[("COSCA_TEST_X_CONSENT", "yes")],
+        &[("COSCA_TEST_X", "0")],
+        &[("COSCA_TEST_X", "0"), ("COSCA_TEST_X_CONSENT", "yes")],
+    ] {
         let why = require_consent("COSCA_TEST_X", "does a thing", env(vars))
             .err()
             .expect("no consent");
@@ -181,20 +154,18 @@ mod reexec {
 
     /// Re-execs this binary on exactly the case's test with the group's variables set as given (`None` removes them).
     fn run_case(case: &Case, group: Option<&str>, consent: Option<&str>) -> (SuiteOutcome, bool, String) {
-        run_case_with(case, &[], group, consent, None)
+        run_case_with(case, group, consent, None)
     }
 
-    /// [`run_case`] with `extra` arguments, such as `--ignored`, and `SKULD_LABELS` set to `labels`.
+    /// [`run_case`] with `SKULD_LABELS` set to `labels`.
     fn run_case_with(
         case: &Case,
-        extra: &[&str],
         group: Option<&str>,
         consent: Option<&str>,
         labels: Option<&str>,
     ) -> (SuiteOutcome, bool, String) {
         let mut cmd = command(std::env::current_exe().expect("current_exe"));
         cmd.args(["--test-threads=1", "--exact", case.test, NOCAPTURE]);
-        cmd.args(extra);
         with_json_events(&mut cmd);
         let consent_var = format!("{}_CONSENT", case.var);
         for (var, value) in [
@@ -243,27 +214,10 @@ mod reexec {
         assert!(stdout.contains(&format!("{}_CONSENT=1", case.var)), "{stdout}");
     }
 
-    fn assert_zero_never_runs_the_body_under_run_ignored(case: &Case) {
-        let (outcome, success, stdout) = run_case_with(case, &["--ignored"], Some("0"), None, None);
-        assert_eq!(outcome.test_count, 1, "{stdout}");
-        assert_eq!(outcome.passed, 0, "{stdout}");
-        assert_eq!((outcome.failed, outcome.ignored), (1, 0), "{stdout}");
-        assert!(!success, "{stdout}");
-        // `failed` alone proves nothing (a body that ran would fail unprivileged too): only the test's own `failed`
-        // event carries the fixture's refusal. The whole output cannot tell: skuld lists unavailable tests after every run.
-        let failure = stdout
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|event| event["type"] == "test" && event["event"] == "failed" && event["name"] == case.test)
-            .unwrap_or_else(|| panic!("no `failed` event for the test: {stdout}"));
-        let message = failure["stdout"].as_str().unwrap_or_default();
-        assert!(message.contains(&format!("setup failed: {}=0", case.var)), "{failure}");
-    }
-
     fn assert_label_selects(case: &Case) {
-        let (outcome, _, stdout) = run_case_with(case, &[], Some("0"), None, Some(case.label));
+        let (outcome, _, stdout) = run_case_with(case, Some("0"), None, Some(case.label));
         assert_eq!(outcome.test_count, 1, "{stdout}");
-        let (outcome, _, stdout) = run_case_with(case, &[], Some("0"), None, Some(&format!("!{}", case.label)));
+        let (outcome, _, stdout) = run_case_with(case, Some("0"), None, Some(&format!("!{}", case.label)));
         assert_eq!(outcome.test_count, 0, "{stdout}");
     }
 
@@ -289,12 +243,6 @@ mod reexec {
     #[skuld::test]
     fn consent_other_than_1_fails() {
         assert_consent_refused(&NAMESPACES, Some("yes"));
-    }
-
-    /// Mutant: the setup grants a group that is off.
-    #[skuld::test]
-    fn group_zero_never_runs_the_body_under_run_ignored() {
-        assert_zero_never_runs_the_body_under_run_ignored(&NAMESPACES);
     }
 
     /// Mutant: the group's fixture carries no label, so `SKULD_LABELS=namespaces` selects none of its tests.
@@ -325,12 +273,6 @@ mod reexec {
     #[skuld::test]
     fn root_consent_other_than_1_fails() {
         assert_consent_refused(&ROOT, Some("yes"));
-    }
-
-    /// Mutant: the `ROOT` setup grants a group that is off.
-    #[skuld::test]
-    fn root_group_zero_never_runs_the_body_under_run_ignored() {
-        assert_zero_never_runs_the_body_under_run_ignored(&ROOT);
     }
 
     /// Mutant: the `ROOT` fixture carries no label. The test drops the module default
@@ -364,12 +306,6 @@ mod reexec {
         assert_consent_refused(&CGROUP, Some("yes"));
     }
 
-    /// Mutant: the `CGROUP` setup grants a group that is off.
-    #[skuld::test]
-    fn cgroup_group_zero_never_runs_the_body_under_run_ignored() {
-        assert_zero_never_runs_the_body_under_run_ignored(&CGROUP);
-    }
-
     /// Mutant: the `CGROUP` fixture carries no label. The test sits outside `containment::cgroup`,
     /// so the fixture's label alone selects it.
     #[skuld::test]
@@ -399,12 +335,6 @@ mod reexec {
     #[skuld::test]
     fn tracer_consent_other_than_1_fails() {
         assert_consent_refused(&TRACER, Some("yes"));
-    }
-
-    /// Mutant: the `TRACER` setup grants a group that is off.
-    #[skuld::test]
-    fn tracer_group_zero_never_runs_the_body_under_run_ignored() {
-        assert_zero_never_runs_the_body_under_run_ignored(&TRACER);
     }
 
     /// Mutant: the `TRACER` fixture carries no label, so `SKULD_LABELS=tracer` selects none of its tests.

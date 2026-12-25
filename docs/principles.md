@@ -477,9 +477,10 @@ A test runs in a throwaway VM or container, on CI, or with the owner's consent, 
 If neither holds, it runs normally on a developer's machine.
 
 Every group this principle covers declares its own `COSCA_TEST_<GROUP>` (principle 9), even where
-host support doesn't vary: `=0` says this host can't support or run the group. Consent is a
-separate gate, `COSCA_TEST_<GROUP>_CONSENT`: disabling a group with `=0` is itself an explicit
-decision, so consent is only asked of an enabled group, and nothing else stands in for it. Only an
+host support doesn't vary: `=0` says this host can't support or run the group, and its tests are
+ignored. Consent is a separate gate, `COSCA_TEST_<GROUP>_CONSENT`, asked of every test of the group
+that runs, and nothing else stands in for it. That includes a test of a disabled group run on request
+(skuld's `--ignored` or `--include-ignored`). Only an
 explicit `COSCA_TEST_<GROUP>_CONSENT=1` gives consent; any other value, unset included, fails the
 test rather than running it. The check is a skuld fixture, and a missing consent is
 a hard failure (a panic or an assertion), never a return. For example, a CI step that cannot run
