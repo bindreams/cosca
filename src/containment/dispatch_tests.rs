@@ -137,22 +137,28 @@ fn one_member_is_a_members_left_and_one_error_that_is_no_member_stays_as_it_is()
     assert!(matches!(refused, Error::Containment { .. }), "{refused:?}");
 }
 
-/// A walk's root that its caller ends is not named as left: in its place is that the tree cannot be vouched
-/// for, beside the members left, and alone when there are none. With no root left, nothing is added.
+/// The failure of a root that its caller ends is apart from the rest: in its place there is that the tree cannot be
+/// vouched for, beside the members left, and alone when there are none. With no root left, nothing is added.
 ///
-/// Mutant: the root the walk left is not told of.
+/// Mutants: the root the kill left is not told of; its failure is dropped; it is in the rest too.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn a_root_its_caller_ends_leaves_the_tree_unvouched_beside_the_members_left() {
     use super::{Unkilled, UnvouchedKind};
     use crate::error::Error;
     let settled = |members: &[u32], root: bool| {
-        Unkilled {
+        let (left, rest) = Unkilled {
             members: members.iter().map(|&pid| left_by(pid, CODES[0]).into()).collect(),
             root: root.then(|| Box::new(left_by(1, CODES[1]))),
             process_unread: false,
         }
-        .beside_the_roots_end()
+        .beside_the_roots_end();
+        assert_eq!(left.is_some(), root, "{left:?}");
+        if let Some(left) = left {
+            assert!(matches!(left, Error::MemberNotKilled { pid: 1, .. }), "{left:?}");
+            assert_eq!(crate::error::first_os_code(&left), Some(CODES[1]));
+        }
+        rest
     };
     let is_unvouched = |error: &Error| {
         matches!(error, Error::Unassessable { detail, source: None }

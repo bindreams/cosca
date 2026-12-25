@@ -792,8 +792,8 @@ pub(crate) struct Marker {
     /// See `PreparedMarker::kernel`.
     kernel: crate::identity::SpawnKernel,
     handle: u64,
-    /// The root's identity, for the ppid-walk channel: the one the spawn verified against the
-    /// child's handle, never a read by pid at attach. `None` only for a marker made by
+    /// The root's identity, for the ppid-walk channel and to know the root among the holders: the one the spawn took
+    /// from the child, never a read by pid at attach. `None` only for a marker made by
     /// [`without_root`](Marker::without_root), which sweeps its holders alone.
     root: Option<ProcessId>,
     /// The root's process group, when the requested mode created one. `None` for TreeWalk.
@@ -896,9 +896,9 @@ impl Marker {
         }
     }
 
-    /// The marker of a root that is not shown to be this process's child: no channel that names the
-    /// tree by the root's number may run, so its kill sweeps its holders alone
-    /// ([`kill_tree`](Self::kill_tree)).
+    /// The marker of a root that is not shown to be this process's child, and has no identity: no channel that names
+    /// the tree by the root's number may run, so its kill sweeps its holders alone
+    /// ([`kill_tree`](Self::kill_tree)), and tells the root from no other holder.
     pub(crate) fn without_root(prepared: PreparedMarker) -> Marker {
         Marker {
             read: prepared.read,
@@ -994,9 +994,9 @@ impl Marker {
         self.hard_kill_impl(Scope::Full(root), killed)
     }
 
-    /// What `look` at `root` (`None` for a marker made [`without_root`](Self::without_root), whose
-    /// tree is its holders alone) lets this marker send by the root's number. The `killpg` on
-    /// `self.pgid`, the root's identity kill and the ppid walk from the root's pid all name their
+    /// What `look` at `root` lets this marker send by the root's number. `None`: there is no look, for a marker made
+    /// [`without_root`](Self::without_root) or a call given no `root` to ask, so its tree is its holders alone. The
+    /// `killpg` on `self.pgid`, the root's identity kill and the ppid walk from the root's pid all name their
     /// target by that number, which may belong to an unrelated process once the root is reaped or
     /// not pinned, so then none runs: only the marker holders, which the kernel names by the pipe
     /// they hold, are signalled. `except` is a holder to leave alone: the root, when this process
@@ -1047,21 +1047,17 @@ impl Marker {
     /// The marker's kill, decided on one look at `root` (see [`look_at`](Self::look_at)): every channel
     /// while the root's number names the root; the holders alone, with the rest skipped
     /// ([`TreeKillOutcome::Skipped`]), when the number may name another process or the root is
-    /// `Unpinned` or `Unknown`.
+    /// `Unpinned` or `Unknown`. A call given no `root` sweeps the holders alone too, and skips nothing: the caller, a
+    /// failed spawn, ends the root itself. A holder that is this marker's root still has the root's entry in the
+    /// kill's record.
     pub(crate) fn kill_tree(&self, root: Option<&dyn Root>) -> TreeKill<'_> {
         let ran = |sent: Result<(), Error>| sent.map_err(Unkilled::from);
         let mut killed = KillReach::default();
         let outcome = match self.look_at(root) {
-            // No look to take: without its root only the holders are the tree.
-            None => match self.root {
-                None => TreeKillOutcome::Ran(ran(
-                    self.hard_kill_impl(Scope::HoldersOnly { except: None }, &mut killed)
-                )),
-                Some(_) => {
-                    debug_assert!(false, "a marker with a root was given no root to look at");
-                    TreeKillOutcome::Ran(ran(self.hard_kill(root, &mut killed)))
-                }
-            },
+            // Nothing shows whom the root's number names, so only the holders are the tree.
+            None => TreeKillOutcome::Ran(ran(
+                self.hard_kill_impl(Scope::HoldersOnly { except: None }, &mut killed)
+            )),
             Some((look, except)) => {
                 let root_pid = root.map_or(0, Root::pid);
                 match look {

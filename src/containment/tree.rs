@@ -12,7 +12,9 @@ use crate::containment::mechanism::{Contains, Mechanism};
 use crate::containment::root::kill_root;
 use crate::containment::tree_kill::{Earlier, Placing};
 use crate::containment::treewalk::{Sighting, WalkToken};
-use crate::containment::{Containment, Root, RootReach, TerminateOutcome, TreeStop, UnrootedWait};
+#[cfg(unix)]
+use crate::containment::RootReach;
+use crate::containment::{Containment, Root, TerminateOutcome, TreeStop, UnrootedWait};
 use crate::error::Error;
 #[cfg(unix)]
 use crate::signal::Sig;
@@ -267,7 +269,7 @@ impl Tree {
         } else {
             Keeping::Nothing
         };
-        let landed = killed.root_reach() == RootReach::Reached;
+        let landed = killed.root_reach().landed();
         #[cfg(unix)]
         let root_tried = landed || killed.root_reach() == RootReach::SendFailed;
         let send = |exit_seen| root.map(|root| (root.pid(), kill_root(root, exit_seen)));

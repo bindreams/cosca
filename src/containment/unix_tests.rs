@@ -1170,7 +1170,7 @@ fn a_kills_error_has_each_process_that_it_left_once() {
             killed.send_to_root(ROOT, || false, || Some(root.clone()));
         }
 
-        let (error, _) = error_of_the_record(killed, skipped, None);
+        let (error, _) = error_of_the_record(killed, skipped, Some(&StatedRoot::unreaped()));
 
         let Some((heading, below)) = expected else {
             assert!(error.is_none(), "{row}: {error:?}");
@@ -1241,11 +1241,7 @@ fn a_process_that_has_exited_by_the_end_of_the_kill_is_not_in_its_error() {
             let (error, reach) = error_of_the_record(killed, false, Some(&root));
 
             assert_eq!(error.is_none(), clears, "the root: {row}, {look}: {error:?}");
-            assert_eq!(
-                reach == RootReach::Reached,
-                clears,
-                "the root: {row}, {look}: {reach:?}"
-            );
+            assert_eq!(reach == RootReach::Ended, clears, "the root: {row}, {look}: {reach:?}");
         }
     }
 }
@@ -1442,6 +1438,9 @@ fn what_a_kill_left_of_its_root_is_in_its_answer_once() {
     use crate::error::{first_os_code, Error};
     use libc::{EACCES, EINVAL, EIO, EMFILE, EPERM};
 
+    // `Ended` alone names the entry's outcome here.
+    const GONE: RootReach = RootReach::Ended;
+
     let refused = |code| (false, Refused(member_cause(code).into()));
     let unread = |code| (false, NotAssessed(member_cause(code).into()));
     let untried = |code| (false, NotTried(member_cause(code).into()));
@@ -1470,11 +1469,11 @@ fn what_a_kill_left_of_its_root_is_in_its_answer_once() {
         ),
         (vec![unread(EIO), refused(EPERM)], false, SendFailed, &[EIO]),
         (vec![untried(EIO), (false, Delivered)], false, Reached, &[]),
-        (vec![untried(EIO), (false, Ended)], false, Reached, &[]),
-        (vec![refused(EPERM), exited()], false, Reached, &[]),
-        (vec![unread(EIO), exited()], false, Reached, &[]),
+        (vec![untried(EIO), (false, Ended)], false, GONE, &[]),
+        (vec![refused(EPERM), exited()], false, GONE, &[]),
+        (vec![unread(EIO), exited()], false, GONE, &[]),
         (vec![(false, Delivered), refused(EPERM)], false, Reached, &[]),
-        (vec![(false, Ended), refused(EPERM)], false, Reached, &[]),
+        (vec![(false, Ended), refused(EPERM)], false, GONE, &[]),
         (vec![untried(EIO), (false, Delivered)], true, Reached, &[EMFILE]),
     ];
     for (passes, failed, reach, codes) in rows {
@@ -1493,7 +1492,12 @@ fn what_a_kill_left_of_its_root_is_in_its_answer_once() {
             Ok(())
         };
         let (report, wait) = killed
-            .tree_kill(TreeKillOutcome::Ran(ran), "process group 7", None, &HostKernel)
+            .tree_kill(
+                TreeKillOutcome::Ran(ran),
+                "process group 7",
+                Some(&StatedRoot::unreaped()),
+                &HostKernel,
+            )
             .split();
 
         assert_eq!(wait.root_reach(), reach, "{row}");
@@ -1512,12 +1516,78 @@ fn what_a_kill_left_of_its_root_is_in_its_answer_once() {
         let said = crate::error::Report(&error).to_string();
         assert_eq!(
             said.matches("pid 7:").count(),
-            usize::from(reach != Reached),
+            usize::from(!matches!(reach, Reached | GONE)),
             "{row}: {said}"
         );
         for code in [EIO, EINVAL, EPERM, EACCES, EMFILE] {
             let text = std::io::Error::from_raw_os_error(code).to_string();
             assert_eq!(said.contains(&text), codes.contains(&code), "{row}: {said}");
+        }
+    }
+}
+
+/// A kill whose caller gives it no root to ask has what it left of the root apart from its error for the members, once:
+/// that caller ends the root itself. A root that it reached, or that had ended, is not left.
+///
+/// Mutants: the root is in the members' error; it is in no error.
+#[skuld::test]
+fn what_a_kill_given_no_root_left_of_its_root_is_apart_from_its_members_error() {
+    use super::MemberOutcome::{self, Delivered, Ended, NotAssessed, NotTried, Refused};
+    use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
+    use crate::containment::RootReach::{self, Reached, SendFailed, Unknown};
+    use crate::error::{first_os_code, said, Error};
+    use crate::test_child::{member_command, StdChild};
+    use libc::{EIO, EMFILE, EPERM};
+
+    const ROOT: u32 = 7;
+    let member = StdChild::spawn(&mut member_command(0));
+    let id = crate::identity::ProcessId::of(member.id())
+        .found()
+        .expect("it resolves");
+    let rows: [(MemberOutcome, RootReach, Option<i32>); 5] = [
+        (Delivered, Reached, None),
+        (Ended, RootReach::Ended, None),
+        (Refused(member_cause(EPERM).into()), SendFailed, Some(EPERM)),
+        (NotAssessed(member_cause(EMFILE).into()), SendFailed, Some(EMFILE)),
+        (NotTried(member_cause(EIO).into()), Unknown, Some(EIO)),
+    ];
+    for ((outcome, reach, code), with_member) in rows.iter().flat_map(|row| [(row, false), (row, true)]) {
+        let row = format!("{outcome:?}, a member left: {with_member}");
+        let mut killed = super::KillReach::default();
+        killed.send_to_root(ROOT, || false, || Some(outcome.clone()));
+        if with_member {
+            killed.send_to(id.into(), || false, || Some(Refused(member_cause(libc::EACCES).into())));
+        }
+
+        let (report, wait) = killed
+            .tree_kill(TreeKillOutcome::Ran(Ok(())), "process group 7", None, &HostKernel)
+            .split();
+
+        assert_eq!(wait.root_reach(), *reach, "{row}");
+        let TreeKillOutcome::Ran(ran) = report.outcome else {
+            panic!("{row}: {report:?}");
+        };
+        assert_eq!(ran.is_ok(), code.is_none() && !with_member, "{row}: {ran:?}");
+        let Err(Unkilled { members, root, .. }) = ran else {
+            continue;
+        };
+        assert_eq!(
+            root.as_deref().and_then(|root| first_os_code(root)),
+            *code,
+            "{row}: {root:?}"
+        );
+        assert!(
+            root.as_deref()
+                .is_none_or(|root| matches!(root, Error::MemberNotKilled { pid: ROOT, .. })),
+            "{row}: {root:?}"
+        );
+        assert_eq!(members.len(), usize::from(with_member), "{row}: {members:?}");
+        for left in &members {
+            assert_eq!(first_os_code(&left.error), Some(libc::EACCES), "{row}: {members:?}");
+            assert!(
+                !said(&left.error).contains(&format!("pid {ROOT}:")),
+                "{row}: {members:?}"
+            );
         }
     }
 }
@@ -1556,7 +1626,12 @@ fn a_root_that_a_holders_sweep_left_is_in_the_sweeps_error() {
         };
 
         let (report, _) = killed
-            .tree_kill(TreeKillOutcome::Skipped(skip), "process group 7", None, &HostKernel)
+            .tree_kill(
+                TreeKillOutcome::Skipped(skip),
+                "process group 7",
+                Some(&StatedRoot::unreaped()),
+                &HostKernel,
+            )
             .split();
 
         let TreeKillOutcome::Skipped(Skip {

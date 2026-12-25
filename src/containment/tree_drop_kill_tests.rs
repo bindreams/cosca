@@ -793,10 +793,16 @@ struct HoldersOnlyRow {
 }
 
 #[cfg(unix)]
-const HOLDERS_ONLY_ROWS: [HoldersOnlyRow; 4] = [
+const HOLDERS_ONLY_ROWS: [HoldersOnlyRow; 5] = [
     HoldersOnlyRow {
         name: "delivered",
         reach: FakeContains::reaching_the_root,
+        left: false,
+        killed: &[],
+    },
+    HoldersOnlyRow {
+        name: "it had ended",
+        reach: FakeContains::finding_the_root_ended,
         left: false,
         killed: &[],
     },
@@ -861,10 +867,11 @@ impl HoldersOnlyRow {
 }
 
 /// A drop over a marker's holders-only kill sends the root a kill through its handle only where that kill tried none:
-/// a root it reached, and one whose own send was refused or failed, take no second one. What the kill left is in the
-/// drop's warn, once.
+/// a root it reached or found ended, and one whose own send was refused or failed, take no second one. What the kill
+/// left is in the drop's warn, once.
 ///
-/// Mutant: the drop asks whether the kill reached the root, so a root that refused is sent a second kill.
+/// Mutants: the drop asks whether the kill reached the root, so a root that refused is sent a second kill; a root found
+/// ended reads as one not tried.
 #[cfg(unix)]
 #[skuld::test]
 fn a_drop_sends_a_root_that_its_holders_kill_tried_no_second_kill() {

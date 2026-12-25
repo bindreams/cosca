@@ -415,6 +415,14 @@ impl FakeContains {
         self
     }
 
+    /// A mechanism whose kill states that it found the root ended, as a macOS marker's does for a holder that was
+    /// reaped before its send.
+    #[cfg(unix)]
+    pub(crate) fn finding_the_root_ended(mut self) -> FakeContains {
+        self.root_reach = Some(crate::containment::RootReach::Ended);
+        self
+    }
+
     /// A mechanism whose kill that leaves nothing running states that it did not reach the root, as a
     /// process group's does for a root that moved to another group.
     pub(crate) fn missing_the_root(mut self) -> FakeContains {
@@ -490,7 +498,7 @@ impl Contains for FakeContains {
     /// else a kill that leaves nothing running, the root included; either reaches the root as a row
     /// states it ([`reaching_the_root`](FakeContains::reaching_the_root),
     /// [`missing_the_root`](FakeContains::missing_the_root), `unsure_of_the_root`,
-    /// `failing_the_roots_send`). Either states the members it reached.
+    /// `finding_the_root_ended`, `failing_the_roots_send`). Either states the members it reached.
     fn kill(&self, _root: Option<&dyn Root>) -> TreeKill<'_> {
         self.record("kill");
         let stated = self

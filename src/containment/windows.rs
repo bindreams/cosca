@@ -2626,7 +2626,9 @@ pub(crate) fn attach_job(
                 let sent = job.bare_kill();
                 let job_end = match root_reach(&sent) {
                     RootReach::Reached => JobEnd::Killed,
-                    RootReach::NotReached | RootReach::SendFailed | RootReach::Unknown => JobEnd::Closed,
+                    RootReach::NotReached | RootReach::Ended | RootReach::SendFailed | RootReach::Unknown => {
+                        JobEnd::Closed
+                    }
                 };
                 let refused = sent.into_result().err().map(|unkilled| {
                     let child = crate::os_process::child_named(process_pid_of(HANDLE(proc_handle.cast())).ok());

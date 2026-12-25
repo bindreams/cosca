@@ -205,7 +205,9 @@ In order:
      with no marker, and what was killed is waited for once the child is reaped; the same goes for a
      child that fails its identity check (`fork_spawn`'s `swept_and_torn_down` for both).
      `Prepared::tree_to_kill` chooses that tree: the marker's holders if there is a marker, else a walk
-     from the child's unique id for a tree walk's root. A front has no marker and is sent nothing.
+     from the child's unique id for a tree walk's root. The child is the root of both, and is sent one
+     kill in all: what that kill did to it (`RootReach`) decides whether it is only reaped, looked at once
+     and handed back if it still runs, or killed through its box. A front has no marker and is sent nothing.
      On Windows `held_teardown::tear_down_failed_spawn`
      ends every failure of the std and raw spawns after their identity read; a refused kill comes back
      in the spawn's failure as an `Unreaped`, and so does a UAC child whose pid cannot be read (ended by the same

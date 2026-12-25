@@ -52,7 +52,7 @@ use std::io;
 
 use nix::sys::signal::Signal;
 
-use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
+use crate::containment::dispatch::{MemberLeft, TreeKillOutcome, Unkilled};
 use crate::containment::drain_edge::DrainEdge;
 use crate::containment::mechanism::{Contains, Release};
 use crate::containment::root::{NotItsGroup, NumberLook, Refusal};
@@ -274,6 +274,8 @@ impl KillReach {
     /// they are after the last pass, and headed by `tree`, what was killed. It joins the call's error, or, of a kill
     /// that skipped what the root's number names, the error of its holders' sweep. A refusal goes before any other
     /// failure.
+    ///
+    /// With no `root` the caller ends the root itself, so what the kill left of it is apart ([`Unkilled::root`]).
     pub(crate) fn tree_kill<'k>(
         mut self,
         outcome: TreeKillOutcome,
@@ -285,27 +287,49 @@ impl KillReach {
         let members = self.members();
         let reach = match &self.root {
             None => RootReach::NotReached,
-            Some((_, MemberOutcome::Delivered | MemberOutcome::Ended)) => RootReach::Reached,
+            Some((_, MemberOutcome::Delivered)) => RootReach::Reached,
+            Some((_, MemberOutcome::Ended)) => RootReach::Ended,
             Some((_, MemberOutcome::Refused(_) | MemberOutcome::NotAssessed(_))) => RootReach::SendFailed,
             Some((_, MemberOutcome::NotTried(_))) => RootReach::Unknown,
         };
         let entries = self.outcomes.into_iter().map(|(name, outcome)| (name.pid(), outcome));
-        let root_entry = self.root.map(|(pid, outcome)| (pid, Some(outcome)));
+        let (root_entry, root_left) = match self.root {
+            Some((pid, outcome)) if root.is_some() => (Some((pid, Some(outcome))), None),
+            Some((pid, outcome)) => {
+                let left = outcome
+                    .into_failure()
+                    .map(|source| Error::MemberNotKilled { pid, source });
+                (None, left)
+            }
+            None => (None, None),
+        };
         let state = group::verdict(entries.chain(root_entry), Vec::new());
         let left = answer_of(state, tree, Signal::SIGKILL, self.group.unwrap_or(Reach::Nobody)).err();
         let outcome = match outcome {
             TreeKillOutcome::Ran(ran) => {
                 let unkilled = ran.err().into_iter().flat_map(|unkilled| unkilled.members);
                 let left = refusal_first(unkilled.map(|member| member.error).chain(left));
-                TreeKillOutcome::Ran(left.map_or(Ok(()), |error| Err(Unkilled::from(error))))
+                TreeKillOutcome::Ran(if left.is_none() && root_left.is_none() {
+                    Ok(())
+                } else {
+                    Err(Unkilled {
+                        members: left.into_iter().map(MemberLeft::from).collect(),
+                        root: root_left.map(Box::new),
+                        process_unread: false,
+                    })
+                })
             }
             TreeKillOutcome::Skipped(mut skip) if skip.holders.is_some() => {
+                debug_assert!(root_left.is_none(), "a skip is of a kill that was given its root");
                 let swept = skip.holders.take().and_then(Result::err);
                 skip.holders = Some(refusal_first(swept.into_iter().chain(left)).map_or(Ok(()), Err));
                 TreeKillOutcome::Skipped(skip)
             }
             unsent => {
-                debug_assert!(left.is_none(), "a kill not made left an error of a process");
+                debug_assert!(
+                    left.is_none() && root_left.is_none(),
+                    "a kill not made left an error of a process"
+                );
                 unsent
             }
         };

@@ -370,12 +370,12 @@ fn a_root_that_refuses_its_kill_is_in_the_answer_unless_it_has_left_the_group() 
     }
 }
 
-/// A root that has exited and is unreaped, so it is still in its group, is sent nothing and was reached, whatever
+/// A root that has exited and is unreaped, so it is still in its group, is sent nothing and had ended, whatever
 /// the listing found.
 ///
-/// Mutants: the resend goes to every root in the group; an exited root is not reached.
+/// Mutants: the resend goes to every root in the group; an exited root reads as not reached.
 #[skuld::test]
-fn an_exited_root_is_sent_nothing_and_is_reached() {
+fn an_exited_root_is_sent_nothing_and_had_ended() {
     for listed in LISTINGS {
         let (child, stdin) = held_root(None);
         let pid = child.pid();
@@ -388,7 +388,7 @@ fn an_exited_root_is_sent_nothing_and_is_reached() {
 
         assert_eq!(sends.entries(), [], "{listed:?}");
         drop(sends);
-        assert_eq!(reach, RootReach::Reached, "{listed:?}");
+        assert_eq!(reach, RootReach::Ended, "{listed:?}");
         assert_eq!(answer.is_err(), listed == Listed::Failed, "{listed:?}: {answer:?}");
     }
 }
@@ -410,12 +410,12 @@ fn a_root_that_exits_as_it_refuses_its_resend_is_reached() {
     assert!(answer.is_ok(), "{answer:?}");
 }
 
-/// A root the rule saw exited was reached by the group's kill: it is sent nothing, and where it is is not read, so a
+/// A root the rule saw exited had ended for the group's kill: it is sent nothing, and where it is is not read, so a
 /// read that would say otherwise changes nothing (here the real root, which runs).
 ///
 /// Mutant: the root's place is read again, though the rule saw the exit.
 #[skuld::test]
-fn a_root_the_rule_saw_exited_is_reached_with_no_further_read() {
+fn a_root_the_rule_saw_exited_had_ended_with_no_further_read() {
     for listed in LISTINGS {
         let (mut child, stdin) = held_root(None);
         let pid = child.pid();
@@ -424,7 +424,7 @@ fn a_root_the_rule_saw_exited_is_reached_with_no_further_read() {
 
         let (reach, _) = pass(&kernel(listed, pid as i32), pid as i32, &root);
 
-        assert_eq!(reach, RootReach::Reached, "{listed:?}");
+        assert_eq!(reach, RootReach::Ended, "{listed:?}");
         assert_eq!(fake.signal_calls(), [], "{listed:?}: the root was sent nothing");
         drop(stdin);
         child.wait().expect("the root exits on EOF");
@@ -469,15 +469,15 @@ fn a_root_that_refuses_its_resend_and_cannot_be_looked_at_is_refused_alone_and_t
     child.wait().expect("the root exits on EOF");
 }
 
-/// A root that was reaped has exited, so it was reached: by its own state, or, where that cannot be read, by its
+/// A root that was reaped has exited, so it had ended: by its own state, or, where that cannot be read, by its
 /// pidfd, which shows the reap. Its number, which another process holds by now, is not believed, whether that
 /// process is in the group or not.
 ///
-/// Mutants: a reaped root is not reached; the number's group is believed without the pidfd's proof (a process in
+/// Mutants: a reaped root reads as not reached; the number's group is believed without the pidfd's proof (a process in
 /// the group is sent the kill through the root's handle; one in another group leaves the root not reached).
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn a_reaped_root_is_reached_and_its_reused_number_is_not_believed() {
+fn a_reaped_root_had_ended_and_its_reused_number_is_not_believed() {
     use std::os::fd::AsFd as _;
 
     let mut gone = crate::test_spawn::spawn(&mut std::process::Command::new("true")).expect("spawn");
@@ -498,7 +498,7 @@ fn a_reaped_root_is_reached_and_its_reused_number_is_not_believed() {
             let (reach, answer) = pass(&kernel(Listed::Nothing, group), group, &root);
 
             assert_eq!(root.signal_calls(), [], "{state}, group {group}");
-            assert_eq!(reach, RootReach::Reached, "{state}, group {group}");
+            assert_eq!(reach, RootReach::Ended, "{state}, group {group}");
             assert!(answer.is_ok(), "{state}, group {group}: {answer:?}");
         }
     }
@@ -553,7 +553,7 @@ fn a_roots_group_is_asked_of_the_kills_kernel() {
     for (group, sent, expected) in [
         (Ok(GROUP), &[Sig::Kill][..], RootReach::Reached),
         (Ok(GROUP + 1), &[], RootReach::NotReached),
-        (Err(Errno::SRCH), &[], RootReach::Reached),
+        (Err(Errno::SRCH), &[], RootReach::Ended),
         (Err(Errno::ACCESS), &[], RootReach::Unknown),
     ] {
         let kernel = kernel(Listed::Nothing, GROUP).on_process_group(pid, group);
