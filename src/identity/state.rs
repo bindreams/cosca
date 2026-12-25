@@ -22,6 +22,16 @@ impl Existence {
     pub fn is_unknown(self) -> bool {
         matches!(self, Existence::Unknown)
     }
+
+    /// What `read`, a read of a pid, says of whether the process asked for exists. A `Found` of another process is
+    /// the caller's to make `Gone` first.
+    pub(super) fn of_read<T>(read: Resolved<T>) -> Existence {
+        match read {
+            Resolved::Found(_) => Existence::Present,
+            Resolved::Gone => Existence::Gone,
+            Resolved::Unknown => Existence::Unknown,
+        }
+    }
 }
 
 /// Whether a process is currently running (zombie-*exclusive* — see

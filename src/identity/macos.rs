@@ -9,7 +9,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use super::{Candidate, GroupRead, Key, Liveness, OrderedRead, ParentRead, RawPid, Resolved, UnknownCause};
+use super::{Candidate, Existence, GroupRead, Key, Liveness, OrderedRead, ParentRead, RawPid, Resolved, UnknownCause};
 use kernel::Kernel;
 
 #[path = "macos/descriptors.rs"]
@@ -330,10 +330,12 @@ fn read_identity(kernel: &dyn Kernel, pid: RawPid, expected: Option<Key>) -> (Re
     loop {
         match read_short(kernel, pid, expected.map(Key::raw)) {
             Bracketed::Held { unique_id, read } => {
-                return (
-                    Resolved::Found((Key::from_raw(unique_id), read)),
-                    UnknownCause::default(),
+                let key = Key::from_raw(unique_id);
+                debug_assert!(
+                    expected.is_none_or(|expected| expected == key),
+                    "a read given a key never finds another process"
                 );
+                return (Resolved::Found((key, read)), UnknownCause::default());
             }
             Bracketed::Other if expected.is_none() => {
                 super::log_read_again(pid, "its two unique-id reads name two processes");
@@ -490,20 +492,32 @@ pub(crate) enum ReadErr {
     },
 }
 
-/// `pid`'s key ([`read_identity`]). A failed read is logged, as a caller of
-/// [`ProcessId::of`](super::ProcessId::of) gets `Unknown` without the cause.
-pub(super) fn start_token(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<Key>, UnknownCause) {
-    let (read, cause) = read_identity(kernel, pid, None);
+/// `pid`'s key. `expected`: see [`read_identity`]. A failed read is logged, as a caller of
+/// [`ProcessId::of`](super::ProcessId::of) or [`ProcessId::exists`](super::ProcessId::exists) gets
+/// `Unknown` without the cause.
+pub(super) fn start_token(kernel: &dyn Kernel, pid: RawPid, expected: Option<Key>) -> (Resolved<Key>, UnknownCause) {
+    let (read, cause) = read_identity(kernel, pid, expected);
     if let Some(failure) = cause.pidinfo {
         failure.log_unread(pid);
     }
     (read.map(|(key, _)| key), cause)
 }
 
+/// The key of the process that holds `pid` ([`start_token`]).
+pub(super) fn of(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<Key>, UnknownCause) {
+    start_token(kernel, pid, None)
+}
+
+/// Whether the process `key` names still holds `pid`.
+pub(super) fn exists(kernel: &dyn Kernel, pid: RawPid, key: Key) -> (Existence, UnknownCause) {
+    let (read, cause) = start_token(kernel, pid, Some(key));
+    (Existence::of_read(read), cause)
+}
+
 /// The key, with no order key, and, when `ask_parent`, the parent pid of `pid`, from one
 /// [`read_identity`]. `expected`: see [`ProcessId::of_ordered_with`](super::ProcessId::of_ordered_with).
 pub(super) fn ordered_read(kernel: &dyn Kernel, pid: RawPid, expected: Option<Key>, ask_parent: bool) -> OrderedRead {
-    match read_identity(kernel, pid, None) {
+    match read_identity(kernel, pid, expected) {
         (Resolved::Found((key, short)), cause) => OrderedRead {
             read: Resolved::Found((key, None)),
             parent: if ask_parent {
@@ -512,8 +526,7 @@ pub(super) fn ordered_read(kernel: &dyn Kernel, pid: RawPid, expected: Option<Ke
                 ParentRead::NotAsked
             },
             cause,
-        }
-        .against(expected),
+        },
         (Resolved::Gone, cause) => OrderedRead::missing(Resolved::Gone, cause, ask_parent),
         (Resolved::Unknown, cause) => OrderedRead::missing(Resolved::Unknown, cause, ask_parent),
     }
@@ -530,7 +543,7 @@ pub(crate) fn ppid_of(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<RawPid>, Un
 
 /// This process's own key.
 pub(super) fn current_token() -> Resolved<Key> {
-    start_token(&kernel::HostKernel, std::process::id()).0
+    start_token(&kernel::HostKernel, std::process::id(), None).0
 }
 
 /// Whether the process `key` names is running: not a zombie, and still holding `pid`. A failed read is
