@@ -4,8 +4,6 @@
 
 #[cfg(windows)]
 use crate::child::spawn::windows_raw::reject_batch_program;
-#[cfg(windows)]
-use crate::command::Command;
 use crate::error::Error;
 use crate::test_child::{expect_io, Console};
 
@@ -733,44 +731,5 @@ fn a_normalised_batch_path_is_refused_by_suffix_on_every_stream_piece() {
                 "{probe}"
             );
         }
-    }
-}
-
-/// Argv and command-line commands with no `executable()`.
-#[cfg(windows)]
-fn unset_executable(args: &[&str], lines: &[&str]) -> Vec<(String, Command)> {
-    let mut out = Vec::new();
-    for &n in args {
-        let mut c = crate::test_child::command(Console::Hidden);
-        c.args([n]);
-        out.push((format!("args([{n:?}])"), c));
-    }
-    for &l in lines {
-        let mut c = crate::test_child::command(Console::Hidden);
-        c.commandline(l);
-        out.push((format!("commandline({l:?})"), c));
-    }
-    out
-}
-
-/// Win32 trims the name it completes, and `CreateProcessW` runs a batch file through cmd.exe, which a
-/// `commandline()` tail reaches unescaped, so these must be refused.
-#[cfg(windows)]
-#[skuld::test]
-fn a_spawn_refuses_a_batch_only_normalisation_exposes() {
-    // Trailing dot; one trailing space; a file named `.bat`.
-    for (via, c) in unset_executable(&["x.bat.", "x.bat ", ".bat"], &["x.bat. a&b"]) {
-        match reject_batch_program(&c) {
-            Err(Error::Unsupported { .. }) => {}
-            other => panic!("{via}: expected Unsupported, got {other:?}"),
-        }
-    }
-}
-
-#[cfg(windows)]
-#[skuld::test]
-fn a_spawn_accepts_an_exe_named_like_a_batch() {
-    for (via, c) in unset_executable(&["x.bat.exe", "tool.exe"], &["x.bat.exe a&b"]) {
-        reject_batch_program(&c).unwrap_or_else(|e| panic!("{via}: {e:?}"));
     }
 }

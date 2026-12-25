@@ -211,23 +211,27 @@ fn batch_script_via_executable_is_unsupported() {
 }
 
 #[cfg(windows)]
-/// A token routed raw by fd 3, via `executable()` and via argv[0].
-fn raw_routed(token: &std::path::Path) -> [(&'static str, cosca::Command); 2] {
+/// `token` with a descriptor 3, via `executable()`, `argv[0]` and `commandline()`.
+fn with_fd_3(token: &std::path::Path) -> [(&'static str, cosca::Command); 3] {
     let mut exe = common::command(common::Console::Hidden);
     exe.executable(token).args(["x", "write-fd", "3", "ok"]);
     let mut argv0 = common::command(common::Console::Hidden);
     argv0.args([token.as_os_str(), "write-fd".as_ref(), "3".as_ref(), "ok".as_ref()]);
-    for c in [&mut exe, &mut argv0] {
+    let mut line = common::command(common::Console::Hidden);
+    line.commandline(format!("\"{}\" write-fd 3 ok", token.display()));
+    for c in [&mut exe, &mut argv0, &mut line] {
         c.fd(3, cosca::Stdio::null()).unwrap();
     }
-    [("executable()", exe), ("argv[0]", argv0)]
+    [("executable()", exe), ("argv[0]", argv0), ("commandline()", line)]
 }
 
 #[cfg(windows)]
 /// A batch file that only Win32's normalisation exposes resolves (the file exists) and must still
 /// be refused: `Path::extension()` reads `""`, `"bat "` and `None` for these three.
+///
+/// Mutant: the gate passes over a `commandline()`.
 #[skuld::test]
-fn a_batch_reached_through_normalisation_is_refused_on_the_raw_backend() {
+fn a_batch_reached_through_normalisation_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     for f in ["x.bat", ".bat"] {
         std::fs::write(dir.path().join(f), b"@echo off\n").unwrap();
@@ -235,7 +239,7 @@ fn a_batch_reached_through_normalisation_is_refused_on_the_raw_backend() {
     // Trailing dot; one trailing space; a file named `.bat`.
     for name in ["x.bat.", "x.bat ", ".bat"] {
         let token = dir.path().join(name);
-        for (via, mut c) in raw_routed(&token) {
+        for (via, mut c) in with_fd_3(&token) {
             match c.spawn() {
                 Err(e @ cosca::error::Error::Unsupported { .. }) => {
                     assert!(e.to_string().contains("CVE-2024-24576"), "{via} {name:?}: {e}");
@@ -251,13 +255,15 @@ fn a_batch_reached_through_normalisation_is_refused_on_the_raw_backend() {
 
 #[cfg(windows)]
 /// Controls: a `.exe` whose stem merely contains `.bat` runs, as does a plain one.
+///
+/// Mutant: a step after the gate refuses a name with `.bat` in it.
 #[skuld::test]
-fn an_exe_named_like_a_batch_still_runs_on_the_raw_backend() {
+fn an_exe_named_like_a_batch_still_runs() {
     let dir = tempfile::tempdir().unwrap();
     for name in ["x.bat.exe", "tool.exe"] {
         let token = dir.path().join(name);
         std::fs::copy(common::testbin(), &token).unwrap();
-        for (via, mut c) in raw_routed(&token) {
+        for (via, mut c) in with_fd_3(&token) {
             let child = c.spawn().unwrap_or_else(|e| panic!("{via} {name:?}: {e}"));
             assert!(child.wait().unwrap().success(), "{via} {name:?}");
         }
