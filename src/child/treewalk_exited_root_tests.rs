@@ -850,15 +850,19 @@ fn survivors_reporting() -> (crate::Child, crate::PipeWriter, crate::PipeReader,
 /// Mutants: an incomplete walk ends the grace (the subshell is killed); it is not reported (`Ok`).
 #[skuld::test]
 fn graceful_shutdown_tree_waits_for_the_members_its_walk_read_when_it_could_not_read_another() {
-    let (mut child, stdin, stdout, _, leaf) = survivors_reporting();
+    let (mut child, stdin, stdout, subshell, leaf) = survivors_reporting();
     let kernel = FakeKernel::over(&HostKernel).on_pidfd_open(leaf.pid(), Err(rustix::io::Errno::MFILE));
     crate::test_child::walk_over(&mut child, kernel);
-    let (after_term, _blocks) = crate::test_child::end_stdin_at_the_first_wait_past_the_root(child.pid(), || (), stdin);
+    let (after_term, blocks) = crate::test_child::end_stdin_at_the_first_wait_past_the_root(child.pid(), || (), stdin);
 
     let answer = child.graceful_shutdown_tree(Duration::from_secs(30));
 
     after_term.assert_fired();
+    let subshell = subshell.is_alive();
+    // A call that never waited for the members has not ended their input.
+    drop(blocks);
     let reports = crate::test_child::signal_reports_to_end(stdout);
+    assert_eq!(subshell, Liveness::Dead, "{answer:?}");
     assert_eq!(reports, ["leaf", "sub"], "{answer:?}");
     assert!(matches!(answer, Err(Error::Unassessable { .. })), "{answer:?}");
 }
@@ -874,12 +878,14 @@ fn graceful_shutdown_tree_waits_for_the_others_when_a_member_cannot_be_opened_in
     let (refused, kernel) = crate::test_child::RefusedOpen::of(subshell);
     crate::test_child::walk_over(&mut child, kernel);
     let refuse = refused.refuse();
-    let (after_term, _blocks) =
+    let (after_term, blocks) =
         crate::test_child::end_stdin_at_the_first_wait_past_the_root(child.pid(), refuse, (refused, stdin));
 
     let answer = child.graceful_shutdown_tree(Duration::from_secs(30));
 
     after_term.assert_fired();
+    // A call that never waited for the members has not ended their input.
+    drop(blocks);
     let reports = crate::test_child::signal_reports_to_end(stdout);
     assert!(reports.iter().any(|report| report == "leaf"), "{reports:?}, {answer:?}");
     crate::test_child::assert_unwatched(&answer.expect_err("a member was not watched"), subshell);
@@ -1020,32 +1026,31 @@ fn graceful_shutdown_tree_is_ok_when_a_member_was_reaped_before_its_walk() {
 }
 
 /// A process forked after the last send is not waited for, and once the root has exited the sweep does not find it:
-/// the call is `Ok` with the process running on. The member that forked it has exited before the grace, so a wait in it
-/// would be for the process alone, and that wait would end it.
+/// the call is `Ok` with the process running on. The member that forked it runs until the call waits for it; a wait
+/// after that one would be for the process alone, and would end it.
 ///
 /// Mutant: the grace lists the tree again, below the members it waits for.
 #[skuld::test]
 fn graceful_shutdown_tree_leaves_a_process_forked_after_its_last_send() {
+    use std::cell::Cell;
     use std::io::{BufRead as _, Write as _};
+    use std::rc::Rc;
 
-    // The subshell forks once told to, and then exits.
     let argv = [
         "sh",
         "-c",
-        "exec 3<&0; (trap '' TERM; echo r; read -r _ <&3; cat <&3 >/dev/null & echo $!) & wait",
+        "exec 3<&0; (trap '' TERM; echo r; read -r _ <&3; cat <&3 >/dev/null & echo $!; wait) & wait",
     ];
-    let (child, stdin, stdout) = crate::test_child::ready_tree(argv, |cmd| {
+    let (child, mut stdin, stdout) = crate::test_child::ready_tree(argv, |cmd| {
         cmd.contain_with(ContainMode::TreeWalk);
     });
+    let root = child.pid();
     let subshell = only_child(child.id().expect("the root's identity"));
-    let forked = std::rc::Rc::new(std::cell::Cell::new(None));
-    let forks = {
-        let forked = std::rc::Rc::clone(&forked);
-        let mut stdin = stdin.try_clone().expect("the tree's stdin");
+    let (forked, held) = (Rc::new(Cell::new(None)), Rc::new(Cell::new(None)));
+    let after_term = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::AfterTerminate, {
+        let (forked, held) = (Rc::clone(&forked), Rc::clone(&held));
         move || {
-            let forker = crate::Process::open(subshell)
-                .expect("open the subshell")
-                .expect("it runs");
+            wait_until_zombie(root);
             stdin.write_all(b"\n").expect("tell the subshell to fork");
             let mut pid = String::new();
             std::io::BufReader::new(stdout)
@@ -1054,18 +1059,31 @@ fn graceful_shutdown_tree_leaves_a_process_forked_after_its_last_send() {
             let id = ProcessId::of(pid.trim().parse().expect("a pid"))
                 .found()
                 .expect("it runs");
+            held.set(Some(stdin));
             forked.set(Some(id));
-            forker.wait().expect("the subshell exits");
         }
-    };
-    let (after_term, blocks) = crate::test_child::end_stdin_at_the_first_wait_past_the_root(child.pid(), forks, stdin);
+    });
+    let blocks = crate::wait::block_probe::on_each_block({
+        let (forked, held) = (Rc::clone(&forked), Rc::clone(&held));
+        let mut forker = Some(subshell);
+        move |_| {
+            if forked.get().is_none() {
+                return;
+            }
+            match forker.take() {
+                Some(forker) => end_member(forker),
+                None => drop(held.take()),
+            }
+        }
+    });
 
     let answer = child.graceful_shutdown_tree(Duration::from_secs(30));
 
-    after_term.assert_fired();
-    let left = forked.take().expect("the subshell forked").is_alive();
     drop(blocks);
-    assert_sigtermed(answer.expect("every member the walk reached exited"));
+    after_term.assert_fired();
+    let left = forked.get().expect("the subshell forked").is_alive();
+    drop(held.take());
+    assert_sigtermed(answer.expect("every member the walk reached exited in the grace"));
     assert_eq!(left, Liveness::Alive, "the call waited for it");
 }
 

@@ -1146,10 +1146,11 @@ fn foreign_graceful_shutdown_tree_waits_for_the_members_its_walk_read_when_it_co
     use crate::identity::{spawn_kernel, FakeKernel, HostKernel};
     use crate::test_child::only_child;
     let mut tree = survivor_tree();
-    let leaf = only_child(only_child(tree.process.id()));
+    let subshell = only_child(tree.process.id());
+    let leaf = only_child(subshell);
     let kernel = FakeKernel::over(&HostKernel).on_pidfd_open(leaf.pid(), Err(rustix::io::Errno::MFILE));
     let stdin = tree.child.stdin.take().expect("piped stdin");
-    let (after_term, _blocks) =
+    let (after_term, blocks) =
         crate::test_child::end_stdin_at_the_first_wait_past_the_root(tree.child.id(), || (), stdin);
 
     let answer = tree
@@ -1157,6 +1158,10 @@ fn foreign_graceful_shutdown_tree_waits_for_the_members_its_walk_read_when_it_co
         .shutdown_tree(&spawn_kernel(kernel), Duration::from_secs(30), None);
 
     after_term.assert_fired();
+    let subshell = subshell.is_alive();
+    // A call that never waited for the members has not ended their input.
+    drop(blocks);
+    assert_eq!(subshell, crate::identity::Liveness::Dead, "{answer:?}");
     assert_eq!(tree.reports_to_end(), ["leaf", "sub"], "{answer:?}");
     assert!(
         matches!(answer, Err(crate::error::Error::Unassessable { .. })),
@@ -1175,7 +1180,7 @@ fn foreign_graceful_shutdown_tree_waits_for_the_others_when_a_member_cannot_be_o
     let (refused, kernel) = crate::test_child::RefusedOpen::of(subshell);
     let refuse = refused.refuse();
     let stdin = tree.child.stdin.take().expect("piped stdin");
-    let (after_term, _blocks) =
+    let (after_term, blocks) =
         crate::test_child::end_stdin_at_the_first_wait_past_the_root(tree.child.id(), refuse, (refused, stdin));
 
     let answer = tree
@@ -1183,6 +1188,8 @@ fn foreign_graceful_shutdown_tree_waits_for_the_others_when_a_member_cannot_be_o
         .shutdown_tree(&crate::identity::spawn_kernel(kernel), Duration::from_secs(30), None);
 
     after_term.assert_fired();
+    // A call that never waited for the members has not ended their input.
+    drop(blocks);
     let reports = tree.reports_to_end();
     assert!(reports.iter().any(|report| report == "leaf"), "{reports:?}, {answer:?}");
     crate::test_child::assert_unwatched(&answer.expect_err("a member was not watched"), subshell);

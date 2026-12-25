@@ -842,7 +842,7 @@ fn a_kill_tree_after_a_timed_out_tree_shutdown_waits_for_the_members_its_kill_re
 
 /// The grace of a tree with no drain edge waits, after the root, for every member the tree holds then: one that a
 /// separate terminate reached before the call, and one that another call reaches while this one waits for the root.
-/// Both live until the call's first wait past the root.
+/// The first wait of the grace past the root ends the one, and the next the other.
 ///
 /// Mutants: the root alone is waited for; the held members are read before the root's wait (the second is missed).
 #[skuld::test]
@@ -857,17 +857,21 @@ fn graceful_shutdown_tree_waits_for_every_member_the_tree_holds_after_the_root()
     let (before, before_writer, before_id) = live_member();
     let (during, during_writer, during_id) = live_member();
     let root = killed_root([Answer::Running, Answer::Exited, Answer::Exited]);
-    let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
+    let (fake, sends) = FakeContains::new(Containment::TreeWalk, false);
     let child = Rc::new(child_with(&root, fake));
     hold(&child, before_id);
     let held_during = Rc::clone(&child);
-    let mut writers = Some((before_writer, during_writer));
+    let (mut before_writer, mut during_writer) = (Some(before_writer), Some(during_writer));
     let mut the_roots_wait = true;
     let blocks = block_probe::on_each_block(move |_| {
         if std::mem::take(&mut the_roots_wait) {
             hold(&held_during, during_id);
+        } else if sends.lock().unwrap().contains(&"kill") {
+            // Past the grace: a member that it did not wait for runs on, for the assert below.
+        } else if before_writer.is_some() {
+            drop(before_writer.take());
         } else {
-            drop(writers.take());
+            drop(during_writer.take());
         }
     });
 
