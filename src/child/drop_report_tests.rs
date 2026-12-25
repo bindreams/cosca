@@ -123,7 +123,7 @@ fn finish_elevated_with_an_unknown_root_and_a_failed_reap_says_both_in_the_error
     let pid = child.pid();
     // Released once the cleanup's kill returned, before its reap (which is scripted to fail): the root
     // must be a zombie that died of `SIGKILL`.
-    let _released = crate::child::spawn::fault::set_between_kill_and_wait(move || {
+    let _released = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::BetweenKillAndWait, move || {
         drop(writer);
         crate::test_child::assert_zombie_sigkilled("the root", pid);
     });

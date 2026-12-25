@@ -13,17 +13,8 @@ use std::time::Duration;
 use crate::error::Error;
 #[cfg(unix)]
 use crate::os_process::drive::pause_end;
-use crate::os_process::drive::{exit_wait, wait_ended, Control, Next, RunOutcome, Step, Waitable};
+use crate::os_process::drive::{enter, exit_wait, wait_ended, Control, Next, RunOutcome, Step, Waitable};
 use crate::os_process::{OsProcess, WaitFor};
-
-/// What the entry point does before any open or look: the watch-fault seam.
-fn enter() -> Result<(), Error> {
-    #[cfg(test)]
-    if crate::wait::fault::take_force_watch_error() {
-        return Err(crate::wait::fault::forced_watch_error());
-    }
-    Ok(())
-}
 
 /// Wait until the open process `p` has exited or `timeout` has passed, and say which: `Ok(true)` =
 /// exited, `Ok(false)` = still running after the deadline's final look. `None` = until exit;

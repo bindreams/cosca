@@ -388,7 +388,7 @@ fn a_failure_after_the_spawn_tears_the_child_down_and_says_so() {
     let (child, writer) = held_blocker(true);
     let id = child.id().expect(crate::test_child::IDENTITY_READ);
     // Released after the kill: a kill that sent nothing exits 0.
-    let teardown = crate::child::spawn::fault::release_at_drop_kill(writer);
+    let teardown = crate::child::spawn::fault::release_between_kill_and_wait(writer);
     let error = super::after_the_spawn(crate::error::Error::Io(std::io::Error::other("pump")), child);
     teardown.assert_killed();
     assert_eq!(error.fate(), Some(crate::error::ChildFate::Reaped), "{error}");
@@ -448,7 +448,7 @@ fn a_failure_after_the_spawn_notes_the_elevated_program_only_behind_a_front() {
     let note = "an elevated program behind it may still run";
     // Released after the kill: a kill that sent nothing exits 0.
     let (plain, w1) = held_blocker(true);
-    let teardown = crate::child::spawn::fault::release_at_drop_kill(w1);
+    let teardown = crate::child::spawn::fault::release_between_kill_and_wait(w1);
     let plain = super::after_the_spawn(crate::error::Error::Io(std::io::Error::other("pump")), plain);
     assert!(!plain.to_string().contains(note), "{plain}");
     teardown.assert_killed();

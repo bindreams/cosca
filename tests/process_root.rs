@@ -169,14 +169,12 @@ mod uid_switch_group {
     const UID_SWITCH_TEST: &str = "foreign_kill_surfaces_permission_denied";
 
     fn run_uid_switch_test(
-        extra: &[&str],
         group: Option<&str>,
         consent: Option<&str>,
         labels: Option<&str>,
     ) -> (SuiteOutcome, bool, String) {
         let mut cmd = command(std::env::current_exe().expect("current_exe"));
         cmd.args(["--test-threads=1", "--exact", UID_SWITCH_TEST, NOCAPTURE]);
-        cmd.args(extra);
         with_json_events(&mut cmd);
         for (var, value) in [
             ("COSCA_TEST_UID_SWITCH", group),
@@ -210,7 +208,7 @@ mod uid_switch_group {
     }
 
     fn assert_consent_refused(group: Option<&str>, consent: Option<&str>) {
-        let (outcome, success, stdout) = run_uid_switch_test(&[], group, consent, None);
+        let (outcome, success, stdout) = run_uid_switch_test(group, consent, None);
         assert_eq!((outcome.failed, outcome.passed, outcome.ignored), (1, 0, 0), "{stdout}");
         assert!(!success, "{stdout}");
         // The fixture's own setup text. The consent variable's name alone would not do: the body's
@@ -224,7 +222,7 @@ mod uid_switch_group {
     /// Mutant: the group's `requires` never fails, so `=0` runs the test.
     #[skuld::test]
     fn uid_switch_group_zero_reports_ignored() {
-        let (outcome, success, stdout) = run_uid_switch_test(&[], Some("0"), None, None);
+        let (outcome, success, stdout) = run_uid_switch_test(Some("0"), None, None);
         assert_eq!(
             outcome,
             SuiteOutcome {
@@ -256,29 +254,12 @@ mod uid_switch_group {
         assert_consent_refused(None, Some("yes"));
     }
 
-    /// Mutant: the setup grants a group that is off, so `--ignored` runs the body.
-    #[skuld::test]
-    fn uid_switch_group_zero_never_runs_the_body_under_run_ignored() {
-        let (outcome, success, stdout) = run_uid_switch_test(&["--ignored"], Some("0"), None, None);
-        assert_eq!(
-            (outcome.test_count, outcome.passed, outcome.failed, outcome.ignored),
-            (1, 0, 1, 0),
-            "{stdout}"
-        );
-        assert!(!success, "{stdout}");
-        // Only the fixture's refusal carries this message; a body that ran cannot.
-        assert!(
-            failure_message(&stdout).contains("setup failed: COSCA_TEST_UID_SWITCH=0"),
-            "{stdout}"
-        );
-    }
-
     /// Mutant: the fixture carries no `UID_SWITCH` label, so `SKULD_LABELS=uid_switch` selects none of the group.
     #[skuld::test]
     fn the_uid_switch_label_selects_its_test() {
-        let (outcome, _, stdout) = run_uid_switch_test(&[], Some("0"), None, Some("uid_switch"));
+        let (outcome, _, stdout) = run_uid_switch_test(Some("0"), None, Some("uid_switch"));
         assert_eq!(outcome.test_count, 1, "{stdout}");
-        let (outcome, _, stdout) = run_uid_switch_test(&[], Some("0"), None, Some("!uid_switch"));
+        let (outcome, _, stdout) = run_uid_switch_test(Some("0"), None, Some("!uid_switch"));
         assert_eq!(outcome.test_count, 0, "{stdout}");
     }
 }

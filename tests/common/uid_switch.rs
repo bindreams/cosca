@@ -18,7 +18,7 @@ pub fn assert_root_capable() {
         unsafe { libc::geteuid() },
         0,
         "not root, despite COSCA_TEST_UID_SWITCH_CONSENT=1: this lane must be real root, or set \
-         COSCA_TEST_UID_SWITCH=0 to turn the group off; see README.md's \"Tests that need root\""
+         COSCA_TEST_UID_SWITCH=0 to have its tests ignored; see README.md's \"Tests that need root\""
     );
     #[cfg(target_os = "linux")]
     for uid in [TARGET_UID, READER_UID] {
@@ -27,8 +27,8 @@ pub fn assert_root_capable() {
         assert!(
             can,
             "root, but this namespace cannot setgroups/setgid/setuid to {uid} (CAP_SETUID/CAP_SETGID, \
-             or the uid/gid map does not cover it); set COSCA_TEST_UID_SWITCH=0 to turn the group \
-             off; see README.md's \"Tests that need root\""
+             or the uid/gid map does not cover it); set COSCA_TEST_UID_SWITCH=0 to have its \
+             tests ignored; see README.md's \"Tests that need root\""
         );
     }
 }

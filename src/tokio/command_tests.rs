@@ -381,9 +381,10 @@ fn releasable_root() -> (super::Command, crate::child::spawn::fault::TeardownBlo
     (cmd, crate::child::spawn::fault::release_between_kill_and_wait(release))
 }
 
-/// Windows has no release point in the drop and no pipe a run-to-completion helper leaves to the
-/// caller, so the kill is not witnessed there: this test pins the error's shape, and the kill is
-/// pinned by the sync `lifecycle_tests::drop_kills_and_reaps_the_child`.
+/// A root with no release, so its `assert_killed` checks nothing. `output` and `read` give it a null stdin, at
+/// whose end it exits by itself. `status` gives it the test process's stdin, so there it exits by itself only if
+/// that is at its end. The test that uses it pins the error's shape alone; the kill is pinned by the sync
+/// `lifecycle_tests::drop_kills_and_reaps_the_child`.
 #[cfg(windows)]
 fn releasable_root() -> (super::Command, Released) {
     let mut cmd = crate::test_child::tokio_command(Console::Hidden);

@@ -1924,7 +1924,6 @@ pub(crate) mod fault {
         static FORCE_UNKNOWN: Cell<bool> = const { Cell::new(false) };
         static FORCE_ATTACH_FAIL: Cell<bool> = const { Cell::new(false) };
         static CAPTURED: Cell<Option<crate::identity::Resolved<ProcessId>>> = const { Cell::new(None) };
-        static BETWEEN_KILL_AND_WAIT: crate::oneshot_hook::OneShotHook = const { crate::oneshot_hook::OneShotHook::new() };
         static SPAWN_PID: Cell<Option<u32>> = const { Cell::new(None) };
         static BEFORE_IDENTITY: crate::oneshot_hook::OneShotHook = const { crate::oneshot_hook::OneShotHook::new() };
         static BEFORE_ATTACH: crate::oneshot_hook::OneShotHook = const { crate::oneshot_hook::OneShotHook::new() };
@@ -1961,19 +1960,6 @@ pub(crate) mod fault {
     pub(crate) fn take_captured() -> Option<crate::identity::Resolved<ProcessId>> {
         CAPTURED.with(|c| c.take())
     }
-
-    /// Run `hook` at the next kill-then-blocking-wait teardown on this thread, once the kill has
-    /// returned `Ok` and before the wait, wherever a spawn's own code waits after its kill.
-    /// (`OwnedChild::tear_down` runs the hook of
-    /// [`HookPoint::AfterDropKill`](crate::graceful_hooks::HookPoint) there instead.) See
-    /// [`release_between_kill_and_wait`] and [`record_teardown_reaps`].
-    pub(crate) fn set_between_kill_and_wait(hook: impl FnOnce() + 'static) -> ArmedBetweenKillAndWait {
-        crate::oneshot_hook::arm(&BETWEEN_KILL_AND_WAIT, hook)
-    }
-    pub(crate) fn run_between_kill_and_wait() {
-        crate::oneshot_hook::fire(&BETWEEN_KILL_AND_WAIT);
-    }
-    pub(crate) type ArmedBetweenKillAndWait = crate::oneshot_hook::Armed;
 
     /// What runs when a thread finds `spawn_lock` held, on any thread.
     #[cfg(target_os = "macos")]
@@ -2105,9 +2091,9 @@ pub(crate) mod fault {
     /// A reaped teardown child's pid and exit status.
     type TeardownReap = (u32, std::process::ExitStatus);
 
-    /// Record the pid and status of every child the teardowns listed at
-    /// [`set_between_kill_and_wait`] wait on for real on this thread until the returned guard
-    /// drops. A failed wait records nothing.
+    /// Record the pid and status of every child whose teardown on this thread reaps it after a kill
+    /// ([`TeardownWait`](crate::child::owned::teardown::TeardownWait)), until the returned guard drops.
+    /// A failed wait records nothing.
     pub(crate) fn record_teardown_reaps() -> TeardownReaps {
         let previous = TEARDOWN_REAPS.with(|r| r.borrow_mut().replace(Vec::new()));
         debug_assert!(previous.is_none(), "teardown reaps are already being recorded");
@@ -2179,51 +2165,29 @@ pub(crate) mod fault {
 
     /// [`teardown_blocker_stdin`] for a child a test already spawned; `held` is whatever only a kill
     /// ends the child without (its stdin writer, a control socket). It is dropped between the code
-    /// under test's kill and its blocking wait ([`set_between_kill_and_wait`]), so a kill that sent
+    /// under test's kill and its blocking wait
+    /// ([`HookPoint::BetweenKillAndWait`](crate::graceful_hooks::HookPoint)), so a kill that sent
     /// nothing exits 0 and fails [`TeardownBlocker::assert_killed`] instead of hanging the wait.
     /// The reaps it makes are recorded. Arm it before the code under test runs and keep the guard
     /// through the assertion.
-    ///
-    /// The kill-then-wait of `OwnedChild::tear_down` runs its release at the root kill's return
-    /// ([`release_at_drop_kill`]'s point), so `held` is released there too: whichever point the
-    /// teardown reaches first drops it.
     pub(crate) fn release_between_kill_and_wait(held: impl Sized + 'static) -> TeardownBlocker {
         let fired = std::rc::Rc::new(std::cell::Cell::new(false));
-        let held = std::rc::Rc::new(std::cell::Cell::new(Some(held)));
-        let hook = || {
-            let (held, fired) = (std::rc::Rc::clone(&held), std::rc::Rc::clone(&fired));
+        let release = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::BetweenKillAndWait, {
+            let fired = std::rc::Rc::clone(&fired);
             move || {
-                drop(held.take());
+                drop(held);
                 fired.set(true);
             }
-        };
-        let between = set_between_kill_and_wait(hook());
-        let after_kill = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::AfterDropKill, hook());
+        });
         TeardownBlocker {
-            _release: vec![between, after_kill],
-            fired,
-            reaps: record_teardown_reaps(),
-        }
-    }
-
-    /// [`release_between_kill_and_wait`] for the sync `Child`'s kill-on-drop teardown, whose root
-    /// kill is followed by a blocking wait inside `drop`: `held` is dropped once that kill returned.
-    pub(crate) fn release_at_drop_kill(held: impl Sized + 'static) -> TeardownBlocker {
-        let fired = std::rc::Rc::new(std::cell::Cell::new(false));
-        let release = crate::graceful_hooks::at(
-            crate::graceful_hooks::HookPoint::AfterDropKill,
-            release_hook(held, &fired),
-        );
-        TeardownBlocker {
-            _release: vec![release],
+            _release: release,
             fired,
             reaps: record_teardown_reaps(),
         }
     }
 
     /// Releases the writer in `held` at every point where a sync teardown, a failed spawn's cleanup
-    /// or a graceful shutdown waits for a root it has killed: after the drop's kill, before the
-    /// shutdown's reap, between a kill and its wait. Once the kill returned, a root held only by
+    /// or a graceful shutdown waits for a root it has killed. Once the kill returned, a root held only by
     /// that writer exits by itself, so a kill that sent nothing fails the test's assertion on what
     /// the kill should have ended instead of hanging the wait. Keep the guard through the teardown.
     /// `held` is a shared cell so the test can also release it by hand.
@@ -2237,18 +2201,9 @@ pub(crate) mod fault {
             move || drop(held.take())
         };
         Box::new((
-            at(HookPoint::AfterDropKill, release()),
+            at(HookPoint::BetweenKillAndWait, release()),
             at(HookPoint::BeforeReap, release()),
-            set_between_kill_and_wait(release()),
         ))
-    }
-
-    fn release_hook(held: impl Sized + 'static, fired: &std::rc::Rc<std::cell::Cell<bool>>) -> impl FnOnce() + 'static {
-        let fired = std::rc::Rc::clone(fired);
-        move || {
-            drop(held);
-            fired.set(true);
-        }
     }
 
     /// Everything a test needs to configure a [`teardown_blocker_stdin`] child on either
@@ -2278,7 +2233,7 @@ pub(crate) mod fault {
     /// See [`teardown_blocker_stdin`].
     #[must_use]
     pub(crate) struct TeardownBlocker {
-        _release: Vec<crate::oneshot_hook::Armed>,
+        _release: crate::oneshot_hook::Armed,
         fired: std::rc::Rc<std::cell::Cell<bool>>,
         reaps: TeardownReaps,
     }
@@ -2307,13 +2262,6 @@ pub(crate) mod fault {
                 self.fired.get(),
                 "the teardown must have reached its release hook (the kill returned)"
             );
-        }
-
-        /// [`assert_killed`](Self::assert_killed) without requiring the release hook to have fired,
-        /// for a teardown whose own kill may find the child already dying (a job object's close).
-        #[cfg(windows)]
-        pub(crate) fn assert_reaps_killed(&self) {
-            self.reaps.assert_killed();
         }
     }
 
