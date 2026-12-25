@@ -622,8 +622,7 @@ impl Command {
     ///   parent has exited. So is every one of them once something else has reaped the root. The
     ///   enclosing tree's [`wait_tree`](crate::Child::wait_tree) watches the marker alone, so it
     ///   can answer [`AllMarkersClosed`](crate::containment::TreeDrain::AllMarkersClosed) while
-    ///   they run ([`RootUnmarked`](crate::containment::TreeDrain::RootUnmarked) tells of a running
-    ///   root without its marker, not of a process below it), and the grace of its
+    ///   they run, and the grace of its
     ///   [`graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree) ends when the last
     ///   process with the marker exits. For a tree of its own inside another, use
     ///   [`ContainMode::Session`](crate::ContainMode::Session). On Linux and Windows no containment

@@ -377,8 +377,8 @@ pub(crate) fn held_contained_blocker(stdout: crate::Stdio) -> (crate::Child, cra
 }
 
 /// macOS: a contained root that closes its marker and runs on, and the write end of its stdin, whose end ends
-/// it. The root (`bash`, which recognizes the marker's two-digit fd) is told the fd on its stdin. The marker's
-/// drain is the moment it has closed it.
+/// it. The root (`bash`, which recognizes the marker's two-digit fd) is told the fd on its stdin. The marker
+/// drains once the root has closed it.
 #[cfg(target_os = "macos")]
 pub(crate) fn held_unmarked_root() -> (crate::Child, crate::PipeWriter) {
     use std::io::Write as _;

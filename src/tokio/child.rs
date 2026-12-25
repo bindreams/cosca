@@ -498,8 +498,8 @@ impl Child {
     /// collected by this call, only the root's own `wait`/`try_wait` does that. On Windows an empty
     /// process list is not the drain, within the limit stated at
     /// [`Child::wait_tree`](crate::Child::wait_tree). Once the drain is seen it awaits the root's exit
-    /// report, or answers for a macOS root that dropped its marker, as
-    /// [`Child::wait_tree`](crate::Child::wait_tree) says. Requires a mechanism with a real
+    /// report, or answers `RootUnmarked`, as [`Child::wait_tree`](crate::Child::wait_tree) says. Requires a
+    /// mechanism with a real
     /// kernel drain edge (`Unsupported` otherwise — cgroup v2, a Windows job object, and the macOS fd
     /// marker have one; `ProcessGroup`/`Session`/`TreeWalk` and an uncontained or
     /// nested-`Delegated` child do not). No polling interval: macOS waits on the reactor; Linux

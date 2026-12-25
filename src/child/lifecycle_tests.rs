@@ -279,9 +279,6 @@ fn wait_tree_says_that_a_running_root_dropped_its_marker() {
 
 /// macOS: once a kill through this handle reached the root that dropped its marker, the wait is for the
 /// root's exit, and the answer is a closed marker's.
-///
-/// Mutant: the verdict ignores the tree's record of the kill (caught here only when the root's exit has not begun
-/// at the read; `a_closed_marker_answers_by_what_its_root_does` catches it on every run).
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn wait_tree_after_a_kill_of_a_root_that_dropped_its_marker_waits_for_its_exit() {
@@ -304,9 +301,8 @@ fn wait_tree_after_a_kill_of_a_root_that_dropped_its_marker_waits_for_its_exit()
     crate::test_child::assert_killed("the root", status);
 }
 
-/// macOS: one look at a tree whose marker is closed, for each state its root can be in: the root is a fake whose
-/// looks are stated, and the marker reads whether the exit has begun through a kernel that states it. No user
-/// space can hold a real root between the start of its exit and its report.
+/// macOS: one look at a tree whose marker is closed, for each state its root can be in. The root and the kernel
+/// are fakes: user space cannot hold a real root between the start of its exit and its report.
 ///
 /// Mutants: the verdict ignores what the drain showed of the root; an exit that has begun is read as a running
 /// root; the verdict ignores the tree's record of the kill.

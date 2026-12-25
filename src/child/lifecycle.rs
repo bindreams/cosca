@@ -344,8 +344,8 @@ impl Child {
     /// root's exit to be reported to this handle, so a [`try_wait`](Child::try_wait) or a drop right
     /// after sees it; a root found outside the tree by the one read the drain makes of its place (moved
     /// out of the leaf, or closed its marker) is not waited for, unless a kill through this handle
-    /// reached it. On macOS a root that closed its marker and runs on is answered with
-    /// [`TreeDrain::RootUnmarked`], which says nothing about its tree. Only the root's report is waited for
+    /// reached it; on macOS such a root is answered with [`TreeDrain::RootUnmarked`]. Only the root's report is
+    /// waited for
     /// (see [`ProcessId::is_alive`] for a member's). Where the root is (on macOS, whether its exit has
     /// begun) is read only when no kill through this handle reached it.
     ///
@@ -389,11 +389,10 @@ impl Child {
         }
     }
 
-    /// What a wait does once the tree's edge answered `drain`: `Continue`, wait for the root's exit report and
-    /// then answer the verdict it holds; `Break`, answer its verdict now. The drain's answer is recorded
-    /// ([`record_drain`](Child::record_drain)), and the tree's record then says whether the root ended
-    /// ([`Tree::root_ended`](crate::containment::Tree::root_ended)), whose report always follows. A root that did
-    /// not is outside what drained ([`TreeDrain::with_root_outside`]). `MembersRemain` records nothing.
+    /// What a wait does once the tree's edge answered `drain`. `Continue`: await the root's exit report, then
+    /// answer the held verdict. `Break`: answer it now. Records the drain ([`record_drain`](Child::record_drain));
+    /// a root then on record as ended will be reported, any other is outside what drained
+    /// ([`TreeDrain::with_root_outside`]). `MembersRemain` records nothing.
     pub(crate) fn after_drain(&self, drain: TreeDrain) -> Result<ControlFlow<TreeDrain, TreeDrain>, Error> {
         if drain == TreeDrain::MembersRemain {
             return Ok(ControlFlow::Break(drain));

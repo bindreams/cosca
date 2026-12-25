@@ -113,8 +113,7 @@ pub enum Containment {
     /// A `sudo` run as an ordinary program, not through [`elevate`](crate::Command::elevate), reports this
     /// variant. Where it stays to wait for its command (as macOS sets it up), it keeps the marker itself and
     /// closes it for the command: [`wait_tree`](crate::Child::wait_tree) waits for `sudo`, and does not see what
-    /// the command leaves behind. A root that closes the marker itself and runs on is answered with
-    /// [`TreeDrain::RootUnmarked`].
+    /// the command leaves behind.
     ///
     /// A program started without cosca during the spawn can inherit the marker too: see
     /// [`spawn_lock`](crate::spawn_lock).

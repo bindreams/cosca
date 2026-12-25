@@ -181,8 +181,7 @@ async fn best_effort_contains_an_async_child_and_kill_tree_ends_it() {
     assert!(!child.wait().await.expect("wait").success(), "the child was killed");
 }
 
-/// What each verdict becomes when its drain did not show the root, and which of them lets a sweep be skipped. Only
-/// a closed marker changes: a kernel's count holds for the tree the root has left.
+/// What each verdict becomes when its drain did not show the root, and which of them lets a sweep be skipped.
 ///
 /// Mutants: a closed marker keeps its verdict; a kernel's count becomes `RootUnmarked` (a root that left its
 /// cgroup leaf); `RootUnmarked` lets a sweep be skipped.

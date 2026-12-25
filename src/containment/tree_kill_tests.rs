@@ -304,9 +304,9 @@ fn the_roots_state_is_set_by_root_reach_and_kept_by_with_root() {
 
 /// An edge that says members remain, from a wait with no deadline, has not drained the tree: it is an
 /// error, where an edge that says all members exited, or all markers closed, is none. So is a marker its
-/// root dropped, which says nothing of the tree.
+/// root dropped.
 ///
-/// Mutant: `drained` takes every verdict of the edge, or `RootUnmarked`, as a drain. The row tests `drained` alone; that
+/// Mutant: `drained` takes `MembersRemain` or `RootUnmarked` as a drain. The row tests `drained` alone; that
 /// `wait` and `wait_async` pass the edge's verdict through it is not shown here.
 #[skuld::test]
 fn an_edge_that_says_members_remain_is_no_drain() {
