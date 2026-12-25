@@ -1072,7 +1072,7 @@ impl Left {
 struct Below {
     /// Each process found, once, none of `roots` among them.
     members: Vec<ProcessId>,
-    /// Each process met that no walk could read, once per pid.
+    /// Each process met that could not be read, once per pid, unless it was one of `roots`.
     unassessed: Vec<(RawPid, Error)>,
     /// Each of `roots` that no walk could read, with why it could not be walked from.
     unwalked: Vec<(ProcessId, Arc<Error>)>,
@@ -1094,7 +1094,7 @@ fn below(kernel: &dyn Kernel, roots: &[ProcessId]) -> Below {
     };
     let mut named: std::collections::HashSet<ProcessId> = roots.iter().copied().collect();
     let mut unread = std::collections::HashSet::new();
-    // Each process that a walk read, so that what the table lists below it was looked at too.
+    // Each process that a walk read, and so looked below.
     let mut read = std::collections::HashSet::new();
     for &root in roots {
         match walk_from(kernel, root, &table.parents, Recursive::Yes) {
@@ -1112,11 +1112,12 @@ fn below(kernel: &dyn Kernel, roots: &[ProcessId]) -> Below {
             Err(error) => below.unwalked.push((root, Arc::new(error))),
         }
     }
-    // One walk may read what another could not. Every walk reads after the table, so a process it read has the
-    // table's row under its pid, or started after the table, which the listing does not cover. A root that was
-    // gone was not read, and says nothing of the process that has its pid.
-    let read_pids: std::collections::HashSet<RawPid> = read.iter().map(ProcessId::pid).collect();
-    below.unassessed.retain(|(pid, _)| !read_pids.contains(pid));
+    // One walk may read a root that another could not. A root's identity is older than the table, so one that a walk
+    // read after it is the process that the table lists under its pid. Neither a root that is gone nor a process
+    // first read by a walk proves that: the pid may have changed hands.
+    let read_roots: std::collections::HashSet<RawPid> =
+        (roots.iter().filter(|&root| read.contains(root)).map(ProcessId::pid)).collect();
+    below.unassessed.retain(|(pid, _)| !read_roots.contains(pid));
     below.unwalked.retain(|(root, _)| !read.contains(root));
     below
 }
@@ -1129,16 +1130,17 @@ fn below(kernel: &dyn Kernel, roots: &[ProcessId]) -> Below {
 /// failure stands. Also the members killed here, which the kill's wait goes on to wait for.
 ///
 /// Where what runs below a member it killed could not be listed, or a process there could not be read, the answer
-/// says so and [`Unkilled::process_unread`] is set. A member that refused its kill needs no such entry: it is held,
-/// and the next kill lists again. One that could not be opened is held too, but a process that could not be read
-/// under its pid may be another.
+/// says so and [`Unkilled::process_unread`] is set. An earlier member that refused its kill needs no such entry: it is
+/// held, and the next kill lists again. One that could not be opened is held too, but a process that could not be
+/// read under its pid may be another. So may one under the pid of a process found below, whatever its kill came to:
+/// that process may have got the pid after the listing.
 ///
 /// One pid names one process at a time. So where a process is there for its kill here, or cannot be told to
 /// be gone, a process a walk could not read under the same pid is not a second member left
 /// ([`not_looked_below`]). Where it is gone, the walk's process may be another that has the pid
 /// now, and stays an entry of its own. The pid decides what the error lists, never the tree's state, what is
-/// killed, or whether the call is `Ok`: a match by pid clears no [`Unkilled::process_unread`], unless the process that
-/// has the pid was itself read or sent the kill.
+/// killed, or whether the call is `Ok`: a match by pid clears no [`Unkilled::process_unread`], unless it is with an
+/// earlier member that was read, or refused its kill, after the listing.
 pub(crate) fn with_earlier(
     kernel: &dyn Kernel,
     earlier: Vec<Left>,
@@ -1161,8 +1163,9 @@ pub(crate) fn with_earlier(
     let mut members = Vec::new();
     let mut killed = Vec::new();
     let mut not_gone = Vec::new();
-    let mut refused = Vec::new();
-    for id in earlier.into_iter().chain(found) {
+    let mut earlier_refused = Vec::new();
+    let earlier = earlier.into_iter().map(|id| (id, true));
+    for (id, is_earlier) in earlier.chain(found.into_iter().map(|id| (id, false))) {
         #[cfg(any(unix, windows))]
         {
             let outcome = kill_one(kernel, id);
@@ -1172,16 +1175,16 @@ pub(crate) fn with_earlier(
             if !matches!(outcome, KillOutcome::AlreadyGone) {
                 not_gone.push(id.pid());
             }
-            if matches!(outcome, KillOutcome::Refused(_)) {
-                refused.push(id.pid());
+            if is_earlier && matches!(outcome, KillOutcome::Refused(_)) {
+                earlier_refused.push(id.pid());
             }
             members.extend(left_behind(id, outcome));
         }
         #[cfg(not(any(unix, windows)))]
-        let _ = (kernel, id);
+        let _ = (kernel, id, is_earlier);
     }
     let unassessed: Vec<_> = (unassessed.into_iter())
-        .filter(|(pid, _)| !refused.contains(pid))
+        .filter(|(pid, _)| !earlier_refused.contains(pid))
         .collect();
     let unwalked: Vec<_> = unwalked.into_iter().filter(|(id, _)| killed.contains(id)).collect();
     walked.process_unread |= !unassessed.is_empty() || !unwalked.is_empty();

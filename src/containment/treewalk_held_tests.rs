@@ -297,17 +297,17 @@ fn a_held_member_whose_descendants_cannot_be_looked_for_is_killed_and_the_tree_i
     }
 }
 
-/// Two members are held, and each process of their tree is read by up to two walks, one from each. A process that
-/// one walk could not read is unread only where the other did not read it either. A held member that is unread so
-/// still answers for its pid where its kill was refused: the send proves whose pid it is, and it is held for the
-/// next kill, which lists again. One that is gone, or that could not be opened, does not answer for the process
-/// that has its pid.
+/// Two members are held, and each process of their tree is read by up to two walks, one from each. Of a process that
+/// one walk could not read, only a held member under its pid can say that it was that member: its identity is older
+/// than the table, and a walk that read it, or the refusal of its kill, proves that it has the pid still. A held
+/// member that is gone, or that nothing could read, proves nothing, nor does a process first read by the other walk,
+/// whether it is killed or refuses: it may have got the pid since the table.
 ///
-/// Mutants: a process stays unread though a walk from it was made, though the other walk found it, or though its
-/// kill was refused; a member's own failed walk counts though the other walk read it; any held member answers for
-/// the process under its pid; one that could not be opened does.
+/// Mutants: a process stays unread though the held member under its pid was read, or refused its kill; a member's own
+/// failed walk counts though the other walk read it; any held member answers for its pid, or one that could not be
+/// opened does; any process that a walk read does, or any that refused its kill.
 #[skuld::test]
-fn a_process_one_walk_could_not_read_is_unread_only_where_nothing_else_read_it() {
+fn a_process_a_walk_could_not_read_is_unread_unless_it_was_the_held_member_under_its_pid() {
     /// The three processes of the tree, each the parent of the next.
     type Tree = [ProcessId; 3];
     struct Row {
@@ -335,6 +335,10 @@ fn a_process_one_walk_could_not_read_is_unread_only_where_nothing_else_read_it()
         let stat = std::fs::read(format!("/proc/{}/stat", id.pid())).expect("the live member's stat");
         unread_after_the_table(kernel, id).on_read_after(&format!("{}/stat", id.pid()), 2, Ok(&stat))
     }
+    /// The process that gets the pid of `id` once the table has listed `id`.
+    fn later_owner(id: ProcessId) -> ProcessId {
+        ProcessId::from_parts_for_test(id.pid(), Key::for_test(id.key().ticks() + 1))
+    }
     let rows = [
         Row {
             name: "a held member that the walk from it read",
@@ -351,8 +355,29 @@ fn a_process_one_walk_could_not_read_is_unread_only_where_nothing_else_read_it()
             kernel: unopened_once,
             kills_refused: false,
             killed: |tree| tree.to_vec(),
-            left: |_| vec![],
-            process_unread: false,
+            left: |_| vec![None],
+            process_unread: true,
+        },
+        Row {
+            name: "a process that the other walk found, and that refused its kill",
+            held: |[root, middle, _]| [root, middle],
+            kernel: unopened_once,
+            kills_refused: true,
+            killed: |_| vec![],
+            left: |tree| tree.map(Some).into_iter().chain([None]).collect(),
+            process_unread: true,
+        },
+        Row {
+            name: "a process whose pid another had by the time of the other walk",
+            held: |[root, middle, _]| [root, middle],
+            kernel: |kernel, lowest| {
+                let later = stat_of_a_new_owner(lowest.pid());
+                unopened_once(kernel, lowest).on_read_after(&format!("{}/stat", lowest.pid()), 1, Ok(&later))
+            },
+            kills_refused: false,
+            killed: |[root, middle, lowest]| vec![root, middle, later_owner(lowest)],
+            left: |_| vec![None],
+            process_unread: true,
         },
         Row {
             name: "a held member that the walk from it could not read, and the other did",
