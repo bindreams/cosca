@@ -110,9 +110,11 @@ pub enum Containment {
     /// `pkexec` wrapper never reports this variant, since that wrapper closes every descriptor
     /// >= 3 before exec; an already-elevated caller's spawn has no such wrapper and can.
     ///
-    /// A `sudo`, `doas` or `pkexec` run as an ordinary program, not through
-    /// [`elevate`](crate::Command::elevate), reports this variant and drops the marker, which
-    /// [`wait_tree`](crate::Child::wait_tree) answers with [`TreeDrain::RootUnmarked`].
+    /// A `sudo` run as an ordinary program, not through [`elevate`](crate::Command::elevate), reports this
+    /// variant. Where it stays to wait for its command (as macOS sets it up), it keeps the marker itself and
+    /// closes it for the command: [`wait_tree`](crate::Child::wait_tree) waits for `sudo`, and does not see what
+    /// the command leaves behind. A root that closes the marker itself and runs on is answered with
+    /// [`TreeDrain::RootUnmarked`].
     ///
     /// A program started without cosca during the spawn can inherit the marker too: see
     /// [`spawn_lock`](crate::spawn_lock).
@@ -181,8 +183,8 @@ pub enum TreeDrain {
     /// authoritative — see this type's own doc.
     AllMarkersClosed,
     /// The macOS fd marker's last held copy closed while the root ran on, and no kill through this handle
-    /// had reached the root: the root itself dropped the descriptor, as `sudo`, `doas` and `pkexec` do. It
-    /// says nothing about the tree, which may be running whole.
+    /// had reached the root: the root itself closed the descriptor, as a program does that closes every
+    /// descriptor it did not open. It says nothing about the tree, which may be running whole.
     RootUnmarked,
     /// The tree was not seen drained by the deadline.
     MembersRemain,
