@@ -213,8 +213,8 @@ pub(crate) fn reject_unsupported_config(cmd: &Command) -> Result<(), Error> {
 /// **Reached only when a consent prompt is actually used.** `runas` returns
 /// `Transition::RunAsIs => RunasOutcome::AlreadyElevated` before it builds the
 /// `SHELLEXECUTEINFOW`, and `spawn_elevated`'s `AlreadyElevated` arm falls through to
-/// `spawn_unelevated` — so an already-elevated caller's `.elevate().no_window()` is carried by
-/// `CREATE_NO_WINDOW` on the ordinary backends and never touches this function.
+/// `spawn_raw` — so an already-elevated caller's `.elevate().no_window()` is carried by
+/// `CREATE_NO_WINDOW` on the ordinary spawn and never touches this function.
 ///
 /// The two lowerings differ observably for a graphical child: the show-command is the shell's
 /// initial show state for the whole launched application, where the creation flag concerns the
@@ -689,7 +689,7 @@ fn spawn_already_elevated(
         cmd.get_current_dir().map(ToOwned::to_owned),
         crate::elevation::already_elevated_report(ElevatedStdio::Passthrough),
     );
-    crate::child::spawn::spawn_unelevated(&mut derived, policy, kernel, env)
+    crate::child::spawn::windows_raw::spawn_raw(&mut derived, env, policy, kernel)
 }
 
 #[cfg(test)]

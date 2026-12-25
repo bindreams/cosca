@@ -88,15 +88,16 @@ use crate::stdio::{Fd, ResolvedStdio};
 /// through the MSVCRT `lpReserved2` table), contained (Job Object / TreeWalk) or uncontained.
 ///
 /// Everything up to `CreateProcessW` fails before the program could start; everything after may
-/// come after it started. The child carries `elevation`, the report of an already-elevated continuation.
+/// come after it started. The child carries `cmd`'s elevation report, which an already-elevated
+/// continuation has.
 /// `spawn_env` is the spawn's one reading ([`spawn_env`]), made before the elevated route splits off.
 pub(crate) fn spawn_raw(
     cmd: &mut Command,
     spawn_env: &SpawnEnv,
     policy: SpawnPolicy,
-    elevation: Option<crate::elevation::ElevationReport>,
     kernel: crate::identity::SpawnKernel,
 ) -> Result<Child, SpawnFailure> {
+    let elevation = cmd.elevation_report().cloned();
     // Taken, not borrowed, so the caller's file closes in this process once the child has its copy.
     let fds = std::mem::take(cmd.fds_mut());
     let cmd = &*cmd;

@@ -15,6 +15,7 @@ pub(crate) use crate::child::spawn::failure::{
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::Child;
 use crate::command::{Command, EnvOp};
+#[cfg(unix)]
 use crate::elevation::front::TrackedKind;
 #[cfg(target_os = "macos")]
 use crate::error::ChildFate;
@@ -77,38 +78,38 @@ pub(crate) fn spawn_uncommitted<K: crate::identity::Kernel + Send + 'static>(
 }
 
 /// Refuses `cmd` if a field its caller wrote cannot be handed to a child, before anything is opened, searched
-/// or prepared: its environment calls and, on Unix, a NUL in any other field, by the
-/// caller's own name for it (an elevation tool's command line shifts the arguments). In order: the program, the
-/// arguments, the environment, `current_dir`, the program of `Auth::Askpass`.
+/// or prepared: its environment calls and a NUL in any other field, by the caller's own name for it (an
+/// elevation tool's command line shifts the arguments). In order: the program, the arguments, the environment,
+/// `current_dir`, the program of `Auth::Askpass`.
 ///
 /// `invocation` is the reading of `cmd`. A `commandline()` that does not split has no words to check:
 /// [`Invocation::find`] refuses it.
-///
-/// Windows checks the other fields where it reads them.
-pub(crate) fn ensure_deliverable(cmd: &Command, #[cfg(unix)] invocation: &Invocation<'_>) -> Result<(), Error> {
-    #[cfg(unix)]
-    {
-        if let Some(program) = invocation.program() {
-            crate::lookup::refuse_nul(&program)?;
-        }
-        for (position, argument) in invocation.arguments() {
-            ensure_no_nul(format_args!("argument {position}"), argument)?;
-        }
+#[cfg(unix)]
+pub(crate) fn ensure_deliverable(cmd: &Command, invocation: &Invocation<'_>) -> Result<(), Error> {
+    if let Some(program) = invocation.program() {
+        crate::lookup::refuse_nul(&program)?;
     }
+    for (position, argument) in invocation.arguments() {
+        ensure_no_nul(format_args!("argument {position}"), argument)?;
+    }
+    ensure_env_deliverable(cmd)?;
+    if let Some(dir) = cmd.get_current_dir() {
+        ensure_no_nul("current_dir()", dir.as_os_str())?;
+    }
+    if let crate::elevation::Auth::Askpass(program) = cmd.elevation_auth_with_secret() {
+        ensure_no_nul("the Auth::Askpass program", program.as_os_str())?;
+    }
+    Ok(())
+}
+
+/// Refuses `cmd` if one of its environment calls cannot be handed to a child. Windows checks the other fields
+/// where it reads them.
+fn ensure_env_deliverable(cmd: &Command) -> Result<(), Error> {
     for op in cmd.env_ops() {
         match op {
             EnvOp::Set(key, value) => crate::lookup::env::ensure_child_pair(key, value)?,
             EnvOp::Remove(key) => crate::lookup::env::ensure_no_nul_key(key)?,
             EnvOp::Clear => {}
-        }
-    }
-    #[cfg(unix)]
-    {
-        if let Some(dir) = cmd.get_current_dir() {
-            ensure_no_nul("current_dir()", dir.as_os_str())?;
-        }
-        if let crate::elevation::Auth::Askpass(program) = cmd.elevation_auth_with_secret() {
-            ensure_no_nul("the Auth::Askpass program", program.as_os_str())?;
         }
     }
     Ok(())
@@ -154,7 +155,7 @@ fn spawn_over(
     assert_spawn_lock_not_held();
     // Once, before the routes split (elevated or not).
     #[cfg(windows)]
-    ensure_deliverable(cmd).not_started()?;
+    ensure_env_deliverable(cmd).not_started()?;
     // One reading before the routes split; see `windows_raw::SpawnEnv`.
     #[cfg(windows)]
     let env = windows_raw::spawn_env(cmd).not_started()?;
@@ -163,7 +164,7 @@ fn spawn_over(
     // reading, so another thread's `set_var` is either wholly in it or wholly absent.
     #[cfg(unix)]
     let read_env = || crate::Env::from_process().not_started();
-    // Elevation runs BEFORE spawn_unelevated's std::mem::take(cmd.fds_mut()), so the
+    // Elevation runs BEFORE the unelevated spawn's std::mem::take(cmd.fds_mut()), so the
     // effect layers see/modify cmd's descriptors while they are still there (the honest Windows
     // reject gate and the POSIX derived-command build both depend on it).
     if cmd.get_elevate() {
@@ -193,7 +194,7 @@ fn spawn_over(
         spawn_unelevated(cmd, fds, invocation, policy, kernel, read_env()?)
     });
     #[cfg(windows)]
-    spawn_unelevated(cmd, policy, kernel, &env)
+    windows_raw::spawn_raw(cmd, &env, policy, kernel)
 }
 
 /// Spawns the command an elevated one was rewritten to, and writes its password.
@@ -251,7 +252,7 @@ pub(crate) fn finish_elevated(child: Child, written: Result<(), Error>) -> Resul
     Err(failed_after_the_spawn(write_err, torn, behind_front))
 }
 
-/// The non-elevated spawn core: resolve stdio, wire program/args, spawn, attach,
+/// The non-elevated spawn core on Unix: resolve stdio, wire program/args, spawn, attach,
 /// read identity, adopt. Shared by the ordinary path and the elevation paths'
 /// already-elevated / derived-command continuations (which must spawn without
 /// re-entering the elevation branch).
@@ -259,27 +260,22 @@ pub(crate) fn finish_elevated(child: Child, written: Result<(), Error>) -> Resul
 /// Every failure says whether the program could have started; see [`SpawnFailure`]. One that
 /// says so is marked as a front's when the command's report names one.
 ///
-/// On Unix `fds` are `cmd`'s descriptors, which the spawn takes, and `invocation` is the reading of `cmd`.
+/// `fds` are `cmd`'s descriptors, which the spawn takes, and `invocation` is the reading of `cmd`.
 /// `inherited` is this process's environment as the spawn read it; the spawn reads no other.
-/// On Windows `env` is the spawn's one reading, with `current_dir` completed ([`windows_raw::spawn_env`]).
+#[cfg(unix)]
 pub(crate) fn spawn_unelevated(
-    #[cfg(unix)] cmd: &Command,
-    #[cfg(unix)] fds: &mut BTreeMap<Fd, ResolvedStdio>,
-    #[cfg(unix)] invocation: Invocation<'_>,
-    #[cfg(windows)] cmd: &mut Command,
+    cmd: &Command,
+    fds: &mut BTreeMap<Fd, ResolvedStdio>,
+    invocation: Invocation<'_>,
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
-    #[cfg(unix)] inherited: crate::Env,
-    #[cfg(windows)] env: &windows_raw::SpawnEnv,
+    inherited: crate::Env,
 ) -> Result<Child, SpawnFailure> {
     // Read now: a failed spawn's teardown needs the front before a `Child` exists.
-    let elevation = cmd.elevation_report().cloned();
-    let behind_front = TrackedKind::of(elevation.as_ref()).front().is_some();
-    #[cfg(unix)]
-    let spawned = spawn_reported(cmd, fds, invocation, policy, kernel, inherited, Ordinary).map(|(child, ())| child);
-    #[cfg(windows)]
-    let spawned = windows_raw::spawn_raw(cmd, env, policy, elevation, kernel);
-    spawned.map_err(|failure| if behind_front { failure.behind_front() } else { failure })
+    let behind_front = TrackedKind::of(cmd.elevation_report()).front().is_some();
+    spawn_reported(cmd, fds, invocation, policy, kernel, inherited, Ordinary)
+        .map(|(child, ())| child)
+        .map_err(|failure| if behind_front { failure.behind_front() } else { failure })
 }
 
 /// Linux: [`spawn_uncommitted`] of `cmd`, which is not elevated, with its child held before its

@@ -657,38 +657,7 @@ fn a_windows_raw_tree_walk_spawn_walks_through_the_kernel_the_spawn_was_started_
     );
 }
 
-#[skuld::test]
-fn spawn_unelevated_runs_a_plain_child() {
-    let mut c = crate::test_child::command(Console::Hidden);
-    #[cfg(unix)]
-    c.args(["true"]);
-    #[cfg(windows)]
-    c.args(["cmd", "/C", "exit 0"]);
-    #[cfg(windows)]
-    let env = super::windows_raw::spawn_env(&c).unwrap();
-    #[cfg(unix)]
-    let mut fds = std::mem::take(c.fds_mut());
-    let child = super::spawn_unelevated(
-        #[cfg(unix)]
-        &c,
-        #[cfg(unix)]
-        &mut fds,
-        #[cfg(unix)]
-        super::Invocation::of(&c),
-        #[cfg(windows)]
-        &mut c,
-        SpawnPolicy::SYNC,
-        crate::identity::spawn_kernel(crate::identity::HostKernel),
-        #[cfg(unix)]
-        crate::Env::from_process().expect("read the environment"),
-        #[cfg(windows)]
-        &env,
-    )
-    .expect("spawn");
-    assert!(child.wait().expect("wait").success());
-}
-
-// A NON-elevated command must reach spawn_unelevated unchanged: the elevation branch
+// A NON-elevated command must reach the ordinary spawn unchanged: the elevation branch
 // is gated on `get_elevate()`, so a plain command never routes through it.
 #[skuld::test]
 fn non_elevated_spawn_skips_the_elevation_branch() {
