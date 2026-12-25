@@ -338,25 +338,20 @@ pub(crate) fn spawn_env_with(
 }
 
 /// `cmd`'s [`SpawnEnv`], where `inherited` is this process's environment block as the spawn read it. The
-/// containment marker decision is made here, early, so the image is resolved against the final
-/// environment, marker included.
+/// marker is applied here, so the image is resolved against the final environment, marker included.
 fn spawn_env_over(
     cmd: &Command,
     inherited: Vec<u16>,
     process_cwd: impl FnOnce() -> Result<PathBuf, Error>,
 ) -> Result<SpawnEnv, Error> {
-    let mut child = Env::from_block(&inherited);
-    let marker_present = child.get(crate::containment::NESTED_ENV).is_some();
-    let req = cmd.contain_request();
-    let is_root = crate::containment::dispatch::is_root_spawn(marker_present, req.mode);
-    let marks = crate::containment::dispatch::windows_contain_setup(&req, is_root).marker_env;
-    let changed = marks || !cmd.env_ops().is_empty();
+    let child_env::ChildEnvironment {
+        env: child,
+        marker_present,
+        changed,
+    } = child_env::child_env_of(cmd, Env::from_block(&inherited));
+    let is_root = crate::containment::dispatch::is_root_spawn(marker_present, cmd.contain_request().mode);
     // An unchanged child is handed the block as it was read, an entry that names no variable included.
     let block = if changed {
-        child_env::apply(&mut child, cmd.env_ops());
-        if marks {
-            child_env::mark(&mut child);
-        }
         env_block::block_of(&child)
     } else {
         inherited

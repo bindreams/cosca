@@ -154,6 +154,57 @@ fn nested_member_kill_tree_is_unsupported_end_to_end() {
     let _ = child.wait();
 }
 
+/// Runs a contained root that starts a nested middle as `how` says (`testbin/nested_chain.rs`), which starts
+/// a contained member. Kills the root's tree, asserts that the member died of it, and returns what
+/// containment the middle's child had.
+fn containment_below_a_nested_spawn(how: &str) -> String {
+    let report = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let member = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let [report_addr, member_addr] = [&report, &member].map(|l| l.local_addr().unwrap().to_string());
+    let mut cmd = common::command(common::Console::Hidden);
+    cmd.executable(testbin())
+        .args(["cosca_testbin", "nested-chain", &report_addr, &member_addr, how])
+        .env(common::ACK_ENV, "1");
+    common::silence(&mut cmd);
+    common::contain_without_cgroup(&mut cmd);
+    let mut root = cmd.spawn().expect("spawn the root");
+    let report = common::accept_or_die(&report, &mut root);
+    let containment = common::read_report_line(&report);
+    let mut member = common::accept_or_die(&member, &mut root);
+    let (_, pid) = common::read_tag_and_pid(&mut member);
+    let member = common::Member::new(member, pid);
+
+    root.kill_tree().expect("kill the root's tree");
+
+    common::assert_members_killed(vec![(member, "the member below the nested spawn")]);
+    root.wait().expect("reap the root");
+    containment.trim_end().to_owned()
+}
+
+/// A contained spawn below a nested one that marks is a member of the outer root's tree, and dies with it,
+/// also when the nested spawn's environment was cleared.
+///
+/// Mutant: a nested spawn that marks leaves the marker as its environment calls do. On Linux the member is
+/// then in a group of its own, which the root's kill does not reach.
+#[skuld::test]
+fn a_spawn_below_a_nested_one_with_a_cleared_environment_is_in_the_roots_tree() {
+    assert_eq!(containment_below_a_nested_spawn("mark-cleared"), "Delegated");
+}
+
+/// A contained spawn below a nested `Opaque` one is a root of its own.
+///
+/// It stays in the outer root's process group, session or job, as a tree walk makes none, so the outer kill
+/// ends it.
+///
+/// Mutant: a nested `Opaque` spawn passes the inherited marker on.
+#[skuld::test]
+fn a_spawn_below_a_nested_opaque_one_is_a_root() {
+    assert_eq!(
+        containment_below_a_nested_spawn("opaque"),
+        format!("{:?}", common::tree_walk_gives())
+    );
+}
+
 #[path = "../src/test_harness.rs"]
 mod test_harness;
 
