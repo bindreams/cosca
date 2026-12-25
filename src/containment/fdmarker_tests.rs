@@ -875,20 +875,60 @@ fn a_later_pass_kills_and_counts_each_new_member_of_the_group_once() {
     }
 }
 
-/// A later pass that finds the root reaped by other code does not list the group again. That is an error where the pass
-/// before it met a new member, which may have forked since, and none where that pass met no one.
+/// A process that the group's listing alone finds is counted once: by the pass that lists it, the first one too, and not
+/// by the next, which still lists it as a zombie.
 ///
-/// Mutants: a failed check on a later pass is no error, or always one.
+/// Q holds no marker and is no descendant of the root.
+///
+/// Mutant: the kill's first listing is recorded with no members (pass 1 counts 2).
+#[skuld::test]
+fn a_member_that_the_first_pass_listed_is_counted_by_that_pass_alone() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let _serialize = crate::spawn_lock();
+    let (mut leader, scratch) = held_child();
+    let pgid = leader.id() as i32;
+    let mut unmarked = join_group(member_command(pgid));
+    let marker = super::Marker::new(scratch, inert_root(), Some(pgid));
+    let root = crate::test_support::stated_root::StatedRoot::unreaped();
+    let mut reached = crate::containment::unix::KillReach::default();
+    let mut state = super::SweepState::new(&mut reached);
+    let mut pass = || marker.sweep_pass(crate::signal::Sig::Kill, &mut state, super::Scope::Full(Some(&root)));
+
+    assert_eq!(
+        pass(),
+        3,
+        "the root, the leader by its marker, and Q by the group's listing"
+    );
+    for member in [&leader, &unmarked] {
+        crate::test_child::wait_until_zombie(member.id());
+    }
+    assert_eq!(pass(), 0, "both are zombies of the group, and neither is new");
+
+    assert!(state.group_result.is_ok(), "{:?}", state.group_result);
+    assert!(!state.incomplete);
+    let status = unmarked.wait().expect("reap Q");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+    leader.wait().expect("reap the leader");
+}
+
+/// A later pass that finds the root reaped by other code does not list the group again. That is an error where the pass
+/// before it met a new member, which may have forked since. It is none where that pass met no one, or was the kill's
+/// first: the leader it listed had been sent the group's `SIGKILL` before.
+///
+/// Mutants: a failed check on a later pass is no error, or always one; the first listing counts as any other.
 #[skuld::test]
 fn a_later_pass_over_a_root_reaped_elsewhere_fails_only_after_a_new_member() {
     use crate::signal::RootState;
     use crate::test_support::stated_root::StatedRoot;
 
     let _serialize = crate::spawn_lock();
-    for joins in [false, true] {
+    // Whether a process joins before the pass between the first one and the failed check. `None`: there is no such pass.
+    for between in [None, Some(false), Some(true)] {
         let mut reached = crate::containment::unix::KillReach::default();
         let mut state = super::SweepState::new(&mut reached);
         let mut group = swept_group(&mut state);
+        let joins = between == Some(true);
         let mut joined = joins.then(|| join_group(member_command(group.pgid)));
         let marker = marker_without_holders(inert_root(), Some(group.pgid), host_kernel());
         let unreaped = StatedRoot::unreaped();
@@ -897,13 +937,15 @@ fn a_later_pass_over_a_root_reaped_elsewhere_fails_only_after_a_new_member() {
             marker.sweep_pass(crate::signal::Sig::Kill, &mut state, super::Scope::Full(Some(root)))
         };
 
-        assert_eq!(pass(&unreaped), usize::from(joins), "the pass before");
-        assert_eq!(pass(&reaped), 0, "joins: {joins}");
+        if between.is_some() {
+            assert_eq!(pass(&unreaped), usize::from(joins), "the pass between");
+        }
+        assert_eq!(pass(&reaped), 0, "between: {between:?}");
 
         match state.group_result {
             Ok(()) => assert!(!joins, "a member that joined may have forked"),
             Err(error) => {
-                assert!(joins, "{error:?}");
+                assert!(joins, "between: {between:?}: {error:?}");
                 assert!(matches!(error, crate::error::Error::Unassessable { .. }), "{error:?}");
                 let said = crate::error::said(&error);
                 assert!(
