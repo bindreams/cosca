@@ -491,8 +491,8 @@ fn a_failure_after_the_spawn_notes_the_elevated_program_only_behind_a_front() {
 /// A run-to-completion helper whose child refuses the kill of its teardown (a setuid-root process
 /// the caller may not signal) hands the child back in the error, running, with the same identity.
 ///
-/// Mutants: the child is left running and dropped; the fate is `Unknown`; the warn says the child
-/// is left running.
+/// Mutants: the child is left running and dropped; the fate is `Unknown`; the refusal the error has is
+/// warned of too.
 #[cfg(unix)]
 #[skuld::test]
 fn a_failure_after_the_spawn_hands_back_a_child_whose_kill_is_refused(
@@ -521,18 +521,21 @@ fn a_failure_after_the_spawn_hands_back_a_child_whose_kill_is_refused(
     assert_eq!(fate, crate::error::ChildFate::Running { id: Some(id) });
     assert_eq!(handed_back.unreaped().pid(), Some(id.pid()));
     assert_eq!(id.is_alive(), crate::identity::Liveness::Alive);
-    let warns = crate::log_capture::records_since_on_current_thread(mark, "handed back to the caller");
-    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert_eq!(
+        crate::log_capture::warns_since(mark, ""),
+        Vec::<String>::new(),
+        "the error says it"
+    );
     let status = handed_back.wait();
     assert!(status.success(), "the helper exits on EOF: {status:?}");
 }
 
 /// Windows: a run-to-completion helper that fails after its spawn, and whose job's kill is refused, does not
 /// hand the child back: the job closes with the helper's handle and ends it. The error says it was killed and
-/// holds the refusal, and one warn says both.
+/// holds the refusal and that the job's close ends the child, and nothing is warned of.
 ///
 /// Mutants: the child is handed back as running; the job stays open, so the child runs to its end once its stdin
-/// closes; the warn omits the job's close, or says the refusal twice.
+/// closes; the `detail` omits the job's close, or says the refusal the `cleanup` has; the teardown warns too.
 #[cfg(windows)]
 #[skuld::test]
 fn a_failure_after_the_spawn_whose_job_kill_is_refused_says_the_jobs_close_ends_the_child() {
@@ -568,17 +571,20 @@ fn a_failure_after_the_spawn_whose_job_kill_is_refused_says_the_jobs_close_ends_
         panic!("expected MayHaveStarted, got {error:?}");
     };
     let cleanup = cleanup.clone().expect("the refused kill is in the cleanup");
+    assert_eq!(
+        crate::test_child::detail_of(&error),
+        format!("the job's close ends child {}", id.pid())
+    );
     let (_, fate, handed_back) = crate::test_child::expect_may_have_started_parts(error, writer);
     assert_eq!(fate, crate::error::ChildFate::Killed);
     assert!(handed_back.is_none(), "a child the job's close ends was handed back");
     assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
     assert_eq!(crate::error::first_os_code(&**cleanup.first()), Some(5), "{cleanup:?}");
-    let warns = crate::log_capture::warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    let ends = format!("the job's close ends child {}", id.pid());
-    assert!(warns[0].contains(&ends), "{warns:?}");
-    let refusal = crate::error::Report(&**cleanup.first()).to_string();
-    assert_eq!(warns[0].matches(&refusal).count(), 1, "{refusal:?} in {warns:?}");
+    assert_eq!(
+        crate::log_capture::warns_on_any_thread_since(mark),
+        Vec::<String>::new(),
+        "the error says it"
+    );
 
     // Closes the child's stdin: a close that killed nothing lets it run to its end.
     drop(handed_back);

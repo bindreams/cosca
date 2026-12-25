@@ -35,9 +35,9 @@ fn killed(settled: bool) -> Tree {
 
 /// A skipped call whose root's handle could not say whether it was reaped answers `Unassessable`
 /// with the handle's error as its `source()`, so its OS code is reachable, and not in the `detail`.
-/// The `warn` still says the error.
+/// Nothing is warned of: the answer is returned.
 ///
-/// Mutant: the answer folds the error into its text and keeps no source.
+/// Mutants: the answer folds the error into its text and keeps no source; the skip is warned of too.
 #[skuld::test]
 fn a_skip_over_an_unsure_handle_answers_with_its_error_as_the_source() {
     use crate::error::Error;
@@ -68,9 +68,7 @@ fn a_skip_over_an_unsure_handle_answers_with_its_error_as_the_source() {
             "{detail}"
         );
         let warns = crate::log_capture::warns_since(mark, "skip_cause_probe_7e1");
-        assert_eq!(warns.len(), 1, "{warns:?}");
-        assert!(warns[0].contains(&os_error), "{warns:?}");
-        assert_names_only(&warns[0], name);
+        assert_eq!(warns, Vec::<String>::new(), "the answer says it");
     }
 }
 
@@ -230,7 +228,7 @@ fn kill_call(op: &'static str) -> super::SkipCall<'static> {
 }
 
 /// A kill that swept the marker holders and also sent the root its own signal through its handle says both, in the
-/// error and, each failure in full, in the warn.
+/// error alone, which has each failure as a peer and says of it only that it failed.
 ///
 /// Mutants: the signal to the root goes unsaid beside the holders; a sweep that reached no holder says that
 /// nothing was sent beside a root that was killed.
@@ -243,40 +241,40 @@ fn a_skipped_kill_that_swept_the_holders_and_signalled_the_root_says_both() {
         detail: words.into(),
         source: None,
     };
-    type Row = (bool, bool, bool, String, String);
+    type Row = (bool, bool, bool, String);
     let root = format!("killed the root through its {ROOT_HANDLE}, which names it exactly");
     let no_root = format!("sent nothing to the root: the kill of the root through its {ROOT_HANDLE} failed");
-    let full_root = format!("{no_root} (process containment failed: root refused)");
-    let full_sweep = "which failed (process containment failed: sweep failed)";
     // Whether the sweep reached no holder, whether it failed, whether the root's kill was delivered, and the words
-    // of the error and of the warn.
+    // of the error.
     let rows: [Row; 6] = [
-        (false, false, true, format!("signalled the marker holders, and {root}"), format!("signalled the marker holders, and {root}")),
-        (false, false, false, format!("signalled the marker holders, and {no_root}"), format!("signalled the marker holders, and {full_root}")),
+        (false, false, true, format!("signalled the marker holders, and {root}")),
+        (
+            false,
+            false,
+            false,
+            format!("signalled the marker holders, and {no_root}"),
+        ),
         (
             false,
             true,
             true,
             format!("signalled the marker holders, which failed, and {root}"),
-            format!("signalled the marker holders, {full_sweep}, and {root}"),
         ),
-        (true, false, true, format!("{root}, and no marker holder was signalled"), format!("{root}, and no marker holder was signalled")),
+        (true, false, true, format!("{root}, and no marker holder was signalled")),
         (
             true,
             false,
             false,
             format!("sent nothing: no marker holder was signalled, and {no_root}"),
-            format!("sent nothing: no marker holder was signalled, and {full_root}"),
         ),
         (
             true,
             true,
             true,
             format!("{root}, and no marker holder was signalled, and the sweep of the holders failed"),
-            format!("{root}, and no marker holder was signalled, and the sweep of the holders failed (process containment failed: sweep failed)"),
         ),
     ];
-    for (no_holder_reached, sweep_failed, delivered, plain, full) in rows {
+    for (no_holder_reached, sweep_failed, delivered, plain) in rows {
         let row = (no_holder_reached, sweep_failed, delivered);
         let holders = if sweep_failed {
             Err(failure("sweep failed"))
@@ -302,11 +300,13 @@ fn a_skipped_kill_that_swept_the_holders_and_signalled_the_root_says_both() {
 
         let error = format!("{answer:?}");
         assert!(error.contains(&format!("and {plain}\"")), "{row:?}: {plain}: {error}");
-        let warns = crate::log_capture::warns_since(mark, "skip_both_probe_r9");
-        assert!(
-            matches!(warns.as_slice(), [warn] if warn.contains(&format!("and {full}"))),
-            "{row:?}: {full}: {warns:?}"
+        assert_eq!(
+            [error.contains("\"sweep failed\""), error.contains("\"root refused\"")],
+            [sweep_failed, !delivered],
+            "{row:?}: each failure is in the error: {error}"
         );
+        let warns = crate::log_capture::warns_since(mark, "skip_both_probe_r9");
+        assert_eq!(warns, Vec::<String>::new(), "{row:?}");
     }
 }
 
@@ -448,11 +448,10 @@ fn a_skipped_kill_that_killed_a_held_member_says_so_for_either_kind() {
 }
 
 /// A skipped kill that sent the root a signal through its handle and killed a held member by identity
-/// says both, and never that it sent nothing else; the warn of a skip that may name another process
-/// carries the held member too.
+/// says both, and never that it sent nothing else, and warns of nothing: the answer is returned.
 ///
 /// Mutants: a row of the root's words says "sent nothing" or "nothing else" beside a member killed by
-/// identity; the "; it also" clause is dropped; the warn omits the member killed by identity.
+/// identity; the "; it also" clause is dropped; the skip is warned of too.
 #[skuld::test]
 fn a_skipped_kill_that_signalled_the_root_and_killed_a_held_member_says_both() {
     use crate::error::Error;
@@ -491,15 +490,7 @@ fn a_skipped_kill_that_signalled_the_root_and_killed_a_held_member_says_both() {
             );
             assert!(!detail.contains("nothing else"), "{kind}: {detail}");
             let warns = crate::log_capture::warns_since(mark, "skip_held_probe_e3");
-            if kind == "untrusted" {
-                assert!(warns.is_empty(), "{kind}: an untrusted skip never warns: {warns:?}");
-            } else {
-                assert_eq!(warns.len(), 1, "{kind}: {warns:?}");
-                assert!(
-                    warns[0].contains(&format!("{said_of_root}; it also {held}")),
-                    "{warns:?}"
-                );
-            }
+            assert_eq!(warns, Vec::<String>::new(), "{kind}");
         }
     }
 }
@@ -552,11 +543,11 @@ fn a_skipped_kill_whose_holders_failed_leaves_the_drop_a_warn_in_either_order() 
 }
 
 /// A skipped call over a tree this handle already killed is moot when its reason is one a kill does
-/// not outlive (an untrusted root): a kill and a terminate answer `Ok`
-/// and warn of nothing. A root reaped elsewhere outlives the kill, so it is the control: it answers
-/// an error. A terminate warns of it too; a kill does not, since its error says the whole of it.
+/// not outlive (an untrusted root): a kill and a terminate answer `Ok`.
+/// A root reaped elsewhere outlives the kill, so it is the control: it answers an error, which says that an
+/// earlier call killed the tree only for a kill. Neither warns.
 ///
-/// Mutants: an untrusted skip over a killed tree answers `Unassessable`; a moot skip warns; the
+/// Mutants: an untrusted skip over a killed tree answers `Unassessable`; a skip warns; the
 /// control is moot; a terminate of a killed tree is worded as a kill of one.
 #[skuld::test]
 fn a_skipped_call_over_a_killed_tree_is_moot_when_a_kill_does_not_outlive_its_reason() {
@@ -588,15 +579,16 @@ fn a_skipped_call_over_a_killed_tree_is_moot_when_a_kill_does_not_outlive_its_re
             let warns = crate::log_capture::warns_since(mark, "skip_moot_probe_g1");
             if moot {
                 answer.unwrap_or_else(|e| panic!("{name}, {signal:?}: a moot skip answers Ok: {e:?}"));
-                assert!(
-                    warns.is_empty(),
-                    "{name}, {signal:?}: a moot skip warns of nothing: {warns:?}"
-                );
             } else {
-                answer.expect_err("a root reaped elsewhere leaves the tree in doubt");
-                let warned = usize::from(!matches!(signal, crate::signal::Sig::Kill));
-                assert_eq!(warns.len(), warned, "{name}, {signal:?}: {warns:?}");
+                let left = answer.expect_err("a root reaped elsewhere leaves the tree in doubt");
+                let said = crate::error::said(&left);
+                assert_eq!(
+                    said.contains("an earlier call killed the tree"),
+                    matches!(signal, crate::signal::Sig::Kill),
+                    "{name}, {signal:?}: {said}"
+                );
             }
+            assert_eq!(warns, Vec::<String>::new(), "{name}, {signal:?}");
         }
     }
 }
@@ -776,6 +768,16 @@ fn codes_below(error: &crate::error::Error) -> Vec<Option<i32>> {
         .collect()
 }
 
+/// The last failure below `error` is the skip's own `Unassessable`, which says what was not done.
+#[track_caller]
+fn assert_says_the_skip(error: &crate::error::Error) {
+    let below = error.failures_below();
+    assert!(
+        matches!(below.last(), Some(crate::error::Error::Unassessable { detail, .. }) if detail.contains("it did not ")),
+        "{error:?}"
+    );
+}
+
 /// A call whose holders' sweep failed and whose root signal failed too returns the holders' error with
 /// the root's failure and the refusal's cause below its variant, in that order. No member's words
 /// are in the detail.
@@ -814,22 +816,31 @@ fn a_skipped_call_whose_holders_and_root_both_failed_keeps_both_and_the_reason()
 }
 
 /// A root signal that failed with a variant that holds a cause (not an `Error::Io`, which keeps its
-/// code as it is) takes the refusal's cause as a peer of its own.
+/// code as it is) takes the skip as a peer of its own: an `Unassessable` that says what was skipped, with
+/// the refusal's cause, or none, below it.
+///
+/// Mutant: only the refusal's cause is the peer, so nothing says what was skipped.
 #[skuld::test]
 fn a_skipped_calls_root_failure_takes_the_reason_as_a_peer() {
     use crate::error::Error;
-    let root = Error::Unassessable {
-        detail: "the root's signal failed".into(),
-        source: Some(Error::io_cause(std::io::Error::from_raw_os_error(libc::EPERM))),
-    };
+    for (why, code) in [
+        (unsure(libc::EACCES), Some(libc::EACCES)),
+        (Why::MayNameAnother(Refusal::ReapedElsewhere(PID), None), None),
+    ] {
+        let root = Error::Unassessable {
+            detail: "the root's signal failed".into(),
+            source: Some(Error::io_cause(std::io::Error::from_raw_os_error(libc::EPERM))),
+        };
 
-    let answer = graceful_call("skip_peers_probe_a2", crate::signal::Signal::Term)
-        .answer(&killed(false), skip(unsure(libc::EACCES)), Some(Err(root)))
-        .answer
-        .expect_err("a skipped call is no success");
+        let answer = graceful_call("skip_peers_probe_a2", crate::signal::Signal::Term)
+            .answer(&killed(false), skip(why), Some(Err(root)))
+            .answer
+            .expect_err("a skipped call is no success");
 
-    assert!(matches!(&answer, Error::Unassessable { detail, .. } if detail == "the root's signal failed"));
-    assert_eq!(codes_below(&answer), [Some(libc::EPERM), Some(libc::EACCES)]);
+        assert!(matches!(&answer, Error::Unassessable { detail, .. } if detail == "the root's signal failed"));
+        assert_eq!(codes_below(&answer), [Some(libc::EPERM), code]);
+        assert_says_the_skip(&answer);
+    }
 }
 
 /// A root signal that failed with an `Error::Io`, a leaf with no slot for peers, goes below the call's
@@ -967,10 +978,10 @@ fn a_reason_with_two_causes_joins_the_failed_holders_sweep_flat() {
 }
 
 /// The kill after a holders-only `SIGTERM` that failed too (macOS) returns the kill's error with the
-/// `SIGTERM`'s failure and the skip's reason below its variant, in that order; a kill that left nothing
+/// `SIGTERM`'s failure and the skip, with its reason, below its variant, in that order; a kill that left nothing
 /// is the call's `Unassessable` with the reason first, then the `SIGTERM`'s failure.
 ///
-/// Mutants: the `SIGTERM`'s failure stays in the warn; it comes after the reason.
+/// Mutants: the `SIGTERM`'s failure is dropped; it comes after the reason; nothing says what was skipped.
 #[skuld::test]
 fn a_holders_only_kill_that_failed_takes_the_term_and_the_reason_as_peers() {
     use crate::containment::dispatch::Unkilled;
@@ -998,6 +1009,7 @@ fn a_holders_only_kill_that_failed_takes_the_term_and_the_reason_as_peers() {
         codes_below(&settled.answer),
         [Some(libc::EPERM), Some(libc::EIO), Some(libc::EACCES)]
     );
+    assert_says_the_skip(&settled.answer);
 
     // The detail says which signal the holders were sent.
     for (signal, name) in SENT {
@@ -1074,11 +1086,13 @@ fn a_holders_only_call_that_reached_no_holder_says_it_sent_nothing() {
 }
 
 /// A Linux call that signalled the root through its pidfd and failed, over a skip with a reason,
-/// returns the signal's error with the reason below its variant, and an `Error::Io` (a leaf) goes below
-/// the call's `Unassessable` after the reason.
+/// returns the signal's error with the skip's own `Unassessable` below its variant, and an `Error::Io` (a leaf)
+/// goes below the call's `Unassessable` after the reason.
+///
+/// Mutant: the signal's error loses what was skipped.
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn a_pidfd_shutdown_that_failed_takes_the_reason_as_a_peer() {
+fn a_pidfd_shutdown_that_failed_takes_the_skip_as_a_peer() {
     use crate::child::graceful::PidfdShutdown;
     use crate::error::Error;
     let failed = |term: Error, signal| {
@@ -1099,6 +1113,7 @@ fn a_pidfd_shutdown_that_failed_takes_the_reason_as_a_peer() {
     );
     assert!(matches!(&answer, Error::Unassessable { detail, .. } if detail == "the SIGTERM failed"));
     assert_eq!(codes_below(&answer), [Some(libc::EPERM), Some(libc::EACCES)]);
+    assert_says_the_skip(&answer);
 
     for (signal, name) in SENT {
         let answer = failed(Error::Io(std::io::Error::from_raw_os_error(libc::EPERM)), signal);

@@ -4,7 +4,7 @@
 use std::process::ExitStatus;
 
 use super::slot::ChildSlot;
-use super::teardown::{Disposition, LEFT};
+use super::teardown::{with_failures, Disposition, LEFT};
 use super::OwnedChild;
 #[cfg(feature = "tokio")]
 use crate::child::lifecycle::unbounded_status;
@@ -141,8 +141,8 @@ pub(crate) fn let_go_line(pid: Option<u32>, look: &Settlement) -> (log::Level, S
         return (log::Level::Warn, format!("{dropped}: {}", reaped_it(status)));
     }
     let running = format!("{dropped}; it had not exited yet{LEFT}");
-    let said = look.wording(&dropped, Some(&running), Some(Disposition::Leave));
-    (said.level(), said.text().to_owned())
+    let said = look.wording(&dropped, Some(&running), Disposition::Leave);
+    (said.level(), with_failures(said.text(), &look.failure()))
 }
 
 impl Unreaped {
@@ -179,7 +179,7 @@ impl Drop for Unreaped {
             log::warn!("{}; waited for it and {}", dropped(&who), reaped_it(status));
             return;
         }
-        let said = settlement.wording(&dropped(&who), None, Some(Disposition::Leave));
-        log::log!(said.level(), "{}", said.text());
+        let said = settlement.wording(&dropped(&who), None, Disposition::Leave);
+        log::log!(said.level(), "{}", with_failures(said.text(), &settlement.failure()));
     }
 }

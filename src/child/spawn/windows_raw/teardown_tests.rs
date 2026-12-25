@@ -20,8 +20,8 @@ use windows::Win32::System::Threading::{
 use super::proc::{create_process, without_error_box};
 use crate::child::drop_teardown::Torn;
 use crate::child::lifecycle::Wording;
-use crate::child::owned::owned_tests::teardown_lines::{HANDED_BACK, LEFT};
 use crate::child::owned::teardown::{Disposition, Kill};
+use crate::child::owned::teardown::{HANDED_BACK, LEFT};
 use crate::child::owned::{ChildWaitOutcome, OwnedChild};
 use crate::child::spawn::failure::SpawnFailure;
 use crate::child::spawn::held_teardown::{tear_down_after_failed_windows_attach, tear_down_failed_spawn};
@@ -258,11 +258,11 @@ fn a_failed_spawn_teardown_of_a_running_child_with_warnings_on_warns_once_naming
 }
 
 /// A failed spawn's teardown whose `TerminateProcess` is denied on a live child (a UAC handle) asked
-/// nothing to exit: it looks once, never waits, answers `Running { id }` and warns of the refusal
-/// once. A UAC handle may be refused for permission, so the contract holds.
+/// nothing to exit: it looks once, never waits, answers `Running { id }`, and warns of nothing: the
+/// spawn's error has the refusal. A UAC handle may be refused for permission, so the contract holds.
 ///
 /// Mutants: the failed-kill arm falls through to the wait; it answers without the look; the failed
-/// `TerminateProcess` is warned of where it is made, as well as by the teardown.
+/// `TerminateProcess` is warned of, where it is made or by the teardown.
 #[skuld::test]
 fn a_failed_spawn_teardown_with_a_denied_terminate_is_running_and_does_not_wait() {
     let owner = Suspended::spawn();
@@ -283,15 +283,7 @@ fn a_failed_spawn_teardown_with_a_denied_terminate_is_running_and_does_not_wait(
         [],
         "a failed kill is never followed by a wait"
     );
-    let warned = crate::log_capture::warns_since(mark, "");
-    assert_eq!(warned.len(), 1, "one warn for one refusal: {warned:?}");
-    assert!(
-        warned[0].starts_with(&format!(
-            "teardown after a failed spawn: child {} could not be terminated",
-            owner.pid
-        )),
-        "{warned:?}"
-    );
+    assert_eq!(crate::log_capture::warns_since(mark, ""), Vec::<String>::new());
 }
 
 /// A failed spawn's teardown whose kill fails on a child that has exited collects it from the look
@@ -328,8 +320,8 @@ fn a_failed_spawn_teardown_with_a_failed_terminate_of_an_exited_child_is_reaped_
 
 /// The kill is delivered to a live process and the wait after it fails (a handle whose wait may fail,
 /// which the fake states): the fate is `Killed`, and the kill is what
-/// ended it (exit code 1). The child is uncollected: handed back under `HandBack`, warned of as left
-/// under `Leave`.
+/// ended it (exit code 1). The child is uncollected: handed back under `HandBack`, said to be left
+/// under `Leave`. The clause is at `debug`: the spawn's error has the failure.
 ///
 /// The test ends the process with code 0 itself, on the same thread after the teardown returned and
 /// before it waits: the teardown's kill is the only earlier call that can end it, so the exit code
@@ -363,18 +355,19 @@ fn a_failed_spawn_teardown_with_a_delivered_terminate_and_a_failed_wait_is_kille
             Some(1),
             "the teardown's kill must have ended it"
         );
-        // Said as every teardown says a failed wait, under the failed spawn's name.
+        // Worded as every teardown words a failed wait, under the failed spawn's name.
         let warns = crate::log_capture::records_since_on_current_thread(mark, "");
         let where_it_went = match disposition {
             Disposition::Leave => LEFT,
-            Disposition::HandBack => HANDED_BACK,
+            // The debug line is written before there is an error to hand the child back in.
+            Disposition::HandBack => "",
         };
         assert_eq!(
             warns,
             [(
-                log::Level::Warn,
+                log::Level::Debug,
                 format!(
-                    "teardown after a failed spawn: teardown of child {}: the wait failed: {}{where_it_went}",
+                    "teardown after a failed spawn: teardown of child {}: the wait failed{where_it_went} ({})",
                     owner.pid,
                     crate::child::owned::owned_tests::teardown_lines::wait_error(),
                 )
@@ -385,10 +378,10 @@ fn a_failed_spawn_teardown_with_a_delivered_terminate_and_a_failed_wait_is_kille
 }
 
 /// A wait on a `CreateProcess` handle, which holds `SYNCHRONIZE`, does not fail: a failed wait after a
-/// delivered kill is a breach of the contract, asserted where the warn is logged, after it. A fake
+/// delivered kill is a breach of the contract, asserted after the clause is logged. A fake
 /// answers the failed wait.
 ///
-/// Mutants: `warn_teardown` asserts nothing; `WindowsProcess` says any wait may fail.
+/// Mutants: `assert_contract` asserts nothing; `WindowsProcess` says any wait may fail.
 #[cfg(debug_assertions)]
 #[skuld::test]
 #[should_panic(expected = "a wait on a child's own handle failed")]
@@ -402,16 +395,17 @@ fn a_failed_wait_on_a_createprocess_handle_breaks_the_contract() {
 // A UAC child that could not be tracked =====
 
 /// A UAC child whose pid cannot be read is killed and waited for (`Reaped`); a refused kill comes
-/// back as `Unreaped`. Error and detail name no pid.
+/// back as `Unreaped`, which the error's `detail` says. The error names no pid.
+///
+/// Mutant: the teardown's `detail` is dropped.
 #[skuld::test]
 fn a_uac_child_whose_pid_cannot_be_read_is_waited_for_and_a_refused_kill_hands_it_back() {
     use crate::elevation::windows::end_untracked;
 
     let read_failure = || windows::core::Error::from_hresult(HRESULT::from_win32(6));
     let process = |handle| WindowsProcess::for_uac(HostKernel, handle, None);
-    let ended = |child| {
-        crate::child::spawn::failure::error_parts(end_untracked(child, read_failure(), SpawnPolicy::SYNC).into())
-    };
+    let failed = |child| crate::error::Error::from(end_untracked(child, read_failure(), SpawnPolicy::SYNC));
+    let ended = |child| crate::child::spawn::failure::error_parts(failed(child));
 
     let owner = Suspended::spawn();
     let child = OwnedChild::new(
@@ -435,7 +429,13 @@ fn a_uac_child_whose_pid_cannot_be_read_is_waited_for_and_a_refused_kill_hands_i
         Box::new(process(owner.without_terminate_right())),
         Some(report(ElevatedVia::WindowsUac)),
     );
-    let (cause, fate, unreaped) = ended(child);
+    let error = failed(child);
+    let detail = crate::test_child::detail_of(&error);
+    assert!(
+        detail.contains("could not be terminated") && detail.ends_with(HANDED_BACK),
+        "{detail}"
+    );
+    let (cause, fate, unreaped) = crate::child::spawn::failure::error_parts(error);
     assert_eq!(fate, ChildFate::Running { id: None });
     assert!(
         !format!("{cause:?}").contains(&owner.pid.to_string()),
@@ -627,7 +627,7 @@ fn a_kill_of_a_uac_handle_granted_terminate_refused_for_permission_breaks_the_co
 /// A kill of a handle that may be refused for permission (a UAC handle) is refused only for that: any
 /// other refusal breaks the contract. A fake answers the refusal.
 ///
-/// Mutant: `warn_teardown` does not read the refusal's kind.
+/// Mutant: `assert_contract` does not read the refusal's kind.
 #[cfg(debug_assertions)]
 #[skuld::test]
 #[should_panic(expected = "refused for a reason other than permission")]
@@ -645,10 +645,10 @@ fn a_kill_refused_for_another_reason_than_permission_breaks_the_contract() {
 }
 
 /// A failed spawn that hands its child back, whose `TerminateProcess` is denied on a live child (a UAC
-/// handle), comes back with the child, still running and nothing sent to it, and says so once.
+/// handle), comes back with the child, still running and nothing sent to it, and warns of nothing.
 ///
 /// Mutants: the child is dropped, or reported reaped; the kill is sent anyway (the child exits 1);
-/// the warn says the child is left.
+/// the teardown warns of the refusal the spawn's error has.
 #[skuld::test]
 fn a_failed_spawn_teardown_with_a_denied_terminate_hands_the_child_back() {
     let owner = Suspended::spawn();
@@ -665,8 +665,7 @@ fn a_failed_spawn_teardown_with_a_denied_terminate_hands_the_child_back() {
     assert_eq!(fate, ChildFate::Running { id: Some(id) });
     let unreaped = unreaped.expect("a refused kill under HandBack hands the child back");
     assert_eq!((unreaped.pid(), unreaped.id()), (Some(owner.pid), Some(id)));
-    let warns = crate::log_capture::records_since_on_current_thread(mark, "handed back to the caller");
-    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert_eq!(crate::log_capture::warns_since(mark, ""), Vec::<String>::new());
     // Ends it with code 0, which a process the teardown had killed (code 1) would not report.
     owner.end_with_code_zero()();
     let status = unreaped.wait().expect("wait for the handed-back child");
@@ -686,46 +685,54 @@ fn failed_spawn_cleanup(child: OwnedChild, id: Option<ProcessId>) -> crate::chil
 }
 
 /// A kill the OS refuses is a failure of the spawn's teardown: it is in the error's `cleanup`, with
-/// the refusal's code, beside the fate and the child handed back.
+/// the refusal's code, beside the fate and the child handed back. The fate names the child, so there is
+/// no `detail`; with no identity to name it by, the `detail` has its pid.
 ///
-/// Mutant: the teardown reports the refusal to the log alone.
+/// Mutants: the teardown reports the refusal to the log alone; the pid is left out; it is said twice.
 #[skuld::test]
 fn a_failed_spawn_teardown_with_a_denied_terminate_reports_the_refusal_as_its_cleanup() {
-    let owner = Suspended::spawn();
-    let id = owner.id();
-    let child = OwnedChild::new(
-        Box::new(uac_process(owner.without_terminate_right(), owner.pid)),
-        Some(report(ElevatedVia::WindowsUac)),
-    );
+    for identified in [true, false] {
+        let owner = Suspended::spawn();
+        let id = identified.then(|| owner.id());
+        let child = OwnedChild::new(
+            Box::new(uac_process(owner.without_terminate_right(), owner.pid)),
+            Some(report(ElevatedVia::WindowsUac)),
+        );
 
-    let Torn {
-        fate,
-        unreaped,
-        cleanup,
-    } = failed_spawn_cleanup(child, Some(id));
+        let Torn {
+            fate,
+            unreaped,
+            detail,
+            cleanup,
+            ..
+        } = failed_spawn_cleanup(child, id);
 
-    assert_eq!(fate, ChildFate::Running { id: Some(id) });
-    let cleanup = cleanup.expect("the refused kill is the teardown's failure");
-    assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
-    assert_eq!(
-        crate::error::first_os_code(&**cleanup.first()),
-        Some(ERROR_ACCESS_DENIED.0 as i32),
-        "{cleanup:?}"
-    );
-    assert!(
-        crate::error::said(&**cleanup.first()).starts_with(&crate::error::io_said("killing the child: ")),
-        "{cleanup:?}"
-    );
-    owner.end_with_code_zero()();
-    unreaped
-        .expect("handed back")
-        .wait()
-        .expect("wait for the handed-back child");
+        assert_eq!(fate, ChildFate::Running { id });
+        let cleanup = cleanup.expect("the refused kill is the teardown's failure");
+        assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
+        assert_eq!(
+            crate::error::first_os_code(&**cleanup.first()),
+            Some(ERROR_ACCESS_DENIED.0 as i32),
+            "{cleanup:?}"
+        );
+        assert!(
+            crate::error::said(&**cleanup.first()).starts_with(&crate::error::io_said("killing the child: ")),
+            "{cleanup:?}"
+        );
+        let unnamed = format!("child {} could not be terminated", owner.pid);
+        assert_eq!(detail, Some(unnamed), "identified: {identified}");
+        owner.end_with_code_zero()();
+        unreaped
+            .expect("handed back")
+            .wait()
+            .expect("wait for the handed-back child");
+    }
 }
 
-/// A wait that fails after a delivered kill is a failure of the teardown: it is the `cleanup`.
+/// A wait that fails after a delivered kill is a failure of the teardown: it is the `cleanup`, and the
+/// `detail` names the child, without the failure.
 ///
-/// Mutant: the failed wait is in the clause's text alone.
+/// Mutants: the failed wait is in the clause's text alone; the `detail` says the failure again.
 #[skuld::test]
 fn a_failed_spawn_teardown_with_a_failed_wait_reports_the_wait_as_its_cleanup() {
     let owner = Suspended::spawn();
@@ -738,10 +745,16 @@ fn a_failed_spawn_teardown_with_a_failed_wait_reports_the_wait_as_its_cleanup() 
     let Torn {
         fate,
         unreaped,
+        detail,
         cleanup,
+        ..
     } = failed_spawn_cleanup(child, None);
 
     assert_eq!(fate, ChildFate::Killed);
+    assert_eq!(
+        detail,
+        Some(format!("teardown of child {}: the wait failed", owner.pid))
+    );
     let cleanup = cleanup.expect("the failed wait is the teardown's failure");
     assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
     assert!(
@@ -808,9 +821,9 @@ fn a_failed_resume_whose_job_kill_landed_and_whose_wait_fails_hands_the_child_ba
     assert_eq!(slow.len(), 1, "one warn past the threshold: {slow:?}");
 }
 
-/// A teardown that ended the child with no failure has no `cleanup`.
+/// A teardown that ended the child with no failure has no `cleanup`, and nothing to add to the fate.
 ///
-/// Mutant: an empty list is reported where there is nothing.
+/// Mutant: an empty list, or the clause at `debug`, is reported where there is nothing.
 #[skuld::test]
 fn a_failed_spawn_teardown_that_failed_in_nothing_has_no_cleanup() {
     let owner = Suspended::spawn();
@@ -819,10 +832,13 @@ fn a_failed_spawn_teardown_that_failed_in_nothing_has_no_cleanup() {
     let Torn {
         fate,
         unreaped,
+        detail,
         cleanup,
+        ..
     } = failed_spawn_cleanup(child, None);
 
     assert_eq!(fate, ChildFate::Reaped);
+    assert_eq!(detail, None);
     assert!(unreaped.is_none());
     assert!(cleanup.is_none(), "{cleanup:?}");
 }

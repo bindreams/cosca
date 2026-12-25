@@ -592,11 +592,16 @@ impl Tree {
     }
 
     /// The awaitable steps of the mechanism's release ([`Contains::awaitable_release`]) with the
-    /// resource left in the tree; a no-op for a tree whose mechanism has none.
+    /// resource left in the tree; a no-op for a tree whose mechanism has none. The caller's own kill of the
+    /// tree wrote the resource's kill, and answered a refusal of it, so the steps make none.
     #[cfg(all(feature = "tokio", target_os = "linux"))]
     pub(crate) async fn await_release_steps(&self, child: u32) {
         if let Some(steps) = self.named_by().and_then(Contains::awaitable_release) {
-            steps.wait(child).await;
+            let refused = steps.wait(child).await;
+            debug_assert!(
+                refused.is_none(),
+                "the release made a kill of the tree, which was refused: {refused:?}"
+            );
         }
     }
 

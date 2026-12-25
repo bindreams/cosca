@@ -1,64 +1,59 @@
-//! Fixtures for a contained root reaped behind its handle's back, and the record its tree ops log
-//! for it.
+//! Fixtures for a contained root reaped behind its handle's back, and what the errors of its tree ops say
+//! of it.
 
 use super::Console;
 
-/// Every record of the tree ops' skip for a root reaped elsewhere contains this.
+/// The error of every tree op that skipped a root reaped elsewhere contains this.
 pub(crate) const REAPED_ELSEWHERE: &str = "was reaped elsewhere";
 
-/// Asserts the one record since `mark` on this thread says the root was reaped elsewhere, is a
-/// `warn`, and names the group it left unsignalled.
-#[track_caller]
-pub(crate) fn assert_one_reaped_elsewhere_warn(mark: usize, pgid: u32) {
-    let warns = crate::log_capture::records_since_on_current_thread(mark, REAPED_ELSEWHERE);
-    assert_eq!(warns.len(), 1, "exactly one record, got {warns:?}");
-    assert_eq!(warns[0].0, log::Level::Warn, "{warns:?}");
-    assert!(
-        warns[0].1.contains(&format!("pgid {pgid}")),
-        "it names the group: {warns:?}"
-    );
-}
-
-/// Asserts the one record since `mark` on this thread says the root was reaped elsewhere, is a
-/// `warn`, and names the walk from the root's pid it skipped.
-#[cfg(target_os = "macos")]
-#[track_caller]
-pub(crate) fn assert_one_reaped_elsewhere_walk_warn(mark: usize, pid: u32) {
-    let warns = crate::log_capture::records_since_on_current_thread(mark, REAPED_ELSEWHERE);
-    assert_eq!(warns.len(), 1, "exactly one record, got {warns:?}");
-    assert_eq!(warns[0].0, log::Level::Warn, "{warns:?}");
-    assert!(
-        warns[0]
-            .1
-            .contains(&format!("walk the process table from the root's pid (root pid {pid})")),
-        "it names the walk: {warns:?}"
-    );
-}
-
-/// Every record of the tree ops' skip for a root's number they cannot trust contains this.
+/// The error of every tree op that skipped a root's number it cannot trust contains this.
 #[cfg(target_os = "linux")]
 pub(crate) const UNTRUSTED_NUMBER: &str = "may name another process";
 
-/// Every record of a skip that killed the root through its pidfd instead contains this.
+/// The error of every skip that killed the root through its pidfd instead contains this.
 #[cfg(target_os = "linux")]
 pub(crate) const ROOT_KILLED_BY_PIDFD: &str = "killed the root through its pidfd";
 
-/// Every record of a skip that sent the root a `SIGTERM` through its pidfd instead contains this.
+/// The error of every skip that sent the root a `SIGTERM` through its pidfd instead contains this.
 #[cfg(target_os = "linux")]
 pub(crate) const ROOT_TERMED_BY_PIDFD: &str = "SIGTERM to the root through its pidfd";
 
-/// Asserts the one record since `mark` on this thread says the root's number may name another
-/// process, is a `warn`, and names the group it left unsignalled.
-#[cfg(target_os = "linux")]
+/// Asserts that `error`, a tree op's, is the skip's `Unassessable`, whose `detail` says `why` and names the group
+/// `pgid` it left unsignalled, and that the op, since `mark` on this thread, warned of nothing. Answers the `detail`.
 #[track_caller]
-pub(crate) fn assert_one_untrusted_number_warn(mark: usize, pgid: u32) {
-    let warns = crate::log_capture::records_since_on_current_thread(mark, UNTRUSTED_NUMBER);
-    assert_eq!(warns.len(), 1, "exactly one record, got {warns:?}");
-    assert_eq!(warns[0].0, log::Level::Warn, "{warns:?}");
-    assert!(
-        warns[0].1.contains(&format!("pgid {pgid}")),
-        "it names the group: {warns:?}"
+pub(crate) fn assert_says_the_group_was_skipped<'a>(
+    error: &'a crate::error::Error,
+    mark: usize,
+    why: &str,
+    pgid: u32,
+) -> &'a str {
+    assert_says_the_skip(error, mark, why, &format!("pgid {pgid}"))
+}
+
+/// [`assert_says_the_group_was_skipped`] for the walk from the root's pid.
+#[cfg(target_os = "macos")]
+#[track_caller]
+pub(crate) fn assert_says_the_walk_was_skipped(error: &crate::error::Error, mark: usize, pid: u32) {
+    let walk = format!("walk the process table from the root's pid (root pid {pid})");
+    assert_says_the_skip(error, mark, REAPED_ELSEWHERE, &walk);
+}
+
+#[track_caller]
+fn assert_says_the_skip<'a>(error: &'a crate::error::Error, mark: usize, why: &str, skipped: &str) -> &'a str {
+    assert_eq!(
+        crate::log_capture::warns_since(mark, ""),
+        Vec::<String>::new(),
+        "the error says it"
     );
+    let crate::error::Error::Unassessable { detail, .. } = error else {
+        panic!("expected Unassessable, got {error:?}");
+    };
+    assert!(detail.contains(why), "{why:?}: {detail}");
+    assert!(
+        detail.contains(skipped),
+        "it names what was skipped, {skipped:?}: {detail}"
+    );
+    detail
 }
 
 /// A `cat` in its own session (a process group, or on macOS an fd marker with a group), reading a

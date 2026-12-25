@@ -3,7 +3,7 @@
 
 use super::Child;
 use crate::child::drop_teardown::Torn;
-use crate::child::owned::teardown::Disposition;
+use crate::child::owned::teardown::{Disposition, LET_GO};
 use crate::child::refused_commit;
 use crate::child::suspended::platform::{release, resolve, spawn_held, ExecWait, Hold};
 use crate::child::suspended::{exec_outcome, resume_failed, spawn_frozen, ResumeFailure};
@@ -250,10 +250,12 @@ async fn program_started(mut wait: ExecWait) -> Result<(), ResumeFailure> {
     }
 }
 
-/// No failure to warn of here: the teardown still makes its own warn, though not of every failure.
+/// The failure is the teardown's report. The resume's own cause is not in it: the call that would have
+/// returned it was dropped.
 impl HopValue for Torn {
-    fn into_failure(self) -> (Option<Error>, impl Send + 'static) {
-        (None, self)
+    fn into_failure(self) -> (Option<String>, impl Send + 'static) {
+        let placed = if self.unreaped.is_some() { LET_GO } else { "" };
+        (self.report.as_ref().map(|report| format!("{report}{placed}")), self)
     }
 }
 

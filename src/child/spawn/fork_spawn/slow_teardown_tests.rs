@@ -61,8 +61,7 @@ fn dead_child() -> (
                         ..SpawnPolicy::SYNC
                     },
                     elevation: None,
-                    placement: None,
-                    refusing_placement: false,
+                    prepared: &mut crate::containment::cgroup::test_support::prepared(None, None),
                 },
                 lock,
             );

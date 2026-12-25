@@ -582,22 +582,29 @@ pub(crate) fn tear_down_holding<R>(
     release: R,
     disposition: crate::child::owned::teardown::Disposition,
 ) -> (crate::error::ChildFate, HandedBack<R>) {
-    let (fate, _, handed_back) = tear_down_holding_failures(child, release, disposition);
+    let (fate, _, _, handed_back) = tear_down_holding_parts(child, release, disposition);
     (fate, handed_back)
 }
 
-/// [`tear_down_holding`], and the failures of the teardown too (the `cleanup` of a failed run's error).
-pub(crate) fn tear_down_holding_failures<R>(
+/// [`tear_down_holding`], with the teardown's failures and its `detail`, as a failed run's error has them.
+pub(crate) fn tear_down_holding_parts<R>(
     child: crate::Child,
     release: R,
     disposition: crate::child::owned::teardown::Disposition,
-) -> (crate::error::ChildFate, Option<crate::error::Failures>, HandedBack<R>) {
+) -> (
+    crate::error::ChildFate,
+    Option<crate::error::Failures>,
+    Option<String>,
+    HandedBack<R>,
+) {
     let crate::child::drop_teardown::Torn {
         fate,
         unreaped,
         cleanup,
+        detail,
+        ..
     } = child.tear_down_or_hand_back(crate::containment::dispatch::TeardownCaller::FailedRun, disposition);
-    (fate, cleanup, HandedBack::new(release, unreaped))
+    (fate, cleanup, detail, HandedBack::new(release, unreaped))
 }
 
 /// The cause, fate and [`HandedBack`] child (none if the spawn handed none back) inside an error a
@@ -625,7 +632,6 @@ pub(crate) fn cleanup_of(error: &crate::error::Error) -> crate::error::Failures 
 
 /// What the failed spawn did with its child, beyond the fate: the `detail` of the `MayHaveStarted`
 /// `error`, which must have one.
-#[cfg(unix)]
 #[track_caller]
 pub(crate) fn detail_of(error: &crate::error::Error) -> String {
     let crate::error::Error::MayHaveStarted { detail, .. } = error else {
@@ -652,24 +658,31 @@ pub(crate) fn expect_handed_back<R>(
 }
 
 /// `tear_down_held` (the sync spawn's teardown of the child it holds after the clone) with the
-/// diagnosis `why`, its handed-back child in a [`HandedBack`] with `release`. The child has a pid.
-/// The first answer is what the teardown did with a front, the `detail` of the spawn's error.
+/// diagnosis `why`, as the error of the spawn it failed has it: the `detail`, the fate, and the handed-back
+/// child in a [`HandedBack`] with `release`. The child has a pid.
 #[cfg(target_os = "linux")]
 pub(crate) fn tear_down_held_holding<R>(
     child: crate::child::owned::OwnedChild,
     id: Option<crate::identity::ProcessId>,
-    subtree: Option<&crate::containment::cgroup::Subtree>,
+    reach: crate::containment::mechanism::FrontReach,
     why: &mut crate::child::spawn::Diagnosis,
     release: R,
 ) -> (Option<String>, crate::error::ChildFate, HandedBack<R>) {
     let how = crate::child::spawn::held_teardown::HeldTeardown {
         id,
-        reach: subtree.map(|subtree| subtree as &dyn crate::child::owned::teardown::Reach),
+        reach,
         disposition: crate::child::owned::teardown::Disposition::HandBack,
         policy: crate::child::spawn::policy::SpawnPolicy::SYNC,
     };
-    let (detail, torn) = crate::child::spawn::held_teardown::tear_down_held(child, how, why);
-    (detail, torn.fate, HandedBack::new(release, torn.unreaped))
+    let torn = crate::child::spawn::held_teardown::tear_down_held(child, how, why);
+    let cause = crate::error::Error::Io(std::io::Error::other("the spawn's own failure"));
+    let error = crate::error::Error::from(crate::child::spawn::failure::failed_after_steps(cause, None, torn));
+    let crate::error::Error::MayHaveStarted { detail, .. } = &error else {
+        panic!("expected MayHaveStarted, got {error:?}");
+    };
+    let detail = detail.clone();
+    let (_, fate, handed_back) = expect_may_have_started_parts(error, release);
+    (detail, fate, handed_back)
 }
 
 #[cfg(unix)]

@@ -379,6 +379,7 @@ struct FailedResume {
     /// The resume's failure, checked to be the error's cause.
     cause: std::sync::Arc<Error>,
     cleanup: Option<crate::error::Failures>,
+    detail: Option<String>,
     fate: ChildFate,
     /// How many kills the root was sent by its handle.
     by_handle: u32,
@@ -401,6 +402,7 @@ fn fail_the_resume(cmd: &mut crate::Command, watch: ChildWatch, which: &str) -> 
         cleanup,
         fate,
         unreaped,
+        detail,
         ..
     } = error
     else {
@@ -416,6 +418,7 @@ fn fail_the_resume(cmd: &mut crate::Command, watch: ChildWatch, which: &str) -> 
     FailedResume {
         cause: source,
         cleanup,
+        detail,
         fate,
         by_handle: by_handle.count(),
         child: watch.into_child(),
@@ -444,13 +447,13 @@ fn a_child_whose_resume_failed_is_killed_once_by_its_job() {
 }
 
 /// A child whose resume failed and whose job refused the kill is ended by the job's close: its handle
-/// sends it nothing, and it is killed and not waited for. The refusal is in the error's `cleanup`; the
-/// spawn's one warn says that the close ends the child, and does not repeat the refusal.
+/// sends it nothing, and it is killed and not waited for. The refusal is in the error's `cleanup`, and
+/// its `detail` says that the close ends the child. Nothing is warned of.
 ///
 /// The test resumes the child after the spawn, so one the close did not end writes its marker and exits.
 ///
 /// Mutants: the root is killed by its handle too; the job stays open; the refusal is left out of
-/// `cleanup`; it is warned of too.
+/// `cleanup`; it is warned of too; the `detail` is left out.
 #[skuld::test]
 fn a_child_whose_resume_failed_and_whose_job_kill_is_refused_is_ended_by_its_jobs_close() {
     crate::log_capture::install();
@@ -490,11 +493,14 @@ fn a_child_whose_resume_failed_and_whose_job_kill_is_refused_is_ended_by_its_job
             "raw {raw}: {cleanup:?}"
         );
         assert_eq!(
+            failed.detail,
+            Some(format!("the job's close ends child {pid}")),
+            "raw {raw}"
+        );
+        assert_eq!(
             crate::log_capture::warns_since(mark, ""),
-            [format!(
-                "teardown after a failed spawn: the job's close ends child {pid}"
-            )],
-            "raw {raw}: the one warn, without the refusal the error holds"
+            Vec::<String>::new(),
+            "raw {raw}: the error holds it all"
         );
     }
 }
@@ -527,6 +533,7 @@ fn a_child_whose_resume_failed_and_that_has_no_job_is_killed_by_its_handle() {
             fate,
             by_handle,
             child,
+            ..
         } = fail_the_resume(&mut cmd, watch, &format!("raw {raw}"));
 
         assert_eq!(by_handle, 1, "raw {raw}: nothing else kills the child");

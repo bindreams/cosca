@@ -491,9 +491,12 @@ fn cgroup_not_killed(front: Front, pid: impl Into<Option<u32>>) -> Unreached {
     Unreached {
         front,
         pid: pid.into(),
-        reason: Reason::words("its cgroup was not killed"),
+        reason: Reason::words(CGROUP_NOT_KILLED),
     }
 }
+
+/// Why a front was not killed when its cgroup's kill failed.
+pub(crate) const CGROUP_NOT_KILLED: &str = "its cgroup was not killed";
 
 /// Why a cgroup kill is not shown to have reached the live `front` `pid`.
 #[derive(Debug)]
@@ -514,16 +517,6 @@ impl Unreached {
             None => self.reason,
         };
         refused(self.front, self.pid, Act::Kill, Some(reason))
-    }
-
-    /// The reason in words, with its cause, for a caller that names the front itself (a drop's warn).
-    #[cfg(unix)]
-    pub(crate) fn why(&self) -> String {
-        let Reason { words, cause } = &self.reason;
-        match cause {
-            Some(cause) => format!("{words} ({})", crate::error::Report(&**cause)),
-            None => words.clone(),
-        }
     }
 }
 
@@ -613,21 +606,28 @@ pub(crate) fn describe(front: Front, pid: impl Into<Option<u32>>) -> String {
     let subject = pid
         .into()
         .map_or_else(|| "the spawned child".to_owned(), |pid| format!("pid {pid}"));
+    format!("{subject} is {}", what_it_is(front))
+}
+
+/// What a front is, after "is", and why it is sent no signal.
+pub(crate) fn what_it_is(front: Front) -> String {
+    let name = front.name();
     if front.may_be_the_program() {
         format!(
-            "{subject} is what {name} left this process tracking: {name} itself, which runs as this user and \
-             outlives the elevated program it launched, so a kill would orphan the program, or, with direct exec, \
-             the root program itself, whose kill is refused",
-            name = front.name()
+            "what {name} left this process tracking: {name} itself, which runs as this user and outlives the \
+             elevated program it launched, so a kill would orphan the program, or, with direct exec, the root \
+             program itself, whose kill is refused"
         )
     } else {
         format!(
-            "{subject} is {name}, which runs as this user and outlives the elevated program it launched, so a signal \
-             would end {name} and orphan the program",
-            name = front.name()
+            "{name}, which runs as this user and outlives the elevated program it launched, so a signal would end \
+             {name} and orphan the program"
         )
     }
 }
+
+/// What is said of a front in place of a kill. A kill of its cgroup may have been sent, or may be yet.
+pub(crate) const SENT_NO_KILL: &str = "it was sent no kill of its own";
 
 /// What a refusal says was not sent.
 #[derive(Clone, Copy)]
@@ -638,10 +638,10 @@ enum Act {
 
 fn refused(front: Front, pid: impl Into<Option<u32>>, signal: Act, why: Option<Reason>) -> Error {
     let what = match signal {
-        Act::Kill => "no kill",
-        Act::Signal => "no signal",
+        Act::Kill => SENT_NO_KILL,
+        Act::Signal => "no signal was sent",
     };
-    let mut detail = format!("{}; {what} was sent.", describe(front, pid));
+    let mut detail = format!("{}; {what}.", describe(front, pid));
     // Only Linux has a cgroup to reach the program through; osascript runs on macOS.
     if matches!(signal, Act::Kill) && !matches!(front, Front::Osascript) {
         detail.push_str(" Only a cgroup (Linux containment) that holds it reaches the program.");
