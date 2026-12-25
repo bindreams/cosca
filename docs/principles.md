@@ -345,8 +345,6 @@ offers by default, or fails the spawn before the program runs: it never falls ba
 (`ContainMode::Strongest`; on Windows a Job Object, always offered). A spawn under a contained root
 that marks its descendants (`Nesting::Mark`) gets no container of its own: it is
 `Containment::Delegated`, except a `ContainMode::Session` spawn on Unix, which is a root of its own.
-Every contained spawn in between passes the mark on, whatever its environment calls do, unless it asks
-for `Nesting::Opaque`; an uncontained one passes on what its environment calls leave.
 The fallback is the opt-in,
 `contain_with(ContainMode::BestEffort)`: the strongest that sets up, else the next one down, with
 a `warn` for each fallback. Don't forbid what advanced users legitimately need; document exactly what

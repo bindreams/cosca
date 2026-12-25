@@ -217,8 +217,7 @@ impl fmt::Display for Containment {
 /// descendants (see [`Nesting`]): that spawn is [`Containment::Delegated`], except a
 /// [`Session`](ContainMode::Session) spawn on Unix, which is a root of its own. A `Delegated` spawn gets
 /// no container of its own and owns no tree, and [`Child::containment`](crate::Child::containment)
-/// reports it. An uncontained spawn in between that clears its environment ends the marking:
-/// a contained spawn below it is a root.
+/// reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ContainMode {

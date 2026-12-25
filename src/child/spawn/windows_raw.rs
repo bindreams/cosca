@@ -338,8 +338,7 @@ pub(crate) fn spawn_env_with(
 }
 
 /// `cmd`'s [`SpawnEnv`], where `inherited` is this process's environment block as the spawn read it. The
-/// containment marker decision is made here, early, so the image is resolved against the final
-/// environment, marker included.
+/// marker is applied here, so the image is resolved against the final environment, marker included.
 fn spawn_env_over(
     cmd: &Command,
     inherited: Vec<u16>,

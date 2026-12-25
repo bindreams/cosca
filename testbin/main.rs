@@ -1,9 +1,10 @@
 //! Test-only helper spawned by the crate's integration tests. std-only, with
 //! exceptions that use the `cosca` crate: the `report-nested-kill-tree` mode, to exercise
-//! the real nested-member `kill_tree` path, the `nested-chain*` modes, `spawn-dump-env-block` and `spawn-with-null-std`, to
-//! see what a Windows child is handed, the frozen-spawn modes of `frozen.rs`, and the measurement
-//! modes (`handles-probe`, `std-loads`, `std-loads-dup`). Behavior is selected by [`TESTBIN_MODE_ENV`]
-//! when set, else by argv[1]; the variable keeps the mode when a test shifts argv (`dump-argv`).
+//! the real nested-member `kill_tree` path, the `nested-chain*` modes, to exercise the marker below a
+//! nested spawn, `spawn-dump-env-block` and `spawn-with-null-std`, to see what a Windows child is handed,
+//! the frozen-spawn modes of `frozen.rs`, and the measurement modes (`handles-probe`, `std-loads`,
+//! `std-loads-dup`). Behavior is selected by [`TESTBIN_MODE_ENV`] when set, else by argv[1]; the variable
+//! keeps the mode when a test shifts argv (`dump-argv`).
 
 #[cfg(target_os = "macos")]
 use std::io::BufRead;

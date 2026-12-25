@@ -1,5 +1,3 @@
-//! The builder of the commands a mode starts other modes of this binary with.
-
 /// A windowless command running `mode extra...` of this binary.
 pub fn mode_command(mode: &str, extra: &[&str]) -> cosca::Command {
     let exe = std::env::current_exe().expect("own path");
