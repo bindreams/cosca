@@ -17,7 +17,7 @@ const INHERITED: [(&str, &str); 4] = [("Path", "inh"), ("SS", "inh"), ("Foo", "i
 
 #[cfg(windows)]
 /// This process's `PROCESSOR_ARCHITECTURE` entry. A test that compares a block states it, since Windows on
-/// Arm adds it in front of a block that lacks it.
+/// Arm adds it to a block that lacks it.
 fn processor_architecture() -> String {
     format!(
         "PROCESSOR_ARCHITECTURE={}",
@@ -81,6 +81,7 @@ fn a_child_gets_the_inherited_environment_with_the_calls_applied() {
     let root = format!("SystemRoot={}", std::env::var("SystemRoot").expect("SystemRoot"));
     let set_root = format!("set:{root}");
     let arch = processor_architecture();
+    let set_arch = format!("set:{arch}");
     let (root, arch) = (root.as_str(), arch.as_str());
     // The intermediate's environment has no marker, so a contained child is a root and gets it.
     let marker = "__COSCA_GROUP_ROOT=1";
@@ -103,9 +104,9 @@ fn a_child_gets_the_inherited_environment_with_the_calls_applied() {
         ),
         (
             vec![
-                "clear", &set_root, "set:a=1", "remove:A", "set:A=2", "set:ß=x", "set:SS=y",
+                "clear", &set_root, &set_arch, "set:a=1", "remove:A", "set:A=2", "set:ß=x", "set:SS=y",
             ],
-            vec!["A=2", "SS=y", root, marker, "ß=x"],
+            vec!["A=2", arch, "SS=y", root, marker, "ß=x"],
         ),
     ];
     for contain in [false, true] {
@@ -136,8 +137,9 @@ fn with_no_ops_a_child_gets_the_parent_block_verbatim() {
 }
 
 #[cfg(windows)]
-/// `entries` as a child receives them from the OS. On ARM64 Windows the OS prepends
-/// `PROCESSOR_ARCHITECTURE=ARM64` to a child's block that lacks it; on x64 it adds nothing.
+/// `entries` as a child receives them from the OS. On ARM64 Windows the OS adds
+/// `PROCESSOR_ARCHITECTURE=ARM64` to a child's block that lacks it, before the first entry that sorts after
+/// it: at the front of every block compared here without one. On x64 it adds nothing.
 fn as_the_os_delivers(entries: &[&str]) -> Vec<OsString> {
     let mut want: Vec<OsString> = entries.iter().map(OsString::from).collect();
     let has_arch = entries
