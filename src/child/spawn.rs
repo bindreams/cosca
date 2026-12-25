@@ -87,7 +87,7 @@ fn spawn_over(
     // nesting marker, the `PATH` searched and the child's environment are all made from this reading,
     // so another thread's `set_var` is either wholly in it or wholly absent.
     #[cfg(unix)]
-    let inherited: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
+    let inherited = crate::Env::from_process().not_started()?;
     // Elevation runs BEFORE spawn_unelevated's std::mem::take(cmd.fds_mut()), so the
     // effect layers see/modify cmd's descriptors while they are still there (the honest Windows
     // reject gate and the POSIX derived-command build both depend on it).
@@ -102,7 +102,7 @@ fn spawn_over(
                 mut derived,
                 password_write,
                 backend_path,
-            } = crate::elevation::posix::rewrite(cmd, crate::lookup::env::path_of(&inherited)).not_started()?;
+            } = crate::elevation::posix::rewrite(cmd, inherited.get("PATH")).not_started()?;
             // A failure from here is marked as a front's by `spawn_unelevated`, from the report the
             // derived command carries, and by `finish_elevated`, from the report the child carries.
             // The derived program IS the backend; remap an exec failure to
@@ -200,7 +200,7 @@ pub(crate) fn spawn_unelevated(
     kill_on_drop: bool,
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
-    #[cfg(unix)] inherited: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    #[cfg(unix)] inherited: crate::Env,
     #[cfg(windows)] env: &windows_raw::SpawnEnv,
 ) -> Result<Child, SpawnFailure> {
     // Read now: a failed spawn's teardown needs the front before a `Child` exists.
@@ -241,7 +241,7 @@ pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
         policy,
         elevation,
         crate::identity::spawn_kernel(kernel),
-        std::env::vars_os().collect(),
+        crate::Env::from_process().not_started()?,
         fork_spawn::Held,
     )
 }
@@ -305,7 +305,7 @@ fn spawn_reported<S: Start>(
     policy: SpawnPolicy,
     elevation: Option<crate::elevation::ElevationReport>,
     kernel: crate::identity::SpawnKernel,
-    #[cfg(unix)] inherited: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    #[cfg(unix)] inherited: crate::Env,
     #[cfg(windows)] env: &windows_raw::SpawnEnv,
     start: S,
 ) -> Result<(Child, S::Hold), SpawnFailure> {
@@ -450,7 +450,7 @@ fn spawn_reported<S: Start>(
             .map_err(crate::containment::cgroup::CheckFailure::into_error)
             .not_started()?;
         }
-        let program = program::Program::of(&exec, env).not_started()?;
+        let program = program::Program::of(&exec, &env).not_started()?;
 
         let guard = spawn_lock();
         let refusing_placement = prepared.refuses_failed_placement();
@@ -470,7 +470,7 @@ fn spawn_reported<S: Start>(
         let prepared = crate::containment::prepare(
             &mut std_cmd,
             &cmd.contain_request(),
-            env.reading.marker_present,
+            env.marker_present,
             cmd.flags_request(),
             &reserved,
             cmd.fd_marker_suppressed(),
@@ -1007,9 +1007,8 @@ pub(crate) fn spawn_lock_held_by_this_thread() -> bool {
     SPAWN_LOCK_HELD_BY_THIS_THREAD.with(|f| f.get())
 }
 
-/// Windows: the `std::process::Command` of `cmd`. `env` is the spawn's one reading of this process's
-/// environment, which gives the command the child's (`SpawnEnv::apply_to_std`) and its directory,
-/// `current_dir` completed.
+/// Windows: the `std::process::Command` of `cmd`. From `env`, the spawn's one reading of this process, it
+/// takes what `SpawnEnv::apply_to_std` says and the completed `current_dir`.
 #[cfg(windows)]
 pub(crate) fn build_std_command(cmd: &Command, env: &windows_raw::SpawnEnv) -> Result<std::process::Command, Error> {
     let invocation = invocation(cmd)?;
@@ -1017,7 +1016,7 @@ pub(crate) fn build_std_command(cmd: &Command, env: &windows_raw::SpawnEnv) -> R
     crate::lookup::windows::Name::new(&invocation.program)?;
     let cwd = cwd_for(&invocation, env)?;
     let mut std_cmd = invocation.std_command();
-    env.apply_to_std(&mut std_cmd);
+    env.apply_to_std(cmd.env_ops(), &mut std_cmd);
     if let Some(dir) = cwd {
         std_cmd.current_dir(dir);
     }
@@ -1027,12 +1026,8 @@ pub(crate) fn build_std_command(cmd: &Command, env: &windows_raw::SpawnEnv) -> R
 /// macOS: the program of `exec` with the environment `env` names, stopped by its exec if `cmd` asks for a
 /// start-suspended child.
 #[cfg(target_os = "macos")]
-fn program_for(
-    cmd: &Command,
-    exec: &program::Exec,
-    env: &[(std::ffi::OsString, std::ffi::OsString)],
-) -> Result<program::Program, Error> {
-    let program = program::Program::of(exec, env.iter().cloned())?;
+fn program_for(cmd: &Command, exec: &program::Exec, env: &crate::Env) -> Result<program::Program, Error> {
+    let program = program::Program::of(exec, env)?;
     if cmd.flags_request().suspended == Some(crate::Suspension::StartSuspended) {
         program.start_suspended()
     } else {
@@ -1254,23 +1249,6 @@ fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsStr) -> Result<In
         raw_args: Some(std::ffi::OsString::from_wide(&rest)),
         cwd: cmd.get_current_dir().map(std::path::Path::to_path_buf),
     })
-}
-
-#[cfg(windows)]
-pub(crate) fn apply_env(std_cmd: &mut std::process::Command, ops: &[EnvOp]) {
-    for op in ops {
-        match op {
-            EnvOp::Set(k, v) => {
-                std_cmd.env(k, v);
-            }
-            EnvOp::Remove(k) => {
-                std_cmd.env_remove(k);
-            }
-            EnvOp::Clear => {
-                std_cmd.env_clear();
-            }
-        }
-    }
 }
 
 /// What [`resolve_stdio`] makes of a spawn's slots.
@@ -2418,7 +2396,6 @@ pub(crate) use batch_gate::reject_batch_path;
 pub(crate) mod fd_map;
 
 // The child's environment, program search and exec arguments, all made in the parent.
-#[cfg(unix)]
 #[path = "spawn/child_env.rs"]
 pub(crate) mod child_env;
 #[cfg(unix)]

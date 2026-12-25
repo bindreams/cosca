@@ -4432,7 +4432,7 @@ fn run_placement_step(procs_fd: std::os::fd::RawFd, refusing: bool) -> crate::ch
 
     let mut cmd = crate::Command::new();
     cmd.executable("/bin/true").arg("true");
-    let program = crate::test_support::program(&cmd, Vec::new());
+    let program = crate::test_support::program(&cmd, &crate::Env::new());
     let _lock = crate::child::spawn::spawn_lock();
     // SAFETY: this thread holds `spawn_lock`, and the step makes raw system calls only and never waits on
     // the parent.
@@ -4596,7 +4596,7 @@ fn a_placement_whose_report_cannot_be_written_ends_the_child() {
     cmd.executable("/bin/sh")
         .args(["sh", "-c", "echo > \"$1\"", "sh"])
         .arg(&marker);
-    let ran = crate::test_support::program(&cmd, Vec::new());
+    let ran = crate::test_support::program(&cmd, &crate::Env::new());
     for refusing in [false, true] {
         let _lock = crate::child::spawn::spawn_lock();
         // The two lowest free numbers, which the core's `pipe2` takes next: the write end gets the second.

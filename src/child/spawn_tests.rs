@@ -604,7 +604,7 @@ fn spawn_unelevated_runs_a_plain_child() {
         SpawnPolicy::SYNC,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         #[cfg(unix)]
-        std::env::vars_os().collect(),
+        crate::Env::from_process().expect("read the environment"),
         #[cfg(windows)]
         &env,
     )

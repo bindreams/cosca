@@ -135,14 +135,11 @@ pub(crate) fn settled(status: &mut crate::child::spawn::fork_exec::Status) -> cr
 /// The exec of `cmd` with exactly the environment `env`, made as a spawn makes it: the program is found over
 /// `env`'s `PATH`.
 #[cfg(unix)]
-pub(crate) fn program(
-    cmd: &crate::Command,
-    env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
-) -> crate::child::spawn::program::Program {
+pub(crate) fn program(cmd: &crate::Command, env: &crate::Env) -> crate::child::spawn::program::Program {
     use crate::child::spawn::{invocation, program::Program};
 
     let exec = invocation(cmd)
-        .and_then(|invocation| invocation.find(&env, cmd.get_on_lookup_error()))
+        .and_then(|invocation| invocation.find(env, cmd.get_on_lookup_error()))
         .expect("the program is found");
     Program::of(&exec, env).expect("no NUL")
 }
@@ -152,7 +149,7 @@ pub(crate) fn program(
 pub(crate) fn program_at(path: &str, argv: &[&str], env: &[(&str, &str)]) -> crate::child::spawn::program::Program {
     let mut cmd = crate::Command::new();
     cmd.executable(path).args(argv);
-    program(&cmd, env.iter().map(|(k, v)| (k.into(), v.into())).collect())
+    program(&cmd, &crate::lookup::env::env_of(env.iter().copied()))
 }
 
 /// [`program_at`] for `path` with no arguments and an empty environment.
