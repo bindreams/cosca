@@ -375,7 +375,9 @@ impl Command {
     /// On Windows a `.bat`/`.cmd` that was found is refused with [`Error::Unsupported`]
     /// (CVE-2024-24576), as is one that only Win32's normalisation exposes, such as
     /// `C:\t\setup.bat.` (trailing dot) and `C:\t\setup.bat ` (one trailing space). One that is
-    /// missing is [`std::io::ErrorKind::NotFound`].
+    /// missing is [`std::io::ErrorKind::NotFound`]. A bare `setup.bat` never finds a script: it is
+    /// searched for as `setup.bat.exe`, so it is `NotFound` even with the script on `PATH`, and the
+    /// error says how to run one.
     ///
     /// [`raw_executable`](Self::raw_executable) is the unresolved alternative; calling either
     /// replaces the other.

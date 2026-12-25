@@ -499,6 +499,54 @@ fn a_missing_batch_is_not_found_unless_the_program_is_exact() {
     }
 }
 
+/// A bare script name is searched for as `name.exe`, so the script on `PATH` is not found and the gate
+/// never sees it: the miss itself carries the gate's advice. A miss of any other name does not.
+///
+/// Mutants: the advice is missing; the advice is given for any miss.
+#[skuld::test]
+fn a_bare_script_name_is_not_found_and_the_error_advises_cmd() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for script in ["cosca-gate-probe.bat", "cosca-gate-probe.cmd"] {
+        std::fs::write(dir.path().join(script), b"@echo off\r\n").expect(script);
+    }
+    let names = [
+        "cosca-gate-probe.bat",
+        "cosca-gate-probe.CMD",
+        // Trimmed by Win32 to a script's name, as the gate reads it.
+        "cosca-gate-probe.cmd.",
+    ];
+    let miss = |program: &str| format!("could not resolve executable: {program}");
+    let advised = |program: &str| {
+        format!(
+            "{}: a bare name never finds a script; cmd.exe batch escaping is not implemented (CVE-2024-24576); \
+             run it through cmd.exe yourself — .executable(\"cmd.exe\") plus a .commandline() you have escaped \
+             for cmd.exe",
+            miss(program)
+        )
+    };
+    let located = dir.path().join("missing.bat");
+    let located = located.to_str().expect("a UTF-8 temp directory");
+    let rows = names.map(|name| (name, advised(name))).into_iter().chain([
+        ("cosca-gate-probe.txt", miss("cosca-gate-probe.txt")),
+        ("cosca-gate-probe.batch", miss("cosca-gate-probe.batch")),
+        // Not searched for, so nothing about a bare name applies.
+        (located, miss(located)),
+    ]);
+    for (program, want) in rows {
+        let mut by_argv = crate::test_child::command(Console::Hidden);
+        by_argv.args([program]);
+        let mut by_executable = crate::test_child::command(Console::Hidden);
+        by_executable.executable(program).args(["ordinary.exe"]);
+        for (via, mut c) in [("argv[0]", by_argv), ("executable()", by_executable)] {
+            c.env("PATH", dir.path());
+            let what = format!("{via} {program:?}");
+            let refused = spawn_refusal(&what, &mut c);
+            let e = expect_io(&refused, std::io::ErrorKind::NotFound, &what);
+            assert_eq!(e.to_string(), want, "{what}");
+        }
+    }
+}
+
 /// A bare `tool.bat` is searched for as `tool.bat.exe`, which is no batch file.
 ///
 /// Mutant: the gate judges the token.

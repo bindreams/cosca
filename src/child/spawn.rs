@@ -1920,7 +1920,7 @@ pub(crate) mod fault {
 #[path = "spawn/batch_gate.rs"]
 mod batch_gate;
 #[cfg(windows)]
-pub(crate) use batch_gate::{batch_refusal, is_batch_name, reject_batch_path};
+pub(crate) use batch_gate::{batch_refusal, is_batch_name, reject_batch_path, BATCH};
 
 // cosca-owned fd mapping (replaces `command-fds` — see the module docs).
 #[cfg(unix)]

@@ -29,14 +29,16 @@ pub(crate) fn is_batch_name(name: &str) -> bool {
     name.ends_with(".bat") || name.ends_with(".cmd")
 }
 
+/// Why no batch file is run, and how to run one.
+pub(crate) const BATCH: &str = "cmd.exe batch escaping is not implemented (CVE-2024-24576); run it through \
+    cmd.exe yourself — .executable(\"cmd.exe\") plus a .commandline() you have escaped for cmd.exe";
+
 /// The refusal of `program` as a batch file.
 pub(crate) fn batch_refusal(program: &Path) -> Error {
     Error::Unsupported {
         op: format!("running {}", program.display()),
         platform: "windows",
-        detail: "cmd.exe batch escaping is not implemented (CVE-2024-24576); run it through cmd.exe yourself — \
-                 .executable(\"cmd.exe\") plus a .commandline() you have escaped for cmd.exe"
-            .into(),
+        detail: BATCH.into(),
         source: None,
     }
 }

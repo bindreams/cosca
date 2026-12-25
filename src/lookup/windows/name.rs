@@ -39,7 +39,7 @@ impl Name {
         &self.path
     }
 
-    pub(super) fn kind(&self) -> NameKind {
+    pub(crate) fn kind(&self) -> NameKind {
         name_kind(&self.path)
     }
 }

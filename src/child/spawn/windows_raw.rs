@@ -71,8 +71,8 @@ use crate::child::owned::OwnedChild;
 use crate::child::spawn::held_teardown::tear_down_after_failed_windows_attach;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::{
-    attach_or_fault, child_env, null_end, reject_batch_path, resolve_identity, resolve_stdio, spawn_lock, ChildEnd,
-    Classify, ResolvedStdioEnds, SpawnFailure,
+    attach_or_fault, child_env, is_batch_name, null_end, reject_batch_path, resolve_identity, resolve_stdio,
+    spawn_lock, ChildEnd, Classify, ResolvedStdioEnds, SpawnFailure, BATCH,
 };
 use crate::child::Child;
 use crate::command::{Arguments, Command, ExecutableSpec};
@@ -81,6 +81,7 @@ use crate::lookup::env::{debug_assert_no_nul_wide, ensure_no_nul_wide, read_bloc
 use crate::lookup::windows::{
     api_string, complete_base, exact_in, find_in, windows_system_dirs, Completed, DriveDirs, DriveProbes, Found, Name,
 };
+use crate::lookup::NameKind;
 use crate::os_process::windows::WindowsProcess;
 use crate::stdio::{Fd, ResolvedStdio};
 
@@ -473,7 +474,8 @@ fn no_program(cmd: &Command) -> Error {
 }
 
 /// [`find_in`] of a `Search` program of `cmd`, in the child's environment, from the directory the
-/// child runs in: a miss is the spawn's `NotFound`.
+/// child runs in: a miss is the spawn's `NotFound`. A bare batch name is searched for with `.exe`
+/// appended, so the gate never sees a script of that name, and the miss carries its advice.
 fn search(program: &Path, cmd: &Command, env: &SpawnEnv) -> Result<Found, Error> {
     // Judged before the directory is asked for.
     let name = Name::new(program.as_os_str())?;
@@ -486,8 +488,12 @@ fn search(program: &Path, cmd: &Command, env: &SpawnEnv) -> Result<Found, Error>
         &windows_system_dirs,
     )?
     .ok_or_else(|| {
+        let mut message = format!("could not resolve executable: {}", program.display());
+        if name.kind() == NameKind::Bare && is_batch_name(&program.to_string_lossy()) {
+            message = format!("{message}: a bare name never finds a script; {BATCH}");
+        }
         Error::Io(crate::error::io_context(
-            format!("could not resolve executable: {}", program.display()),
+            message,
             std::io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND.0 as i32),
         ))
     })
