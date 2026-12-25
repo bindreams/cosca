@@ -47,7 +47,7 @@ fn the_mode_is_restored_when_f_panics() {
     set_thread_mode(0);
 }
 
-/// The error mode a child starts with is the one a plain `std` spawn gives it, on both routes: the
+/// The error mode a child starts with is the one a plain `std` spawn gives it: the
 /// guard changes the calling thread's mode only, so the mode the child derives from its parent does
 /// not move. The `error-mode` testbin exits with its own process mode and main-thread mode.
 ///
@@ -71,29 +71,14 @@ fn a_child_starts_with_the_error_mode_a_plain_spawn_gives_it() {
     .code()
     .expect("the baseline exits with a code");
 
-    let mut raw = crate::test_child::command(crate::test_child::Console::Hidden);
-    raw.executable(&testbin).args(["cosca_testbin", "error-mode"]);
-    let raw = raw
-        .spawn()
-        .expect("spawn on the raw route")
-        .wait()
-        .expect("wait")
-        .code();
-
-    let mut std_route = crate::test_child::command(crate::test_child::Console::Hidden);
-    std_route.args([testbin.as_os_str(), "error-mode".as_ref()]);
-    let std_route = std_route
-        .spawn()
-        .expect("spawn on the std route")
-        .wait()
-        .expect("wait")
-        .code();
+    let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
+    cmd.args([testbin.as_os_str(), "error-mode".as_ref()]);
+    let got = cmd.spawn().expect("spawn").wait().expect("wait").code();
 
     // SAFETY: plain process-state call.
     unsafe { SetErrorMode(process_before) };
 
-    assert_eq!(raw, Some(baseline), "raw route vs a plain std spawn");
-    assert_eq!(std_route, Some(baseline), "std route vs a plain std spawn");
+    assert_eq!(got, Some(baseline), "cosca's spawn vs a plain std spawn");
 }
 
 /// A failed `GetExitCodeProcess` reports the plain Win32 code. A null handle is a real

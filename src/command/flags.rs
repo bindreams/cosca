@@ -3,12 +3,9 @@
 //!
 //! # What the composed word is, and is not
 //!
-//! `windows_spawn` returns **what cosca supplies** for a given backend — never what
-//! `CreateProcessW` receives. On the std backend those differ: std stores the word verbatim and
-//! then ORs `CREATE_UNICODE_ENVIRONMENT` into it at spawn, plus `EXTENDED_STARTUPINFO_PRESENT`
-//! when it holds a proc-thread attribute list. No predicate may read the returned word as a fact
-//! about the child, with one argued exception: `ConsoleFacts::of` reads only four bits that
-//! std neither adds nor removes.
+//! `windows_spawn` returns the whole word `CreateProcessW` receives. It says what cosca asked for: no
+//! predicate may read it as a fact about the child, with one argued exception: `ConsoleFacts::of`
+//! reads the four bits that settle its console.
 //!
 //! # What the flags settle about the child's console
 //!
@@ -41,7 +38,7 @@ use windows::Win32::System::Threading::{
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct FlagsRequest {
     /// "Do not put a console window on the user's screen" — the one portable intent. Lowered to
-    /// a creation flag on the ordinary Windows backends, to a show-command on the consent-prompt
+    /// a creation flag on an ordinary Windows spawn, to a show-command on the consent-prompt
     /// elevation launch, and to nothing at all on Unix.
     pub no_window: bool,
     #[cfg(windows)]
@@ -66,21 +63,11 @@ pub(crate) struct FlagsRequest {
     pub raw: u32,
 }
 
-/// Which Windows spawn mechanism the word is being composed for. The raw `CreateProcessW`
-/// backend needs two structural bits it cannot spawn without; std supplies its own.
-#[cfg(windows)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SpawnBackend {
-    Std,
-    Raw,
-}
-
 /// Everything cosca decided about a Windows spawn before it happens.
 #[cfg(windows)]
 #[derive(Debug)]
 pub(crate) struct WindowsSpawn {
-    /// The complete word cosca supplies to the backend — see the module doc for why that is not
-    /// the word the OS receives.
+    /// The complete word.
     pub creation_flags: u32,
 }
 
@@ -132,14 +119,13 @@ fn reserved_table() -> [Reserved; 10] {
         Reserved {
             bit: CREATE_UNICODE_ENVIRONMENT.0,
             name: "CREATE_UNICODE_ENVIRONMENT",
-            remedy: "no replacement: both backends supply it structurally — the raw one always \
-                     builds a UTF-16 environment block, and std ORs the bit in regardless of what \
-                     it was given",
+            remedy: "no replacement: the environment block cosca hands the child is always UTF-16, and \
+                     this bit says so",
         },
         Reserved {
             bit: EXTENDED_STARTUPINFO_PRESENT.0,
             name: "EXTENDED_STARTUPINFO_PRESENT",
-            remedy: "no replacement: it announces a structure only the spawn backend can supply",
+            remedy: "no replacement: it announces a structure only cosca can supply",
         },
         Reserved {
             bit: CREATE_BREAKAWAY_FROM_JOB.0,
@@ -163,8 +149,7 @@ fn reserved_bits_in(raw: u32) -> Vec<Reserved> {
     hits
 }
 
-/// Compose the `dwCreationFlags` word cosca supplies to `backend` for this spawn, and refuse the
-/// combinations cosca cannot honour.
+/// Compose the `dwCreationFlags` word for this spawn, and refuse the combinations cosca cannot honour.
 ///
 /// Pure: `contain`, `flags` and `is_root` are all recorded state, so the verdict never depends on
 /// process state that could change between the reading and the spawn. Every rule that *does* need
@@ -174,7 +159,6 @@ pub(crate) fn windows_spawn(
     contain: &ContainRequest,
     flags: FlagsRequest,
     is_root: bool,
-    backend: SpawnBackend,
 ) -> Result<WindowsSpawn, Error> {
     let offending = reserved_bits_in(flags.raw);
     if !offending.is_empty() {
@@ -223,7 +207,8 @@ pub(crate) fn windows_spawn(
     }
 
     let setup = crate::containment::dispatch::windows_contain_setup(contain, is_root);
-    let mut creation_flags = flags.raw;
+    // A Windows spawn builds a UTF-16 environment block and a `STARTUPINFOEXW`, always.
+    let mut creation_flags = flags.raw | CREATE_UNICODE_ENVIRONMENT.0 | EXTENDED_STARTUPINFO_PRESENT.0;
     // Containment's mechanisms do not read this bit.
     if flags.process_group.unwrap_or(setup.default_group) {
         creation_flags |= CREATE_NEW_PROCESS_GROUP.0;
@@ -245,9 +230,6 @@ pub(crate) fn windows_spawn(
     }
     if setup.suspend_root || flags.suspended.is_some() {
         creation_flags |= CREATE_SUSPENDED.0;
-    }
-    if backend == SpawnBackend::Raw {
-        creation_flags |= CREATE_UNICODE_ENVIRONMENT.0 | EXTENDED_STARTUPINFO_PRESENT.0;
     }
     Ok(WindowsSpawn { creation_flags })
 }
@@ -271,7 +253,7 @@ pub(crate) fn windows_spawn(
 /// access-denied rather than file-not-found. So a genuine "no such program" is masked, and the
 /// detail says what was measured and stops there.
 ///
-/// `err` carries the bare Win32 code, whichever backend spawned.
+/// `err` carries the bare Win32 code.
 #[cfg(windows)]
 pub(crate) fn classify_spawn_denial(
     err: Error,
@@ -306,8 +288,7 @@ pub(crate) fn classify_spawn_denial(
     }
 }
 
-/// The one impure adapter, called at the Windows spawn syscalls and nowhere else, so no spawn
-/// path grows a probe call of its own.
+/// The one impure adapter, called at the Windows spawn syscall and nowhere else.
 ///
 /// The probe therefore runs on every failed Windows spawn syscall, not only breakaway ones. That
 /// is deliberate: two syscalls on an already-failing spawn are irrelevant, and gating the probe

@@ -1,5 +1,5 @@
 //! The `dump-env-block` and `spawn-dump-env-block` modes: the environment block a child receives
-//! from each Windows backend, byte for byte. Also `with-env-block`, which runs any mode in a block
+//! from cosca on Windows, byte for byte. Also `with-env-block`, which runs any mode in a block
 //! given entry by entry, `env-set-probe`, which records what `SetEnvironmentVariableW` does to
 //! such a block, `spawn-consent-with-block`, which starts `consent-spawn` in a given block, and
 //! `try-cwd`, which reports what `CreateProcessW` does with a given `lpCurrentDirectory`.
@@ -44,17 +44,11 @@ fn block_units() -> Vec<u16> {
     units
 }
 
-/// Spawn `dump-env-block` through cosca's `backend` (`raw` or `std`) after replaying `ops`, and
-/// relay its output. An op is `set:KEY=VAL`, `remove:KEY`, `clear`, or `contain`.
-pub fn spawn(backend: &str, ops: &[String]) {
+/// Spawn `dump-env-block` through cosca after replaying `ops`, and relay its output. An op is `set:KEY=VAL`, `remove:KEY`, `clear`, or `contain`.
+pub fn spawn(ops: &[String]) {
     let exe = std::env::current_exe().expect("current_exe");
     let mut cmd = cosca::Command::new();
-    match backend {
-        // `executable()` always routes to the raw `CreateProcessW` backend.
-        "raw" => cmd.executable(&exe).commandline("cosca_testbin dump-env-block"),
-        "std" => cmd.arg(&exe).arg("dump-env-block"),
-        other => panic!("unknown backend {other:?}"),
-    };
+    cmd.arg(&exe).arg("dump-env-block");
     for op in ops {
         if op == "contain" {
             cmd.contain();
@@ -77,10 +71,10 @@ pub fn spawn(backend: &str, ops: &[String]) {
     crate::quiet_io::put_stdout(&out.stdout, "spawn-dump-env-block: write stdout");
 }
 
-/// Run `spawn-dump-env-block <dump_args>` in a child whose environment block is exactly `entries`,
-/// in order, and relay its exit code. `dump_args` is the backend and any ops, space-separated.
-pub fn spawn_with_block(dump_args: &str, entries: &[String]) {
-    let code = create_with_block(entries, &format!("spawn-dump-env-block {dump_args}"), None).expect("CreateProcessW");
+/// Run `spawn-dump-env-block <ops>` in a child whose environment block is exactly `entries`,
+/// in order, and relay its exit code. `ops` are space-separated.
+pub fn spawn_with_block(ops: &str, entries: &[String]) {
+    let code = create_with_block(entries, &format!("spawn-dump-env-block {ops}"), None).expect("CreateProcessW");
     std::process::exit(code as i32);
 }
 

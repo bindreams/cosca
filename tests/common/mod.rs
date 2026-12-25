@@ -515,7 +515,7 @@ pub fn report_field<'a>(report: &'a str, key: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no field {key} in report: {report}"))
 }
 
-/// Build a `CreateProcessW`-style command line from plain args, the way the raw backend's own
+/// Build a `CreateProcessW`-style command line from plain args, the way the spawn's own
 /// quoter would join them (`cosca::quote::windows::join_wide`). ONE definition for every test
 /// crate that needs a `.commandline(...)`-shaped string from argv-like input: two copies could
 /// drift apart and agree on the wrong quoting.
@@ -847,15 +847,13 @@ async fn spawn_control_async_on(
     cmd.env(ACK_ENV, "1");
     silence_async(&mut cmd);
     if contain {
-        // Load the testbin as argv[0] via the std path (mode/addr stay at args[1..], so it behaves
-        // identically) — keeps this shared helper on one code path across OSes. The async raw
-        // backend also serves contained `executable()` (see raw_windows_async.rs).
+        // The testbin is argv[0] (mode/addr stay at args[1..], so it behaves identically).
         let mut path_argv = vec![testbin().to_string()];
         path_argv.extend(argv.into_iter().skip(1));
         cmd.args(path_argv);
         contain_without_cgroup_async(&mut cmd);
     } else {
-        cmd.executable(testbin()).args(&argv); // uncontained → the async raw backend
+        cmd.executable(testbin()).args(&argv);
     }
     configure(&mut cmd);
     let mut child = cmd.spawn().await.expect("spawn async control child");
@@ -897,10 +895,7 @@ async fn spawn_tree_async_on(
 ) -> (cosca::tokio::Child, TcpStream, TcpStream) {
     let (listener, addr) = bind_async_listener();
     let mut cmd = tokio_command(console);
-    // Load the testbin as argv[0] via the std path (mode/addr at args[1..], so it behaves
-    // identically): the trees that stay uncontained are backend-agnostic, so
-    // argv[0] keeps this helper on one code path across OSes. `configure` applies the
-    // containment/nesting/kill_on_drop.
+    // `configure` applies the containment/nesting/kill_on_drop.
     cmd.args([testbin(), mode, addr.as_str()]).env(ACK_ENV, "1");
     silence_async(&mut cmd);
     configure(&mut cmd);

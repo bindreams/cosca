@@ -127,7 +127,6 @@ fn start_over(
             nesting: Nesting::Mark,
         },
         false,
-        &crate::command::flags::FlagsRequest::default(),
         &[],
         is_front,
         None,

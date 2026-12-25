@@ -1,18 +1,9 @@
-//! Windows: a creation-flag intent reaches the child through EVERY backend cosca can route to.
-//!
-//! Four reachable configurations — sync/async × argv/`executable()` — because the routing rule
-//! sends an `executable()` (or any fd >= 3) to the raw `CreateProcessW` backend and everything
-//! else to std, and the two async backends are hand-mirrored copies whose parity the compiler
-//! does not enforce. A backend that drops a flag fails here rather than in review.
-//!
-//! Each leg names the backend it claims to exercise, and two independent things make that name
-//! true: the `executable()` legs assert the child's own `argv0` (only the raw backend can give a
-//! child an `argv[0]` that differs from the image it loaded), and the routing rule itself is one
-//! crate-internal function both routers read, pinned by
-//! `child::spawn::spawn_tests::routes_to_raw_backend_answers_for_executables_and_high_descriptors`.
+//! Windows: a creation-flag intent reaches the child through the sync and the async API.
 
 #[cfg(windows)]
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
+#[cfg(all(windows, feature = "tokio"))]
+use std::net::TcpStream;
 #[cfg(windows)]
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 
@@ -21,47 +12,15 @@ use windows::Win32::System::Console::SetConsoleCtrlHandler;
 mod common;
 
 #[cfg(windows)]
-use common::{escape_report_field, read_report_line, report_field, testbin};
+use common::{read_report_line, report_field, testbin};
 
 #[cfg(windows)]
-/// Which of the four reachable spawn configurations a leg drives.
+/// Which API a leg spawns through.
 #[derive(Clone, Copy, Debug)]
-enum Backend {
-    SyncArgv,
-    SyncExecutable,
+enum Api {
+    Sync,
     #[cfg(feature = "tokio")]
-    AsyncArgv,
-    #[cfg(feature = "tokio")]
-    AsyncExecutable,
-}
-
-#[cfg(windows)]
-impl Backend {
-    /// Whether this configuration routes to the raw `CreateProcessW` backend.
-    fn is_raw(self) -> bool {
-        match self {
-            Backend::SyncArgv => false,
-            Backend::SyncExecutable => true,
-            #[cfg(feature = "tokio")]
-            Backend::AsyncArgv => false,
-            #[cfg(feature = "tokio")]
-            Backend::AsyncExecutable => true,
-        }
-    }
-}
-
-#[cfg(windows)]
-/// A listener plus the argv every leg passes, so the four spawn shapes differ only in the two
-/// things under test: sync-vs-async and argv-vs-`executable()`.
-fn report_argv(addr: &str, me: &str) -> [String; 4] {
-    [
-        // argv[0]. The `executable()` legs override the loaded image, so this stays the bare
-        // name there and is what proves the raw backend ran.
-        "cosca_testbin".to_string(),
-        "report-console-identity".to_string(),
-        addr.to_string(),
-        me.to_string(),
-    ]
+    Async,
 }
 
 #[cfg(windows)]
@@ -105,12 +64,12 @@ struct Probed {
 }
 
 #[cfg(windows)]
-/// Spawn a `report-console-identity` child through `backend`, read its report, `terminate()` it, tear
+/// Spawn a `report-console-identity` child through `api`, read its report, `terminate()` it, tear
 /// it down, and return what was seen.
 ///
 /// [`Intent::ctrl_c_ignored`] is checked before `terminate()`: on a console the child shares, a break
 /// sent to a pid that leads no group reaches the caller.
-fn probe(backend: Backend, intent: Intent) -> Probed {
+fn probe(api: Api, intent: Intent) -> Probed {
     // A child inherits an ignored Ctrl+C, so without this the bit of a child that leads no group would
     // depend on who started the test run.
     // SAFETY: a null routine clears this process's ignore; no preconditions.
@@ -120,26 +79,19 @@ fn probe(backend: Backend, intent: Intent) -> Probed {
         assert_eq!(
             report_field(report, "ctrl_c_ignored"),
             intent.ctrl_c_ignored(),
-            "{backend:?}: the OS did not get the group flag as {intent:?} has it: {report}"
+            "{api:?}: the OS did not get the group flag as {intent:?} has it: {report}"
         );
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind report listener");
     let addr = listener.local_addr().unwrap().to_string();
     let me = std::process::id().to_string();
-    let mut argv = report_argv(&addr, &me);
-    if !backend.is_raw() {
-        // No `executable()` here, so `argv[0]` must carry the image path for the OS to find it.
-        argv[0] = testbin().to_string();
-    }
+    let argv = [testbin(), "report-console-identity", &addr, &me];
 
-    match backend {
-        Backend::SyncArgv | Backend::SyncExecutable => {
+    match api {
+        Api::Sync => {
             let mut cmd = common::command(common::Console::Asked);
-            cmd.args(&argv);
-            if backend.is_raw() {
-                cmd.executable(testbin());
-            }
+            cmd.args(argv);
             match intent {
                 Intent::None => {}
                 Intent::NoWindow => {
@@ -173,7 +125,7 @@ fn probe(backend: Backend, intent: Intent) -> Probed {
             Probed { report, terminate }
         }
         #[cfg(feature = "tokio")]
-        Backend::AsyncArgv | Backend::AsyncExecutable => {
+        Api::Async => {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -184,10 +136,7 @@ fn probe(backend: Backend, intent: Intent) -> Probed {
                     .expect("set the listener nonblocking for tokio");
                 let listener = ::tokio::net::TcpListener::from_std(listener).expect("wrap the listener for tokio");
                 let mut cmd = common::tokio_command(common::Console::Asked);
-                cmd.args(&argv);
-                if backend.is_raw() {
-                    cmd.executable(testbin());
-                }
+                cmd.args(argv);
                 match intent {
                     Intent::None => {}
                     Intent::NoWindow => {
@@ -223,315 +172,164 @@ fn probe(backend: Backend, intent: Intent) -> Probed {
 }
 
 #[cfg(windows)]
-/// Every `executable()` leg proves it reached the raw backend from the CHILD's own report:
-/// `argv[0]` differs from the image that ran, which only `CreateProcessW`'s independent
-/// `lpApplicationName`/`lpCommandLine` can produce — on the std path std sets `argv[0]` to the
-/// program it was given. See `spawn_unelevated`'s routing condition for why that is sufficient.
-fn assert_backend(backend: Backend, report: &str) {
-    if backend.is_raw() {
-        assert_eq!(
-            report_field(report, "argv0"),
-            escape_report_field("cosca_testbin"),
-            "{backend:?} must have reached the raw backend: {report}"
-        );
-    }
-}
-
-#[cfg(windows)]
-fn assert_no_window(backend: Backend) {
-    let report = probe(backend, Intent::NoWindow).report;
+fn assert_no_window(api: Api) {
+    let report = probe(api, Intent::NoWindow).report;
     assert_eq!(
         report_field(&report, "console"),
         "1",
-        "{backend:?}: suppression still leaves a console: {report}"
+        "{api:?}: suppression still leaves a console: {report}"
     );
     assert_eq!(
         report_field(&report, "sees_caller"),
         "0",
-        "{backend:?} dropped the window-suppression request: {report}"
+        "{api:?} dropped the window-suppression request: {report}"
     );
-    assert_backend(backend, &report);
 }
 
 #[cfg(windows)]
-fn assert_detached(backend: Backend) {
-    let report = probe(backend, Intent::Detached).report;
+fn assert_detached(api: Api) {
+    let report = probe(api, Intent::Detached).report;
     // A MEASURED absence, so a broken probe reports `?` and fails rather than passing.
     assert_eq!(
         report_field(&report, "console"),
         "0",
-        "{backend:?} dropped the detach request: {report}"
+        "{api:?} dropped the detach request: {report}"
     );
-    assert_backend(backend, &report);
 }
 
 #[cfg(windows)]
 /// A group, asked for or given by containment, reaches both the OS and the child's recorded console facts
-/// through `backend`: the child ignores Ctrl+C, and the facts say it leads a group, so `terminate()` sends
+/// through `api`: the child ignores Ctrl+C, and the facts say it leads a group, so `terminate()` sends
 /// the break to it.
-fn assert_group(backend: Backend, intent: Intent) {
-    let probed = probe(backend, intent);
+fn assert_group(api: Api, intent: Intent) {
+    let probed = probe(api, intent);
     probed
         .terminate
-        .unwrap_or_else(|e| panic!("{backend:?} recorded no process group for {intent:?}: {e:?}"));
-    assert_backend(backend, &probed.report);
+        .unwrap_or_else(|e| panic!("{api:?} recorded no process group for {intent:?}: {e:?}"));
 }
 
 #[cfg(windows)]
 /// `terminate` is the refusal for a child whose recorded facts say it leads no group: nothing sent, the
 /// setter named.
-fn assert_refused(backend: Backend, terminate: Result<(), cosca::stop::StopError>) {
+fn assert_refused(api: Api, terminate: Result<(), cosca::stop::StopError>) {
     let err = terminate.expect_err("a child that leads no group must be refused the group break");
     common::assert_refused_for_no_group(err.error());
     assert_eq!(
         err.outcome(),
         cosca::stop::SendOutcome::NotSent,
-        "{backend:?}: the refusal sent nothing"
+        "{api:?}: the refusal sent nothing"
     );
 }
 
 #[cfg(windows)]
 /// `new_process_group(false)` reaches both the OS and the child's recorded console facts through
-/// `backend` on a contained spawn, which leads a group by default: the child does not ignore Ctrl+C, and
+/// `api` on a contained spawn, which leads a group by default: the child does not ignore Ctrl+C, and
 /// the facts say none.
-fn assert_no_group(backend: Backend) {
-    let probed = probe(backend, Intent::ContainedWithoutGroup);
-    assert_refused(backend, probed.terminate);
-    assert_backend(backend, &probed.report);
+fn assert_no_group(api: Api) {
+    let probed = probe(api, Intent::ContainedWithoutGroup);
+    assert_refused(api, probed.terminate);
 }
 
 #[cfg(windows)]
 /// An uncontained child not asked to lead a group shares the caller's console and leads no group, by the
 /// OS's account and by the recorded facts.
-fn assert_plain_control(backend: Backend) {
-    let probed = probe(backend, Intent::None);
+fn assert_plain_control(api: Api) {
+    let probed = probe(api, Intent::None);
     assert_eq!(
         report_field(&probed.report, "sees_caller"),
         "1",
-        "{backend:?} control: a plain child shares OUR console: {}",
+        "{api:?} control: a plain child shares OUR console: {}",
         probed.report
     );
-    assert_refused(backend, probed.terminate);
-    assert_backend(backend, &probed.report);
+    assert_refused(api, probed.terminate);
 }
 
 #[cfg(windows)]
 #[skuld::test]
-fn no_window_reaches_the_child_via_sync_argv() {
-    assert_no_window(Backend::SyncArgv);
-}
-
-#[cfg(windows)]
-#[skuld::test]
-fn no_window_reaches_the_child_via_sync_executable() {
-    assert_no_window(Backend::SyncExecutable);
+fn no_window_reaches_the_child_via_sync() {
+    assert_no_window(Api::Sync);
 }
 
 #[cfg(windows)]
 #[cfg(feature = "tokio")]
 #[skuld::test]
-fn no_window_reaches_the_child_via_async_argv() {
-    assert_no_window(Backend::AsyncArgv);
+fn no_window_reaches_the_child_via_async() {
+    assert_no_window(Api::Async);
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn detached_reaches_the_child_via_sync() {
+    assert_detached(Api::Sync);
 }
 
 #[cfg(windows)]
 #[cfg(feature = "tokio")]
 #[skuld::test]
-fn no_window_reaches_the_child_via_async_executable() {
-    assert_no_window(Backend::AsyncExecutable);
+fn detached_reaches_the_child_via_async() {
+    assert_detached(Api::Async);
 }
 
 #[cfg(windows)]
 #[skuld::test]
-fn detached_reaches_the_child_via_sync_argv() {
-    assert_detached(Backend::SyncArgv);
-}
-
-#[cfg(windows)]
-#[skuld::test]
-fn detached_reaches_the_child_via_sync_executable() {
-    assert_detached(Backend::SyncExecutable);
+fn a_child_given_a_process_group_is_sent_the_break_via_sync() {
+    assert_group(Api::Sync, Intent::Group);
 }
 
 #[cfg(windows)]
 #[cfg(feature = "tokio")]
 #[skuld::test]
-fn detached_reaches_the_child_via_async_argv() {
-    assert_detached(Backend::AsyncArgv);
+fn a_child_given_a_process_group_is_sent_the_break_via_async() {
+    assert_group(Api::Async, Intent::Group);
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn a_contained_child_leads_a_process_group_by_default_via_sync() {
+    assert_group(Api::Sync, Intent::Contained);
 }
 
 #[cfg(windows)]
 #[cfg(feature = "tokio")]
 #[skuld::test]
-fn detached_reaches_the_child_via_async_executable() {
-    assert_detached(Backend::AsyncExecutable);
+fn a_contained_child_leads_a_process_group_by_default_via_async() {
+    assert_group(Api::Async, Intent::Contained);
 }
 
 #[cfg(windows)]
 #[skuld::test]
-fn a_child_given_a_process_group_is_sent_the_break_via_sync_argv() {
-    assert_group(Backend::SyncArgv, Intent::Group);
-}
-
-#[cfg(windows)]
-#[skuld::test]
-fn a_child_given_a_process_group_is_sent_the_break_via_sync_executable() {
-    assert_group(Backend::SyncExecutable, Intent::Group);
+fn a_contained_child_without_a_process_group_is_refused_the_break_via_sync() {
+    assert_no_group(Api::Sync);
 }
 
 #[cfg(windows)]
 #[cfg(feature = "tokio")]
 #[skuld::test]
-fn a_child_given_a_process_group_is_sent_the_break_via_async_argv() {
-    assert_group(Backend::AsyncArgv, Intent::Group);
+fn a_contained_child_without_a_process_group_is_refused_the_break_via_async() {
+    assert_no_group(Api::Async);
+}
+
+#[cfg(windows)]
+/// The control legs: "not in our console" is also what a child that failed to register would look
+/// like.
+#[skuld::test]
+fn a_plain_child_joins_the_callers_console_via_sync() {
+    assert_plain_control(Api::Sync);
 }
 
 #[cfg(windows)]
 #[cfg(feature = "tokio")]
 #[skuld::test]
-fn a_child_given_a_process_group_is_sent_the_break_via_async_executable() {
-    assert_group(Backend::AsyncExecutable, Intent::Group);
+fn a_plain_child_joins_the_callers_console_via_async() {
+    assert_plain_control(Api::Async);
 }
 
 #[cfg(windows)]
-#[skuld::test]
-fn a_contained_child_leads_a_process_group_by_default_via_sync_argv() {
-    assert_group(Backend::SyncArgv, Intent::Contained);
-}
-
-#[cfg(windows)]
-#[skuld::test]
-fn a_contained_child_leads_a_process_group_by_default_via_sync_executable() {
-    assert_group(Backend::SyncExecutable, Intent::Contained);
-}
-
-#[cfg(windows)]
-#[cfg(feature = "tokio")]
-#[skuld::test]
-fn a_contained_child_leads_a_process_group_by_default_via_async_argv() {
-    assert_group(Backend::AsyncArgv, Intent::Contained);
-}
-
-#[cfg(windows)]
-#[cfg(feature = "tokio")]
-#[skuld::test]
-fn a_contained_child_leads_a_process_group_by_default_via_async_executable() {
-    assert_group(Backend::AsyncExecutable, Intent::Contained);
-}
-
-#[cfg(windows)]
-#[skuld::test]
-fn a_contained_child_without_a_process_group_is_refused_the_break_via_sync_argv() {
-    assert_no_group(Backend::SyncArgv);
-}
-
-#[cfg(windows)]
-#[skuld::test]
-fn a_contained_child_without_a_process_group_is_refused_the_break_via_sync_executable() {
-    assert_no_group(Backend::SyncExecutable);
-}
-
-#[cfg(windows)]
-#[cfg(feature = "tokio")]
-#[skuld::test]
-fn a_contained_child_without_a_process_group_is_refused_the_break_via_async_argv() {
-    assert_no_group(Backend::AsyncArgv);
-}
-
-#[cfg(windows)]
-#[cfg(feature = "tokio")]
-#[skuld::test]
-fn a_contained_child_without_a_process_group_is_refused_the_break_via_async_executable() {
-    assert_no_group(Backend::AsyncExecutable);
-}
-
-#[cfg(windows)]
-/// The control legs. Without them every assertion above is satisfiable by a helper that never
-/// reached the backend it names — "not in our console" is also what a child that failed to
-/// register, or was never spawned at all, would look like.
-#[skuld::test]
-fn a_plain_child_joins_the_callers_console_via_sync_argv() {
-    assert_plain_control(Backend::SyncArgv);
-}
-
-#[cfg(windows)]
-#[skuld::test]
-fn a_plain_child_joins_the_callers_console_via_sync_executable() {
-    assert_plain_control(Backend::SyncExecutable);
-}
-
-#[cfg(windows)]
-#[cfg(feature = "tokio")]
-#[skuld::test]
-fn a_plain_child_joins_the_callers_console_via_async_argv() {
-    assert_plain_control(Backend::AsyncArgv);
-}
-
-#[cfg(windows)]
-#[cfg(feature = "tokio")]
-#[skuld::test]
-fn a_plain_child_joins_the_callers_console_via_async_executable() {
-    assert_plain_control(Backend::AsyncExecutable);
-}
-
-#[cfg(windows)]
-/// Each raw backend builds its own `Prepared` literal, so its console facts are a SEPARATE
-/// derivation from `prepare`'s: the std-path twin passing says nothing about this one.
-///
-/// Two children, so neither a constant nor an unwired derivation passes: a derivation reading
-/// only the containment half of the word records a route for both.
-#[skuld::test]
-fn a_no_window_contained_child_reports_no_in_process_route_via_the_raw_backend() {
-    use cosca::StopTarget;
-
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().unwrap().to_string();
-    let me = std::process::id().to_string();
-
-    let spawn_one = |hidden: bool| -> (cosca::Child, TcpStream) {
-        let mut cmd = common::command(common::Console::Asked);
-        cmd.executable(testbin())
-            .args(report_argv(&addr, &me))
-            .env(common::ACK_ENV, "1")
-            .contain();
-        if hidden {
-            cmd.no_window();
-        }
-        let mut child = cmd.spawn().expect("spawn contained raw-backend child");
-        let sock = common::accept_or_die(&listener, &mut child);
-        let report = read_report_line(&sock);
-        assert_eq!(
-            report_field(&report, "argv0"),
-            escape_report_field("cosca_testbin"),
-            "this leg must have reached the raw backend: {report}"
-        );
-        (child, sock)
-    };
-
-    let (plain, plain_sock) = spawn_one(false);
-    assert!(
-        StopTarget::from(&plain).leads_group_on_our_console(),
-        "a contained raw-backend child leads a group in OUR console"
-    );
-    let (hidden, hidden_sock) = spawn_one(true);
-    assert!(
-        !StopTarget::from(&hidden).leads_group_on_our_console(),
-        "the raw backend's own derivation must read the composed word"
-    );
-
-    for (child, sock) in [(plain, plain_sock), (hidden, hidden_sock)] {
-        drop(sock);
-        let _ = child.kill_tree();
-        child.wait().expect("reap");
-    }
-}
-
-#[cfg(windows)]
-/// The async raw backend reads the composed word too: a contained child it spawns with `no_window` gets
+/// A contained child the async API spawns with `no_window` gets
 /// a console of its own, as the child itself reports, while a plain one shares ours.
 #[cfg(feature = "tokio")]
 #[skuld::test]
-async fn an_async_no_window_contained_child_gets_a_console_of_its_own_via_the_raw_backend() {
+async fn an_async_no_window_contained_child_gets_a_console_of_its_own() {
     let (listener, addr) = common::bind_async_listener();
     let me = std::process::id().to_string();
 
@@ -542,21 +340,15 @@ async fn an_async_no_window_contained_child_gets_a_console_of_its_own_via_the_ra
         hidden: bool,
     ) -> (cosca::tokio::Child, TcpStream, String) {
         let mut cmd = common::tokio_command(common::Console::Asked);
-        cmd.executable(testbin())
-            .args(report_argv(addr, me))
+        cmd.args([testbin(), "report-console-identity", addr, me])
             .env(common::ACK_ENV, "1")
             .contain();
         if hidden {
             cmd.no_window();
         }
-        let mut child = cmd.spawn().await.expect("spawn contained async raw-backend child");
+        let mut child = cmd.spawn().await.expect("spawn contained async child");
         let sock = common::accept_or_die_async(listener, &mut child).await;
         let report = read_report_line(&sock);
-        assert_eq!(
-            report_field(&report, "argv0"),
-            escape_report_field("cosca_testbin"),
-            "this leg must have reached the raw backend: {report}"
-        );
         (child, sock, report)
     }
 
@@ -574,7 +366,7 @@ async fn an_async_no_window_contained_child_gets_a_console_of_its_own_via_the_ra
     assert_eq!(
         report_field(&hidden_report, "sees_caller"),
         "0",
-        "the async raw backend must read the composed word: {hidden_report}"
+        "the async spawn must read the composed word: {hidden_report}"
     );
     assert!(
         !cosca::StopTarget::from(&hidden).leads_group_on_our_console(),

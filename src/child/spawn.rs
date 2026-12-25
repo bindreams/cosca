@@ -1,10 +1,8 @@
 //! The spawn: resolve the crate's `Stdio` model, wire the program and arguments, and adopt the child into
 //! an `OwnedChild`. On Linux and macOS the child is made by the fork-exec core (`child::spawn::fork_exec`,
-//! through `fork_spawn`); on Windows by `std::process::Command` or the raw backend (`windows_raw`).
+//! through `fork_spawn`); on Windows by `CreateProcessW` (`windows_raw`).
 
 use std::collections::BTreeMap;
-#[cfg(windows)]
-use std::process::Stdio as StdStdio;
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
 
@@ -16,7 +14,8 @@ pub(crate) use crate::child::spawn::failure::{
 };
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::Child;
-use crate::command::{Arguments, Command, EnvOp, ExecutableSpec};
+use crate::command::{Command, EnvOp};
+#[cfg(unix)]
 use crate::elevation::front::TrackedKind;
 #[cfg(target_os = "macos")]
 use crate::error::ChildFate;
@@ -35,6 +34,8 @@ use crate::child::owned::teardown::joined;
 use crate::child::owned::teardown::{LookedAt, NotKilled};
 #[cfg(unix)]
 use crate::containment::mechanism::FrontReach;
+#[cfg(unix)]
+use program::Invocation;
 #[cfg(windows)]
 pub(crate) use windows_child_end::ChildEnd;
 
@@ -77,60 +78,39 @@ pub(crate) fn spawn_uncommitted<K: crate::identity::Kernel + Send + 'static>(
 }
 
 /// Refuses `cmd` if a field its caller wrote cannot be handed to a child, before anything is opened, searched
-/// or prepared: its environment calls and, on Unix, a NUL in any other field, by the
-/// caller's own name for it (an elevation tool's command line shifts the arguments). In order: the program, the
-/// arguments, the environment, `current_dir`, the program of `Auth::Askpass`.
+/// or prepared: its environment calls and a NUL in any other field, by the caller's own name for it (an
+/// elevation tool's command line shifts the arguments). In order: the program, the arguments, the environment,
+/// `current_dir`, the program of `Auth::Askpass`.
 ///
-/// Windows checks the other fields where it reads them.
-pub(crate) fn ensure_deliverable(cmd: &Command) -> Result<(), Error> {
-    #[cfg(unix)]
-    ensure_deliverable_argv(cmd)?;
+/// `invocation` is the reading of `cmd`. A `commandline()` that does not split has no words to check:
+/// [`Invocation::find`] refuses it.
+#[cfg(unix)]
+pub(crate) fn ensure_deliverable(cmd: &Command, invocation: &Invocation<'_>) -> Result<(), Error> {
+    if let Some(program) = invocation.program() {
+        crate::lookup::refuse_nul(&program)?;
+    }
+    for (position, argument) in invocation.arguments() {
+        ensure_no_nul(format_args!("argument {position}"), argument)?;
+    }
+    ensure_env_deliverable(cmd)?;
+    if let Some(dir) = cmd.get_current_dir() {
+        ensure_no_nul("current_dir()", dir.as_os_str())?;
+    }
+    if let crate::elevation::Auth::Askpass(program) = cmd.elevation_auth_with_secret() {
+        ensure_no_nul("the Auth::Askpass program", program.as_os_str())?;
+    }
+    Ok(())
+}
+
+/// Refuses `cmd` if one of its environment calls cannot be handed to a child. Windows checks the other fields
+/// where it reads them.
+fn ensure_env_deliverable(cmd: &Command) -> Result<(), Error> {
     for op in cmd.env_ops() {
         match op {
             EnvOp::Set(key, value) => crate::lookup::env::ensure_child_pair(key, value)?,
             EnvOp::Remove(key) => crate::lookup::env::ensure_no_nul_key(key)?,
             EnvOp::Clear => {}
         }
-    }
-    #[cfg(unix)]
-    {
-        if let Some(dir) = cmd.get_current_dir() {
-            ensure_no_nul("current_dir()", dir.as_os_str())?;
-        }
-        if let crate::elevation::Auth::Askpass(program) = cmd.elevation_auth_with_secret() {
-            ensure_no_nul("the Auth::Askpass program", program.as_os_str())?;
-        }
-    }
-    Ok(())
-}
-
-/// [`ensure_deliverable`] for the program and the arguments. A `commandline()` that does not split has no
-/// words to check: [`invocation`] refuses it.
-#[cfg(unix)]
-fn ensure_deliverable_argv(cmd: &Command) -> Result<(), Error> {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-
-    let words;
-    let argv: Vec<&OsStr> = match cmd.get_arguments() {
-        Arguments::Empty => Vec::new(),
-        Arguments::Argv(argv) => argv.iter().map(|arg| arg.as_os_str()).collect(),
-        Arguments::CommandLine(line) => {
-            words = crate::quote::posix::split(line.as_bytes()).unwrap_or_default();
-            words.iter().map(|word| OsStr::from_bytes(word)).collect()
-        }
-    };
-    let mut argv = argv.into_iter().enumerate();
-    // With no `executable()`, argv[0] is the program.
-    let program = match cmd.get_executable() {
-        Some(executable) => Some(executable.path().as_os_str()),
-        None => argv.next().map(|(_, argv0)| argv0),
-    };
-    if let Some(program) = program {
-        crate::lookup::refuse_nul(program)?;
-    }
-    for (index, arg) in argv {
-        ensure_no_nul(format_args!("argument {index}"), arg)?;
     }
     Ok(())
 }
@@ -147,6 +127,25 @@ fn ensure_no_nul(what: impl std::fmt::Display, value: &std::ffi::OsStr) -> Resul
     Ok(())
 }
 
+/// Unix: hands `spawn` the one reading of `cmd`, once every field its caller wrote is found deliverable
+/// ([`ensure_deliverable`]).
+///
+/// `spawn` gets the descriptors apart, so that it can take them while the reading borrows the command. What it
+/// leaves of them stays `cmd`'s.
+#[cfg(unix)]
+fn with_invocation<T>(
+    cmd: &mut Command,
+    spawn: impl FnOnce(&Command, &mut BTreeMap<Fd, ResolvedStdio>, Invocation<'_>) -> Result<T, SpawnFailure>,
+) -> Result<T, SpawnFailure> {
+    let mut fds = std::mem::take(cmd.fds_mut());
+    let invocation = Invocation::of(cmd);
+    let spawned = ensure_deliverable(cmd, &invocation)
+        .not_started()
+        .and_then(|()| spawn(cmd, &mut fds, invocation));
+    *cmd.fds_mut() = fds;
+    spawned
+}
+
 /// [`spawn_uncommitted`] over the erased kernel.
 fn spawn_over(
     cmd: &mut Command,
@@ -154,17 +153,18 @@ fn spawn_over(
     kernel: crate::identity::SpawnKernel,
 ) -> Result<Child, SpawnFailure> {
     assert_spawn_lock_not_held();
-    // Once, before the routes split (elevated or not, then the backends).
-    ensure_deliverable(cmd).not_started()?;
+    // Once, before the routes split (elevated or not).
+    #[cfg(windows)]
+    ensure_env_deliverable(cmd).not_started()?;
     // One reading before the routes split; see `windows_raw::SpawnEnv`.
     #[cfg(windows)]
     let env = windows_raw::spawn_env(cmd).not_started()?;
-    // A Unix spawn reads this process's environment once, here: the elevation backend's `PATH`, the
-    // nesting marker, the `PATH` searched and the child's environment are all made from this reading,
-    // so another thread's `set_var` is either wholly in it or wholly absent.
+    // A Unix spawn reads this process's environment once, on the route it takes: the elevation backend's
+    // `PATH`, the nesting marker, the `PATH` searched and the child's environment are all made from this
+    // reading, so another thread's `set_var` is either wholly in it or wholly absent.
     #[cfg(unix)]
-    let inherited = crate::Env::from_process().not_started()?;
-    // Elevation runs BEFORE spawn_unelevated's std::mem::take(cmd.fds_mut()), so the
+    let read_env = || crate::Env::from_process().not_started();
+    // Elevation runs BEFORE the unelevated spawn's std::mem::take(cmd.fds_mut()), so the
     // effect layers see/modify cmd's descriptors while they are still there (the honest Windows
     // reject gate and the POSIX derived-command build both depend on it).
     if cmd.get_elevate() {
@@ -174,6 +174,8 @@ fn spawn_over(
         }
         #[cfg(unix)]
         {
+            ensure_deliverable(cmd, &Invocation::of(cmd)).not_started()?;
+            let inherited = read_env()?;
             let rewrite = crate::elevation::posix::rewrite(cmd, inherited.get("PATH"), policy).not_started()?;
             return spawn_derived(rewrite, policy, kernel, inherited);
         }
@@ -187,15 +189,12 @@ fn spawn_over(
             }));
         }
     }
-    spawn_unelevated(
-        cmd,
-        policy,
-        kernel,
-        #[cfg(unix)]
-        inherited,
-        #[cfg(windows)]
-        &env,
-    )
+    #[cfg(unix)]
+    return with_invocation(cmd, |cmd, fds, invocation| {
+        spawn_unelevated(cmd, fds, invocation, policy, kernel, read_env()?)
+    });
+    #[cfg(windows)]
+    windows_raw::spawn_raw(cmd, &env, policy, kernel)
 }
 
 /// Spawns the command an elevated one was rewritten to, and writes its password.
@@ -217,7 +216,8 @@ pub(crate) fn spawn_derived(
     } = rewrite;
     // A failure from here is marked as a front's by `spawn_unelevated`, from the report the
     // derived command carries, and by `finish_elevated`, from the report the child carries.
-    let spawned = spawn_unelevated(&mut derived, policy, kernel, inherited);
+    let mut fds = std::mem::take(derived.fds_mut());
+    let spawned = spawn_unelevated(&derived, &mut fds, Invocation::of(&derived), policy, kernel, inherited);
     let child = match backend_path.as_deref() {
         Some(backend) => spawned.map_err(|f| f.map_exec(|e| crate::elevation::posix::exec_failed(e, backend)))?,
         None => spawned?,
@@ -252,33 +252,7 @@ pub(crate) fn finish_elevated(child: Child, written: Result<(), Error>) -> Resul
     Err(failed_after_the_spawn(write_err, torn, behind_front))
 }
 
-/// The one authority for Windows backend routing: does `cmd` go to the raw `CreateProcessW`
-/// backend rather than std? Its one router is `spawn_reported`, which `cosca::tokio` reaches by
-/// running the sync spawn on the blocking pool.
-///
-/// A `close_fds()` command routes to raw too: std's `CreateProcessW` passes every inheritable
-/// handle, and only the raw backend hands the child just the handles it lists.
-///
-/// **Call it before `std::mem::take(cmd.fds_mut())`.** It reads `cmd.get_fds()`; after the take the
-/// map is empty and the fd term silently evaluates false.
-///
-/// Pinned by `spawn_tests::routes_to_raw_backend_answers_for_executables_and_high_descriptors`,
-/// which is also what makes the backend names in `tests/windows_creation_flags.rs` true for its
-/// argv legs (an argv-only command reports the same `argv[0]` whichever backend spawned it).
-#[cfg(windows)]
-pub(crate) fn routes_to_raw_backend(cmd: &Command) -> bool {
-    refused_with_elevation(cmd) || cmd.get_close_fds()
-}
-
-/// Whether `cmd` asks for what the Windows elevation refuses, so that no command with an elevation
-/// report does: `executable()` (`elevated_argv`) or a descriptor >= 3 (`reject_unsupported_config`).
-/// It reads `cmd.get_fds()`, as [`routes_to_raw_backend`] does: call it before the take.
-#[cfg(windows)]
-fn refused_with_elevation(cmd: &Command) -> bool {
-    cmd.get_executable().is_some() || cmd.get_fds().any(|(slot, _)| slot.raw() >= 3)
-}
-
-/// The non-elevated spawn core: resolve stdio, wire program/args, spawn, attach,
+/// The non-elevated spawn core on Unix: resolve stdio, wire program/args, spawn, attach,
 /// read identity, adopt. Shared by the ordinary path and the elevation paths'
 /// already-elevated / derived-command continuations (which must spawn without
 /// re-entering the elevation branch).
@@ -286,31 +260,22 @@ fn refused_with_elevation(cmd: &Command) -> bool {
 /// Every failure says whether the program could have started; see [`SpawnFailure`]. One that
 /// says so is marked as a front's when the command's report names one.
 ///
-/// On Unix `inherited` is this process's environment as the spawn read it; the spawn reads no other.
-/// On Windows `env` is the spawn's one reading, with `current_dir` completed ([`windows_raw::spawn_env`]).
+/// `fds` are `cmd`'s descriptors, which the spawn takes, and `invocation` is the reading of `cmd`.
+/// `inherited` is this process's environment as the spawn read it; the spawn reads no other.
+#[cfg(unix)]
 pub(crate) fn spawn_unelevated(
-    cmd: &mut Command,
+    cmd: &Command,
+    fds: &mut BTreeMap<Fd, ResolvedStdio>,
+    invocation: Invocation<'_>,
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
-    #[cfg(unix)] inherited: crate::Env,
-    #[cfg(windows)] env: &windows_raw::SpawnEnv,
+    inherited: crate::Env,
 ) -> Result<Child, SpawnFailure> {
     // Read now: a failed spawn's teardown needs the front before a `Child` exists.
-    let elevation = cmd.elevation_report().cloned();
-    let behind_front = TrackedKind::of(elevation.as_ref()).front().is_some();
-    spawn_reported(
-        cmd,
-        policy,
-        elevation,
-        kernel,
-        #[cfg(unix)]
-        inherited,
-        #[cfg(windows)]
-        env,
-        Ordinary,
-    )
-    .map(|(child, ())| child)
-    .map_err(|failure| if behind_front { failure.behind_front() } else { failure })
+    let behind_front = TrackedKind::of(cmd.elevation_report()).front().is_some();
+    spawn_reported(cmd, fds, invocation, policy, kernel, inherited, Ordinary)
+        .map(|(child, ())| child)
+        .map_err(|failure| if behind_front { failure.behind_front() } else { failure })
 }
 
 /// Linux: [`spawn_uncommitted`] of `cmd`, which is not elevated, with its child held before its
@@ -323,26 +288,27 @@ pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
 ) -> Result<(Child, hold::Hold), SpawnFailure> {
     assert_spawn_lock_not_held();
     debug_assert!(!cmd.get_elevate(), "a held spawn is never elevated");
-    ensure_deliverable(cmd).not_started()?;
-    let elevation = cmd.elevation_report().cloned();
-    spawn_reported(
-        cmd,
-        policy,
-        elevation,
-        crate::identity::spawn_kernel(kernel),
-        crate::Env::from_process().not_started()?,
-        fork_spawn::Held,
-    )
+    with_invocation(cmd, |cmd, fds, invocation| {
+        spawn_reported(
+            cmd,
+            fds,
+            invocation,
+            policy,
+            crate::identity::spawn_kernel(kernel),
+            crate::Env::from_process().not_started()?,
+            fork_spawn::Held,
+        )
+    })
 }
 
 /// How [`spawn_reported`] starts its child, and what it hands back beside it.
+#[cfg(unix)]
 trait Start {
     /// What the spawn hands back beside its child.
     type Hold;
 
     /// The child waits before its `execve` until its hold is released, which only `resume`
     /// does, so a failure of the spawn after the start never ran the program. Only Linux has such a start.
-    #[cfg(unix)]
     const HOLDS: bool;
 
     /// Linux: starts the child of `program` after `steps`, cloned under `guard`, the spawn's `spawn_lock`.
@@ -363,11 +329,12 @@ trait Start {
 }
 
 /// The ordinary start, which hands back nothing beside the child.
+#[cfg(unix)]
 struct Ordinary;
 
+#[cfg(unix)]
 impl Start for Ordinary {
     type Hold = ();
-    #[cfg(unix)]
     const HOLDS: bool = false;
 
     #[cfg(target_os = "linux")]
@@ -386,53 +353,30 @@ impl Start for Ordinary {
     fn unheld(self) {}
 }
 
-/// [`spawn_unelevated`] for the report `elevation` the command carries, which the child's box holds,
-/// started as `start` says.
+/// Unix: [`spawn_unelevated`], started as `start` says. The child's box holds the elevation report the command
+/// carries.
+#[cfg(unix)]
 fn spawn_reported<S: Start>(
-    cmd: &mut Command,
+    cmd: &Command,
+    fds: &mut BTreeMap<Fd, ResolvedStdio>,
+    invocation: Invocation<'_>,
     policy: SpawnPolicy,
-    elevation: Option<crate::elevation::ElevationReport>,
     kernel: crate::identity::SpawnKernel,
-    #[cfg(unix)] inherited: crate::Env,
-    #[cfg(windows)] env: &windows_raw::SpawnEnv,
+    inherited: crate::Env,
     start: S,
 ) -> Result<(Child, S::Hold), SpawnFailure> {
+    let elevation = cmd.elevation_report().cloned();
     #[cfg(target_os = "linux")]
     let front = TrackedKind::of(elevation.as_ref()).front();
-    // Read the routing rule BEFORE the take, which empties the map the rule reads. Evaluated
-    // after, it would collapse to "does it have an executable()", and a high-descriptor-only
-    // command would take the std path — whose fd >= 3 collection is unix-only, so the
-    // descriptors would be dropped with no error and no panic.
-    #[cfg(windows)]
-    let to_raw_backend = routes_to_raw_backend(cmd);
-    #[cfg(windows)]
-    if let Some(report) = elevation.as_ref().filter(|_| refused_with_elevation(cmd)) {
-        unreachable!("an elevated command with fd >= 3 or `executable()`, which elevation refuses ({report:?})");
-    }
     // Taken, not borrowed, so the caller's file closes in this process once the child has its copy.
-    let fds = std::mem::take(cmd.fds_mut());
+    let fds = std::mem::take(fds);
 
-    // Windows routing. The raw `CreateProcessW` backend owns the cases std cannot
-    // express: an `executable()` loaded independently of argv[0], and arbitrary descriptors
-    // (fd >= 3) via the MSVCRT `lpReserved2` fd-table. It handles both uncontained and
-    // CONTAINED children (Job Object / TreeWalk).
-    #[cfg(windows)]
-    if to_raw_backend {
-        // An already-elevated `close_fds()` spawn arrives here with its report.
-        return windows_raw::spawn_raw(cmd, env, fds, policy, elevation, kernel).map(|child| (child, start.unheld()));
-    }
-    #[cfg(unix)]
     let mut steps = in_child::InChild::default();
-    #[cfg(unix)]
     let (env, marker_present) = child_env::child_env_of(cmd, inherited);
-    #[cfg(unix)]
     let exec = {
         // Before anything is made (stdio, a cgroup leaf), so a bare name that is nowhere fails the spawn
         // with nothing to tear down.
-        let exec = invocation(cmd)
-            .not_started()?
-            .find(&env, cmd.get_on_lookup_error())
-            .not_started()?;
+        let exec = invocation.find(&env, cmd.get_on_lookup_error()).not_started()?;
         if let Some(dir) = &exec.cwd {
             enter_in_child(&mut steps, dir);
         }
@@ -442,8 +386,6 @@ fn spawn_reported<S: Start>(
     if cmd.get_close_fds() {
         steps.close_inherited(in_child::FdListing::open().map_err(Error::Io).not_started()?);
     }
-    #[cfg(windows)]
-    let mut std_cmd = build_std_command(cmd, env).not_started()?;
 
     let reserved = reserved_fds(&fds);
 
@@ -455,11 +397,11 @@ fn spawn_reported<S: Start>(
     // comment). That leaves a real, bounded window — between the clear and this spawn's own
     // `exec` — where a truly concurrent, unrelated `fork()` on another thread of THIS process
     // could transiently inherit the marker fd and carry it past its own `exec`. The shared,
-    // process-wide `spawn_lock` (already used to serialize against the Windows raw backend)
-    // is widened on macOS to enclose `prepare` through `clone_child`'s `drop(steps)`, closing that window
-    // against every other cosca-originated spawn; `install`'s doc comment names the residual (a spawn
-    // racing this one via a path outside cosca's own spawn functions) that no local code can close. It is
-    // let go in between only for a spawn that has no marker.
+    // process-wide `spawn_lock` is widened on macOS to enclose `prepare` through `clone_child`'s
+    // `drop(steps)`, closing that window against every other cosca-originated spawn; `install`'s doc
+    // comment names the residual (a spawn racing this one via a path outside cosca's own spawn
+    // functions) that no local code can close. It is let go in between only for a spawn that has no
+    // marker.
     //
     // The macOS start (`fork_spawn::start`) builds the child's box from the unique id the child sends before
     // its moved channel.
@@ -478,7 +420,6 @@ fn spawn_reported<S: Start>(
             &mut steps,
             &cmd.contain_request(),
             marker_present,
-            cmd.flags_request(),
             &reserved,
             cmd.fd_marker_suppressed(),
             policy.teardown_warn_after,
@@ -514,7 +455,6 @@ fn spawn_reported<S: Start>(
             &mut steps,
             &contain,
             marker_present,
-            cmd.flags_request(),
             &reserved,
             cmd.fd_marker_suppressed(),
             policy.teardown_warn_after,
@@ -544,65 +484,10 @@ fn spawn_reported<S: Start>(
         let (started, hold) = start.start(&program, steps, kernel, on_failure, guard)?;
         (prepared, started.pid, started.owned, parent_ends, hold)
     };
-    #[cfg(windows)]
-    let (mut prepared, child, parent_ends) = {
-        // Before `prepare`, which mutates this process.
-        let parent_ends = resolve_into_std(&mut std_cmd, &fds, cmd.get_new_console()).not_started()?;
-        let prepared = crate::containment::prepare(
-            &mut std_cmd,
-            &cmd.contain_request(),
-            env.marker_present,
-            cmd.flags_request(),
-            &reserved,
-            cmd.fd_marker_suppressed(),
-            policy.teardown_warn_after,
-            &kernel,
-        )
-        .not_started()?;
-
-        // The std Child is owned here so containment can job-assign + resume it. Serialize the
-        // spawn against the raw backend's inheritable-handle window via the shared spawn lock: std's
-        // own handle-inheritance marking must not overlap a raw spawn on another thread.
-        let c = {
-            // Around the lock: it logs, and nothing may log under the lock.
-            let spawned = windows_raw::without_error_box(|off| {
-                let lock = spawn_lock();
-                windows_raw::spawn_std(&mut std_cmd, &lock, off)
-            })
-            .map_err(Error::Io);
-            // Classified at the SYSCALL, not around the whole spawn: an access-denied from stdio
-            // resolution or the post-spawn attach has nothing to do with a breakaway request.
-            let spawned =
-                spawned.map_err(|e| crate::command::flags::classify_spawn_syscall_error(e, *cmd.flags_request()));
-            spawned.not_started()?
-        };
-        (prepared, c, parent_ends)
-    };
     // Phase 2 (after spawn, before adopt): attach the mechanism (job/cgroup/...).
     // `prepared` is consumed here: Linux cgroup leaf ownership moves to the tree's cgroup mechanism.
     // Linux holds the child through the box over the pidfd its clone gave it. Every arm below tears
     // down or adopts this one handle.
-    // Windows holds it through std's process handle, which becomes the `OwnedChild`'s own.
-    #[cfg(windows)]
-    let (pid, owned) = {
-        let pid = child.id();
-        (
-            pid,
-            OwnedChild::new(
-                Box::new(crate::os_process::windows::WindowsProcess::for_child(
-                    kernel,
-                    std::os::windows::io::OwnedHandle::from(child),
-                    pid,
-                )),
-                elevation,
-            ),
-        )
-    };
-    #[cfg(windows)]
-    let proc_handle = {
-        use std::os::windows::io::AsRawHandle;
-        owned.os_handle().as_raw_handle()
-    };
     let front = owned.tracked_kind().front();
     // A front's leaf subtree, captured while it exists: a failure arm drops the leaf, killing it.
     #[cfg(target_os = "linux")]
@@ -615,24 +500,19 @@ fn spawn_reported<S: Start>(
     // Read the identity while the child is still unreaped, and check the read against what the spawn
     // holds of the child: the box's pidfd on Linux; on macOS the identity is the unique id the child
     // sent, checked against what the pid holds now (the pid alone does not say whom it names once
-    // something else has reaped the child); on Windows the process handle pins
-    // the pid, so the read stands. The attach takes
-    // this identity and does not re-read the root's, so a reap and reuse after the check cannot
-    // make the containment name a stranger. Nothing here reaps the child, so this is also the
-    // identity the adopted `OwnedChild` takes.
+    // something else has reaped the child). The attach takes this identity and does not re-read the
+    // root's, so a reap and reuse after the check cannot make the containment name a stranger. Nothing
+    // here reaps the child, so this is also the identity the adopted `OwnedChild` takes.
     #[cfg(test)]
     fault::run_at(fault::SpawnPoint::BeforeIdentity, pid);
     let (resolved, cause, mut why) = resolve_identity(
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(target_os = "linux")]
         owned.kernel(),
         pid,
         &owned,
         #[cfg(target_os = "macos")]
         unique,
     );
-    #[cfg(windows)]
-    let id = windows_identity_or_keep(pid, resolved, cause, &mut why);
-    #[cfg(unix)]
     let (owned, prepared, reach, id) = match resolved {
         crate::identity::Resolved::Found(id) => (owned, prepared, reach, Ok(id)),
         outcome => {
@@ -663,13 +543,10 @@ fn spawn_reported<S: Start>(
     // failure arms tear down by.
     let id_read = id.as_ref().ok().copied();
     let attachment = match attach_or_fault(
-        #[cfg(unix)]
         pid,
         id,
         #[cfg(target_os = "linux")]
         handle,
-        #[cfg(windows)]
-        proc_handle,
         prepared,
     ) {
         Ok(v) => v,
@@ -686,7 +563,6 @@ fn spawn_reported<S: Start>(
             // leaf's drop kills it, and the front is waited for): `tear_down_held`.
             #[cfg(target_os = "macos")]
             assert_attach_cannot_fail(&failure.cause);
-            #[cfg(unix)]
             return Err(held_teardown::tear_down_after_failed_attach(
                 owned,
                 id_read,
@@ -706,22 +582,9 @@ fn spawn_reported<S: Start>(
                     )
                 },
             ));
-            #[cfg(windows)]
-            return Err(held_teardown::tear_down_after_failed_windows_attach(
-                owned, id_read, failure, policy, &mut why,
-            ));
         }
     };
-    let child = Child::from_parts(
-        owned,
-        id_read,
-        parent_ends,
-        attachment,
-        policy,
-        cmd.stop_action(),
-        #[cfg(windows)]
-        cmd.ctrl_proxy_setting(),
-    );
+    let child = Child::from_parts(owned, id_read, parent_ends, attachment, policy, cmd.stop_action());
     #[cfg(not(target_os = "linux"))]
     let hold = start.unheld();
     Ok((child, hold))
@@ -1086,26 +949,10 @@ pub(crate) fn spawn_lock_held_by_this_thread() -> bool {
     SPAWN_LOCK_HELD_BY_THIS_THREAD.with(|f| f.get())
 }
 
-/// Windows: the `std::process::Command` of `cmd`. From `env`, the spawn's one reading of this process, it
-/// takes what `SpawnEnv::apply_to_std` says and the completed `current_dir`.
-#[cfg(windows)]
-pub(crate) fn build_std_command(cmd: &Command, env: &windows_raw::SpawnEnv) -> Result<std::process::Command, Error> {
-    let invocation = invocation(cmd)?;
-    // As on the raw backend, a program refused on its shape is named before a refused directory.
-    crate::lookup::windows::Name::new(&invocation.program)?;
-    let cwd = cwd_for(&invocation, env)?;
-    let mut std_cmd = invocation.std_command();
-    env.apply_to_std(cmd.env_ops(), &mut std_cmd);
-    if let Some(dir) = cwd {
-        std_cmd.current_dir(dir);
-    }
-    Ok(std_cmd)
-}
-
 /// macOS: the program of `exec` with the environment `env` names, stopped by its exec if `cmd` asks for a
 /// start-suspended child.
 #[cfg(target_os = "macos")]
-fn program_for(cmd: &Command, exec: &program::Exec, env: &crate::Env) -> Result<program::Program, Error> {
+fn program_for(cmd: &Command, exec: &program::Exec<'_>, env: &crate::Env) -> Result<program::Program, Error> {
     let program = program::Program::of(exec, env);
     if cmd.flags_request().suspended == Some(crate::Suspension::StartSuspended) {
         program.start_suspended()
@@ -1114,211 +961,12 @@ fn program_for(cmd: &Command, exec: &program::Exec, env: &crate::Env) -> Result<
     }
 }
 
-/// The directory the std route runs the child in: `current_dir` as the spawn completed it before its
-/// routes split.
-#[cfg(windows)]
-fn cwd_for<'a>(invocation: &Invocation, env: &'a windows_raw::SpawnEnv) -> Result<Option<&'a std::path::Path>, Error> {
-    let dir = env.dir()?;
-    debug_assert_eq!(
-        dir.is_some(),
-        invocation.cwd.is_some(),
-        "the spawn's reading is of this command"
-    );
-    Ok(dir.map(|done| done.path.as_path()))
-}
-
 /// `chdir` to `dir` in the child, before its exec, so a relative program is read against the
 /// directory the child runs in, both relative to the cwd it inherited (see
 /// `crate::lookup::exact::anchor_posix`).
 #[cfg(unix)]
 fn enter_in_child(steps: &mut in_child::InChild, dir: &std::path::Path) {
     steps.enter(program::cstring(dir.as_os_str()));
-}
-
-/// The program to load and the directory to run it in.
-struct Resolved {
-    program: std::ffi::OsString,
-    /// The directory to run it in: `current_dir()` as given. Windows completes it (`cwd_for`).
-    cwd: Option<std::path::PathBuf>,
-    /// The program is an `Exact` one, which [`Invocation::find`] leaves as it is.
-    #[cfg(unix)]
-    exact: bool,
-}
-
-// Pick the executable file to load (`executable` overrides argv[0]/first-token). On POSIX an
-// `Exact` program arrives in a form no exec searches (see `crate::lookup::exact::anchor_posix`);
-// on Windows a set executable never reaches this std path, routing to the raw backend instead.
-fn resolve_program(cmd: &Command, fallback: std::ffi::OsString) -> Result<Resolved, Error> {
-    let as_given = |exe: Option<&std::path::Path>| Resolved {
-        program: exe.map_or(fallback, |p| p.as_os_str().to_os_string()),
-        cwd: cmd.get_current_dir().map(std::path::Path::to_path_buf),
-        #[cfg(unix)]
-        exact: false,
-    };
-    #[cfg(unix)]
-    if let Some(ExecutableSpec::Exact(p)) = cmd.get_executable() {
-        let a = crate::lookup::exact::anchor_posix(p.as_os_str(), cmd.get_current_dir())?;
-        return Ok(Resolved {
-            program: a.program.into_os_string(),
-            cwd: a.cwd,
-            exact: true,
-        });
-    }
-    Ok(as_given(cmd.get_executable().map(ExecutableSpec::path)))
-}
-
-// Program + the trailing args (argv mode). `executable` overrides the loaded file; argv[0] is the
-// conventional program name otherwise. On POSIX `Invocation::arg0` keeps argv[0] beside an `executable`.
-// On Windows a set `executable` never reaches this std path — it routes to the raw `CreateProcessW`
-// backend, which preserves argv[0] independently of the loaded image.
-fn resolve_program_argv<'a>(
-    cmd: &'a Command,
-    argv: &'a [std::ffi::OsString],
-) -> Result<(Resolved, &'a [std::ffi::OsString]), Error> {
-    if argv.is_empty() && cmd.get_executable().is_none() {
-        return Err(Error::Io(std::io::Error::other("empty argv")));
-    }
-    let fallback = if argv.is_empty() {
-        std::ffi::OsString::new()
-    } else {
-        argv[0].clone()
-    };
-    let program = resolve_program(cmd, fallback)?;
-    let rest = if argv.is_empty() { argv } else { &argv[1..] };
-    Ok((program, rest))
-}
-
-/// What a command runs, resolved the way every spawn through the platform's own launcher needs it: the
-/// program to load, the directory to run it in, and the arguments. Made only by [`invocation`].
-pub(crate) struct Invocation {
-    program: std::ffi::OsString,
-    /// POSIX: `argv[0]`, when `executable()` overrides the loaded file: the user's own name for the
-    /// program, which the loaded path would otherwise replace. `None`: `argv[0]` is `program`.
-    #[cfg(unix)]
-    arg0: Option<std::ffi::OsString>,
-    /// The arguments after `argv[0]`.
-    args: Vec<std::ffi::OsString>,
-    /// Windows: the command line after its first token, which std appends as it is.
-    #[cfg(windows)]
-    raw_args: Option<std::ffi::OsString>,
-    /// The directory to run in; see `Resolved::cwd`.
-    cwd: Option<std::path::PathBuf>,
-    /// POSIX: the caller named the program exactly (`raw_executable`), so
-    /// [`find`](Invocation::find) leaves it as it is.
-    #[cfg(unix)]
-    exact: bool,
-}
-
-impl Invocation {
-    /// POSIX: the child's argv: `arg0`, else the program, then the arguments.
-    #[cfg(unix)]
-    pub(crate) fn argv(&self) -> Vec<&std::ffi::OsStr> {
-        let arg0 = self.arg0.as_deref().unwrap_or(self.program.as_os_str());
-        std::iter::once(arg0)
-            .chain(self.args.iter().map(std::ffi::OsString::as_os_str))
-            .collect()
-    }
-
-    /// Windows: the `std::process::Command` of this invocation, with no environment, directory or stdio
-    /// set.
-    #[cfg(windows)]
-    fn std_command(&self) -> std::process::Command {
-        let mut c = std::process::Command::new(&self.program);
-        c.args(&self.args);
-        if let Some(raw) = &self.raw_args {
-            use std::os::windows::process::CommandExt;
-            c.raw_arg(raw); // args only — program is prepended by std
-        }
-        c
-    }
-}
-
-/// What `cmd` runs. On Windows it rejects an interior NUL and then a `.bat`/`.cmd` (BatBadBut), so that a
-/// NUL is not reported as a batch file; the std backend's `lookup::windows::Name::new`, which comes after,
-/// would refuse the NUL too. On Unix a spawn has refused one before this ([`ensure_deliverable`]).
-pub(crate) fn invocation(cmd: &Command) -> Result<Invocation, Error> {
-    let invocation = match cmd.get_arguments() {
-        Arguments::Empty => return Err(Error::Io(std::io::Error::other("no program specified"))),
-        Arguments::Argv(argv) => {
-            let (
-                Resolved {
-                    program,
-                    cwd,
-                    #[cfg(unix)]
-                    exact,
-                },
-                rest,
-            ) = resolve_program_argv(cmd, argv)?;
-            Invocation {
-                program,
-                #[cfg(unix)]
-                arg0: cmd.get_executable().map(|exe| {
-                    argv.first()
-                        .map_or(exe.path().as_os_str(), std::ffi::OsString::as_os_str)
-                        .to_owned()
-                }),
-                args: rest.to_vec(),
-                #[cfg(windows)]
-                raw_args: None,
-                cwd,
-                #[cfg(unix)]
-                exact,
-            }
-        }
-        Arguments::CommandLine(line) => invocation_of_commandline(cmd, line)?,
-    };
-    #[cfg(windows)]
-    reject_batch_path(std::path::Path::new(&invocation.program))?;
-    Ok(invocation)
-}
-
-#[cfg(unix)]
-fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsStr) -> Result<Invocation, Error> {
-    use std::ffi::OsString;
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    let words = crate::quote::posix::split(line.as_bytes())?;
-    // `OsStringExt::from_vec` already yields an OsString; do NOT wrap it in
-    // `OsString::from(..)` (that is redundant and fails type inference).
-    let mut argv: Vec<OsString> = words.into_iter().map(OsString::from_vec).collect();
-    if argv.is_empty() {
-        return Err(Error::Io(std::io::Error::other("empty command line")));
-    }
-    let Resolved { program, cwd, exact } = resolve_program(cmd, argv[0].clone())?;
-    // When executable() overrides the loaded file, argv[0] from the command
-    // line is the user's intended name.
-    let arg0 = cmd.get_executable().map(|_| argv[0].clone());
-    let args = argv.split_off(1);
-    Ok(Invocation {
-        program,
-        arg0,
-        args,
-        cwd,
-        exact,
-    })
-}
-
-#[cfg(windows)]
-fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsStr) -> Result<Invocation, Error> {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    // Windows is command-line-native. CRITICAL: std::process always PREPENDS a
-    // quoted form of the program to lpCommandLine and then appends raw_arg. So
-    // raw_arg must be the ARGS portion only (the line MINUS its first token);
-    // passing the whole line would duplicate the program token in the child's
-    // argv. We split the first token off with first_token_and_rest_wide.
-    //
-    // This std path is only reached for a commandline() WITHOUT executable(): a set
-    // executable() routes to the raw `CreateProcessW` backend (which sets
-    // lpApplicationName independently of lpCommandLine) before `build_std_command`
-    // is ever called, on both the sync and async spawn paths.
-    let wide: Vec<u16> = line.encode_wide().collect();
-    let (first, rest) = crate::quote::windows::first_token_and_rest_wide(&wide)
-        .ok_or_else(|| Error::Io(std::io::Error::other("empty command line")))?;
-    Ok(Invocation {
-        program: std::ffi::OsString::from_wide(&first),
-        args: Vec::new(),
-        raw_args: Some(std::ffi::OsString::from_wide(&rest)),
-        cwd: cmd.get_current_dir().map(std::path::Path::to_path_buf),
-    })
 }
 
 /// What [`resolve_stdio`] makes of a spawn's slots.
@@ -1334,8 +982,8 @@ pub(crate) struct ResolvedStdioEnds {
 }
 
 /// Resolves every slot of a spawn to its child end, and every piped slot to its parent end: 0/1/2
-/// (inheriting when unconfigured) and every configured fd >= 3. The per-caller tails (the final
-/// `Stdio` assignment, the Windows raw backend's handle table) stay with each spawn.
+/// (inheriting when unconfigured) and every configured fd >= 3. What is done with the ends (the steps of a
+/// fork, the handle table of a `CreateProcessW`) stays with each spawn.
 ///
 /// On macOS the caller holds `spawn_lock` (see `pipe::unix::child_pipe`).
 ///
@@ -1448,41 +1096,10 @@ fn resolve_into_fork(
     Ok(parent_ends)
 }
 
-/// Windows: [`resolve_stdio`] for a spawn through `std::process::Command`: 0/1/2 go to `cmd` (std closes its
-/// copies at spawn). Returns every parent end.
-#[cfg(windows)]
-pub(crate) fn resolve_into_std(
-    cmd: &mut std::process::Command,
-    fds: &BTreeMap<Fd, ResolvedStdio>,
-    new_console: bool,
-) -> Result<BTreeMap<Fd, ParentEnd>, Error> {
-    debug_assert!(
-        fds.keys().all(|f| f.raw() < 3),
-        "an fd >= 3 routes to the raw backend, never the std path"
-    );
-    let ResolvedStdioEnds {
-        mut child_ends,
-        parent_ends,
-        ..
-    } = resolve_stdio(fds, new_console)?;
-    for slot in [Fd::STDIN, Fd::STDOUT, Fd::STDERR] {
-        let end = child_ends
-            .remove(&slot)
-            .unwrap_or_else(|| unreachable!("resolve_stdio resolves 0/1/2 always"));
-        let stdio = StdStdio::from(end);
-        match slot {
-            Fd::STDIN => cmd.stdin(stdio),
-            Fd::STDOUT => cmd.stdout(stdio),
-            _ => cmd.stderr(stdio),
-        };
-    }
-    debug_assert!(child_ends.is_empty(), "the std path on Windows has no fd >= 3 end");
-    Ok(parent_ends)
-}
-
-/// Every child fd number above stdio that a spawn occupies, so the macOS fd-marker install places
+/// Unix: every child fd number above stdio that a spawn occupies, so the macOS fd-marker install places
 /// its own descriptor above all of them rather than colliding with a user mapping. `prepare` ignores
-/// it elsewhere; the std path on Windows has none.
+/// it on Linux.
+#[cfg(unix)]
 pub(crate) fn reserved_fds(fds: &BTreeMap<Fd, ResolvedStdio>) -> Vec<i32> {
     fds.keys().map(|fd| fd.raw()).filter(|&n| n >= 3).collect()
 }
@@ -1532,7 +1149,7 @@ fn file_end(f: &std::fs::File) -> Result<ChildEnd, Error> {
 }
 
 /// The child end of `slot` inheriting this process's stream: refused for an fd >= 3, which has no
-/// parent stream, on every path (the raw backend routes here too).
+/// parent stream.
 fn inherit_end(slot: Fd) -> Result<ChildEnd, Error> {
     let end = match slot {
         Fd::STDIN => parent_std::inherit(std::io::stdin()),
@@ -2299,7 +1916,6 @@ pub(crate) mod fault {
     }
 }
 
-// The `.bat`/`.cmd` refusal every Windows backend runs before it spawns.
 #[cfg(any(test, windows))]
 #[path = "spawn/batch_gate.rs"]
 mod batch_gate;
@@ -2354,7 +1970,6 @@ pub(crate) mod policy;
 #[path = "spawn/held_teardown.rs"]
 pub(crate) mod held_teardown;
 
-// Windows raw `CreateProcessW` spawn backend.
 #[cfg(windows)]
 #[path = "spawn/windows_raw.rs"]
 pub(crate) mod windows_raw;

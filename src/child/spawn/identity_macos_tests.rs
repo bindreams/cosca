@@ -925,7 +925,6 @@ fn marked_std_child(
                 nesting: Nesting::Mark,
             },
             false,
-            &crate::command::flags::FlagsRequest::default(),
             &reserved,
             false,
             None,

@@ -326,7 +326,6 @@ async fn an_awaited_kill_settles_the_root_through_the_kernel_the_spawn_was_start
     let (stdin, writer) = crate::test_child::held_writer_stdin();
     let mut cmd = tokio_command(Console::Hidden);
     cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
-    // The raw backend: `CreateProcessW`, not std's spawn.
     cmd.executable(crate::test_child::BLOCKER_ARGV[0]);
     cmd.stdin(stdin).expect("set stdin");
     cmd.contain_with(crate::ContainMode::TreeWalk);

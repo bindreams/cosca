@@ -1,9 +1,8 @@
 //! M2 and M3: the `handles-probe` and `report-handles` modes.
 //!
 //! `handles-probe <case> <dir>` spawns `report-handles` through each route and prints one line per
-//! route with the child's report: `std` (`std::process::Command`), `cosca` (argv-only, std's route
-//! on `main`), `raw_fd3` (argv-only with fd 3 mapped) and `raw_exe` (`executable()`), the last two
-//! the raw backend. Each child inherits this process's std handles.
+//! route with the child's report: `std` (`std::process::Command`), `cosca` (argv-only)
+//! and `raw_exe` (`executable()`). Each child inherits this process's std handles.
 //! - `null`: this process sets its own three std handles to null first (M2).
 //! - `stray`: this process opens `<dir>\stray.txt`, marks the handle inheritable, gives it to no
 //!   `Command`, and asks each child whether that handle value names the file (M3).
@@ -161,7 +160,7 @@ pub fn probe(case: &str, dir: &str) {
 fn routes(dir: &Path, probed: Option<&str>, extra: impl Fn(&str) -> String) -> Vec<String> {
     let exe = std::env::current_exe().expect("current_exe");
     let mut lines = Vec::new();
-    for route in ["std", "cosca", "raw_fd3", "raw_exe"] {
+    for route in ["std", "cosca", "raw_exe"] {
         let report = dir.join(format!("{route}.txt"));
         let mut args: Vec<OsString> = vec!["report-handles".into(), report.clone().into()];
         args.extend(probed.map(OsString::from));
@@ -186,9 +185,6 @@ fn routes(dir: &Path, probed: Option<&str>, extra: impl Fn(&str) -> String) -> V
                     cmd.executable(&exe).commandline(line);
                 } else {
                     cmd.arg(&exe).args(&args);
-                }
-                if route == "raw_fd3" {
-                    cmd.fd(3, cosca::Stdio::null()).expect("map fd 3");
                 }
                 cmd.status()
                     .map(|s| s.success())

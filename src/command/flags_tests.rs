@@ -9,7 +9,7 @@ use windows::Win32::System::Threading::{
     IDLE_PRIORITY_CLASS,
 };
 
-use super::{windows_spawn, FlagsRequest, SpawnBackend};
+use super::{windows_spawn, FlagsRequest};
 use crate::containment::{ContainMode, ContainRequest, Nesting};
 use crate::error::Error;
 
@@ -27,33 +27,37 @@ pub(crate) fn contained() -> ContainRequest {
     }
 }
 
+/// The two bits every word has: the UTF-16 environment block and the `STARTUPINFOEXW` a spawn builds.
+const STRUCTURAL: u32 = CREATE_UNICODE_ENVIRONMENT.0 | EXTENDED_STARTUPINFO_PRESENT.0;
+
 /// The word a spawn of this shape composes: the one source the other test modules take theirs from.
-pub(crate) fn word(contain: &ContainRequest, flags: FlagsRequest, is_root: bool, backend: SpawnBackend) -> u32 {
-    windows_spawn(contain, flags, is_root, backend)
+pub(crate) fn word(contain: &ContainRequest, flags: FlagsRequest, is_root: bool) -> u32 {
+    windows_spawn(contain, flags, is_root)
         .expect("this request shape is allowed")
         .creation_flags
 }
 
 fn refusal(flags: FlagsRequest) -> String {
-    match windows_spawn(&uncontained(), flags, false, SpawnBackend::Std) {
+    match windows_spawn(&uncontained(), flags, false) {
         Ok(w) => panic!("expected a refusal, got the word {:#x}", w.creation_flags),
         Err(Error::Unsupported { detail, .. }) => detail,
         Err(other) => panic!("expected Unsupported, got {other:?}"),
     }
 }
 
-/// A caller's raw word reaches an uncontained spawn untouched — the shape `prepare` composes
-/// the word for above its `mode.is_none()` early return.
+/// A caller's raw word reaches an uncontained spawn untouched, beside the two structural bits.
+///
+/// Mutants: a structural bit is left out; an uncontained spawn gets a bit of containment's.
 #[skuld::test]
-fn an_uncontained_std_request_carries_only_the_callers_flags() {
+fn an_uncontained_request_carries_only_the_callers_flags_and_the_structural_bits() {
     let flags = FlagsRequest {
         raw: IDLE_PRIORITY_CLASS.0,
         ..Default::default()
     };
     assert_eq!(
-        word(&uncontained(), flags, false, SpawnBackend::Std),
-        IDLE_PRIORITY_CLASS.0,
-        "an uncontained std spawn supplies nothing of its own"
+        word(&uncontained(), flags, false),
+        IDLE_PRIORITY_CLASS.0 | STRUCTURAL,
+        "an uncontained spawn supplies nothing else of its own"
     );
 }
 
@@ -66,30 +70,8 @@ fn contained_root_flags_and_caller_flags_compose() {
         ..Default::default()
     };
     assert_eq!(
-        word(&contained(), flags, true, SpawnBackend::Std),
-        CREATE_SUSPENDED.0 | CREATE_NEW_PROCESS_GROUP.0 | CREATE_NO_WINDOW.0,
-    );
-}
-
-/// The two bits the raw `CreateProcessW` backend cannot spawn without are supplied by
-/// `windows_spawn` for that backend and by nothing else, so no backend ORs anything on
-/// afterwards.
-///
-/// **This pins a cosca-side difference only.** Per `library/std/src/sys/process/windows.rs`, std
-/// ORs `CREATE_UNICODE_ENVIRONMENT` into whatever word it was given at spawn time, so this test
-/// does not say the OS receives a `Std` word without it — only that cosca does not supply it.
-#[skuld::test]
-fn cosca_supplies_the_structural_bits_only_on_the_raw_backend() {
-    let flags = FlagsRequest {
-        no_window: true,
-        ..Default::default()
-    };
-    let std_word = word(&contained(), flags, true, SpawnBackend::Std);
-    let raw_word = word(&contained(), flags, true, SpawnBackend::Raw);
-    assert_eq!(
-        raw_word ^ std_word,
-        CREATE_UNICODE_ENVIRONMENT.0 | EXTENDED_STARTUPINFO_PRESENT.0,
-        "the backends differ by exactly the two structural bits",
+        word(&contained(), flags, true),
+        CREATE_SUSPENDED.0 | CREATE_NEW_PROCESS_GROUP.0 | CREATE_NO_WINDOW.0 | STRUCTURAL,
     );
 }
 
@@ -102,11 +84,11 @@ fn detached_and_no_window_both_appear() {
         no_window: true,
         ..Default::default()
     };
-    let w = word(&uncontained(), flags, false, SpawnBackend::Std);
-    assert_eq!(w, DETACHED_PROCESS.0 | CREATE_NO_WINDOW.0);
+    let w = word(&uncontained(), flags, false);
+    assert_eq!(w, DETACHED_PROCESS.0 | CREATE_NO_WINDOW.0 | STRUCTURAL);
 }
 
-/// `new_console()` puts `CREATE_NEW_CONSOLE` in the word on both backends, beside what containment
+/// `new_console()` puts `CREATE_NEW_CONSOLE` in the word beside what containment
 /// supplies: a contained root keeps its suspend and its group.
 #[skuld::test]
 fn a_new_console_request_emits_the_bit_beside_containments_own() {
@@ -114,23 +96,16 @@ fn a_new_console_request_emits_the_bit_beside_containments_own() {
         new_console: true,
         ..Default::default()
     };
-    for backend in [SpawnBackend::Std, SpawnBackend::Raw] {
-        let structural = if backend == SpawnBackend::Raw {
-            CREATE_UNICODE_ENVIRONMENT.0 | EXTENDED_STARTUPINFO_PRESENT.0
-        } else {
-            0
-        };
-        assert_eq!(
-            word(&uncontained(), flags, false, backend),
-            CREATE_NEW_CONSOLE.0 | structural,
-            "{backend:?}, uncontained"
-        );
-        assert_eq!(
-            word(&contained(), flags, true, backend),
-            CREATE_NEW_CONSOLE.0 | CREATE_SUSPENDED.0 | CREATE_NEW_PROCESS_GROUP.0 | structural,
-            "{backend:?}, contained root"
-        );
-    }
+    assert_eq!(
+        word(&uncontained(), flags, false),
+        CREATE_NEW_CONSOLE.0 | STRUCTURAL,
+        "uncontained"
+    );
+    assert_eq!(
+        word(&contained(), flags, true),
+        CREATE_NEW_CONSOLE.0 | CREATE_SUSPENDED.0 | CREATE_NEW_PROCESS_GROUP.0 | STRUCTURAL,
+        "contained root"
+    );
 }
 
 /// A console of its own that is visible cannot also be hidden or absent: the spawn is refused, naming
@@ -183,35 +158,31 @@ fn a_new_console_child_is_recorded_as_on_a_console_of_its_own() {
         new_console: true,
         ..Default::default()
     };
-    let facts = ConsoleFacts::of(word(&contained(), flags, true, SpawnBackend::Std), true);
+    let facts = ConsoleFacts::of(word(&contained(), flags, true), true);
     assert!(facts.own_console_flags);
     assert!(facts.group);
 }
 
 /// The breakaway bit is emitted from the request alone, never from a reading of the ambient job:
 /// a probe taken before the spawn could go stale in the gap, and omitting the bit would silently
-/// leave the child in a job the caller asked it to escape. Asserted for both backends and both
-/// root-nesses so no backend can drop it.
+/// leave the child in a job the caller asked it to escape.
 #[skuld::test]
 fn a_breakaway_request_always_emits_the_bit() {
     let flags = FlagsRequest {
         breakaway_from_job: true,
         ..Default::default()
     };
-    for backend in [SpawnBackend::Std, SpawnBackend::Raw] {
-        for is_root in [true, false] {
-            let w = word(&uncontained(), flags, is_root, backend);
-            assert_ne!(
-                w & CREATE_BREAKAWAY_FROM_JOB.0,
-                0,
-                "{backend:?}/is_root={is_root} dropped the breakaway request"
-            );
-        }
+    for is_root in [true, false] {
+        let w = word(&uncontained(), flags, is_root);
+        assert_ne!(
+            w & CREATE_BREAKAWAY_FROM_JOB.0,
+            0,
+            "is_root={is_root} dropped the breakaway request"
+        );
     }
 }
 
-/// An uncontained word does not depend on the root marker at all, which is what licenses
-/// `prepare` composing the word once, above its containment branch.
+/// An uncontained word does not depend on the root marker at all.
 #[skuld::test]
 fn an_uncontained_word_ignores_is_root() {
     let flags = FlagsRequest {
@@ -219,10 +190,7 @@ fn an_uncontained_word_ignores_is_root() {
         raw: IDLE_PRIORITY_CLASS.0,
         ..Default::default()
     };
-    assert_eq!(
-        word(&uncontained(), flags, true, SpawnBackend::Std),
-        word(&uncontained(), flags, false, SpawnBackend::Std),
-    );
+    assert_eq!(word(&uncontained(), flags, true), word(&uncontained(), flags, false),);
 }
 
 /// Every reserved bit is refused, and the refusal names the bit symbolically — a caller who
@@ -271,8 +239,8 @@ fn several_reserved_bits_are_all_named() {
     assert!(detail.contains("CREATE_NO_WINDOW"), "{detail}");
 }
 
-/// The two bits the raw backend supplies structurally are themselves reserved, so a caller can
-/// never set one and have it doubled — or clear one the backend cannot spawn without.
+/// The two bits every spawn supplies structurally are themselves reserved, so a caller can
+/// never set one and have it doubled — or clear one a spawn cannot do without.
 #[skuld::test]
 fn the_structural_bits_are_reserved() {
     for (bit, name) in [
@@ -298,7 +266,7 @@ fn the_composed_word_records_different_console_facts_for_each_containment_shape(
     let none = FlagsRequest::default();
     let facts = |word| ConsoleFacts::of(word, true);
     assert_eq!(
-        facts(word(&uncontained(), none, true, SpawnBackend::Std)),
+        facts(word(&uncontained(), none, true)),
         ConsoleFacts {
             group: false,
             own_console_flags: false,
@@ -314,12 +282,12 @@ fn the_composed_word_records_different_console_facts_for_each_containment_shape(
         elevated: false,
     };
     assert_eq!(
-        facts(word(&contained(), none, true, SpawnBackend::Std)),
+        facts(word(&contained(), none, true)),
         on_our_console,
         "a Strongest root spawns suspended into its own group"
     );
     assert_eq!(
-        facts(word(&contained(), none, false, SpawnBackend::Std)),
+        facts(word(&contained(), none, false)),
         on_our_console,
         "a nested spawn leads its own group too"
     );
@@ -330,8 +298,7 @@ fn the_composed_word_records_different_console_facts_for_each_containment_shape(
                 no_window: true,
                 ..Default::default()
             },
-            true,
-            SpawnBackend::Std
+            true
         )),
         ConsoleFacts {
             own_console_flags: true,
@@ -358,22 +325,20 @@ fn the_process_group_bit_follows_the_request_and_defaults_to_containment() {
         (contained(), false, true, false),
         (treewalk, true, true, false),
     ];
-    for backend in [SpawnBackend::Std, SpawnBackend::Raw] {
-        for (contain, is_root, contained_by_default, suspended) in &shapes {
-            for (process_group, group) in [(None, *contained_by_default), (Some(true), true), (Some(false), false)] {
-                let flags = FlagsRequest {
-                    process_group,
-                    ..Default::default()
-                };
-                let w = word(contain, flags, *is_root, backend);
-                let shape = format!("{process_group:?} on {contain:?}, root {is_root}, {backend:?}");
-                assert_eq!(w & CREATE_NEW_PROCESS_GROUP.0 != 0, group, "the group bit: {shape}");
-                assert_eq!(
-                    w & CREATE_SUSPENDED.0 != 0,
-                    *suspended,
-                    "containment's own bit: {shape}"
-                );
-            }
+    for (contain, is_root, contained_by_default, suspended) in &shapes {
+        for (process_group, group) in [(None, *contained_by_default), (Some(true), true), (Some(false), false)] {
+            let flags = FlagsRequest {
+                process_group,
+                ..Default::default()
+            };
+            let w = word(contain, flags, *is_root);
+            let shape = format!("{process_group:?} on {contain:?}, root {is_root}");
+            assert_eq!(w & CREATE_NEW_PROCESS_GROUP.0 != 0, group, "the group bit: {shape}");
+            assert_eq!(
+                w & CREATE_SUSPENDED.0 != 0,
+                *suspended,
+                "containment's own bit: {shape}"
+            );
         }
     }
 }
@@ -389,7 +354,7 @@ fn breakaway() -> FlagsRequest {
     }
 }
 
-/// `ERROR_ACCESS_DENIED` as the classifier sees it: the bare Win32 code, from either backend.
+/// `ERROR_ACCESS_DENIED` as the classifier sees it: the bare Win32 code.
 const ACCESS_DENIED: i32 = windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 as i32;
 
 fn io_err(code: i32) -> Error {
@@ -402,8 +367,7 @@ fn io_err(code: i32) -> Error {
 #[skuld::test]
 fn breakaway_with_containment_is_refused() {
     for is_root in [true, false] {
-        let err = windows_spawn(&contained(), breakaway(), is_root, SpawnBackend::Std)
-            .expect_err("breakaway plus containment is refused");
+        let err = windows_spawn(&contained(), breakaway(), is_root).expect_err("breakaway plus containment is refused");
         let Error::Unsupported { detail, .. } = &err else {
             panic!("is_root={is_root}: got {err:?}");
         };
@@ -514,7 +478,7 @@ fn a_spawn_denial_without_a_breakaway_request_is_never_reclassified() {
     }
 }
 
-/// A suspended request adds `CREATE_SUSPENDED` to every containment shape on both backends, so the
+/// A suspended request adds `CREATE_SUSPENDED` to every containment shape, so the
 /// child exists frozen however it is contained. A shape that drops it would run before the caller
 /// could record its identity.
 #[skuld::test]
@@ -527,22 +491,16 @@ fn suspended_request_adds_create_suspended_for_every_containment_shape() {
         suspended: Some(crate::Suspension::StartSuspended),
         ..Default::default()
     };
-    for backend in [SpawnBackend::Std, SpawnBackend::Raw] {
-        let shapes = [
-            ("uncontained", uncontained(), false),
-            ("strongest root", contained(), true),
-            ("strongest nested member", contained(), false),
-            ("treewalk root", treewalk, true),
-            ("treewalk nested member", treewalk, false),
-        ];
-        for (name, contain, is_root) in shapes {
-            let w = word(&contain, suspended, is_root, backend);
-            assert_ne!(
-                w & CREATE_SUSPENDED.0,
-                0,
-                "{name} on {backend:?} must be created suspended"
-            );
-        }
+    let shapes = [
+        ("uncontained", uncontained(), false),
+        ("strongest root", contained(), true),
+        ("strongest nested member", contained(), false),
+        ("treewalk root", treewalk, true),
+        ("treewalk nested member", treewalk, false),
+    ];
+    for (name, contain, is_root) in shapes {
+        let w = word(&contain, suspended, is_root);
+        assert_ne!(w & CREATE_SUSPENDED.0, 0, "{name} must be created suspended");
     }
 }
 
@@ -554,16 +512,11 @@ fn no_suspended_request_leaves_the_word_without_create_suspended_unchanged() {
         mode: Some(ContainMode::TreeWalk),
         nesting: Nesting::Mark,
     };
-    for backend in [SpawnBackend::Std, SpawnBackend::Raw] {
-        assert_eq!(
-            word(&uncontained(), FlagsRequest::default(), false, backend) & CREATE_SUSPENDED.0,
-            0
-        );
-        assert_eq!(
-            word(&treewalk, FlagsRequest::default(), true, backend) & CREATE_SUSPENDED.0,
-            0
-        );
-    }
+    assert_eq!(
+        word(&uncontained(), FlagsRequest::default(), false) & CREATE_SUSPENDED.0,
+        0
+    );
+    assert_eq!(word(&treewalk, FlagsRequest::default(), true) & CREATE_SUSPENDED.0, 0);
 }
 
 /// `CREATE_SUSPENDED` is the only bit a suspended request adds. In particular it adds no process
@@ -571,7 +524,7 @@ fn no_suspended_request_leaves_the_word_without_create_suspended_unchanged() {
 #[skuld::test]
 fn suspended_request_adds_no_other_bit_so_the_console_facts_are_unchanged() {
     for (contain, is_root) in [(uncontained(), false), (contained(), true), (contained(), false)] {
-        let plain = word(&contain, FlagsRequest::default(), is_root, SpawnBackend::Std);
+        let plain = word(&contain, FlagsRequest::default(), is_root);
         let frozen = word(
             &contain,
             FlagsRequest {
@@ -579,7 +532,6 @@ fn suspended_request_adds_no_other_bit_so_the_console_facts_are_unchanged() {
                 ..Default::default()
             },
             is_root,
-            SpawnBackend::Std,
         );
         assert_eq!(frozen & !CREATE_SUSPENDED.0, plain & !CREATE_SUSPENDED.0);
         assert_eq!(

@@ -289,13 +289,11 @@
 //!
 //! | Route | Taken when | The child inherits |
 //! | --- | --- | --- |
-//! | `CreateProcessW` with a handle list | The command has [`executable`](Command::executable) or [`raw_executable`](Command::raw_executable), or a descriptor >= 3, and is not elevated | Only the handles cosca lists: its stdio ends and its descriptors >= 3 |
-//! | `std::process::Command` | The command has neither, no descriptor >= 3, and is not elevated; or it is elevated and the caller is already elevated | Every inheritable handle of this process (`bInheritHandles` TRUE, no list) |
+//! | `CreateProcessW` with a handle list | The command is not elevated, or the caller already is | Only the handles cosca lists: its stdio ends and its descriptors >= 3 |
 //! | `ShellExecuteEx(runas)` | The command is elevated and the caller is not | None: the child is created by a system service |
 //!
-//! An `.elevate()` spawn from an already-elevated process takes no UAC prompt: it follows the unelevated
-//! routing, and only the second row can apply, since elevation refuses descriptors >= 3 and the
-//! executable settings.
+//! An `.elevate()` spawn from an already-elevated process takes no UAC prompt. Elevation refuses
+//! descriptors >= 3, so its child inherits its stdio ends alone.
 //!
 //! # A child under a debugger
 //!

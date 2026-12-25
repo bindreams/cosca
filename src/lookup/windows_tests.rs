@@ -1,7 +1,7 @@
 use super::windows_completion_tests::empty_env;
 use super::*;
 use crate::lookup::env::env_of;
-use crate::lookup::lookup_tests::{assert_missed, assert_refused_on_shape};
+use crate::lookup::lookup_tests::assert_refused_on_shape;
 use crate::lookup::windows::search::search_tests::no_system_dirs;
 use crate::lookup::{find, ErrorPolicy, NameKind, Target};
 use crate::test_child::expect_io;
@@ -290,6 +290,36 @@ fn unusable_base_is_its_own_error_for_a_relative_name() {
     }
 }
 
+/// A drive-relative name on another drive than the base's is not read against the base, so a base that is
+/// missing is left to the spawn; on the base's drive it is the base's error.
+///
+/// Mutant: every relative name's base is checked.
+#[skuld::test]
+fn an_unusable_base_is_no_error_for_a_name_on_another_drive() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = dir.path().join("tool.exe");
+    std::fs::write(&tool, b"x").unwrap();
+    let missing = dir.path().join("does-not-exist");
+    let t = &dir.path().to_str().unwrap()[..2];
+    let other = if t.eq_ignore_ascii_case("Q:") { "R:" } else { "Q:" };
+    let find = |name: String| {
+        find_with(
+            OsStr::new(&name),
+            Some(&missing),
+            &env_of([(format!("={other}"), dir.path())]),
+            &ErrorPolicy::STOP,
+            Host {
+                process_cwd: &mut || panic!("a fully qualified base reads no cwd"),
+                system_dirs: &no_query,
+                is_dir: Path::is_dir,
+            },
+        )
+        .map(|found| found.map(|t| t.file))
+    };
+    assert_eq!(find(format!("{other}tool")).unwrap(), Some(tool));
+    assert_base_error(&missing, find(format!("{t}tool")));
+}
+
 /// A rooted name (`\tool`) is read against its base's drive, so it is a relative name too: on a
 /// missing base it is the base's error, not a miss.
 #[skuld::test]
@@ -502,8 +532,8 @@ fn find_in(
 }
 
 /// Win32's completion strips a last part of only dots or spaces, which leaves a directory. On a device base
-/// (`\\.\C:\d`) such a name is searched as on `C:\d`: `sub\ ` is found as `sub\ .exe`. On a verbatim base
-/// it is refused.
+/// (`\\.\C:\d`) such a name is searched as on `C:\d`: that directory is the match, unless a file is at
+/// `sub\ .exe`. On a verbatim base it is refused.
 ///
 /// Mutant: on a device base the completed name is judged by whether it names a file.
 #[skuld::test]
@@ -516,13 +546,13 @@ fn a_last_part_of_dots_or_spaces_is_searched_on_a_device_base() {
     let searched = [on(""), on(r"\\.\")];
     for base in &searched {
         for name in [r"sub\...", r"sub\ "] {
-            assert_missed(name, find(name, base));
+            assert_eq!(find(name, base).unwrap(), Some(base.join(name)), "{base:?}");
         }
     }
     std::fs::write(sub.join(" .exe"), b"x").unwrap();
     for base in &searched {
         assert_eq!(find(r"sub\ ", base).unwrap(), Some(base.join(r"sub\ .exe")), "{base:?}");
-        assert_missed(r"sub\...", find(r"sub\...", base));
+        assert_eq!(find(r"sub\...", base).unwrap(), Some(base.join(r"sub\...")), "{base:?}");
     }
     for name in [r"sub\...", r"sub\ "] {
         assert_refused_on_shape(name, find(name, &on(r"\\?\")));
@@ -683,12 +713,12 @@ fn resolve_skips_directory_shadow_and_finds_path_exe() {
     // A directory in base_cwd whose name matches the bare program must not
     // shadow the real executable found later on PATH — a directory can never run.
     // The shadow directory lives on PATH, AHEAD of the real executable: base_cwd is no longer
-    // searched, so planting it there would no longer exercise the `is_file` guard at all.
+    // searched, so planting it there would no longer exercise the file guard at all.
     //
     // Named `sp_dirtool.exe`, not extensionless `sp_dirtool`: the bare-name candidate rule (see
     // `located_filenames`'s doc) means the only filename ever tried for a bare
     // `sp_dirtool` is `sp_dirtool.exe`. An extensionless shadow directory is never even looked at,
-    // which would make `is_file()` -> `exists()` a silently green one-line mutation here — the
+    // which would make "any entry" for "a file" a silently green one-line mutation here — the
     // shadow has to be named exactly what the search will actually stat.
     let shadow_dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(shadow_dir.path().join("sp_dirtool.exe")).unwrap();
@@ -705,22 +735,42 @@ fn resolve_skips_directory_shadow_and_finds_path_exe() {
     .expect("found");
     assert_eq!(got.canonicalize().unwrap(), path_copy.canonicalize().unwrap());
 }
+
+/// A located name whose only candidate is a directory is that directory: it is there, and the launch refuses
+/// it. A file among the candidates comes first, in either order.
+///
+/// Mutants: a directory is a miss; a directory is returned before `.exe` is tried; the last directory is
+/// taken, not the first.
 #[skuld::test]
-fn resolve_absolute_directory_is_not_returned() {
+fn a_located_directory_is_the_match_when_no_candidate_is_a_file() {
     let dir = tempfile::tempdir().unwrap();
-    // An absolute path naming an existing *directory* is not a runnable program.
-    //
-    // The directory itself is named `...exe` so `searched_filename` leaves the name unchanged
-    // (its final component already ends in `.exe`) and the joined candidate is exactly this
-    // existing directory. Passing `dir.path()` bare would instead produce a candidate of
-    // `<tempdir-name>.exe`, which exists under NEITHER `is_file()` NOR `exists()` — making
-    // `is_file()` -> `exists()` a silently green one-line mutation, since nothing was ever there to
-    // tell the two checks apart.
-    let sub = dir.path().join("sp_dir_shadow.exe");
-    std::fs::create_dir(&sub).unwrap();
-    // The base must be fully qualified; an absolute program never reads it.
-    assert_eq!(find_in(&sub, dir.path(), &no_system_dirs, None).unwrap(), None);
+    let base = dir.path();
+    for name in ["shadow.exe", "alone", "tool", "both", "both.exe"] {
+        std::fs::create_dir(base.join(name)).unwrap();
+    }
+    std::fs::write(base.join("tool.exe"), b"x").unwrap();
+    std::fs::write(base.join("plain"), b"x").unwrap();
+    std::fs::create_dir(base.join("plain.exe")).unwrap();
+    for (name, want) in [
+        ("shadow.exe", "shadow.exe"),
+        ("alone", "alone"),
+        ("tool", "tool.exe"),
+        ("both", "both"),
+        ("plain", "plain"),
+    ] {
+        for program in [base.join(name), Path::new(".").join(name)] {
+            let got = find_in(&program, base, &no_system_dirs, None)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{program:?}: a miss"));
+            assert_eq!(
+                got.canonicalize().unwrap(),
+                base.join(want).canonicalize().unwrap(),
+                "{program:?}"
+            );
+        }
+    }
 }
+
 #[skuld::test]
 fn path_wins_over_base_cwd_when_both_have_exe() {
     let base = tempfile::tempdir().unwrap();
@@ -917,7 +967,7 @@ fn get_system_windows_directory_via_names_its_own_api_on_failure() {
 /// in `search_tests`, exercising the real Windows-specific plumbing
 /// (`GetFullPathNameW` via `normalise_candidate`) rather than a fabricated stand-in.
 ///
-/// This does NOT prove that [`find`] and the raw backend pass `&windows_system_dirs` LAZILY, rather
+/// This does NOT prove that [`find`] and the spawn pass `&windows_system_dirs` LAZILY, rather
 /// than calling `windows_system_dirs()` eagerly: that binding is covered by review, not by a test —
 /// see `windows_system_dirs`'s doc for why no portable test can tell the two apart. This test
 /// proves only that once inside `find_with`, a `system_dirs` closure is never invoked for either of

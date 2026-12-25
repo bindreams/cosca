@@ -1,4 +1,4 @@
-//! The `CreateProcessW` FFI primitives of the raw backend. [`create_process`] is the sole
+//! The `CreateProcessW` FFI primitives of the Windows spawn. [`create_process`] is the sole
 //! `CreateProcessW` call site.
 
 use std::io;
@@ -17,8 +17,19 @@ use windows::Win32::System::Threading::{
     STARTUPINFOEXW,
 };
 
-use crate::child::spawn::SpawnLockGuard;
 use crate::error::{win32_io_error, Error};
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn RtlAreLongPathsEnabled() -> u8;
+}
+
+/// Whether this process may use plain paths past `MAX_PATH`: its manifest opts in and the `LongPathsEnabled`
+/// policy is set.
+pub(crate) fn long_paths_enabled() -> bool {
+    // SAFETY: no arguments; reads this process's own state.
+    unsafe { RtlAreLongPathsEnabled() != 0 }
+}
 
 /// Read an exited process's status. Only valid after the handle has signaled. `pub(crate)`:
 /// `wait::exit_only` reads a signalled handle's code through the same seam.
@@ -46,10 +57,10 @@ impl Drop for ErrorModeGuard {
     }
 }
 
-/// Proof that the calling thread is inside [`without_error_box`]. Only that function builds one; the
-/// raw route's [`create_process`] and the std route's [`spawn_std`] each take it, so a spawn that
-/// skips the guard, or runs on another thread than the guarded one, does not compile (`!Send` and
-/// `!Sync`: a `&ErrorBoxOff` cannot cross into a thread). That is why no runtime test checks the wiring.
+/// Proof that the calling thread is inside [`without_error_box`]. Only that function builds one, and
+/// [`create_process`] takes it, so a spawn that skips the guard, or runs on another thread than the
+/// guarded one, does not compile (`!Send` and `!Sync`: a `&ErrorBoxOff` cannot cross into a thread). That
+/// is why no runtime test checks the wiring.
 pub(crate) struct ErrorBoxOff(PhantomData<*const ()>);
 
 /// Runs `f` with `SEM_FAILCRITICALERRORS` set on the calling thread and the previous mode restored
@@ -87,17 +98,7 @@ pub(crate) fn without_error_box<R>(f: impl FnOnce(&ErrorBoxOff) -> R) -> R {
     out
 }
 
-/// The std route's spawn: `cmd.spawn()` under the spawn lock and inside [`without_error_box`].
-pub(crate) fn spawn_std(
-    cmd: &mut std::process::Command,
-    _lock: &SpawnLockGuard,
-    _off: &ErrorBoxOff,
-) -> io::Result<std::process::Child> {
-    #[allow(clippy::disallowed_methods, reason = "spawn_lock is held: `_lock`")]
-    cmd.spawn()
-}
-
-/// The sole `CreateProcessW` call site of the raw backend. The caller
+/// The sole `CreateProcessW` call site. The caller
 /// pre-fills `si.StartupInfo` (`dwFlags`/`hStd*`) and `si.lpAttributeList`, and passes a mutable
 /// NUL-terminated `cmdline` (`CreateProcessW` may edit it in place). Sets `si.StartupInfo.cb` here
 /// so every caller gets the extended-struct size right. Returns the owned process handle + pid.

@@ -7,7 +7,7 @@ use std::path::Path;
 #[path = "../../tests/common/subst.rs"]
 mod subst;
 
-pub(crate) use subst::{assert_undefined, Subst};
+use subst::Subst;
 
 use crate::probe::{canonical, cosca_output, outcome, set_cwd, spawned, std_output, verbatim_of, Render};
 
@@ -44,7 +44,7 @@ fn drive_dir_value(drive: &str) -> String {
 /// `drive-dir <base> <image-child>`: maps a free drive letter `X:` to `<d>` for the logon session
 /// (system-affecting, so its test runs on CI only), holding `sub`,
 /// `exists\sub` and the file `afile`, and runs from `<d>` on another drive. For each value of
-/// `=X:`, set afresh before each route, it reports where cosca's raw backend runs a child given
+/// `=X:`, set afresh before each route, it reports where cosca runs a child given
 /// `current_dir("X:sub")`, what `GetFullPathNameW` makes of `X:sub` and the value it leaves in
 /// `=X:`, and where std runs the child.
 pub fn drive_dir(base: &str, image: &str) {

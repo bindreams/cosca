@@ -93,7 +93,7 @@ fn empty_path_elements_are_skipped() {
     // An empty element means "the current directory" — resolving through it would reopen the
     // binary-planting hole the module doc on the current directory exists to close. This is
     // guarded by the one check that an entry's candidate is absolute: an empty `PATH` element joins
-    // to a RELATIVE path, which `is_file` would then stat against the PROCESS's real OS cwd, not the
+    // to a RELATIVE path, which `entry_kind` would then stat against the PROCESS's real OS cwd, not the
     // `cwd` parameter `go()` was handed.
     // For that hazard to be live, the process's real cwd must actually BE `cwd.path()` (holding the
     // planted file) for the duration — otherwise deleting that check still finds
@@ -248,7 +248,7 @@ fn fixture_relative_cwd_is_applied_once() {
 
 #[skuld::test]
 fn a_directory_named_like_the_program_is_not_returned() {
-    // The existence test keys on `is_file()`, not `exists()`: an `exists()`-based check would hand a
+    // The search takes a file, not any entry: an existence check would hand a
     // directory to exec (which answers `EACCES` for one). Both existing gates for this live in the
     // `#[cfg(windows)]` module, which is the wrong platform for the hazard.
     let cwd = tempfile::tempdir().unwrap();
@@ -259,7 +259,7 @@ fn a_directory_named_like_the_program_is_not_returned() {
     assert_missed("tool", go("tool", cwd.path(), Some(&p)));
 
     // Positive control: a real file in the same slot DOES resolve, so the assertion above is
-    // gating `is_file()` rather than an unrelated lookup failure.
+    // gating the file test rather than an unrelated lookup failure.
     let bin2 = tempfile::tempdir().unwrap();
     let want = touch(bin2.path(), &exe_name("tool"));
     let p2 = path_var(&[bin2.path()]);

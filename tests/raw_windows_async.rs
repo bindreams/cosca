@@ -1,5 +1,4 @@
-//! Async (tokio) raw-`CreateProcessW` backend tests (Plan 12 Tasks 7-8). Windows + tokio only: the
-//! raw backend is a Windows concern, and its async mirror needs the tokio runtime.
+//! The Windows spawn through the async (tokio) API: the twin of `raw_windows.rs`.
 
 #[cfg(all(windows, feature = "tokio"))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -9,7 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 mod common;
 
 #[cfg(all(windows, feature = "tokio"))]
-/// Async twin of sync `executable_independent_of_argv0_on_windows`: the raw backend loads
+/// Async twin of sync `executable_independent_of_argv0_on_windows`: the spawn loads
 /// `executable()` while argv[0] is the command line's first token. `argv0-report` echoes both,
 /// proving the loaded image (`testbin`) differs from the reported argv[0] (`pretend-name`). The
 /// stdout pipe is the overlapped pipe `make_pipe` made, adopted by tokio at take time.
@@ -31,7 +30,7 @@ async fn async_executable_independent_of_argv0() {
     );
 }
 
-// Async raw fd >= 3 via the MSVCRT lpReserved2 table (Plan 12 Task 8) =====
+// Async fd >= 3 via the MSVCRT lpReserved2 table =====
 
 #[cfg(all(windows, feature = "tokio"))]
 /// Async twin of sync `fd3_pipe_out_delivers_child_bytes`: a child-writes pipe on fd 3 delivers the
@@ -76,17 +75,14 @@ async fn async_fd3_pipe_in_feeds_child() {
 }
 
 #[cfg(all(windows, feature = "tokio"))]
-/// Async twin of the sync `argv_only_fd3_routes_through_the_raw_backend_and_works`: an argv-only
-/// tokio `Command` (no `.executable()`) that maps fd >= 3 still routes through the ASYNC raw
-/// backend. Same proof shape as the sync `argv_only_fd3_routes_through_the_raw_backend_and_works`
-/// (see its doc for why fd 3 delivery proves raw-backend routing).
+/// Async twin of the sync `an_argv_only_child_gets_fd_3`.
 #[skuld::test]
-async fn async_argv_only_fd3_routes_through_the_raw_backend_and_works() {
+async fn an_async_argv_only_child_gets_fd_3() {
     let mut c = common::tokio_command(common::Console::Hidden);
     c.args([common::testbin(), "write-fd", "3", "argv-only-fd3"])
         .fd(3, cosca::Stdio::pipe_out())
         .unwrap();
-    let mut child = c.spawn().await.expect("raw spawn via the argv-only + fd>=3 route");
+    let mut child = c.spawn().await.expect("spawn");
     let mut r = child.fd_read_end(cosca::Fd::from(3)).expect("fd 3 reader");
     let mut s = String::new();
     r.read_to_string(&mut s).await.unwrap();
@@ -95,19 +91,14 @@ async fn async_argv_only_fd3_routes_through_the_raw_backend_and_works() {
 }
 
 #[cfg(all(windows, feature = "tokio"))]
-/// Async twin of the sync `commandline_only_fd3_routes_through_the_raw_backend_and_works`: a tokio
-/// `Command` built with `.commandline(...)` instead of `.args(...)`, no `.executable()`, that maps
-/// fd >= 3 — exercising `program_token`'s `CommandLine` arm (`first_token_wide`) through the ASYNC
-/// raw backend, a different code path from the argv-only test above. Same proof shape as
-/// `argv_only_fd3_routes_through_the_raw_backend_and_works` (see its doc for why fd 3 delivery
-/// proves raw-backend routing).
+/// Async twin of the sync `a_commandline_only_child_gets_fd_3`.
 #[skuld::test]
-async fn async_commandline_only_fd3_routes_through_the_raw_backend_and_works() {
+async fn an_async_commandline_only_child_gets_fd_3() {
     let line = common::commandline_from(&[common::testbin(), "write-fd", "3", "commandline-only-fd3"]);
 
     let mut c = common::tokio_command(common::Console::Hidden);
     c.commandline(line).fd(3, cosca::Stdio::pipe_out()).unwrap();
-    let mut child = c.spawn().await.expect("raw spawn via the commandline + fd>=3 route");
+    let mut child = c.spawn().await.expect("spawn");
     let mut r = child.fd_read_end(cosca::Fd::from(3)).expect("fd 3 reader");
     let mut s = String::new();
     r.read_to_string(&mut s).await.unwrap();
@@ -115,11 +106,11 @@ async fn async_commandline_only_fd3_routes_through_the_raw_backend_and_works() {
     assert_eq!(s, "commandline-only-fd3");
 }
 
-// Async containment over the raw backend (Plan 12 Task 8) =====
+// Async containment =====
 
 #[cfg(all(windows, feature = "tokio"))]
 /// Async twin of sync `contained_raw_child_is_in_our_job`: a CONTAINED child
-/// loaded via `executable()` (with fd >= 3) routes through the async raw backend AND lands in OUR
+/// loaded via `executable()` (with fd >= 3) lands in OUR
 /// Job Object — `test_job_handle_contains_self()` confirms membership (immutable once assigned).
 /// fd 3 delivers the child's bytes over the async read end; EOF bounds the read — no timer.
 #[skuld::test]
@@ -166,14 +157,13 @@ async fn async_contained_raw_child_is_killed_by_kill_tree() {
     assert_eq!(
         child.wait().await.expect("reap").code(),
         Some(1),
-        "kill_tree must kill the raw-backend child (exit code 1), not leave it to exit on EOF"
+        "kill_tree must kill the child (exit code 1), not leave it to exit on EOF"
     );
 }
 
 #[cfg(all(windows, feature = "tokio"))]
-/// Async twin of sync `fd3_only_routing_does_not_load_a_binary_planted_in_the_process_cwd`: a
-/// `Command` with no `.executable()` still routes to the async raw backend purely via fd >= 3, so
-/// `image` used to be `None` and `lpApplicationName` NULL. `CreateProcessW`'s own search for a
+/// Async twin of sync `a_bare_argv0_does_not_load_a_binary_planted_in_the_process_cwd`.
+/// `CreateProcessW`'s own search for a
 /// NULL `lpApplicationName` visits, at step 2 of its documented order, the CALLING process's
 /// current directory — never the child's `lpCurrentDirectory`/`Command::get_current_dir()`.
 ///
@@ -184,7 +174,7 @@ async fn async_contained_raw_child_is_killed_by_kill_tree() {
 /// `report-bare-argv0-cwd-spawn-async` mode via one ordinary, single-level
 /// `cosca::tokio::Command::spawn()` call, passing the decoy directory as an argument. That helper
 /// — a fresh, isolated process with its own cwd — does the chdir and the vulnerable/fixed ASYNC
-/// spawn itself (exercising the async raw backend specifically), and reports the outcome on
+/// spawn itself, and reports the outcome on
 /// stdout.
 ///
 /// With the bug, the helper's inner spawn would find and load the planted decoy from its own
@@ -202,7 +192,7 @@ async fn async_contained_raw_child_is_killed_by_kill_tree() {
 /// either, the resolver's system-directory search step cannot accidentally find it and mask a
 /// cwd-search regression this test would otherwise catch.
 #[skuld::test]
-async fn async_fd3_only_routing_does_not_load_a_binary_planted_in_the_process_cwd() {
+async fn async_bare_argv0_does_not_load_a_binary_planted_in_the_process_cwd() {
     let dir = tempfile::tempdir().unwrap();
     let decoy_program = "cosca_testbin_b2_cwd_decoy";
     std::fs::copy(common::testbin(), dir.path().join(format!("{decoy_program}.exe"))).unwrap();

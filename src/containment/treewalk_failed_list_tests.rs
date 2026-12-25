@@ -94,7 +94,6 @@ fn a_drop_over_a_failed_list_warns_once_with_the_lists_failure() {
     let (stdin, writer) = crate::test_child::held_writer_stdin();
     let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
     cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
-    // The raw backend: `CreateProcessW`, not std's spawn.
     cmd.executable(crate::test_child::BLOCKER_ARGV[0]);
     cmd.stdin(stdin).expect("set stdin");
     cmd.contain_with(crate::ContainMode::TreeWalk);

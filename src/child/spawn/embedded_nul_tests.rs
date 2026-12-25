@@ -182,6 +182,34 @@ const FIELDS: &[Field] = &[
         ARGUMENT_1,
     ),
     (
+        "word 0 of a commandline() beside executable()",
+        |c| {
+            c.executable("/bin/true").commandline("a\0b x");
+        },
+        ARGUMENT_0,
+    ),
+    (
+        "word 1 of a commandline() beside executable()",
+        |c| {
+            c.executable("/bin/true").commandline("x a\0b");
+        },
+        ARGUMENT_1,
+    ),
+    (
+        "executable() beside a commandline() that does not split",
+        |c| {
+            c.executable("/bin/tr\0ue").commandline("'x");
+        },
+        PROGRAM,
+    ),
+    (
+        "the environment of a commandline() that does not split",
+        |c| {
+            c.commandline("/bin/true 'x").env("COSCA_NUL", "a\0b");
+        },
+        ENV_VALUE,
+    ),
+    (
         "current_dir of a raw_executable()",
         |c| {
             c.raw_executable("true").args(["true"]).current_dir("/a\0b");
@@ -293,4 +321,17 @@ fn a_commandline_that_does_not_split_answers_its_own_error() {
     cmd.commandline("/bin/true 'a\0b");
     let error = cmd.spawn().map(drop).expect_err("an unterminated quote");
     assert!(matches!(error, Error::Quote(_)), "{error:?}");
+}
+
+/// A spawn refused for what its caller wrote leaves the command its descriptors, so the caller can correct the
+/// field and spawn again.
+///
+/// Mutant: the spawn keeps the descriptors it set apart for the check.
+#[skuld::test]
+fn a_refused_spawn_leaves_the_command_its_descriptors() {
+    let mut cmd = crate::test_child::command(Console::Hidden);
+    cmd.args(["/bin/true", "a\0b"]);
+    cmd.stdout(Stdio::null()).expect("stdout");
+    cmd.spawn().map(drop).expect_err("a NUL in argument 1");
+    assert_eq!(cmd.get_fds().map(|(fd, _)| fd).collect::<Vec<_>>(), [Fd::STDOUT]);
 }

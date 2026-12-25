@@ -7,7 +7,9 @@ use std::cell::Cell;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use super::{absolutise_exact_on, complete_base, complete_on, find_with, Completed, DriveDirs, Host, Origin};
+use super::{
+    absolutise_exact_on, api_string, complete_base, complete_on, find_with, Completed, DriveDirs, Host, Origin,
+};
 use crate::error::Error;
 use crate::lookup::env::Env;
 use crate::test_child::expect_io;
@@ -523,7 +525,7 @@ pub(super) fn empty_env() -> Env {
     Env::new()
 }
 
-/// The raw backend's directory is completed by the same rule, so a digit-drive process cwd keeps
+/// A spawn's directory is completed by the same rule, so a digit-drive process cwd keeps
 /// its drive for a rooted or relative `current_dir`, and another drive takes its own directory.
 #[skuld::test]
 fn the_base_is_completed_as_win32_completes_current_dir() {
@@ -687,7 +689,7 @@ fn a_verbatim_directory_is_kept_or_refused_never_rewritten() {
     }
 }
 
-/// The raw backend takes a verbatim `raw_executable()` token as written, as `CreateProcessW` loads
+/// A spawn takes a verbatim `raw_executable()` token as written, as `CreateProcessW` loads
 /// it: `\\?\C:\t\tool.exe.` names that file, not its sibling `tool.exe`, and `...` is a file name
 /// there.
 #[skuld::test]
@@ -740,4 +742,54 @@ fn a_relative_name_on_a_verbatim_process_cwd_is_normalised() {
     assert_eq!(got.path, PathBuf::from(r"\\?\C:\d\tool.exe"));
     let got = base_on(Some(Path::new("sub.")), &empty_env(), Path::is_dir, cwd).unwrap();
     assert_eq!(got, PathBuf::from(r"\\?\C:\d\sub"));
+}
+
+/// The string handed to Win32, in a process that is not long-path aware and in one that is. `<T>` is a name
+/// of 260 units.
+///
+/// Mutants: a volume GUID or share-less path loses its prefix; the prefix is cut without asking whether
+/// Win32 reads the rest as the same name; `long_paths` is ignored; a long path gets the prefix as written; a
+/// `\\.\` prefix is cut; a long `\\.\` name is kept.
+#[skuld::test]
+fn api_string_is_plain_wherever_a_plain_string_names_the_same_file() {
+    for (path, unaware, aware) in [
+        (r"\\?\C:\d\x.exe", r"C:\d\x.exe", r"C:\d\x.exe"),
+        (r"\\?\UNC\s\h\x.exe", r"\\s\h\x.exe", r"\\s\h\x.exe"),
+        (r"\\?\C:\d\x.exe.", r"\\?\C:\d\x.exe.", r"\\?\C:\d\x.exe."),
+        (r"\\?\C:\d.\x.exe", r"\\?\C:\d.\x.exe", r"\\?\C:\d.\x.exe"),
+        (r"\\?\C:\d\nul.exe", r"\\?\C:\d\nul.exe", r"\\?\C:\d\nul.exe"),
+        (r"\\?\UNC\s", r"\\?\UNC\s", r"\\?\UNC\s"),
+        (r"\\?\Volume{0}\x.exe", r"\\?\Volume{0}\x.exe", r"\\?\Volume{0}\x.exe"),
+        (r"C:\d\..\x.exe", r"C:\d\..\x.exe", r"C:\d\..\x.exe"),
+        (r"C:\<T>\x.exe", r"\\?\C:\<T>\x.exe", r"C:\<T>\x.exe"),
+        (r"C:/<T>/a.\x.exe.", r"\\?\C:\<T>\a\x.exe", r"C:/<T>/a.\x.exe."),
+        (r"C:\<T>\..\d\x.exe", r"C:\d\x.exe", r"C:\<T>\..\d\x.exe"),
+        (r"\\s\h\<T>\x.exe", r"\\?\UNC\s\h\<T>\x.exe", r"\\s\h\<T>\x.exe"),
+        (r"\\?\C:\<T>\x.exe", r"\\?\C:\<T>\x.exe", r"C:\<T>\x.exe"),
+        // A `\\.\` name and its `\\?\` spelling open one file (measured).
+        (r"\\.\C:\d\x.exe", r"\\.\C:\d\x.exe", r"\\.\C:\d\x.exe"),
+        (r"\\.\C:\<T>\x.exe", r"\\?\C:\<T>\x.exe", r"\\.\C:\<T>\x.exe"),
+        (
+            r"\\.\UNC\s\h\<T>\x.exe",
+            r"\\?\UNC\s\h\<T>\x.exe",
+            r"\\.\UNC\s\h\<T>\x.exe",
+        ),
+    ] {
+        let spell = |s: &str| PathBuf::from(s.replace("<T>", &"t".repeat(260)));
+        for (long_paths, want) in [(false, unaware), (true, aware)] {
+            let got = api_string(&spell(path), long_paths).map_err(|e| e.to_string());
+            assert_eq!(got, Ok(spell(want)), "{path}, long_paths {long_paths}");
+        }
+    }
+}
+
+/// The longest plain path a process that is not long-path aware may use is 259 units.
+///
+/// Mutant: the limit is 260.
+#[skuld::test]
+fn api_string_adds_the_prefix_from_260_units() {
+    let name = |units: usize| PathBuf::from(format!(r"C:\{}", "t".repeat(units - 3)));
+    assert_eq!(api_string(&name(259), false).unwrap(), name(259));
+    let long = api_string(&name(260), false).unwrap();
+    assert_eq!(long, PathBuf::from(format!(r"\\?\{}", name(260).display())));
 }

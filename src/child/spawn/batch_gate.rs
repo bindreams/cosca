@@ -1,5 +1,5 @@
 //! The batch gate: refuse every program token Windows would resolve to a `.bat`/`.cmd`, because
-//! `std::process` hands those to cmd.exe, whose escaping this crate does not implement
+//! `CreateProcessW` runs those through cmd.exe, whose escaping this crate does not implement
 //! (CVE-2024-24576).
 //!
 //! Only a Windows spawn asks it. The rule itself reads nothing of the host, so its tests run on every host.
@@ -60,18 +60,11 @@ const VERBATIM_DOTDOT: &str = "a \\\\?\\ path is never normalised, so `..` is a 
 
 /// Reject a program token carrying an interior NUL, or naming a `.bat`/`.cmd`: Win32 silently
 /// truncates at the NUL (`PCWSTR` has no length), and cmd.exe batch escaping is a distinct,
-/// unimplemented vector (CVE-2024-24576 / BatBadBut). Shared by every backend — the std path
-/// (`build_std_command`), the raw one (`windows_raw::reject_batch_program`), and the elevated
-/// `ShellExecuteEx` launch.
+/// unimplemented vector (CVE-2024-24576 / BatBadBut). Shared by the spawn on `CreateProcessW`
+/// (`windows_raw::reject_batch_program`) and the elevated `ShellExecuteEx` launch.
 ///
 /// Both halves are facts about Win32, so no other host asks: a `.bat` is an ordinary executable there, and a
 /// NUL is refused by `crate::lookup` (`refuse_nul`), which reads every program name on Linux and macOS.
-///
-/// This gate is LIVE on the std path today, not merely a guard for some future backend. Rust's
-/// own `std::process` detects a `.bat`/`.cmd` program, swaps it for `cmd.exe` and builds a batch
-/// command line (`sys/process/windows.rs`'s `is_batch_file` -> `make_bat_command_line`), so
-/// anything slipping past here is handed to exactly the quoting layer cosca has not implemented.
-/// It goes live a second way once `ShellExecuteEx` is gated, which has no such backstop.
 ///
 /// An interior NUL is refused FIRST, because `\0` is not a path separator
 /// and neither `Path::extension()` nor the component walk below stops at one — so the name tested
@@ -85,7 +78,7 @@ const VERBATIM_DOTDOT: &str = "a \\\\?\\ path is never normalised, so `..` is a 
 ///
 /// Refusing the NUL outright settles both shapes, so no caller has to order a NUL check of its own in
 /// front of this gate. For a `raw_executable()` program and for the elevated launch it is the only refusal
-/// in a release build. The std backend's `lookup::windows::Name::new`, after the gate, refuses a NUL too.
+/// in a release build.
 ///
 /// A path that resolves to NO NAME of its own is refused too, not accepted. std does not test the
 /// string it was given: it runs the program through `GetFullPathNameW` (or the PATH search) and
