@@ -748,7 +748,8 @@ fn a_relative_name_on_a_verbatim_process_cwd_is_normalised() {
 /// of 260 units.
 ///
 /// Mutants: a volume GUID or share-less path loses its prefix; the prefix is cut without asking whether
-/// Win32 reads the rest as the same name; `long_paths` is ignored; a long path gets the prefix as written.
+/// Win32 reads the rest as the same name; `long_paths` is ignored; a long path gets the prefix as written; a
+/// `\\.\` prefix is cut; a long `\\.\` name is kept.
 #[skuld::test]
 fn api_string_is_plain_wherever_a_plain_string_names_the_same_file() {
     for (path, unaware, aware) in [
@@ -765,6 +766,14 @@ fn api_string_is_plain_wherever_a_plain_string_names_the_same_file() {
         (r"C:\<T>\..\d\x.exe", r"C:\d\x.exe", r"C:\<T>\..\d\x.exe"),
         (r"\\s\h\<T>\x.exe", r"\\?\UNC\s\h\<T>\x.exe", r"\\s\h\<T>\x.exe"),
         (r"\\?\C:\<T>\x.exe", r"\\?\C:\<T>\x.exe", r"C:\<T>\x.exe"),
+        // A `\\.\` name and its `\\?\` spelling open one file (measured).
+        (r"\\.\C:\d\x.exe", r"\\.\C:\d\x.exe", r"\\.\C:\d\x.exe"),
+        (r"\\.\C:\<T>\x.exe", r"\\?\C:\<T>\x.exe", r"\\.\C:\<T>\x.exe"),
+        (
+            r"\\.\UNC\s\h\<T>\x.exe",
+            r"\\?\UNC\s\h\<T>\x.exe",
+            r"\\.\UNC\s\h\<T>\x.exe",
+        ),
     ] {
         let spell = |s: &str| PathBuf::from(s.replace("<T>", &"t".repeat(260)));
         for (long_paths, want) in [(false, unaware), (true, aware)] {
