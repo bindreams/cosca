@@ -427,27 +427,6 @@ impl<'a> TreeKill<'a> {
         self
     }
 
-    /// The last look of a kill given no handle on its root, whom nobody else asks: a root that the kill left, and that
-    /// `exited` says has exited by now, is not left.
-    pub(crate) fn looking_at_the_root(mut self, exited: impl FnOnce() -> bool) -> TreeKill<'a> {
-        let TreeKillOutcome::Ran(Err(left)) = &mut self.report.outcome else {
-            return self;
-        };
-        if left.root.is_none() || !exited() {
-            return self;
-        }
-        if let Some(failure) = left.root.take() {
-            log::debug!(
-                "the root that the kill left has exited, so its failure is not reported: {report}",
-                report = crate::error::Report(&*failure)
-            );
-        }
-        if left.members.is_empty() {
-            self.report.outcome = TreeKillOutcome::Ran(Ok(()));
-        }
-        self.root_reach(RootReach::Ended)
-    }
-
     /// What the kill did, without its wait.
     #[cfg(test)]
     pub(crate) fn outcome(self) -> TreeKillOutcome {

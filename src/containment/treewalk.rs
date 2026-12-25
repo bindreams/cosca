@@ -1590,14 +1590,12 @@ fn skipped_walk(root: Option<&dyn crate::containment::Root>) -> Option<Skip> {
 
 /// [`hard_kill`] from `kernel`'s process table, the root killed through `owner`'s handle if there is
 /// one, else by its identity: skipped where the root's number cannot be trusted ([`skipped_walk`]),
-/// else walked. With no handle, a root that the walk left is looked at once more, by its identity
-/// ([`TreeKill::looking_at_the_root`]).
+/// else walked.
 pub(crate) fn kill_tree<'a>(kernel: &'a dyn Kernel, root: ProcessId, owner: Option<&dyn Root>) -> TreeKill<'a> {
     match (skipped_walk(owner), owner) {
         (Some(skip), _) => TreeKill::of(TreeKillOutcome::Skipped(skip), kernel),
         (None, Some(owner)) => hard_kill(kernel, root, owner),
-        (None, None) => hard_kill(kernel, root, &ByIdentity::new(kernel, root))
-            .looking_at_the_root(|| root.is_alive_with(kernel) == crate::identity::Liveness::Dead),
+        (None, None) => hard_kill(kernel, root, &ByIdentity::new(kernel, root)),
     }
 }
 

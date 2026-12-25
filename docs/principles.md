@@ -179,7 +179,8 @@ Bounded work is work that terminates, not work of a fixed size (owner, 2026-10-0
 cgroup leaf's sub-cgroups, #595). `members()` is one pass over the host's process table on Linux and
 one `proc_listpids(PROC_PGRP_ONLY)` listing of the group, and a read of each pid it names, on
 macOS; a tree walk reads one snapshot; the fd marker's sweep ends at a pass that found nothing, or
-at a count of new identities that stops falling ([`after_pass`](../src/containment/sweep_passes.rs)).
+at a count, of new identities and of unreached processes that exited, that stops falling
+([`after_pass`](../src/containment/sweep_passes.rs)).
 A count that must fall cannot do so forever, so all three are bounded, and the same reading holds for
 principle 2's "sweep of unbounded length".
 The sweep's one stated limit: it cannot tell a long finite fork chain from an endless one, so some

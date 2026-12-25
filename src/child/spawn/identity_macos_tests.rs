@@ -888,12 +888,13 @@ fn a_marked_child_whose_kill_is_refused_is_handed_back_and_leaves_its_tree_unvou
 
 /// Fails a spawn's child, contained as `contain` sets, at its identity check, and refuses the open that its tree's kill
 /// makes of it, after `before` reads of its unique id. The child is killed by another party at that open, and is a
-/// zombie from then on. Asserts that it is reaped, that the rest of its tree is killed, and that nothing is left to say
-/// in the error's `cleanup`: the kill given no handle on the child looks at it by its identity once more.
+/// zombie from then on. Asserts that it is reaped, that the rest of its tree is killed, and that the error's `cleanup`
+/// has nothing, or, where `unvouched`, only that the tree cannot be vouched for.
 #[track_caller]
 fn assert_a_child_that_exits_as_its_trees_kill_cannot_open_it_is_reaped(
     contain: fn(&mut crate::Command),
     before: usize,
+    unvouched: bool,
 ) {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -923,28 +924,32 @@ fn assert_a_child_that_exits_as_its_trees_kill_cannot_open_it_is_reaped(
         .flat_map(|failures| failures.iter())
         .map(|failure| crate::error::said(&**failure))
         .collect();
-    assert_eq!(said, Vec::<String>::new(), "the child has exited, so nothing is left");
+    let text = "did not reach the root, and what the root forked meanwhile was never looked for";
+    assert_eq!(said.len(), usize::from(unvouched), "{said:?}");
+    assert!(said.iter().all(|failure| failure.contains(text)), "{said:?}");
     let (_, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
     assert_eq!(fate, crate::error::ChildFate::Reaped);
 }
 
-/// A tree walk's root that could not be opened for its kill, and has exited by the end of the walk's kill, is no failure
-/// of the spawn's cleanup. The open is the read that
+/// A tree walk's root that could not be opened for its kill, and exits right then, is reaped, and its refusal goes. The
+/// walk does not list its tree again, so what the root forked after the listing was not looked for, and the error says
+/// so. The open is the read that
 /// [`a_tree_walk_root_whose_kill_is_refused_is_handed_back_and_leaves_its_tree_unvouched`] counts to.
 ///
-/// Mutant: the walk's kill does not look at its root once more.
+/// Mutant: a root that the walk left and that has exited since is not left.
 #[skuld::test]
-fn a_tree_walk_root_that_exits_as_its_kill_is_refused_is_reaped_with_nothing_left() {
-    assert_a_child_that_exits_as_its_trees_kill_cannot_open_it_is_reaped(unmarked_tree_walk, 4 * 2);
+fn a_tree_walk_root_that_exits_as_its_kill_is_refused_is_reaped_and_leaves_its_tree_unvouched() {
+    assert_a_child_that_exits_as_its_trees_kill_cannot_open_it_is_reaped(unmarked_tree_walk, 4 * 2, true);
 }
 
-/// [`a_tree_walk_root_that_exits_as_its_kill_is_refused_is_reaped_with_nothing_left`] for a marker's child, whose open is
-/// the read that [`a_marked_child_whose_kill_is_refused_is_handed_back_and_leaves_its_tree_unvouched`] counts to.
+/// A marker's child that could not be opened for its kill, and exits right then, is reaped with nothing left: the
+/// sweep's next pass lists the marker's holders after that exit. The open is the read that
+/// [`a_marked_child_whose_kill_is_refused_is_handed_back_and_leaves_its_tree_unvouched`] counts to.
 ///
-/// Mutant: a kill given no handle on its root does not look at it by its identity.
+/// Mutant: a sweep given no handle on its root does not look at it by its identity.
 #[skuld::test]
 fn a_marked_child_that_exits_as_its_kill_is_refused_is_reaped_with_nothing_left() {
-    assert_a_child_that_exits_as_its_trees_kill_cannot_open_it_is_reaped(marked, 2 * 2);
+    assert_a_child_that_exits_as_its_trees_kill_cannot_open_it_is_reaped(marked, 2 * 2, false);
 }
 
 /// The marker's child was reaped by another party, and another process that holds the marker has its number by now: the
