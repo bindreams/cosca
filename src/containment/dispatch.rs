@@ -1868,24 +1868,22 @@ pub(crate) enum MarkerOp {
     Keep,
     /// The child gets the marker.
     Set,
-    /// The child loses an inherited marker.
+    /// The child gets no marker.
     Remove,
 }
 
-/// What a spawn of `req` does to the nesting marker, for an inherited environment that carries it
-/// or not (`marker_present`).
+/// What a spawn of `req` does to the nesting marker.
 ///
 /// A contained spawn's child, root or nested, has the marker exactly when the spawn marks, whatever its env
 /// ops do. An uncontained spawn leaves the marker alone: one whose env ops drop it (`env_clear`,
 /// `env_remove`) passes none on, and the contained spawns below it are roots.
-pub(crate) fn child_marker_op(req: &ContainRequest, marker_present: bool) -> MarkerOp {
+pub(crate) fn child_marker_op(req: &ContainRequest) -> MarkerOp {
     if req.mode.is_none() {
         return MarkerOp::Keep;
     }
     match req.nesting {
         Nesting::Mark => MarkerOp::Set,
-        Nesting::Opaque if marker_present => MarkerOp::Remove,
-        Nesting::Opaque => MarkerOp::Keep,
+        Nesting::Opaque => MarkerOp::Remove,
     }
 }
 

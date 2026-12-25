@@ -153,7 +153,9 @@ fn the_calls_apply_in_order_and_then_the_marker() {
         cmd
     };
     let entries = |cmd: &crate::Command, inherited: Env| {
-        let (env, marker_present) = super::child_env_of(cmd, inherited);
+        let super::ChildEnvironment {
+            env, marker_present, ..
+        } = super::child_env_of(cmd, inherited);
         let env: Vec<_> = env
             .raw()
             .iter()

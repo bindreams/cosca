@@ -215,20 +215,29 @@ fn a_contained_roots_child_gets_the_marker_after_the_calls_and_every_entry() {
 }
 
 /// A nested contained spawn's child has the marker in its block when the spawn marks, also through
-/// `env_clear`, and does not when it is opaque, also with no environment calls. Every other entry stays as it
-/// was, a name held twice included. An uncontained spawn's child has what the calls leave.
+/// `env_clear`, and does not when it is opaque, also with no environment calls. A spawn with no environment
+/// calls that finds the marker as it would leave it hands the block on as read, an entry with no `=`
+/// included. Every other variable stays as it was, a name held twice included. An uncontained spawn's child
+/// has what the calls leave.
 ///
-/// Mutants: a nested spawn that marks leaves the marker cleared; an opaque one with no calls is handed the
-/// block as it was read; an uncontained one sets the marker again.
+/// Mutants: a nested spawn that marks has its block rebuilt; it leaves the marker cleared, or with another
+/// value; an opaque one with no calls is handed the block as it was read, or has it rebuilt with no marker to
+/// remove; an uncontained one with calls is handed the block as it was read, or sets the marker again.
 #[skuld::test]
 fn a_nested_spawns_block_has_the_marker_exactly_when_it_marks() {
     const MARKER: &str = "__COSCA_GROUP_ROOT=1";
-    let entries = ["Path=a", MARKER, "zz=1", "PATH=b"];
+    let entries = ["Path=a", "JUNK", MARKER, "zz=1", "PATH=b"];
+    let unmarked = ["Path=a", "JUNK", "PATH=b"];
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.contain();
     assert_eq!(block_entries(&env_over(&cmd, &entries)), entries);
+    assert_eq!(
+        block_entries(&env_over(&cmd, &["__COSCA_GROUP_ROOT=0", "zz=1"])),
+        [MARKER, "zz=1"]
+    );
     cmd.nesting(crate::containment::Nesting::Opaque);
     assert_eq!(block_entries(&env_over(&cmd, &entries)), ["Path=a", "zz=1", "PATH=b"]);
+    assert_eq!(block_entries(&env_over(&cmd, &unmarked)), unmarked);
     cmd.nesting(crate::containment::Nesting::Mark).env_clear().env("A", "1");
     assert_eq!(block_entries(&env_over(&cmd, &entries)), ["A=1", MARKER]);
 
