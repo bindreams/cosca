@@ -4,6 +4,8 @@
 //! stated answers.
 
 use crate::child::owned::teardown::Disposition;
+#[cfg(all(unix, feature = "tokio"))]
+use crate::containment::dispatch::TeardownCaller;
 use crate::containment::fake::FakeContains;
 use crate::containment::Containment;
 use crate::error::ChildFate;
@@ -871,7 +873,7 @@ fn a_drop_sends_a_root_that_its_holders_kill_tried_no_second_kill() {
         let (mut child, root) = row.child();
         let mark = crate::log_capture::mark();
 
-        _ = drop_now(&mut child);
+        _ = child.tear_down_dropped();
 
         row.assert_dropped(&root, &crate::log_capture::warns_since(mark, ""));
     }
@@ -886,7 +888,10 @@ async fn an_async_teardown_sends_a_root_that_its_holders_kill_tried_no_second_ki
         let (mut child, root) = row.child();
         let mark = crate::log_capture::mark();
 
-        _ = child.tear_down_awaiting(TeardownCaller::Drop, Disposition::Leave).await;
+        child
+            .tear_down_awaiting(TeardownCaller::Drop, Disposition::Leave)
+            .await
+            .warn_dropped(Disposition::Leave);
 
         row.assert_dropped(&root, &crate::log_capture::warns_since(mark, ""));
     }
