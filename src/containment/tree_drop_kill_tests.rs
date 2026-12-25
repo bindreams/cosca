@@ -779,6 +779,119 @@ fn a_drop_over_an_untrusted_skip_kills_a_root_it_pins_through_its_handle() {
     }
 }
 
+/// What a marker's holders-only kill did with a root whose state could not be read, and the kills a drop then sends it.
+#[cfg(unix)]
+struct HoldersOnlyRow {
+    name: &'static str,
+    /// States the reach on the mechanism.
+    reach: fn(FakeContains) -> FakeContains,
+    /// Whether the kill left the root, which is then its holders' error.
+    left: bool,
+    killed: &'static [crate::signal::Sig],
+}
+
+#[cfg(unix)]
+const HOLDERS_ONLY_ROWS: [HoldersOnlyRow; 4] = [
+    HoldersOnlyRow {
+        name: "delivered",
+        reach: FakeContains::reaching_the_root,
+        left: false,
+        killed: &[],
+    },
+    HoldersOnlyRow {
+        name: "its send failed",
+        reach: FakeContains::failing_the_roots_send,
+        left: true,
+        killed: &[],
+    },
+    HoldersOnlyRow {
+        name: "not among the holders",
+        reach: FakeContains::missing_the_root,
+        left: false,
+        killed: &[crate::signal::Sig::Kill],
+    },
+    HoldersOnlyRow {
+        name: "no send was tried",
+        reach: FakeContains::unsure_of_the_root,
+        left: true,
+        killed: &[crate::signal::Sig::Kill],
+    },
+];
+
+#[cfg(unix)]
+impl HoldersOnlyRow {
+    const LEFT: &'static str = "the sweep left the root";
+
+    /// A child whose mechanism's kill skips what the root's number names and answers this row, and its root.
+    fn child(&self) -> (Child, FakeProcess) {
+        use crate::containment::dispatch::TreeKillOutcome;
+        use crate::containment::{Skip, Why};
+        use crate::signal::{RootState, Sent};
+
+        let unread = || std::io::Error::other("forced peek failure");
+        let left = self.left.then(|| crate::error::Error::Containment {
+            detail: Self::LEFT.to_owned(),
+            source: None,
+        });
+        let skip = Skip {
+            action: "kill its process group (pgid 7)".to_owned(),
+            why: Why::untrusted(&RootState::Unknown(std::sync::Arc::new(unread()))),
+            root_alone: false,
+            no_holder_reached: false,
+            holders: Some(left.map_or(Ok(()), Err)),
+        };
+        let root = root_looking([])
+            .reaps([exited()])
+            .peeks_always(move || Err(unread()))
+            .signals([Ok(Sent::Delivered)]);
+        let (fake, _) = FakeContains::new(Containment::FdMarker, false);
+        let fake = (self.reach)(fake.answering_kills([TreeKillOutcome::Skipped(skip)]));
+        (child_with(&root, fake), root)
+    }
+
+    #[track_caller]
+    fn assert_dropped(&self, root: &FakeProcess, warns: &[String]) {
+        let name = self.name;
+        assert_eq!(root.signal_calls(), self.killed, "{name}");
+        let said: usize = warns.iter().map(|warn| warn.matches(Self::LEFT).count()).sum();
+        assert_eq!(said, usize::from(self.left), "{name}: {warns:?}");
+    }
+}
+
+/// A drop over a marker's holders-only kill sends the root a kill through its handle only where that kill tried none:
+/// a root it reached, and one whose own send was refused or failed, take no second one. What the kill left is in the
+/// drop's warn, once.
+///
+/// Mutant: the drop asks whether the kill reached the root, so a root that refused is sent a second kill.
+#[cfg(unix)]
+#[skuld::test]
+fn a_drop_sends_a_root_that_its_holders_kill_tried_no_second_kill() {
+    crate::log_capture::install();
+    for row in &HOLDERS_ONLY_ROWS {
+        let (mut child, root) = row.child();
+        let mark = crate::log_capture::mark();
+
+        _ = drop_now(&mut child);
+
+        row.assert_dropped(&root, &crate::log_capture::warns_since(mark, ""));
+    }
+}
+
+/// [`a_drop_sends_a_root_that_its_holders_kill_tried_no_second_kill`], for the teardown that awaits the root.
+#[cfg(all(unix, feature = "tokio"))]
+#[skuld::test]
+async fn an_async_teardown_sends_a_root_that_its_holders_kill_tried_no_second_kill() {
+    crate::log_capture::install();
+    for row in &HOLDERS_ONLY_ROWS {
+        let (mut child, root) = row.child();
+        let mark = crate::log_capture::mark();
+
+        _ = child.tear_down_awaiting(TeardownCaller::Drop, Disposition::Leave).await;
+
+        row.assert_dropped(&root, &crate::log_capture::warns_since(mark, ""));
+    }
+}
+
 /// Windows: a drop whose job's kill failed sends the root nothing and counts it killed, not running: the
 /// job's close, which follows, ends it. One warn says so.
 ///

@@ -205,8 +205,8 @@ impl Tree {
     ///
     /// The root is killed through `root` where the mechanism names it by nothing else: a walk that found
     /// no root, a walk not made in a call no walk follows ([`Call::walk_follows`]), a skip that leaves
-    /// the root to its handle, and, in a call no walk follows, a skip over a root its handle pins that the
-    /// mechanism's own kill did not reach. It logs nothing: the caller words what it answers.
+    /// the root to its handle, and, in a call no walk follows, a skip over a root its handle pins to which
+    /// the mechanism's own kill tried no send. It logs nothing: the caller words what it answers.
     ///
     /// The caller has checked [`require_contained`](Self::require_contained): a tree with no mechanism
     /// panics in every build, and a released tree is the caller's contract, asserted in debug.
@@ -268,13 +268,15 @@ impl Tree {
             Keeping::Nothing
         };
         let landed = killed.root_reach() == RootReach::Reached;
+        #[cfg(unix)]
+        let root_tried = landed || killed.root_reach() == RootReach::SendFailed;
         let send = |exit_seen| root.map(|root| (root.pid(), kill_root(root, exit_seen)));
         let root_kill = match &report.outcome {
             // A skip leaves the root to its handle where the handle reaches it exactly: always when the
-            // skip says so, else only where no walk follows and the mechanism did not reach the root.
+            // skip says so, else only where no walk follows and the mechanism tried no send to the root.
             #[cfg(unix)]
             TreeKillOutcome::Skipped(skip)
-                if skip.root_alone || (skip.root_pinned() && !landed && !(call.walk_follows)()) =>
+                if skip.root_alone || (skip.root_pinned() && !root_tried && !(call.walk_follows)()) =>
             {
                 send(false)
             }
