@@ -85,7 +85,7 @@ impl Waitable for ExecWait {
                 warn_garbled(self.pid, &e, true);
                 Step::Done(Ok(()))
             }
-            Step::Done(Err(cause)) => Step::Done(Err(cause)),
+            Step::Done(Err(cause)) => Step::Done(Err(cause.into())),
             Step::Wait(on) => Step::Wait(on),
             Step::Recheck => Step::Recheck,
         })

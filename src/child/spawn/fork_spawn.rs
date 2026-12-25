@@ -8,7 +8,7 @@ use super::fork_exec::{self, CloneOptions, Failure, Spawned, StepFailure};
 use super::in_child::{InChild, StepError};
 use super::policy::SpawnPolicy;
 use super::program::Program;
-use super::{held_teardown, Diagnosis, SpawnFailure, SpawnLockGuard};
+use super::{held_teardown, Diagnosis, NotStartedCause, SpawnFailure, SpawnLockGuard};
 use crate::child::owned::OwnedChild;
 use crate::error::{io_context, Error};
 use crate::os_process::fork::ForkFn;
@@ -76,22 +76,22 @@ fn step_failure(failed: StepError) -> StepFailure {
     }
 }
 
-/// The error of the child `pid`, which ended before the program started, from its record: a step failure
-/// of a kind the platform owns is `platform::failed_kind`'s, which `context` goes to; a failed reset names
-/// itself; any other is the errno.
-pub(super) fn failed(pid: u32, failure: Failure, context: platform::FailureContext<'_>) -> Error {
+/// Why the program of the child `pid` did not start, from the child's record: a failed exec is its errno; a
+/// step failure of a kind the platform owns is `platform::failed_kind`'s, which `context` goes to; a failed
+/// reset names itself; any other step is the errno.
+pub(super) fn failed(pid: u32, failure: Failure, context: platform::FailureContext<'_>) -> NotStartedCause {
     if let Failure::Step(StepFailure { kind, value }) = failure {
         if let Some(error) = platform::failed_kind(pid, kind, value, context) {
-            return error;
+            return NotStartedCause::Other(error);
         }
     }
     let errno = match failure {
-        Failure::Exec(errno) => errno,
+        Failure::Exec(errno) => return NotStartedCause::Exec(io::Error::from_raw_os_error(errno)),
         Failure::Reset(errno) => {
-            return Error::Io(io_context(
+            return NotStartedCause::Other(Error::Io(io_context(
                 "resetting the child's signal actions and mask before its program starts",
                 io::Error::from_raw_os_error(errno),
-            ))
+            )))
         }
         Failure::Step(StepFailure { kind: KIND_STEP, value }) => i32::from(value),
         Failure::Step(other) => {
@@ -103,23 +103,23 @@ pub(super) fn failed(pid: u32, failure: Failure, context: platform::FailureConte
             libc::EIO
         }
     };
-    Error::Io(io::Error::from_raw_os_error(errno))
+    NotStartedCause::Other(Error::Io(io::Error::from_raw_os_error(errno)))
 }
 
 /// What [`died_before_exec`]'s error says happened.
 pub(super) const DIED_BEFORE_EXEC: &str = "died before exec";
 
-/// The error of a child that ended with no ready record and no record of a failure.
-pub(super) fn died_before_exec(pid: u32) -> Error {
-    Error::Io(io::Error::other(format!(
+/// The cause for a child that ended with no ready record and no record of a failure.
+pub(super) fn died_before_exec(pid: u32) -> NotStartedCause {
+    NotStartedCause::Other(Error::Io(io::Error::other(format!(
         "the spawned child ({}) {DIED_BEFORE_EXEC}: the program never ran",
         super::named(Some(pid))
-    )))
+    ))))
 }
 
 /// The failed spawn of the child in `owned` for `cause`, whose program did not start: it is torn down as
 /// one that never ran.
-pub(super) fn not_started(owned: OwnedChild, cause: Error, policy: SpawnPolicy) -> SpawnFailure {
+pub(super) fn not_started(owned: OwnedChild, cause: NotStartedCause, policy: SpawnPolicy) -> SpawnFailure {
     let torn = held_teardown::tear_down_unexecuted(owned, None, policy, &mut Diagnosis::default());
     SpawnFailure::NotStartedWithChild { cause, fate: torn.fate }
 }

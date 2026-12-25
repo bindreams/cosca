@@ -94,7 +94,6 @@ use crate::stdio::{Fd, ResolvedStdio};
 pub(crate) fn spawn_raw(
     cmd: &mut Command,
     spawn_env: &SpawnEnv,
-    kill_on_drop: bool,
     policy: SpawnPolicy,
     elevation: Option<crate::elevation::ElevationReport>,
     kernel: crate::identity::SpawnKernel,
@@ -211,7 +210,6 @@ pub(crate) fn spawn_raw(
         owned,
         id_read,
         parent_ends,
-        kill_on_drop,
         attachment,
         policy,
         cmd.stop_action(),

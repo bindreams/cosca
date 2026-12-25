@@ -243,7 +243,7 @@ async fn a_teardown_future_dropped_while_panicking_says_the_refused_kill_of_its_
         &root,
         fake.answering_kills([TreeKillOutcome::Ran(Err(Unkilled::from(refused)))]),
     );
-    child.inner.kill_on_drop = true;
+    child.inner.armed = true;
     child.inner.kill().expect("the root's own kill is delivered");
     let mut teardown = Box::pin(child.tear_down_awaiting());
     let first = std::future::poll_fn(|cx| Poll::Ready(teardown.as_mut().poll(cx))).await;

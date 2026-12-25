@@ -4729,9 +4729,6 @@ fn a_degrade_never_kills_through_the_leaf() {
     }
 }
 
-// kill_on_drop's reach into the containment resource =====
-// See `Tree::honor_kill_on_drop`.
-
 /// A leaf standing in for a live contained tree: occupied (so `rmdir` fails and `Drop` would
 /// reach for `cgroup.kill`) and carrying an empty `cgroup.kill` to read the write back from.
 #[cfg(target_os = "linux")]
@@ -4741,51 +4738,6 @@ fn occupied_leaf_for_test(dir: &std::path::Path, name: &str) -> std::path::PathB
     std::fs::write(leaf_path.join("occupant"), "").expect("stand in for the live tree");
     std::fs::write(leaf_path.join("cgroup.kill"), b"").expect("create cgroup.kill");
     leaf_path
-}
-
-#[cfg(target_os = "linux")]
-fn cgroup_tree_for_test(leaf_path: &std::path::Path) -> crate::containment::Tree {
-    crate::containment::Tree::contained(crate::containment::Mechanism::Cgroup(
-        crate::containment::cgroup::test_support::entered_leaf_at(leaf_path.to_path_buf()),
-    ))
-}
-
-/// `kill_on_drop(false)` must disarm the cgroup leaf. Without it the handle's own teardown is
-/// skipped and the leaf's `Drop` kills the tree anyway — the opposite of the opt-out.
-#[cfg(target_os = "linux")]
-#[skuld::test(labels = [crate::test_harness::CGROUP])]
-fn kill_on_drop_false_disarms_a_cgroup_leaf() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let leaf_path = occupied_leaf_for_test(dir.path(), "cosca-kill-on-drop-false-leaf");
-
-    let tree = cgroup_tree_for_test(&leaf_path);
-    tree.honor_kill_on_drop(false).expect("disarm");
-    drop(tree);
-
-    assert_eq!(
-        std::fs::read(leaf_path.join("cgroup.kill")).expect("read cgroup.kill"),
-        b"",
-        "kill_on_drop(false) opts out of the teardown; a tree it killed anyway is the opposite"
-    );
-}
-
-/// The same leaf under `kill_on_drop(true)` DOES fire `cgroup.kill`, so the test above pins
-/// the disarm rather than an inert path.
-#[cfg(target_os = "linux")]
-#[skuld::test(labels = [crate::test_harness::CGROUP])]
-fn kill_on_drop_true_leaves_a_cgroup_leaf_armed() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let leaf_path = occupied_leaf_for_test(dir.path(), "cosca-kill-on-drop-true-leaf");
-
-    let tree = cgroup_tree_for_test(&leaf_path);
-    tree.honor_kill_on_drop(true).expect("nothing to disarm");
-    drop(tree);
-
-    assert_eq!(
-        std::fs::read(leaf_path.join("cgroup.kill")).expect("read cgroup.kill"),
-        b"1",
-        "the default is still a kill-on-drop teardown"
-    );
 }
 
 // ===== frozen attach (Windows) =====

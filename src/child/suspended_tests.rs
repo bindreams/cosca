@@ -736,7 +736,7 @@ mod on_windows {
                 .resume()
                 .expect("resume");
 
-            assert_eq!(child.kill_on_drop, kill_on_drop);
+            assert_eq!(child.armed, kill_on_drop);
             let Some(job) = child.tree.job_for_test() else {
                 panic!("expected a job, got {:?}", child.tree);
             };
@@ -748,7 +748,7 @@ mod on_windows {
     }
 
     /// The command's `kill_on_drop` decides what dropping the resumed `Child` does, for every
-    /// containment: a resumed child that kept the frozen spawn's forced `true` would be killed by a
+    /// containment: a resumed child that stayed armed, as the frozen one is, would be killed by a
     /// command that opted out.
     ///
     /// The `true` leg releases the child's stdin only once the drop's kill returned, so it dies with
@@ -781,7 +781,7 @@ mod on_windows {
                     .expect("spawn suspended")
                     .resume()
                     .expect("resume");
-                assert_eq!(child.kill_on_drop, kill_on_drop, "{shape}");
+                assert_eq!(child.armed, kill_on_drop, "{shape}");
                 let remote = Remote::open(child.pid());
 
                 drop(child);
@@ -804,7 +804,7 @@ mod on_windows {
     // Refusals before anything exists =====
 
     /// A program that does not exist is the plain spawn error, not `MayHaveStarted`, and the command
-    /// is as it was: the borrowed `kill_on_drop` and suspended request are put back.
+    /// is as it was: its `kill_on_drop` is not changed, and the borrowed suspended request is put back.
     #[skuld::test]
     fn spawn_suspended_of_a_nonexistent_program_returns_the_plain_error_and_leaves_the_command_as_it_was() {
         for kill_on_drop in [true, false] {
@@ -1100,7 +1100,7 @@ mod on_windows {
 
     // The command =====
 
-    /// The spawn borrows `kill_on_drop` and the suspended request for its duration only.
+    /// The spawn borrows the suspended request for its duration only, and leaves `kill_on_drop` alone.
     #[skuld::test]
     fn spawn_suspended_leaves_kill_on_drop_and_flags_as_they_were() {
         for kill_on_drop in [true, false] {

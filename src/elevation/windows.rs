@@ -657,17 +657,15 @@ pub(crate) fn adopt_launched(
 pub(crate) fn spawn_elevated(
     cmd: &mut Command,
     env: &SpawnEnv,
-    kill_on_drop: bool,
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
 ) -> Result<crate::child::Child, SpawnFailure> {
     match launch_runas(&*cmd, env, policy, std::sync::Arc::clone(&kernel))? {
-        RunasOutcome::AlreadyElevated => spawn_already_elevated(cmd, env, kill_on_drop, policy, kernel),
+        RunasOutcome::AlreadyElevated => spawn_already_elevated(cmd, env, policy, kernel),
         RunasOutcome::Launched { owned, id } => Ok(crate::child::Child::from_parts(
             owned,
             id,
             BTreeMap::new(),
-            kill_on_drop,
             Attachment::uac_elevated(),
             policy,
             cmd.stop_action(),
@@ -681,7 +679,6 @@ pub(crate) fn spawn_elevated(
 fn spawn_already_elevated(
     cmd: &mut Command,
     env: &SpawnEnv,
-    kill_on_drop: bool,
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
 ) -> Result<crate::child::Child, SpawnFailure> {
@@ -692,7 +689,7 @@ fn spawn_already_elevated(
         cmd.get_current_dir().map(ToOwned::to_owned),
         crate::elevation::already_elevated_report(ElevatedStdio::Passthrough),
     );
-    crate::child::spawn::spawn_unelevated(&mut derived, kill_on_drop, policy, kernel, env)
+    crate::child::spawn::spawn_unelevated(&mut derived, policy, kernel, env)
 }
 
 #[cfg(test)]

@@ -67,6 +67,11 @@ Each runs through [`wait_warning`](../src/wait/teardown_warn.rs), as the armed d
 drain do on Unix: it takes the wait as an argument and warns before it if what it waits for has not
 ended within the threshold.
 
+The child an elevated spawn asks `pkexec` its version with is spawned under the same policy. If that
+spawn fails, its waits are those above; if the child's output cannot be read, its armed drop waits, and
+warns, as principle 3 says. One that cannot be killed is given up, as a dropped `Unreaped` of a tokio
+call is.
+
 What the spawn waits for on the pool is bounded by the child's own progress. An ordinary Linux
 spawn's clone completes at the child's `exec` or exit (the kernel holds the parent until then), so a
 child stopped by `SIGSTOP`, or stuck in D state, between the clone and `exec` holds the pool thread.
@@ -122,7 +127,7 @@ calling thread. So a resume that needs no teardown needs no runtime. Only a tear
 runtime a refused disarm is torn down on the calling thread, as the child's drop would be, and
 reports the teardown's real fate. Otherwise, with no runtime or when the runtime is shutting down and
 cancels the hop, the teardown does not run: its closure is dropped, and the child it held is dropped
-as its handle's drop does (a refused disarm's child is armed first, so the drop kills it). Only a
+as its handle's drop does (a refused disarm's child is still armed, so the drop kills it). Only a
 `spawn_blocking` call made after the shutdown began drops the closure on the calling thread; a task
 already queued is dropped by the pool's shutdown, on a pool or shutdown thread. The error says so,
 and its fate is `Unknown`, since nothing reports what the drop did.

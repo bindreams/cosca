@@ -815,14 +815,14 @@ fn every_start_call_is_found_by_its_kind() {
     ];
     for (call, kind, errno, text) in rows {
         assert_eq!(call.kind(), kind, "{call:?}");
-        let error = failed(
+        let error = Error::from(failed(
             1,
             Failure::Step(StepFailure {
                 kind,
                 value: errno as u16,
             }),
             NoContext,
-        );
+        ));
         let variant = match call {
             StartCall::UniqueId => matches!(error, Error::Unassessable { .. }),
             StartCall::Pipe | StartCall::Sendmsg | StartCall::Dup2 | StartCall::SendId => {
@@ -843,11 +843,12 @@ fn every_start_call_is_found_by_its_kind() {
 #[skuld::test]
 fn a_child_that_ended_before_its_move_fails_with_what_its_channel_says() {
     let pid = 1;
-    let failed = ended(pid, Ok(Progress::Failed(Failure::Exec(libc::ENOENT))));
+    let ended = |progress| Error::from(ended(pid, progress));
+    let failed = ended(Ok(Progress::Failed(Failure::Exec(libc::ENOENT))));
     assert_eq!(crate::error::first_os_code(&failed), Some(libc::ENOENT), "{failed:?}");
-    let silent = crate::error::said(&ended(pid, Ok(Progress::Pending)));
+    let silent = crate::error::said(&ended(Ok(Progress::Pending)));
     assert!(silent.contains(super::DIED_BEFORE_EXEC), "{silent}");
-    let unreadable = ended(pid, Err(std::io::Error::from_raw_os_error(libc::EIO)));
+    let unreadable = ended(Err(std::io::Error::from_raw_os_error(libc::EIO)));
     assert_eq!(
         crate::error::first_os_code(&unreadable),
         Some(libc::EIO),

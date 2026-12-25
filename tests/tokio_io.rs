@@ -484,7 +484,7 @@ async fn async_kill_on_drop_false_leaves_the_root_running() {
 #[cfg(feature = "tokio")]
 #[skuld::test]
 async fn async_kill_on_drop_false_leaves_a_contained_tree_running() {
-    // The spawn disarms the resource (see `Tree::honor_kill_on_drop`). On Linux this is a process
+    // The spawn disarms the resource (see `Child::commit`). On Linux this is a process
     // group, whose disarm is a no-op;
     // `linux_cgroup_v2_async_kill_on_drop_false_leaves_the_tree_running` pins the leaf's.
     use std::io::{Read as _, Write as _};
@@ -522,7 +522,7 @@ async fn linux_cgroup_v2_async_detach_leaves_the_tree_running(#[fixture(cgroup)]
 
 #[cfg(feature = "tokio")]
 /// `kill_on_drop(false)` must leave a cgroup-contained tree running, as `detach()` does (see
-/// `Tree::honor_kill_on_drop`).
+/// `Child::commit`).
 #[cfg(target_os = "linux")]
 #[skuld::test]
 async fn linux_cgroup_v2_async_kill_on_drop_false_leaves_the_tree_running(#[fixture(cgroup)] _group: &Group) {

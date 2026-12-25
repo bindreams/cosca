@@ -91,7 +91,7 @@ pub(crate) fn held_owned_blocker_reporting(
 ) -> (OwnedChild, crate::PipeWriter) {
     let (mut child, stdin) = crate::test_child::held_uncontained_blocker_reporting(true, report);
     child.proc.script_over(script);
-    child.kill_on_drop = false;
+    child.armed = false;
     let owned = child.proc.take().expect("the child holds its root");
     (owned, stdin)
 }
@@ -366,7 +366,7 @@ fn teardown_after_a_refused_kill_with_a_failed_look_is_unknown() {
     let steps: Vec<_> = failures.iter().map(|failure| crate::error::said(&**failure)).collect();
     assert!(
         matches!(steps.as_slice(), [kill, wait]
-            if kill.starts_with(&crate::error::io_said("killing the child: "))
+            if kill.starts_with(&crate::error::io_said("killing child 4242: "))
             && wait.starts_with(&crate::error::io_said("waiting for the child: "))),
         "{steps:?}"
     );

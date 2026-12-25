@@ -129,7 +129,8 @@ mod test_pattern;
 /// Appends one line to `../pkexec.log` (next to `real/`): `argv[0]`, the file running (so the
 /// test sees which inode was exec'd), the arguments, and, for a launch, whether its program
 /// exists (`F_OK`, all pkexec checks of an absolute program), whether this caller could run it
-/// (`X_OK`), and the directory it runs in. `--version` prints `real/version`. Never elevates.
+/// (`X_OK`), and the directory it runs in; then it execs the program, as pkexec does, but elevates
+/// nothing. `--version` prints `real/version`.
 #[cfg(target_os = "linux")]
 fn fake_pkexec(args: &[String]) {
     let exe = std::fs::read_link("/proc/self/exe").expect("/proc/self/exe");
@@ -158,6 +159,11 @@ fn fake_pkexec(args: &[String]) {
         .open(&log)
         .expect("open the log");
     writeln!(f, "{line}").expect("append to the log");
+    if args.get(1).map(String::as_str) != Some("--version") {
+        let program = args.last().expect("a program");
+        let refused = std::os::unix::process::CommandExt::exec(&mut std::process::Command::new(program));
+        panic!("exec {program}: {refused}");
+    }
 }
 
 /// If root, become the `uid:gid` the test names in [`DROP_TO_ENV`]: one the test checked this
@@ -1295,22 +1301,32 @@ fn main() {
             std::io::stdin().read_to_end(&mut rest).expect("read stdin");
             outln!("stdin={:?}", String::from_utf8_lossy(&rest));
         }
-        // `tests/elevation_pkexec_version.rs`: a `Backend::Pkexec` + `Auth::Gui` spawn of
-        // `/bin/true`, from a non-root uid, reported as `OK stripped_env=[…]` or
+        // `tests/elevation_pkexec_version.rs`: a `Backend::Pkexec` + `Auth::Gui` spawn of the
+        // program, from a non-root uid, reported as `OK stripped_env=[…]`, `DROPPED answer=…` or
         // `UNSUPPORTED <detail>`. The test gives this process a `PATH` holding only a fake pkexec.
         #[cfg(unix)]
         "elevate-pkexec-report" => {
             drop_root();
-            // `elevate-pkexec-report <argv0|raw> <program> [NAME=VALUE…]`: the program as argv[0]
-            // only, or also as `raw_executable()`, with each `NAME=VALUE` given to `.env()`.
+            // `elevate-pkexec-report <argv0|raw|drop-kills|drop-leaves> <program> [NAME=VALUE…]`: the
+            // program as argv[0] only, or also as `raw_executable()`, with each `NAME=VALUE` given to
+            // `.env()`. The `drop-` launches set `kill_on_drop` on or off, drop the child, and only then
+            // write to its stdin: the answer is what it echoes.
             let mut c = cosca::Command::new();
             c.args([&args[3]]);
-            match args[2].as_str() {
-                "argv0" => {}
+            let dropped = match args[2].as_str() {
+                "argv0" => None,
                 "raw" => {
                     c.raw_executable(&args[3]);
+                    None
                 }
-                other => panic!("elevate-pkexec-report: expected argv0 or raw, got {other:?}"),
+                "drop-kills" => Some(true),
+                "drop-leaves" => Some(false),
+                other => panic!("elevate-pkexec-report: unknown launch {other:?}"),
+            };
+            if let Some(kill_on_drop) = dropped {
+                c.kill_on_drop(kill_on_drop);
+                c.stdin(cosca::Stdio::pipe()).expect("stdin pipe");
+                c.stdout(cosca::Stdio::pipe()).expect("stdout pipe");
             }
             for pair in &args[4..] {
                 let (k, v) = pair.split_once('=').expect("NAME=VALUE");
@@ -1319,6 +1335,21 @@ fn main() {
             c.elevation_backend(cosca::elevation::Backend::Pkexec)
                 .elevation_auth(cosca::elevation::Auth::Gui);
             match c.spawn() {
+                Ok(mut child) if dropped.is_some() => {
+                    let mut stdin = child.stdin().expect("stdin pipe");
+                    let mut stdout = child.stdout().expect("stdout pipe");
+                    drop(child);
+                    match stdin.write_all(b"still running") {
+                        Ok(()) => {}
+                        // The drop killed the child: the answer is then empty.
+                        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                        Err(e) => panic!("elevate-pkexec-report: write to the child's stdin: {e}"),
+                    }
+                    drop(stdin);
+                    let mut answer = String::new();
+                    stdout.read_to_string(&mut answer).expect("read the child's stdout");
+                    outln!("DROPPED answer={answer:?}");
+                }
                 Ok(child) => {
                     let stripped = child.elevation().expect("elevation requested").stripped_env;
                     let status = child.wait().expect("wait for the fake pkexec");

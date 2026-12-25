@@ -665,8 +665,6 @@ fn spawn_unelevated_runs_a_plain_child() {
     #[cfg(windows)]
     c.args(["cmd", "/C", "exit 0"]);
     #[cfg(windows)]
-    let kill_on_drop = c.get_kill_on_drop();
-    #[cfg(windows)]
     let env = super::windows_raw::spawn_env(&c).unwrap();
     #[cfg(unix)]
     let mut fds = std::mem::take(c.fds_mut());
@@ -679,8 +677,6 @@ fn spawn_unelevated_runs_a_plain_child() {
         super::Invocation::of(&c),
         #[cfg(windows)]
         &mut c,
-        #[cfg(windows)]
-        kill_on_drop,
         SpawnPolicy::SYNC,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         #[cfg(unix)]
@@ -813,12 +809,39 @@ fn put_in_leaf(child: &mut crate::Child, leaf_path: &std::path::Path) {
     ));
 }
 
-/// Until the spawn commits, a `kill_on_drop(false)` handle's leaf still kills on drop; once
-/// committed, it does not.
+/// A `kill_on_drop(false)` child that is dropped before its spawn commits is killed: the opt-out holds
+/// for a child its caller was given. The rows are those whose resource has no kill of its own; a cgroup
+/// leaf or a job would kill the child whatever the handle did.
+///
+/// Mutant: the child is made with the command's choice.
+#[skuld::test]
+fn dropping_an_uncommitted_kill_on_drop_false_child_kills_it() {
+    use crate::Containment;
+    let treewalk = Some(crate::ContainMode::TreeWalk);
+    for (mode, expected) in [
+        (None, Containment::None),
+        (treewalk, crate::test_child::tree_walk_gives()),
+    ] {
+        let (mut cmd, teardown) = teardown_blocker();
+        cmd.kill_on_drop(false);
+        if let Some(mode) = mode {
+            cmd.contain_with(mode);
+        }
+        let child = super::spawn_uncommitted(&mut cmd, SpawnPolicy::SYNC, crate::identity::HostKernel).expect("spawn");
+        assert_eq!(child.containment(), expected);
+
+        drop(child);
+
+        teardown.assert_killed();
+    }
+}
+
+/// A leaf kills its tree when its handle drops, until a commit with `kill_on_drop(false)` disarms it. A
+/// commit with `true` leaves it armed.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn kill_on_drop_false_disarms_the_leaf_only_when_the_spawn_commits() {
-    for commit in [false, true] {
+    for (commit, kills) in [(None, true), (Some(false), false), (Some(true), true)] {
         let dir = tempfile::tempdir().expect("tempdir");
         let leaf_path = dir.path().join("cosca-commit-leaf");
         make_entered_leaf(&leaf_path);
@@ -827,8 +850,8 @@ fn kill_on_drop_false_disarms_the_leaf_only_when_the_spawn_commits() {
         let mut child =
             super::spawn_uncommitted(&mut cmd, SpawnPolicy::SYNC, crate::identity::HostKernel).expect("spawn");
         put_in_leaf(&mut child, &leaf_path);
-        if commit {
-            child = child.commit_kill_on_drop().expect("commit");
+        if let Some(kill_on_drop) = commit {
+            child = child.commit(kill_on_drop).expect("commit");
         }
         child.kill().expect("end the stand-in root");
         // Released only after the kill, so a child that exits 0 was not killed.
@@ -841,11 +864,11 @@ fn kill_on_drop_false_disarms_the_leaf_only_when_the_spawn_commits() {
         );
         drop(child);
 
-        let expected: &[u8] = if commit { b"" } else { b"1" };
+        let expected: &[u8] = if kills { b"1" } else { b"" };
         assert_eq!(
             std::fs::read(leaf_path.join("cgroup.kill")).expect("read cgroup.kill"),
             expected,
-            "committed: {commit}"
+            "committed with: {commit:?}"
         );
     }
 }
@@ -1350,12 +1373,13 @@ fn a_skipped_kill_comes_before_the_trees_failure_in_the_cleanup(#[fixture(stray_
 /// A failed password write ends a `kill_on_drop(false)` child too: the spawn never committed, so the
 /// caller's choice does not hold yet.
 ///
-/// Mutant: the cleanup tears the child down as a failed run does, without arming it first (it is
-/// left running).
+/// Mutant: the child is made with the command's choice (it is left running).
 #[cfg(unix)]
 #[skuld::test]
 fn a_failed_password_write_ends_a_kill_on_drop_false_child() {
-    let (child, writer) = crate::test_child::held_uncontained_blocker(false);
+    let (mut cmd, writer) = blocker_with_held_stdin();
+    cmd.kill_on_drop(false);
+    let child = super::spawn_uncommitted(&mut cmd, SpawnPolicy::SYNC, crate::identity::HostKernel).expect("spawn");
     let pid = child.pid();
 
     let error = Error::from(super::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));

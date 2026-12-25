@@ -4,7 +4,6 @@
 #[cfg(target_os = "linux")]
 use super::super::run_version_probe;
 use super::super::{detect_with, find_fixed_front, find_front};
-#[cfg(target_os = "linux")]
 use super::rewrite_tests::rewrite_on;
 use crate::elevation::elevation_tests::{facts, unavailable};
 use crate::elevation::plan::{FrontState, Host, Os, PosixFront, Transition};
@@ -27,7 +26,7 @@ fn path_of(dirs: &[&Path]) -> OsString {
     std::env::join_paths(dirs).unwrap()
 }
 
-/// A run of pkexec is a failure: these requests never reach a real one.
+/// The host with `path_var`, for requests that open no pkexec.
 fn detect(path_var: &OsString, backend: Backend, auth: &Auth) -> Host {
     detect_with(
         Some(path_var.as_os_str()),
@@ -36,7 +35,6 @@ fn detect(path_var: &OsString, backend: Backend, auth: &Auth) -> Host {
         false,
         &facts(backend, auth.clone()),
         |_| panic!("canonicalised a pkexec"),
-        |_| panic!("probed a pkexec"),
     )
 }
 
@@ -147,7 +145,7 @@ fn an_error_that_is_not_a_miss_is_the_cause_when_the_plan_picks_the_front() {
     }
 }
 
-/// The same for the front `pkexec`, whose detection is the one that goes on to open and probe it.
+/// The same for the front `pkexec`, whose detection is the one that goes on to open it.
 #[skuld::test]
 fn an_error_that_is_not_a_miss_is_the_cause_when_the_plan_picks_pkexec() {
     let root = tempfile::tempdir().unwrap();
@@ -200,44 +198,61 @@ fn an_error_for_a_front_the_plan_does_not_pick_fails_nothing() {
     }
 }
 
-/// A `pkexec` without the execute bit, first on `PATH`, is found, and its version probe then cannot
-/// start it: the request is `BackendUnavailable` with the launch's error as its cause, not the
+/// A `pkexec` that cannot be executed, first on `PATH`, is found, and its version probe then fails as its launch
+/// would: the request is `BackendUnavailable`, naming the file, with the exec's error as its cause, not the
 /// `Unsupported` that tells the caller to upgrade polkit. (Linux only: a pkexec request is launched
 /// through `/proc/self/fd`.)
 ///
-/// Mutant: a probe that could not start the front is `Unsupported`.
+/// Mutants: a failed exec of the probe is its bare `Io`, or that for `ENOEXEC` alone.
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn a_pkexec_without_the_execute_bit_is_backend_unavailable_with_the_launch_error() {
-    let dir = tempfile::tempdir().unwrap();
-    plant(dir.path(), "pkexec", 0o644);
-    let path = path_of(&[dir.path()]);
-    let host = detect_with(
-        Some(path.as_os_str()),
-        &crate::lookup::ErrorPolicy::STOP,
-        Os::Linux,
-        false,
-        &facts(Backend::Pkexec, Auth::Gui),
-        |p| std::fs::canonicalize(p),
-        run_version_probe,
-    );
-    let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
-    cmd.arg("id")
-        .elevation_backend(Backend::Pkexec)
-        .elevation_auth(Auth::Gui);
-    match rewrite_on(&mut cmd, &host) {
-        Err(Error::Elevation {
-            kind: ElevationErrorKind::BackendUnavailable,
-            source: Some(cause),
-            ..
-        }) => assert_eq!(crate::error::first_os_code(&cause), Some(libc::EACCES)),
-        Err(other) => panic!("expected BackendUnavailable caused by EACCES, got {other:?}"),
-        Ok(_) => panic!("expected BackendUnavailable caused by EACCES, got a rewrite"),
+fn a_pkexec_that_cannot_be_executed_is_backend_unavailable_with_the_execs_error() {
+    for (body, mode, errno) in [
+        ("#!/bin/sh\n", 0o644, libc::EACCES),
+        ("not a program\n", 0o755, libc::ENOEXEC),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let pkexec = dir.path().join("pkexec");
+        std::fs::write(&pkexec, body).unwrap();
+        std::fs::set_permissions(&pkexec, std::fs::Permissions::from_mode(mode)).unwrap();
+        let real = std::fs::canonicalize(&pkexec).unwrap();
+        let path = path_of(&[dir.path()]);
+        let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
+        cmd.arg("id")
+            .elevation_backend(Backend::Pkexec)
+            .elevation_auth(Auth::Gui);
+        let rewritten = super::super::rewrite_with(
+            &mut cmd,
+            Os::Linux,
+            |request| {
+                detect_with(
+                    Some(path.as_os_str()),
+                    &crate::lookup::ErrorPolicy::STOP,
+                    Os::Linux,
+                    false,
+                    request,
+                    |p| std::fs::canonicalize(p),
+                )
+            },
+            |probe, path| run_version_probe(probe, path, crate::child::spawn::policy::SpawnPolicy::SYNC),
+        );
+        match rewritten {
+            Err(Error::Elevation {
+                kind: ElevationErrorKind::BackendUnavailable,
+                detail,
+                source: Some(cause),
+            }) => {
+                assert!(detail.contains(&real.display().to_string()), "{detail}");
+                assert_eq!(crate::error::first_os_code(&cause), Some(errno), "{cause:?}");
+            }
+            Err(other) => panic!("{errno}: expected BackendUnavailable, got {other:?}"),
+            Ok(_) => panic!("{errno}: expected BackendUnavailable, got a rewrite"),
+        }
     }
 }
 
 /// The same for a `sudo` without the execute bit: detection finds it, and the failed launch of it is
-/// the `BackendUnavailable` the spawn's remapping makes, with the launch's error as its cause.
+/// `BackendUnavailable`, with the launch's error as its cause.
 ///
 /// Mutant: detection skips the front without the execute bit, so the plan is another verdict.
 #[skuld::test]
@@ -254,9 +269,12 @@ fn a_sudo_without_the_execute_bit_is_found_and_its_failed_launch_is_backend_unav
         panic!("expected the sudo found to be planned");
     };
     assert_eq!(front, sudo);
-    let launch = crate::test_spawn::spawn(&mut std::process::Command::new(&front))
-        .expect_err("a file without the execute bit cannot be launched");
-    match crate::elevation::remap_derived_spawn_error(Error::Io(launch), &front) {
+    let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
+    cmd.arg("id")
+        .elevation_backend(Backend::Sudo)
+        .elevation_auth(Auth::NonInteractive);
+    let rewrite = rewrite_on(&mut cmd, &host).expect("rewrite");
+    match crate::child::spawn::derived_tests::spawn_error(rewrite) {
         Error::Elevation {
             kind: ElevationErrorKind::BackendUnavailable,
             source: Some(cause),
@@ -289,7 +307,8 @@ fn rewrite_finds_the_backend_on_the_path_it_is_handed(#[fixture(unprivileged)] _
     cmd.arg("id")
         .elevation_backend(Backend::Sudo)
         .elevation_auth(Auth::NonInteractive);
-    let front = super::super::rewrite(&mut cmd, Some(&path)).map(|rewritten| rewritten.backend_path);
+    let front = super::super::rewrite(&mut cmd, Some(&path), crate::child::spawn::policy::SpawnPolicy::SYNC)
+        .map(|rewritten| rewritten.backend_path);
     assert!(
         matches!(&front, Ok(Some(front)) if *front == sudo),
         "expected the sudo on the PATH handed in, {sudo:?}, got {front:?}"
@@ -347,7 +366,8 @@ fn rewrite_detects_the_front_under_the_commands_lookup_policy(#[fixture(unprivil
         cmd.arg("id")
             .elevation_auth(Auth::NonInteractive)
             .on_lookup_error(policy);
-        super::super::rewrite(&mut cmd, Some(&path)).map(|rewritten| rewritten.backend_path)
+        super::super::rewrite(&mut cmd, Some(&path), crate::child::spawn::policy::SpawnPolicy::SYNC)
+            .map(|rewritten| rewritten.backend_path)
     };
 
     match rewrite(ErrorPolicy::STOP) {
@@ -365,7 +385,7 @@ fn rewrite_detects_the_front_under_the_commands_lookup_policy(#[fixture(unprivil
     );
 }
 
-/// The same for `pkexec`, whose detection goes on to open and probe the file it finds.
+/// The same for `pkexec`, whose detection goes on to open the file it finds.
 ///
 /// Mutant: `find_pkexec` searches under `STOP`.
 #[skuld::test]
@@ -383,10 +403,6 @@ fn detect_finds_pkexec_past_an_unexaminable_entry_under_a_pass_over_policy() {
         false,
         &facts(Backend::Pkexec, Auth::Gui),
         |p| std::fs::canonicalize(p),
-        |_| crate::elevation::pkexec::PkexecVersion::Parsed {
-            version: "121".into(),
-            release: Some(121),
-        },
     );
     assert!(
         matches!(&host.available.pkexec, FrontState::Found(found) if found.real == pkexec),
@@ -410,9 +426,8 @@ fn an_already_elevated_command_keeps_its_lookup_policy() {
         true,
         &facts(Backend::Auto, Auth::Interactive),
         |_| panic!("canonicalised a pkexec"),
-        |_| panic!("probed a pkexec"),
     );
-    let rewritten = super::super::rewrite_with(&mut cmd, Os::Linux, |_| host.clone()).expect("runs as is");
+    let rewritten = rewrite_on(&mut cmd, &host).expect("runs as is");
     assert!(
         matches!(
             rewritten.derived.elevation_report().map(|report| &report.via),

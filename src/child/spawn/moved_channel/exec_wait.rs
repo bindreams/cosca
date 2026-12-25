@@ -3,13 +3,13 @@
 use std::io;
 
 use super::{Progress, Status};
-use crate::child::spawn::fork_spawn;
+use crate::child::spawn::{fork_spawn, NotStartedCause};
 use crate::error::Error;
 use crate::os_process::drive::{Step, Waitable};
 use crate::os_process::WaitFor;
 
-/// The wait for a child's exec, on its moved channel, whose end is exact. Its output is `Err` with the error
-/// the spawn gives for a program that did not start. It logs nothing.
+/// The wait for a child's exec, on its moved channel, whose end is exact. Its output is `Err` with why
+/// the program did not start. It logs nothing.
 #[derive(Debug)]
 pub(crate) struct ExecWait {
     status: Status,
@@ -33,7 +33,7 @@ impl ExecWait {
 }
 
 impl Waitable for ExecWait {
-    type Output = Result<Execed, Error>;
+    type Output = Result<Execed, NotStartedCause>;
 
     fn look(&mut self) -> Result<Step<'_, Self::Output>, Error> {
         Ok(match self.status.progress() {

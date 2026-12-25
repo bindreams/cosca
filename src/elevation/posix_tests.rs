@@ -172,8 +172,13 @@ fn terminator_protects_a_program_with_equals_or_leading_dash() {
 
 #[path = "posix_tests/detect.rs"]
 mod detect;
+#[path = "posix_tests/exec_failed.rs"]
+mod exec_failed;
 #[path = "posix_tests/pkexec_probe.rs"]
 mod pkexec_probe;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[path = "posix_tests/probe_teardown.rs"]
+mod probe_teardown;
 #[path = "posix_tests/shim_argv.rs"]
 mod shim_argv;
 
@@ -181,6 +186,8 @@ mod shim_argv;
 mod rewrite_tests {
     use super::super::{password_line, rewrite_with, PendingPassword, PosixRewrite};
     use crate::command::{Command, EnvOp};
+    use crate::elevation::elevation_tests::{found_pkexec, polkit_121};
+    use crate::elevation::pkexec::PkexecVersion;
     use crate::elevation::plan::{BackendSet, FrontState, Host, Os};
     use crate::elevation::{Auth, Backend, ElevatedStdio, ElevatedVia};
     use crate::error::Error;
@@ -203,9 +210,18 @@ mod rewrite_tests {
         }
     }
 
-    /// [`rewrite_with`] on `host`'s OS, detecting `host`.
+    /// [`rewrite_asking`] a pkexec that is polkit 121.
     pub(super) fn rewrite_on(c: &mut Command, host: &Host) -> Result<PosixRewrite, Error> {
-        rewrite_with(c, host.os, |_| host.clone())
+        rewrite_asking(c, host, |_| polkit_121())
+    }
+
+    /// [`rewrite_with`] on `host`'s OS, detecting `host`, whose pkexec answers the version probe with `says`.
+    pub(super) fn rewrite_asking(
+        c: &mut Command,
+        host: &Host,
+        says: impl FnOnce(Command) -> PkexecVersion,
+    ) -> Result<PosixRewrite, Error> {
+        rewrite_with(c, host.os, |_| host.clone(), |probe, _| Ok(says(probe)))
     }
 
     pub(super) fn derived_argv(rw: &PosixRewrite) -> Vec<OsString> {
@@ -428,10 +444,15 @@ mod rewrite_tests {
             .elevation_auth(Auth::NonInteractive);
         c.fd(3, Stdio::pipe_out()).unwrap();
         let mut detected = false;
-        let result = rewrite_with(&mut c, Os::Unix, |_| {
-            detected = true;
-            sudo_host()
-        });
+        let result = rewrite_with(
+            &mut c,
+            Os::Unix,
+            |_| {
+                detected = true;
+                sudo_host()
+            },
+            |_, _| panic!("asked a pkexec its version"),
+        );
         match result {
             Err(Error::Unsupported { op, .. }) => assert!(op.contains("fd >= 3"), "{op}"),
             Err(other) => panic!("expected the fd >= 3 refusal, got {other:?}"),
@@ -537,7 +558,7 @@ mod rewrite_tests {
                     .elevation_backend(backend)
                     .elevation_auth(auth);
                 let pkexec = if !elevated && backend == Backend::Pkexec {
-                    crate::elevation::elevation_tests::found_pkexec(crate::elevation::elevation_tests::polkit_121())
+                    found_pkexec()
                 } else {
                     FrontState::Absent
                 };

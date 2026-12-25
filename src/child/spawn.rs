@@ -9,7 +9,9 @@ use std::sync::Arc;
 use crate::child::owned::OwnedChild;
 #[cfg(unix)]
 pub(crate) use crate::child::spawn::failure::failed_after_the_spawn;
-pub(crate) use crate::child::spawn::failure::{after_the_spawn, failed_after_teardown, Classify, SpawnFailure};
+pub(crate) use crate::child::spawn::failure::{
+    after_the_spawn, failed_after_teardown, Classify, NotStartedCause, SpawnFailure,
+};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::Child;
 use crate::command::{Command, EnvOp};
@@ -48,11 +50,23 @@ pub(crate) fn spawn_with<K: crate::identity::Kernel + Send + 'static>(
     cmd: &mut Command,
     kernel: K,
 ) -> Result<Child, SpawnFailure> {
-    spawn_uncommitted(cmd, SpawnPolicy::SYNC, kernel)?.commit_kill_on_drop()
+    spawn_committed(cmd, SpawnPolicy::SYNC, kernel)
 }
 
-/// [`spawn_with`] up to the handle it returns, whose containment resource still tears the tree down
-/// on drop whatever `kill_on_drop` says. `policy` is every teardown's of the child it makes: a
+/// The spawn, sync and async: [`spawn_uncommitted`], then [`commit`](Child::commit) with the `kill_on_drop`
+/// of `cmd`.
+pub(crate) fn spawn_committed<K: crate::identity::Kernel + Send + 'static>(
+    cmd: &mut Command,
+    policy: SpawnPolicy,
+    kernel: K,
+) -> Result<Child, SpawnFailure> {
+    // Read from the caller's command: an elevation spawns a derived one.
+    let kill_on_drop = cmd.get_kill_on_drop();
+    spawn_uncommitted(cmd, policy, kernel)?.commit(kill_on_drop)
+}
+
+/// [`spawn_committed`] up to its [`commit`](Child::commit): the child is armed whatever `cmd`'s
+/// `kill_on_drop` says, so dropping it tears it down. `policy` is every teardown's of the child it makes: a
 /// failed spawn's, the handle's own, its cgroup leaf's drain, and the `Unreaped` they hand back.
 pub(crate) fn spawn_uncommitted<K: crate::identity::Kernel + Send + 'static>(
     cmd: &mut Command,
@@ -141,8 +155,6 @@ fn spawn_over(
     // Once, before the routes split (elevated or not).
     #[cfg(windows)]
     ensure_deliverable(cmd).not_started()?;
-    #[cfg(windows)]
-    let kill_on_drop = cmd.get_kill_on_drop();
     // One reading before the routes split; see `windows_raw::SpawnEnv`.
     #[cfg(windows)]
     let env = windows_raw::spawn_env(cmd).not_started()?;
@@ -157,33 +169,14 @@ fn spawn_over(
     if cmd.get_elevate() {
         #[cfg(windows)]
         {
-            return crate::elevation::windows::spawn_elevated(cmd, &env, kill_on_drop, policy, kernel);
+            return crate::elevation::windows::spawn_elevated(cmd, &env, policy, kernel);
         }
         #[cfg(unix)]
         {
             ensure_deliverable(cmd, &Invocation::of(cmd)).not_started()?;
             let inherited = read_env()?;
-            let crate::elevation::posix::PosixRewrite {
-                mut derived,
-                password_write,
-                backend_path,
-            } = crate::elevation::posix::rewrite(cmd, inherited.get("PATH")).not_started()?;
-            // A failure from here is marked as a front's by `spawn_unelevated`, from the report the
-            // derived command carries, and by `finish_elevated`, from the report the child carries.
-            // The derived program IS the backend; remap an exec failure to
-            // BackendUnavailable ONLY when the backend path is the culprit (the bad cwd of a
-            // sudo, doas or pkexec yields the same kind and stays a plain Io). An already-elevated derived
-            // (sanitized original) has no backend path, so it is never remapped.
-            let mut fds = std::mem::take(derived.fds_mut());
-            let r = spawn_unelevated(&derived, &mut fds, Invocation::of(&derived), policy, kernel, inherited);
-            let child = match backend_path.as_deref() {
-                Some(bp) => r.map_err(|f| f.map(|e| crate::elevation::remap_derived_spawn_error(e, bp)))?,
-                None => r?,
-            };
-            let written = password_write.map_or(Ok(()), |pw| pw.write_after_spawn());
-            // The child already carries the report, so a failed password write's teardown words a
-            // front's refused kill as `Unkillable`.
-            return finish_elevated(child, written);
+            let rewrite = crate::elevation::posix::rewrite(cmd, inherited.get("PATH"), policy).not_started()?;
+            return spawn_derived(rewrite, policy, kernel, inherited);
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -200,14 +193,44 @@ fn spawn_over(
         spawn_unelevated(cmd, fds, invocation, policy, kernel, read_env()?)
     });
     #[cfg(windows)]
-    spawn_unelevated(cmd, kill_on_drop, policy, kernel, &env)
+    spawn_unelevated(cmd, policy, kernel, &env)
+}
+
+/// Spawns the command an elevated one was rewritten to, and writes its password.
+///
+/// Its program is the backend, so a failed exec is the error
+/// [`exec_failed`](crate::elevation::posix::exec_failed) makes of it. Any other failure, a bad `current_dir`
+/// among them, is not the backend's. The command of an already elevated caller has no backend.
+#[cfg(unix)]
+pub(crate) fn spawn_derived(
+    rewrite: crate::elevation::posix::PosixRewrite,
+    policy: SpawnPolicy,
+    kernel: crate::identity::SpawnKernel,
+    inherited: crate::Env,
+) -> Result<Child, SpawnFailure> {
+    let crate::elevation::posix::PosixRewrite {
+        mut derived,
+        password_write,
+        backend_path,
+    } = rewrite;
+    // A failure from here is marked as a front's by `spawn_unelevated`, from the report the
+    // derived command carries, and by `finish_elevated`, from the report the child carries.
+    let mut fds = std::mem::take(derived.fds_mut());
+    let spawned = spawn_unelevated(&derived, &mut fds, Invocation::of(&derived), policy, kernel, inherited);
+    let child = match backend_path.as_deref() {
+        Some(backend) => spawned.map_err(|f| f.map_exec(|e| crate::elevation::posix::exec_failed(e, backend)))?,
+        None => spawned?,
+    };
+    let written = password_write.map_or(Ok(()), |pw| pw.write_after_spawn());
+    // The child already carries the report, so a failed password write's teardown words a
+    // front's refused kill as `Unkillable`.
+    finish_elevated(child, written)
 }
 
 /// Finish a POSIX elevated spawn whose deferred password write returned `written`.
 ///
-/// On a failed write the child is torn down ([`Child::tear_down_refused_commit`]), a
-/// `kill_on_drop(false)` child too, since the spawn never committed. The write's failure is the error's
-/// cause.
+/// On a failed write the child is torn down: it never committed, so it is still armed. The write's
+/// failure is the error's cause.
 ///
 /// The backend has run by now, so the program may have started: a backend that needed no password
 /// runs it without reading one.
@@ -216,8 +239,15 @@ pub(crate) fn finish_elevated(child: Child, written: Result<(), Error>) -> Resul
     let Err(write_err) = written else {
         return Ok(child);
     };
+    debug_assert!(
+        child.armed,
+        "finish_elevated takes an uncommitted child, which is still armed"
+    );
     let behind_front = child.proc.tracked_kind().front().is_some();
-    let torn = child.tear_down_refused_commit(crate::containment::dispatch::TeardownCaller::FinishElevated);
+    let torn = child.tear_down_or_hand_back(
+        crate::containment::dispatch::TeardownCaller::FinishElevated,
+        crate::child::owned::teardown::Disposition::HandBack,
+    );
     Err(failed_after_the_spawn(write_err, torn, behind_front))
 }
 
@@ -237,7 +267,6 @@ pub(crate) fn spawn_unelevated(
     #[cfg(unix)] fds: &mut BTreeMap<Fd, ResolvedStdio>,
     #[cfg(unix)] invocation: Invocation<'_>,
     #[cfg(windows)] cmd: &mut Command,
-    #[cfg(windows)] kill_on_drop: bool,
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
     #[cfg(unix)] inherited: crate::Env,
@@ -249,7 +278,7 @@ pub(crate) fn spawn_unelevated(
     #[cfg(unix)]
     let spawned = spawn_reported(cmd, fds, invocation, policy, kernel, inherited, Ordinary).map(|(child, ())| child);
     #[cfg(windows)]
-    let spawned = windows_raw::spawn_raw(cmd, env, kill_on_drop, policy, elevation, kernel);
+    let spawned = windows_raw::spawn_raw(cmd, env, policy, elevation, kernel);
     spawned.map_err(|failure| if behind_front { failure.behind_front() } else { failure })
 }
 
@@ -437,12 +466,8 @@ fn spawn_reported<S: Start>(
         )
         .not_started()?;
         // A front this host could not place after a cgroup kill is refused before it is spawned,
-        // whichever check found it: the leaf's own, or the front's.
-        if front.is_some() {
-            if let Some(found) = prepared.unplaceable.take() {
-                return Err(crate::containment::cgroup::front_refused(found)).not_started();
-            }
-        }
+        // whichever check found it: the leaf's own, or the front's. The error is then its one report.
+        prepared.settle_unplaceable(front.is_some()).not_started()?;
         if let Some(leaf) = prepared.cgroup_leaf.as_ref().filter(|_| front.is_some()) {
             crate::containment::cgroup::front_placement(
                 &kernel,
@@ -563,15 +588,7 @@ fn spawn_reported<S: Start>(
             ));
         }
     };
-    let child = Child::from_parts(
-        owned,
-        id_read,
-        parent_ends,
-        cmd.get_kill_on_drop(),
-        attachment,
-        policy,
-        cmd.stop_action(),
-    );
+    let child = Child::from_parts(owned, id_read, parent_ends, attachment, policy, cmd.stop_action());
     #[cfg(not(target_os = "linux"))]
     let hold = start.unheld();
     Ok((child, hold))
@@ -2039,6 +2056,10 @@ mod spawn_lock_tests;
 #[cfg(all(test, unix))]
 #[path = "spawn/exact_posix_tests.rs"]
 mod exact_posix_tests;
+
+#[cfg(all(test, unix))]
+#[path = "spawn/derived_tests.rs"]
+pub(crate) mod derived_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "spawn/identity_error_tests.rs"]

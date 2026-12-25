@@ -345,7 +345,7 @@ async fn an_awaited_kill_settles_the_root_through_the_kernel_the_spawn_was_start
         crate::tokio::child::async_policy(),
         Arc::clone(&kernel),
     )
-    .and_then(crate::child::Child::commit_kill_on_drop)
+    .and_then(|child| child.commit(false))
     .expect("spawn");
     let mut child = crate::tokio::child::Child::from_sync(child);
     child.kill().expect("the stated kill was delivered");

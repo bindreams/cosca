@@ -48,7 +48,7 @@ use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
 use crate::child::spawn::{
     failure, front_subtree, held_teardown, kept_without_identity, named, owe_failed_kills, spawn_identity_error,
-    Diagnosis, SpawnFailure, SpawnLockGuard, Start,
+    Diagnosis, NotStartedCause, SpawnFailure, SpawnLockGuard, Start,
 };
 use crate::containment::cgroup::{CgroupLeaf, PlacementReport};
 use crate::containment::mechanism::FrontReach;
@@ -367,7 +367,7 @@ pub(super) enum Verdict {
     /// The program started, or may have: the spawn goes on.
     Started,
     /// The program did not start, for this reason: the child is torn down.
-    NotStarted(Error),
+    NotStarted(NotStartedCause),
 }
 
 /// What failed for a child whose pidfd could not be moved above stdio.
@@ -413,7 +413,7 @@ pub(super) fn verdict(
                 died_before_exec(pid)
             }
         }),
-        Some(MoveOutcome::Failed(why)) => Verdict::NotStarted(why.error()),
+        Some(MoveOutcome::Failed(why)) => Verdict::NotStarted(NotStartedCause::Other(why.error())),
     }
 }
 
@@ -497,7 +497,7 @@ pub(super) fn conclude(
             let cause = Error::Io(io_context(UNMOVABLE_PIDFD, e));
             let owned = OwnedChild::over_pidfd(kernel, Some(pid), pidfd, on_failure.elevation);
             return Err(match gate {
-                Some(_) => not_started(owned, cause, on_failure.policy),
+                Some(_) => not_started(owned, NotStartedCause::Other(cause), on_failure.policy),
                 None => tear_down_contained(owned, pid, cause, on_failure.prepared, on_failure.policy),
             });
         }

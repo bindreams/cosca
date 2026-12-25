@@ -19,25 +19,25 @@ use crate::stdio::Fd;
 use super::Child;
 
 /// A `Child` over a process that is only a stated pid, built through `from_parts` (not through
-/// `spawn`) so the tests need no child; its `Drop` returns at once (`kill_on_drop: false`, nothing
-/// attached).
+/// `spawn`) so the tests need no child; its `Drop` returns at once (disarmed, nothing attached).
 fn a_child_without_a_process() -> Child {
     let attachment = Attachment {
         tree: Tree::none(),
         #[cfg(windows)]
         console: Default::default(),
     };
-    Child::from_sync(crate::Child::from_parts(
+    let mut child = crate::Child::from_parts(
         OwnedChild::new(Box::new(FakeProcess::new([]).with_pid(1)), None),
         None,
         Default::default(),
-        false,
         attachment,
         SpawnPolicy::SYNC,
         crate::stop::StopAction::default(),
         #[cfg(windows)]
         Default::default(),
-    ))
+    );
+    child.armed = false;
+    Child::from_sync(child)
 }
 
 /// What proves a refused end closed: run after the taker returned.

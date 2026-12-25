@@ -1571,7 +1571,6 @@ fn an_already_elevated_spawn_leaves_the_callers_command_without_a_report() {
     let child = super::spawn_already_elevated(
         &mut cmd,
         &env,
-        true,
         crate::child::spawn::policy::SpawnPolicy::SYNC,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
     )
@@ -1610,7 +1609,6 @@ fn an_already_elevated_spawn_reports_itself_elevated_and_hands_on_no_unlisted_ha
     let child = super::spawn_already_elevated(
         &mut cmd,
         &env,
-        true,
         crate::child::spawn::policy::SpawnPolicy::SYNC,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
     )
@@ -1650,7 +1648,6 @@ fn an_already_elevated_spawn_runs_in_the_completed_current_dir() {
     let child = super::spawn_already_elevated(
         &mut cmd,
         &env,
-        true,
         crate::child::spawn::policy::SpawnPolicy::SYNC,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
     )

@@ -19,11 +19,11 @@ pub(crate) struct Prepared {
     /// mechanism: the host offers no cgroup, or a `BestEffort` spawn could not make a leaf.
     #[cfg(target_os = "linux")]
     pub cgroup_leaf: Option<crate::containment::cgroup::CgroupLeaf>,
-    /// The leaf's check's [`CheckFailure::HostCannot`](crate::containment::cgroup::CheckFailure::HostCannot)
-    /// error, where that is why `cgroup_leaf` is `None`: no task can be placed in a leaf here, so an
-    /// elevated spawn is refused (see [`front_refused`](crate::containment::cgroup::front_refused)).
+    /// The [`LeafError::Unplaceable`](crate::containment::cgroup::LeafError::Unplaceable), where that is why
+    /// `cgroup_leaf` is `None`. `prepare` does not warn of it:
+    /// [`settle_unplaceable`](Prepared::settle_unplaceable) reports it, once.
     #[cfg(target_os = "linux")]
-    pub unplaceable: Option<crate::error::Error>,
+    pub unplaceable: Option<crate::containment::cgroup::LeafError>,
     /// Whether the child is an elevation front ([`watch_front`](Prepared::watch_front)), whose process
     /// group a failed spawn's [`tear_down`](Prepared::tear_down) sends nothing.
     #[cfg(target_os = "linux")]
@@ -297,6 +297,24 @@ impl Prepared {
     #[cfg(target_os = "linux")]
     pub(crate) fn tear_down_leaf(&mut self) -> Option<Failures> {
         Failures::collect(self.cgroup_leaf.take().and_then(|leaf| leaf.tear_down_answering()))
+    }
+
+    /// Answers a leaf in which no task can be placed, before the child is spawned. An elevation front
+    /// (`behind_front`) is refused ([`front_refused`](crate::containment::cgroup::front_refused)). Any other
+    /// child has the process group, which a `BestEffort` spawn warns of.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settle_unplaceable(&mut self, behind_front: bool) -> Result<(), crate::error::Error> {
+        use crate::containment::cgroup::{front_refused, log_degrade};
+        let Some(found) = self.unplaceable.take() else {
+            return Ok(());
+        };
+        if behind_front {
+            return Err(front_refused(found.into_containment()));
+        }
+        if !self.mode.is_some_and(ContainMode::is_strict) {
+            log_degrade(&found);
+        }
+        Ok(())
     }
 
     /// Unix: the spawn forked the elevation front `pid`: its process group is sent nothing by
@@ -1994,9 +2012,10 @@ pub(crate) fn prepare(
                 // `log_degrade` names the step that failed and the kernel's reason for it.
                 match crate::containment::cgroup::try_create_leaf(kernel, teardown_warn_after) {
                     Ok(leaf) => (Some(leaf), None),
+                    Err(e @ crate::containment::cgroup::LeafError::Unplaceable { .. }) => (None, Some(e)),
                     Err(e) => {
                         crate::containment::cgroup::log_degrade(&e);
-                        (None, e.into_unplaceable())
+                        (None, None)
                     }
                 }
             };

@@ -237,7 +237,7 @@ In order:
      `Error::MayHaveStarted`: the Linux and macOS spawns do; the
      `Command::{status, output, read}` do through `Child::tear_down_or_hand_back` (awaited, for the
      async ones), as does a failed password write (`finish_elevated`). The Windows
-     `kill_on_drop(false)` disarm refusal (`Child::commit_kill_on_drop`) and `SuspendedChild::resume`
+     `kill_on_drop(false)` disarm refusal (`Child::commit`) and `SuspendedChild::resume`
      run it too, and hand a child back only when the job's kill ended it but the wait for its exit
      failed.
    - macOS children with no box are stated limits.

@@ -388,11 +388,16 @@ fn drop_kills_and_reaps_the_child() {
 /// stdin is released once the drop's root kill returned, so a drop that sent nothing lets the
 /// root exit 0 and the grandchild print `eof`, and fails the assertions instead of hanging in the
 /// drop. Both members hold the stdout pipe, so its end is the moment both are gone. `contain` is
-/// the mechanism the caller asks for, and `expected` the one it must get.
+/// the mechanism the caller asks for, `spawn` starts the tree, and `expected` is the mechanism it must get.
 #[cfg(unix)]
-fn drop_kills_a_tree_contained_by(contain: impl FnOnce(&mut crate::Command), expected: crate::Containment) {
+fn drop_kills_a_tree_contained_by(
+    contain: impl FnOnce(&mut crate::Command),
+    spawn: impl FnOnce(&mut crate::Command) -> Result<crate::Child, crate::error::Error>,
+    expected: crate::Containment,
+) {
     use std::io::Read as _;
-    let (child, stdin, mut stdout) = crate::test_child::ready_tree(crate::test_child::CAT_TREE_ARGV, contain);
+    let (child, stdin, mut stdout) =
+        crate::test_child::ready_tree_spawned_by(crate::test_child::CAT_TREE_ARGV, contain, spawn);
     // Containment was established, so a tree that survives the drop is a missing kill and not a
     // missing mechanism.
     assert_eq!(child.containment(), expected);
@@ -413,6 +418,27 @@ fn drop_kills_a_tree_contained_by(contain: impl FnOnce(&mut crate::Command), exp
 fn drop_kills_a_contained_tree() {
     drop_kills_a_tree_contained_by(
         |cmd| _ = crate::test_child::contain_without_cgroup(cmd),
+        crate::Command::spawn,
+        crate::test_child::contain_without_cgroup_gives(),
+    );
+}
+
+/// The tree of a `kill_on_drop(false)` child dropped before its spawn commits is killed whole, through a
+/// process group (Linux) or the fd marker (macOS), which kill nothing by themselves.
+///
+/// Mutant: the child is made with the command's choice.
+#[cfg(unix)]
+#[skuld::test]
+fn dropping_an_uncommitted_kill_on_drop_false_child_kills_its_tree() {
+    drop_kills_a_tree_contained_by(
+        |cmd| _ = crate::test_child::contain_without_cgroup(cmd).kill_on_drop(false),
+        |cmd| {
+            Ok(crate::child::spawn::spawn_uncommitted(
+                cmd,
+                crate::child::spawn::policy::SpawnPolicy::SYNC,
+                crate::identity::HostKernel,
+            )?)
+        },
         crate::test_child::contain_without_cgroup_gives(),
     );
 }
@@ -423,13 +449,21 @@ fn drop_kills_a_contained_tree() {
 #[skuld::test]
 fn drop_kills_a_process_group_contained_tree() {
     let (mode, _forced) = crate::child::spawn::identity_group_tests::Container::Leafless.arm();
-    drop_kills_a_tree_contained_by(|cmd| _ = cmd.contain_with(mode), crate::Containment::ProcessGroup);
+    drop_kills_a_tree_contained_by(
+        |cmd| _ = cmd.contain_with(mode),
+        crate::Command::spawn,
+        crate::Containment::ProcessGroup,
+    );
 }
 
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn drop_kills_a_cgroup_contained_tree(#[fixture(cgroup)] _group: &Group) {
-    drop_kills_a_tree_contained_by(|cmd| _ = cmd.contain(), crate::Containment::CgroupV2);
+    drop_kills_a_tree_contained_by(
+        |cmd| _ = cmd.contain(),
+        crate::Command::spawn,
+        crate::Containment::CgroupV2,
+    );
 }
 
 // A zombie launchd holds =====
