@@ -185,9 +185,10 @@ pub struct Target {
 ///   sees it, a directory or device included, which a launch refuses. On Windows a file at `name.exe`
 ///   comes before a directory at `name`. A POSIX spawn does not look: the
 ///   child starts the name itself, so a spawn's answer can differ (see the [module](self) docs).
-/// - On both hosts a relative name's base that is missing or not a directory is the base's own
-///   error, never `None`; for a bare or absolute name such a base is left to the spawn. An empty
-///   base is refused on Windows for every name, as a spawn refuses an empty `current_dir`.
+/// - On both hosts the base of a relative name that is missing or not a directory is the base's own
+///   error, never `None`; for a bare or absolute name, and on Windows a drive-relative one on another
+///   drive, such a base is left to the spawn. An empty base is refused on Windows for every name, as a
+///   spawn refuses an empty `current_dir`.
 ///
 /// `env` is the child's whole environment. The `PATH` searched is the one [`Env::get`] answers, as are
 /// the `=X:` entries a Windows drive-relative name is completed from. An entry no child can be given

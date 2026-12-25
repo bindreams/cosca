@@ -163,7 +163,7 @@ fn a_rooted_exact_program_on_a_verbatim_digit_drive_loads_from_that_drive(#[fixt
 /// read against it, and that name as `current_dir`, get Windows's own refusal (267).
 ///
 /// Mutants: the directory is always handed over by name; it never is; whether `current_dir` is set is
-/// ignored.
+/// ignored; it is handed over, or checked, for a drive-relative name on another drive.
 #[skuld::test]
 fn a_child_starts_from_a_process_directory_whose_name_is_gone() {
     let root = tempfile::tempdir().unwrap();
@@ -182,6 +182,8 @@ fn a_child_starts_from_a_process_directory_whose_name_is_gone() {
         "raw_executable=ok,cwd=<link>",
         "bare=ok,cwd=<link>",
         "raw_relative=err=267",
+        "raw_other_drive=ok,cwd=<link>",
+        "argv_other_drive=ok,cwd=<link>",
         "current_dir=err=267",
     ];
     assert_eq!(facts, expected, "full report:\n{report}");

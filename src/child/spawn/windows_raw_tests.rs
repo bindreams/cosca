@@ -1084,7 +1084,8 @@ fn fixture_a_drive_relative_executable_is_not_resolved_through_the_real_cwd() {
 /// Otherwise none is, and the child inherits this process's.
 ///
 /// Mutants: a directory is always handed over; none is unless `current_dir` is set; whether it is set is
-/// ignored; a bare `raw_executable()` counts as searched for.
+/// ignored; for a `raw_executable()`, and for a searched program, one is handed over for every relative name,
+/// or for none.
 #[skuld::test]
 fn a_child_is_handed_a_directory_only_when_the_spawn_used_one() {
     let (dir, t, other) = tool_in_a_directory();
@@ -1110,6 +1111,8 @@ fn a_child_is_handed_a_directory_only_when_the_spawn_used_one() {
     argv_in.current_dir(elsewhere);
     let mut raw_in = raw(tool.to_str().unwrap());
     raw_in.current_dir(elsewhere);
+    let mut on_other = argv(Path::new(&format!("{other}tool.exe")));
+    on_other.env(format!("={other}"), cwd);
     for (what, cmd, want) in [
         ("absolute argv", argv(&tool), None),
         ("absolute executable()", searched, None),
@@ -1119,7 +1122,13 @@ fn a_child_is_handed_a_directory_only_when_the_spawn_used_one() {
         ("raw bare", raw("tool.exe"), Some(cwd)),
         ("raw rooted", raw(r"\tool.exe"), Some(cwd)),
         ("raw on this drive", raw(&format!("{t}tool.exe")), Some(cwd)),
-        ("raw on another drive", raw(&format!("{other}tool.exe")), Some(cwd)),
+        ("raw on another drive", raw(&format!("{other}tool.exe")), None),
+        ("argv on another drive", on_other, None),
+        (
+            "argv on this drive",
+            argv(Path::new(&format!("{t}tool.exe"))),
+            Some(cwd),
+        ),
         ("argv with current_dir", argv_in, Some(elsewhere)),
         ("raw_executable() with current_dir", raw_in, Some(elsewhere)),
     ] {

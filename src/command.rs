@@ -601,7 +601,8 @@ impl Command {
     /// The directory the child runs in, and the one a relative [`executable`](Self::executable) or
     /// [`raw_executable`](Self::raw_executable) program is read against. With none set it is this
     /// process's. On Windows the child then inherits it as this process has it: in a `\\?\` directory
-    /// `cmd` runs in the Windows directory instead. A program read against it gets it as if set here.
+    /// `cmd` runs in the Windows directory instead. When the program was read against it, it is passed on
+    /// as if set here; a drive-relative program on another drive is not read against it.
     ///
     /// On Windows the value is fully qualified from this process's directory and the child's
     /// environment, by the same rule on every route (elevated included): a relative one is appended

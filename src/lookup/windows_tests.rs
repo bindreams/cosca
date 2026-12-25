@@ -290,6 +290,36 @@ fn unusable_base_is_its_own_error_for_a_relative_name() {
     }
 }
 
+/// A drive-relative name on another drive than the base's is not read against the base, so a base that is
+/// missing is left to the spawn; on the base's drive it is the base's error.
+///
+/// Mutant: every relative name's base is checked.
+#[skuld::test]
+fn an_unusable_base_is_no_error_for_a_name_on_another_drive() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = dir.path().join("tool.exe");
+    std::fs::write(&tool, b"x").unwrap();
+    let missing = dir.path().join("does-not-exist");
+    let t = &dir.path().to_str().unwrap()[..2];
+    let other = if t.eq_ignore_ascii_case("Q:") { "R:" } else { "Q:" };
+    let find = |name: String| {
+        find_with(
+            OsStr::new(&name),
+            Some(&missing),
+            &env_of([(format!("={other}"), dir.path())]),
+            &ErrorPolicy::STOP,
+            Host {
+                process_cwd: &mut || panic!("a fully qualified base reads no cwd"),
+                system_dirs: &no_query,
+                is_dir: Path::is_dir,
+            },
+        )
+        .map(|found| found.map(|t| t.file))
+    };
+    assert_eq!(find(format!("{other}tool")).unwrap(), Some(tool));
+    assert_base_error(&missing, find(format!("{t}tool")));
+}
+
 /// A rooted name (`\tool`) is read against its base's drive, so it is a relative name too: on a
 /// missing base it is the base's error, not a miss.
 #[skuld::test]
