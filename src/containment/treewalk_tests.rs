@@ -1,11 +1,11 @@
-//! Tests for the identity-aware descendant filters. Most are pure and run on every host: synthetic
-//! `(pid, ppid)` edges plus a stub resolver closure drive the filters'
+//! Tests for the identity-aware descendant filter. Most are pure and run on every host: synthetic
+//! `(pid, ppid)` edges plus a stub resolver closure drive the filter's
 //! structure: the subtree, the dedup, the unassessed list, and what the resolver is handed. The
 //! stub applies no order rule: the rule is the read's (`identity_tests`, `keeps` and `judged`),
 //! whose answers the stub states. The anchor row reads this live process; the `cfg(windows)` rows
 //! below run only on Windows, with their own short-lived children.
 
-use super::{descendants_with, AnchorReads, Resolution, Walk};
+use super::{descendants_with, AnchorProof, AnchorReads, Recursive, Resolution, Walk};
 use crate::error::Error;
 use crate::identity::{Key, OrderKey, ProcessId, RawPid, UnknownCause};
 #[cfg(unix)]
@@ -128,6 +128,11 @@ fn root_bound() -> Option<OrderKey> {
     bound_of(ROOT_TOKEN)
 }
 
+/// The root, proved, with its bound.
+fn root_proof() -> AnchorProof {
+    AnchorProof::for_test(root(), root_bound())
+}
+
 // Deep trees recurse =====
 
 #[skuld::test]
@@ -139,7 +144,13 @@ fn recurses_into_deep_tree() {
         (300u32, ROOT_TOKEN + 2),
         (400u32, ROOT_TOKEN + 3),
     ]);
-    let got = descendants_with(root(), root_bound(), &parents, resolver(&tokens), &no_reads());
+    let got = descendants_with(
+        &[root_proof()],
+        Recursive::Yes,
+        &parents,
+        resolver(&tokens),
+        &no_reads(),
+    );
     assert_eq!(pids(got), [200, 300, 400]);
 }
 
@@ -151,7 +162,13 @@ fn reparented_orphan_is_missed() {
     // pid 1; its ppid no longer chains to the root, so the walk cannot reach it.
     let parents = [(300, 1)];
     let tokens = HashMap::from([(300u32, ROOT_TOKEN + 9)]);
-    let got = descendants_with(root(), root_bound(), &parents, resolver(&tokens), &no_reads());
+    let got = descendants_with(
+        &[root_proof()],
+        Recursive::Yes,
+        &parents,
+        resolver(&tokens),
+        &no_reads(),
+    );
     assert!(
         got.members.is_empty(),
         "reparented orphan is honestly missed (documented)"
@@ -166,8 +183,65 @@ fn root_is_never_included() {
     // root pid never appears in the descendant set even if such an edge exists.
     let parents = [(ROOT_PID, ROOT_PID), (200, ROOT_PID)];
     let tokens = HashMap::from([(ROOT_PID, ROOT_TOKEN), (200u32, ROOT_TOKEN + 1)]);
-    let got = descendants_with(root(), root_bound(), &parents, resolver(&tokens), &no_reads());
+    let got = descendants_with(
+        &[root_proof()],
+        Recursive::Yes,
+        &parents,
+        resolver(&tokens),
+        &no_reads(),
+    );
     assert_eq!(pids(got), [200], "root excluded; genuine child kept");
+}
+
+/// A root listed as the child of its own descendant (on macOS, one that traces the root) is not a member.
+///
+/// Mutant: the root is not seeded.
+#[skuld::test]
+fn a_root_listed_below_its_own_descendant_is_not_a_member() {
+    let parents = [(200, ROOT_PID), (ROOT_PID, 200)];
+    let tokens = HashMap::from([(ROOT_PID, ROOT_TOKEN), (200u32, ROOT_TOKEN + 1)]);
+    let got = descendants_with(
+        &[root_proof()],
+        Recursive::Yes,
+        &parents,
+        resolver(&tokens),
+        &no_reads(),
+    );
+    assert_eq!(pids(got), [200]);
+}
+
+/// A root below another root is walked from its own proof and is not read again, so a read of it that would
+/// fail now leaves nothing unassessed.
+///
+/// Mutants: the roots are only in `accepted`; every root gets the first root's bound; only the first root is
+/// walked.
+#[skuld::test]
+fn a_root_below_another_root_is_walked_by_its_own_proof_and_not_read_again() {
+    use std::cell::RefCell;
+
+    let lower = id(200, ROOT_TOKEN + 100);
+    let lower_bound = bound_of(ROOT_TOKEN + 150);
+    let asked = RefCell::new(Vec::new());
+    let resolve = |pid: RawPid, parent: ProcessId, bound: Option<OrderKey>| -> Resolution {
+        asked.borrow_mut().push((pid, parent, bound));
+        if pid == lower.pid() {
+            Err(unreadable(pid))
+        } else {
+            Ok(Some(resolved(pid, ROOT_TOKEN + 200)))
+        }
+    };
+
+    let got = descendants_with(
+        &[root_proof(), AnchorProof::for_test(lower, lower_bound)],
+        Recursive::Yes,
+        &[(200, ROOT_PID), (300, 200)],
+        resolve,
+        &no_reads(),
+    );
+
+    assert_eq!(unassessed(&got), Vec::<RawPid>::new());
+    assert_eq!(pids(got), [300]);
+    assert_eq!(asked.take(), [(300, lower, lower_bound)]);
 }
 
 // A duplicate edge enumerates the pid only once =====
@@ -178,7 +252,13 @@ fn duplicate_edge_yields_pid_once() {
     // (or later double-kill) the same process twice.
     let parents = [(200, ROOT_PID), (200, ROOT_PID)];
     let tokens = HashMap::from([(200u32, ROOT_TOKEN + 1)]);
-    let got = descendants_with(root(), root_bound(), &parents, resolver(&tokens), &no_reads());
+    let got = descendants_with(
+        &[root_proof()],
+        Recursive::Yes,
+        &parents,
+        resolver(&tokens),
+        &no_reads(),
+    );
     assert_eq!(pids(got), [200], "duplicate edge collapses to a single result");
 }
 
@@ -190,7 +270,13 @@ fn unresolvable_candidate_is_skipped() {
     // snapshot and resolve); it is dropped along with anything under it.
     let parents = [(200, ROOT_PID), (300, 200)];
     let tokens = HashMap::from([(300u32, ROOT_TOKEN + 5)]); // 200 missing
-    let got = descendants_with(root(), root_bound(), &parents, resolver(&tokens), &no_reads());
+    let got = descendants_with(
+        &[root_proof()],
+        Recursive::Yes,
+        &parents,
+        resolver(&tokens),
+        &no_reads(),
+    );
     assert!(got.members.is_empty(), "gone candidate and its subtree are skipped");
     assert!(got.unassessed.is_empty(), "a gone candidate is not unassessed");
 }
@@ -204,8 +290,8 @@ fn an_unreadable_candidate_and_its_subtree_are_out_of_the_walk_and_it_is_unasses
     let tokens = HashMap::from([(300u32, ROOT_TOKEN + 5), (400u32, ROOT_TOKEN + 6)]);
     let read = resolver(&tokens);
     let got = descendants_with(
-        root(),
-        root_bound(),
+        &[root_proof()],
+        Recursive::Yes,
         &parents,
         |pid, parent, bound| {
             if pid == 200 {
@@ -237,8 +323,8 @@ fn complete_members_keeps_every_unassessed_candidate_as_a_cause_in_order() {
         _ => 5,
     };
     let got = descendants_with(
-        root(),
-        root_bound(),
+        &[root_proof()],
+        Recursive::Yes,
         &parents,
         |pid, _, _| {
             Err(Error::Unassessable {
@@ -287,8 +373,8 @@ fn complete_members_keeps_every_unassessed_candidate_as_a_cause_in_order() {
 fn complete_members_keeps_every_candidate_below_an_unassessable_when_the_first_is_an_io_error() {
     let parents = [(200, ROOT_PID), (300, ROOT_PID)];
     let got = descendants_with(
-        root(),
-        root_bound(),
+        &[root_proof()],
+        Recursive::Yes,
         &parents,
         |pid, _, _| {
             let code = if pid == 200 { 2 } else { 3 };
@@ -334,8 +420,8 @@ fn complete_members_keeps_every_candidate_below_an_unassessable_when_the_first_i
 #[skuld::test]
 fn a_walks_member_ids_name_the_members_and_each_candidate_it_could_not_assess() {
     let unassessed_only = descendants_with(
-        root(),
-        root_bound(),
+        &[root_proof()],
+        Recursive::Yes,
         &[(200, ROOT_PID)],
         |pid, _, _| Err(unreadable(pid)),
         &no_reads(),
@@ -359,8 +445,8 @@ fn a_walks_member_ids_name_the_members_and_each_candidate_it_could_not_assess() 
     let tokens = HashMap::from([(300u32, ROOT_TOKEN + 1)]);
     let read = resolver(&tokens);
     let with_a_member = descendants_with(
-        root(),
-        root_bound(),
+        &[root_proof()],
+        Recursive::Yes,
         &[(200, ROOT_PID), (300, ROOT_PID)],
         |pid, parent, bound| {
             if pid == 200 {
@@ -376,7 +462,7 @@ fn a_walks_member_ids_name_the_members_and_each_candidate_it_could_not_assess() 
     assert!(listed.unread, "{listed:?}");
     assert_eq!(listed.unnamed.len(), 1, "{listed:?}");
 
-    let none = descendants_with(root(), root_bound(), &[], |_, _, _| Ok(None), &no_reads());
+    let none = descendants_with(&[root_proof()], Recursive::Yes, &[], |_, _, _| Ok(None), &no_reads());
     let listed = super::listed_members(none);
     assert!(listed.named.is_empty() && listed.unnamed.is_empty(), "{listed:?}");
     assert!(!listed.unread, "{listed:?}");
@@ -387,8 +473,8 @@ fn a_walks_member_ids_name_the_members_and_each_candidate_it_could_not_assess() 
 fn a_duplicate_edge_to_an_unreadable_candidate_is_one_unassessed_entry() {
     let parents = [(200, ROOT_PID), (200, ROOT_PID)];
     let got = descendants_with(
-        root(),
-        root_bound(),
+        &[root_proof()],
+        Recursive::Yes,
         &parents,
         |pid, _, _| Err(unreadable(pid)),
         &no_reads(),
@@ -398,11 +484,10 @@ fn a_duplicate_edge_to_an_unreadable_candidate_is_one_unassessed_entry() {
 }
 
 /// Only a candidate the resolver finds gone is logged as "gone, or an impostor"; one it errs on was
-/// warned where the read was made, and the filters say nothing more of it. The pids are this row's
+/// warned where the read was made, and the filter says nothing more of it. The pids are this row's
 /// own, as the capture is shared by parallel rows. Mutant: the `Err` arm logs the same line.
 #[skuld::test]
 fn only_a_gone_candidate_is_logged_as_gone_or_an_impostor() {
-    use super::children_of_with;
     const UNREADABLE: RawPid = 61_001;
     const GONE: RawPid = 61_002;
     crate::log_capture::install();
@@ -415,8 +500,8 @@ fn only_a_gone_candidate_is_logged_as_gone_or_an_impostor() {
         }
     };
     let mark = crate::log_capture::mark();
-    descendants_with(root(), root_bound(), &parents, resolve, &no_reads());
-    children_of_with(root(), root_bound(), &parents, resolve, &no_reads());
+    descendants_with(&[root_proof()], Recursive::Yes, &parents, resolve, &no_reads());
+    descendants_with(&[root_proof()], Recursive::No, &parents, resolve, &no_reads());
     assert!(crate::log_capture::contains_since(
         mark,
         &format!("pid {GONE} gone, or an impostor")
@@ -429,13 +514,12 @@ fn only_a_gone_candidate_is_logged_as_gone_or_an_impostor() {
 
 #[skuld::test]
 fn an_unreadable_direct_child_is_unassessed_in_the_one_level_filter_too() {
-    use super::children_of_with;
     let parents = [(200, ROOT_PID), (200, ROOT_PID), (300, ROOT_PID), (400, 200)];
     let tokens = HashMap::from([(300u32, ROOT_TOKEN + 5)]);
     let read = resolver(&tokens);
-    let got = children_of_with(
-        root(),
-        root_bound(),
+    let got = descendants_with(
+        &[root_proof()],
+        Recursive::No,
         &parents,
         |pid, parent, bound| {
             if pid == 200 {
@@ -451,11 +535,10 @@ fn an_unreadable_direct_child_is_unassessed_in_the_one_level_filter_too() {
 }
 
 /// A pid is resolved once however many edges list it: when its first read finds it and a second
-/// would be `Unknown`, it is a member, listed once, and not unassessed. Mutant: the one-level filter
-/// resolves each duplicate edge again.
+/// would be `Unknown`, it is a member, listed once, and not unassessed. Mutant: a duplicate edge is
+/// resolved again.
 #[skuld::test]
 fn a_duplicate_edge_is_resolved_once_in_both_filters() {
-    use super::children_of_with;
     use std::cell::Cell;
 
     let parents = [(200, ROOT_PID), (200, ROOT_PID)];
@@ -468,11 +551,23 @@ fn a_duplicate_edge_is_resolved_once_in_both_filters() {
             Err(unreadable(pid))
         }
     };
-    let got = children_of_with(root(), root_bound(), &parents, first_reads_second_does_not, &no_reads());
+    let got = descendants_with(
+        &[root_proof()],
+        Recursive::No,
+        &parents,
+        first_reads_second_does_not,
+        &no_reads(),
+    );
     assert_eq!((pids(got), reads.get()), (vec![200], 1), "one level");
 
     reads.set(0);
-    let got = descendants_with(root(), root_bound(), &parents, first_reads_second_does_not, &no_reads());
+    let got = descendants_with(
+        &[root_proof()],
+        Recursive::Yes,
+        &parents,
+        first_reads_second_does_not,
+        &no_reads(),
+    );
     assert!(got.unassessed.is_empty(), "{:?}", got.unassessed);
     assert_eq!((pids(got), reads.get()), (vec![200], 1), "whole subtree");
 }
@@ -481,13 +576,18 @@ fn a_duplicate_edge_is_resolved_once_in_both_filters() {
 
 #[skuld::test]
 fn children_of_keeps_one_level_genuine_children_only() {
-    use super::children_of_with;
     // root 100; direct child 101; grandchild 102 (ppid 101, not one level); 103 ppid 100, which the
     // resolver finds gone (an impostor, or exited).
     let root = id(100, 50);
     let parents = [(101, 100), (102, 101), (103, 100)];
     let tokens = HashMap::from([(101u32, 60), (102u32, 70)]);
-    let got = children_of_with(root, bound_of(50), &parents, resolver(&tokens), &no_reads());
+    let got = descendants_with(
+        &[AnchorProof::for_test(root, bound_of(50))],
+        Recursive::No,
+        &parents,
+        resolver(&tokens),
+        &no_reads(),
+    );
     assert!(got.unassessed.is_empty());
     assert_eq!(pids(got), [101]);
 }
@@ -496,16 +596,15 @@ fn children_of_keeps_one_level_genuine_children_only() {
 
 #[skuld::test]
 fn children_of_duplicate_edge_yields_pid_once() {
-    use super::children_of_with;
     // A snapshot listing the same (pid, ppid) edge twice must not enumerate (or later
     // double-kill) the same child twice.
     let root = id(100, ROOT_TOKEN);
     let parents = [(101, 100), (101, 100)];
     let tokens = HashMap::from([(101u32, ROOT_TOKEN + 1)]);
     assert_eq!(
-        pids(children_of_with(
-            root,
-            root_bound(),
+        pids(descendants_with(
+            &[AnchorProof::for_test(root, root_bound())],
+            Recursive::No,
             &parents,
             resolver(&tokens),
             &no_reads()
@@ -524,15 +623,13 @@ fn children_of_duplicate_edge_yields_pid_once() {
 fn the_resolver_is_asked_for_each_candidates_accepted_parent() {
     use std::cell::RefCell;
 
-    use super::children_of_with;
-
     let asked = RefCell::new(Vec::new());
     let resolve = |pid: u32, parent: ProcessId, bound: Option<OrderKey>| -> Resolution {
         asked.borrow_mut().push((pid, parent, bound));
         Ok(Some(resolved(pid, ROOT_TOKEN + 1)))
     };
     let parents = [(200, ROOT_PID), (300, 200)];
-    descendants_with(root(), root_bound(), &parents, resolve, &no_reads());
+    descendants_with(&[root_proof()], Recursive::Yes, &parents, resolve, &no_reads());
     assert_eq!(
         asked.take(),
         [
@@ -541,19 +638,18 @@ fn the_resolver_is_asked_for_each_candidates_accepted_parent() {
         ]
     );
 
-    children_of_with(root(), root_bound(), &parents, resolve, &no_reads());
+    descendants_with(&[root_proof()], Recursive::No, &parents, resolve, &no_reads());
     assert_eq!(asked.take(), [(200, root(), root_bound())]);
 }
 
-/// The bound the filters hand the resolver for the root's children is the `root_bound` argument,
+/// The bound the filter hands the resolver for the root's children is the one in the root's proof,
 /// not the root id's token: here the root's token is `ROOT_TOKEN` and its bound is another number,
-/// or none, as where no order is relied on. Mutants: "the filters hand out `root.key()`"; "the
-/// filters hand out a bound the platform did not give".
+/// or none, as where no order is relied on. Mutants: "the filter hands out `root.key()`"; "the
+/// filter hands out a bound the platform did not give".
 #[skuld::test]
 fn the_bound_is_the_roots_bound_not_its_id_token() {
     use std::cell::RefCell;
 
-    use super::children_of_with;
     let parents = [(200, ROOT_PID)];
     let asked = RefCell::new(Vec::new());
     let resolve = |pid: u32, _parent: ProcessId, bound: Option<OrderKey>| -> Resolution {
@@ -561,10 +657,22 @@ fn the_bound_is_the_roots_bound_not_its_id_token() {
         Ok(None)
     };
     for bound in [bound_of(ROOT_TOKEN - 500), None] {
-        descendants_with(root(), bound, &parents, resolve, &no_reads());
-        assert_eq!(asked.take(), [(200, bound)], "descendants_with");
-        children_of_with(root(), bound, &parents, resolve, &no_reads());
-        assert_eq!(asked.take(), [(200, bound)], "children_of_with");
+        descendants_with(
+            &[AnchorProof::for_test(root(), bound)],
+            Recursive::Yes,
+            &parents,
+            resolve,
+            &no_reads(),
+        );
+        assert_eq!(asked.take(), [(200, bound)], "whole subtree");
+        descendants_with(
+            &[AnchorProof::for_test(root(), bound)],
+            Recursive::No,
+            &parents,
+            resolve,
+            &no_reads(),
+        );
+        assert_eq!(asked.take(), [(200, bound)], "one level");
     }
 }
 
@@ -614,7 +722,7 @@ fn unreadable_200(pid: RawPid, _parent: ProcessId, _bound: Option<OrderKey>) -> 
     }
 }
 
-/// The unreadable candidate's fate in both filters, given a root of key `root_key`, `rows` as the
+/// The unreadable candidate's fate at both depths, given a root of key `root_key`, `rows` as the
 /// listing's order, the keys of the pids that can be opened and the root's creator, when its handle
 /// reads one: `(members, unassessed)` of each.
 fn walk_unreadable(
@@ -628,10 +736,16 @@ fn walk_unreadable(
     let fates = |walk: Walk| (pids_unsorted(&walk), unassessed(&walk));
     with_reads(keys, &creators, |reads| {
         [
-            fates(descendants_with(root, bound_of(root_key), rows, unreadable_200, reads)),
-            fates(super::children_of_with(
-                root,
-                bound_of(root_key),
+            fates(descendants_with(
+                &[AnchorProof::for_test(root, bound_of(root_key))],
+                Recursive::Yes,
+                rows,
+                unreadable_200,
+                reads,
+            )),
+            fates(descendants_with(
+                &[AnchorProof::for_test(root, bound_of(root_key))],
+                Recursive::No,
                 rows,
                 unreadable_200,
                 reads,
@@ -640,7 +754,7 @@ fn walk_unreadable(
     })
 }
 
-/// Both filters' fate for the unreadable candidate must be `expected`.
+/// The unreadable candidate's fate at both depths must be `expected`.
 #[track_caller]
 fn assert_fate(fates: [(Vec<RawPid>, Vec<RawPid>); 2], expected: (Vec<RawPid>, Vec<RawPid>), what: &str) {
     for (fate, filter) in fates.into_iter().zip(["descendants", "children"]) {
@@ -844,7 +958,7 @@ fn an_unreadable_candidate_is_ordered_against_the_member_that_is_its_parent() {
     let rows = [(300, ROOT_PID), (UNREADABLE_PID, 300), (400, OUTSIDER_PID), (500, 400)];
     let walk = |keys: &[(RawPid, u64)]| {
         with_reads(keys, &[], |reads| {
-            descendants_with(root(), root_bound(), &rows, unreadable_200_under_300, reads)
+            descendants_with(&[root_proof()], Recursive::Yes, &rows, unreadable_200_under_300, reads)
         })
     };
     let got = walk(&[(400, 1_050), (500, 1_080)]);
@@ -868,22 +982,28 @@ fn unreadable_200_under_300(pid: RawPid, _parent: ProcessId, _bound: Option<Orde
 fn an_unreadable_candidate_is_not_dropped_by_row_order_where_there_is_no_bound() {
     let rows = [(UNREADABLE_PID, ROOT_PID), (ROOT_PID, OUTSIDER_PID)];
     let got = with_reads(&[(ROOT_PID, ROOT_TOKEN)], &[(ROOT_PID, 3)], |reads| {
-        descendants_with(root(), None, &rows, unreadable_200, reads)
+        descendants_with(
+            &[AnchorProof::for_test(root(), None)],
+            Recursive::Yes,
+            &rows,
+            unreadable_200,
+            reads,
+        )
     });
     assert_eq!(unassessed(&got), [UNREADABLE_PID]);
 }
 
-/// A candidate the resolver reads costs no read of a row or of the parent's creator, in either
-/// filter. Mutant: every candidate's anchors are looked up.
+/// A candidate the resolver reads costs no read of a row or of the parent's creator, at either
+/// depth. Mutant: every candidate's anchors are looked up.
 #[skuld::test]
 fn a_candidate_the_resolver_reads_costs_no_anchor_reads() {
     let rows = [(300, ROOT_PID), (400, OUTSIDER_PID)];
     let (got, reads) = with_counted_reads(&[], &[], |reads| {
-        descendants_with(root(), root_bound(), &rows, unreadable_200, reads)
+        descendants_with(&[root_proof()], Recursive::Yes, &rows, unreadable_200, reads)
     });
     assert_eq!((pids_unsorted(&got), reads), (vec![300], 0), "descendants");
     let (got, reads) = with_counted_reads(&[], &[], |reads| {
-        super::children_of_with(root(), root_bound(), &rows, unreadable_200, reads)
+        descendants_with(&[root_proof()], Recursive::No, &rows, unreadable_200, reads)
     });
     assert_eq!((pids_unsorted(&got), reads), (vec![300], 0), "children");
 }
@@ -909,8 +1029,20 @@ fn a_parents_anchors_are_looked_up_once_for_all_its_unreadable_candidates() {
         let (walk, reads) = with_counted_reads(&keys, &[], |reads| {
             let (root, bound) = (id(ROOT_PID, PARENT_KEY), bound_of(PARENT_KEY));
             match filter {
-                "descendants" => descendants_with(root, bound, rows, unreadable_two, reads),
-                _ => super::children_of_with(root, bound, rows, unreadable_two, reads),
+                "descendants" => descendants_with(
+                    &[AnchorProof::for_test(root, bound)],
+                    Recursive::Yes,
+                    rows,
+                    unreadable_two,
+                    reads,
+                ),
+                _ => descendants_with(
+                    &[AnchorProof::for_test(root, bound)],
+                    Recursive::No,
+                    rows,
+                    unreadable_two,
+                    reads,
+                ),
             }
         });
         assert_eq!(unassessed(&walk), Vec::<RawPid>::new(), "{filter}: both are placed");

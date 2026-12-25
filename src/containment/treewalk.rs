@@ -78,8 +78,8 @@
 //! key orders strictly after its accepted parent's, the root's for a root's child. An impostor — a
 //! *stale ppid* pointing at a *recycled* pid — was created before the pid's later holder, so it
 //! orders before it and is dropped. Keys are unique (one per process creation) and a process's
-//! exceeds its creator's, so the strict rule loses no genuine child. [`children_of_with`] needs no
-//! switch: its parent is the anchor. `ProcessId::parent` follows the same const.
+//! exceeds its creator's, so the strict rule loses no genuine child. `ProcessId::parent`
+//! follows the same const.
 //!
 //! [`ORDER_AFTER_PARENT`]: crate::identity::ORDER_AFTER_PARENT
 //!
@@ -429,10 +429,11 @@ pub(crate) fn resolve_or_drop(
 }
 
 /// Pure descendant filter (host-testable on every OS). Walks `parents` down from
-/// `root`, and for each pid whose ppid chains to `root.pid()` resolves its
+/// `roots`, one round (`Recursive::No`: their direct children) or until no row is left to attach
+/// (`Yes`), and for each pid whose ppid chains to a root's pid resolves its
 /// identity via `resolve(pid, parent, bound)`, `parent` being the accepted process whose pid the
 /// edge names, and `bound` the order key the candidate must follow (see module docs): the accepted
-/// parent's, which only Windows gives (`root_bound` for the root's children, and the `Option<OrderKey>`
+/// parent's, which only Windows gives (a root's proof for its children, and the `Option<OrderKey>`
 /// each resolution carries for the rest). The resolver answers `Ok(None)` for a candidate that does
 /// not follow it. `resolve` is injected so the filter is pure: live code passes [`resolve_or_drop`],
 /// tests pass a stub. A candidate the resolver errs on is dropped with its subtree and listed once in
@@ -440,21 +441,22 @@ pub(crate) fn resolve_or_drop(
 /// ([`Anchors::list_before`]; `reads` are its reads, injected like `resolve`):
 /// then it is not a member, and dropped as gone.
 ///
-/// The root itself is never included (callers kill the root explicitly first).
+/// No root is included or read again, also where a row names it below another root or below its own
+/// descendant (a tracer in the tree): its proof already read it, and callers kill the roots themselves.
 pub(crate) fn descendants_with(
-    root: ProcessId,
-    root_bound: Option<OrderKey>,
+    roots: &[AnchorProof],
+    depth: Recursive,
     parents: &[(RawPid, RawPid)],
     resolve: impl Fn(RawPid, ProcessId, Option<OrderKey>) -> Resolution,
     reads: &AnchorReads<'_>,
 ) -> Walk {
     // BFS over the ppid forest. `frontier` holds the accepted pids whose children we still
-    // need to visit, each with the bound its children follow; it starts as just the root. A pid joins
+    // need to visit, each with the bound its children follow; it starts as the roots. A pid joins
     // the result (and the next frontier) only if its ppid is in the current accepted set AND the
     // resolver finds it ordered after the bound. No fixed iteration cap: the loop drains a
     // strictly shrinking set of not-yet-visited edges.
     let mut walk = Walk::default();
-    let mut frontier: Vec<(ProcessId, Option<OrderKey>)> = vec![(root, root_bound)];
+    let mut frontier: Vec<(ProcessId, Option<OrderKey>)> = roots.iter().map(|root| (root.id, root.bound)).collect();
     // The rows of the remaining (pid, ppid) edges not yet attached to the tree.
     let mut pending: Vec<usize> = (0..parents.len()).collect();
     // Pids already accepted, so a duplicate edge (e.g. a snapshot that lists a
@@ -465,6 +467,13 @@ pub(crate) fn descendants_with(
     // appears in multiple edges; identity is stable for the duration of the walk.
     let mut resolved: std::collections::HashMap<RawPid, Option<(ProcessId, Option<OrderKey>)>> =
         std::collections::HashMap::new();
+    // A root is in both from the start: a row of its own, below another root or below its own descendant,
+    // neither reads it again nor makes it a member.
+    for root in roots {
+        let first = accepted.insert(root.id.pid());
+        debug_assert!(first, "two roots were proved to hold pid {}", root.id.pid());
+        resolved.insert(root.id.pid(), Some((root.id, root.bound)));
+    }
     // Each parent's anchor rows, looked up at the first of its candidates that cannot be read.
     let mut anchors: std::collections::HashMap<RawPid, Anchors<'_>> = std::collections::HashMap::new();
 
@@ -518,6 +527,9 @@ pub(crate) fn descendants_with(
                 next.push((id, children_bound));
             }
         }
+        if depth == Recursive::No {
+            break;
+        }
         pending = still_pending;
         frontier = next;
     }
@@ -540,54 +552,27 @@ fn anchor(kernel: &dyn Kernel, anchor: ProcessId) -> Result<Option<AnchorProof>,
     if proof.is_none() {
         log::debug!("treewalk: pid {pid} is gone - walking nothing", pid = anchor.pid());
     }
-    Ok(proof.map(|bound| AnchorProof { bound }))
+    Ok(proof.map(|bound| AnchorProof { id: anchor, bound }))
 }
 
-/// A walk's anchor, proved to hold its pid: the bound its children follow (see
-/// [`ProcessId::anchor_bound_with`]).
-struct AnchorProof {
+/// A process proved to hold its pid for a walk from it, and the bound its children follow (see
+/// [`ProcessId::anchor_bound_with`]). Made by [`anchor`].
+pub(crate) struct AnchorProof {
+    id: ProcessId,
     bound: Option<OrderKey>,
 }
 
-/// Pure one-level child filter (host-testable): keep each pid whose ppid == the parent's
-/// pid and which the resolver finds ordered after `parent_bound`: `resolve(pid, parent, bound)` is
-/// injected for purity, with `parent_bound` as the bound. The parent itself is never included. A pid
-/// the resolver errs on is listed once in [`Walk::unassessed`], unless [`Anchors::list_before`] (by
-/// `reads`) shows it is not the parent's child.
-pub(crate) fn children_of_with(
-    parent: ProcessId,
-    parent_bound: Option<OrderKey>,
-    parents: &[(RawPid, RawPid)],
-    resolve: impl Fn(RawPid, ProcessId, Option<OrderKey>) -> Resolution,
-    reads: &AnchorReads<'_>,
-) -> Walk {
-    let mut walk = Walk::default();
-    let anchors = Anchors::new(parents, parent, parent_bound, reads);
-    // Each pid is resolved once, so a duplicate edge cannot list a pid twice or be read differently.
-    let mut resolved = std::collections::HashSet::new();
-    for (row, &(pid, ppid)) in parents.iter().enumerate() {
-        if ppid != parent.pid() || pid == ppid || !resolved.insert(pid) {
-            continue;
-        }
-        match resolve(pid, parent, parent_bound) {
-            Ok(Some((id, _))) => walk.members.push(id),
-            Ok(None) => {
-                log::debug!(
-                    "treewalk: pid {pid} gone, or an impostor (recycled pid / stale ppid) - dropped from children"
-                );
-            }
-            Err(_) if anchors.list_before(row) => {
-                log::debug!("treewalk: pid {pid} unreadable, and listed before an anchor row - not its child");
-            }
-            Err(why) => walk.unassessed.push((pid, why)),
-        }
+#[cfg(test)]
+impl AnchorProof {
+    /// A proof a test states.
+    pub(crate) fn for_test(id: ProcessId, bound: Option<OrderKey>) -> AnchorProof {
+        AnchorProof { id, bound }
     }
-    walk
 }
 
 /// The two live reads [`Anchors`] makes: `key_of` the order key of the process that holds a pid now
 /// (`None`: it cannot be opened, or is gone), `creator_of` the creator pid on a parent's own handle.
-/// Injected like `resolve`, so the filters stay pure.
+/// Injected like `resolve`, so the filter stays pure.
 pub(crate) struct AnchorReads<'a> {
     pub(crate) key_of: &'a dyn Fn(RawPid) -> Option<OrderKey>,
     pub(crate) creator_of: &'a dyn Fn(ProcessId) -> Option<RawPid>,
@@ -688,8 +673,7 @@ impl<'a> Anchors<'a> {
 }
 
 /// The walk from `root` over `parents`, a snapshot taken BEFORE this call: the one entry to the
-/// live walks. `depth` is `Recursive::No` for `root`'s direct children, `Yes` for its whole subtree:
-/// the pure filters wired to [`resolve_or_drop`].
+/// live walks. `depth` is `Recursive::No` for `root`'s direct children, `Yes` for its whole subtree.
 ///
 /// The anchor rule is here, so no caller can walk from a root it has not proved: `root` is proved
 /// to hold its pid now ([`anchor`]), and `Ok(None)` means it is gone or another process holds its
@@ -711,9 +695,13 @@ pub(crate) fn walk_from(
     parents: &[(RawPid, RawPid)],
     depth: Recursive,
 ) -> Result<Option<Walk>, Error> {
-    let Some(AnchorProof { bound: root_bound }) = anchor(kernel, root)? else {
-        return Ok(None);
-    };
+    let proof = anchor(kernel, root)?;
+    Ok(proof.map(|root| walk_proved(kernel, &[root], parents, depth)))
+}
+
+/// The walk from `roots`, each proved after `parents` was read: the pure filter ([`descendants_with`])
+/// wired to the live reads.
+fn walk_proved(kernel: &dyn Kernel, roots: &[AnchorProof], parents: &[(RawPid, RawPid)], depth: Recursive) -> Walk {
     let resolve = |pid, parent, bound| resolve_or_drop(kernel, pid, parent, bound);
     let key_of = |pid| match ProcessId::of_ordered_with(kernel, pid, None, None, None).0 {
         Resolved::Found((_, order)) => order,
@@ -728,10 +716,7 @@ pub(crate) fn walk_from(
         key_of: &key_of,
         creator_of: &creator_of,
     };
-    Ok(Some(match depth {
-        Recursive::No => children_of_with(root, root_bound, parents, resolve, &reads),
-        Recursive::Yes => descendants_with(root, root_bound, parents, resolve, &reads),
-    }))
+    descendants_with(roots, depth, parents, resolve, &reads)
 }
 
 /// Open `id` by identity, for one send. `Ok(None)`: it is gone, or its pid names another process.
