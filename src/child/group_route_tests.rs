@@ -1,7 +1,7 @@
 //! Linux 6.9+: each of the sync `Child`'s group sends goes through the root's pidfd, so nothing
 //! names its process group by number. Mutant for each: "the call gives no pidfd".
 
-use crate::child::spawn::fault::{release_at_drop_kill, release_between_kill_and_wait};
+use crate::child::spawn::fault::release_between_kill_and_wait;
 use crate::send_log::{assert_group_signalled_first_through_the_pidfd as assert_through_the_pidfd, Capture};
 use crate::test_child::Console;
 use crate::test_groups::{pidfd_group_signal, Group};
@@ -59,7 +59,7 @@ fn graceful_shutdown_tree_signals_the_group_through_the_root_pidfd(#[fixture(pid
 #[skuld::test]
 fn a_drop_kills_the_group_through_the_root_pidfd(#[fixture(pidfd_group_signal)] _group: &Group) {
     let (child, writer) = group_root();
-    let blocker = release_at_drop_kill(writer);
+    let blocker = release_between_kill_and_wait(writer);
     let capture = Capture::start();
     drop(child);
     assert_through_the_pidfd(&capture.group_steps(), libc::SIGKILL);

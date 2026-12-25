@@ -11,7 +11,7 @@ use std::time::Duration;
 
 #[cfg(test)]
 use super::fault;
-use super::{take_forced_sweep, take_forced_watch_error, Child, SignalTreeCooperativelyOutcome};
+use super::{take_forced_sweep, Child, SignalTreeCooperativelyOutcome};
 use crate::child::owned::ChildWaitOutcome;
 use crate::child::RootSeen;
 use crate::containment::dispatch::Swept;
@@ -119,6 +119,7 @@ impl Waits for BlockingDriver<'_> {
     }
 
     async fn tree_drained(&self, grace: Duration, deadline: Option<Deadline>) -> Result<TreeDrain, Error> {
+        crate::os_process::drive::enter()?;
         self.0
             .tree
             .wait_drained(Deadline::grace_end(deadline, grace, ClockKind::Real))
@@ -350,8 +351,6 @@ pub(crate) async fn shutdown_tree<W: Waits>(
     // does not count.
     let (drained, seen, watch_err) = if !graced {
         (false, RootSeen::MayRun, None)
-    } else if let Some(e) = take_forced_watch_error() {
-        (false, RootSeen::MayRun, Some(e))
     } else if w.child().tree.drain_edge().is_some() {
         match w.tree_drained(grace, deadline).await {
             Ok(verdict) => (verdict.permits_skipping_sweep(), RootSeen::MayRun, None),

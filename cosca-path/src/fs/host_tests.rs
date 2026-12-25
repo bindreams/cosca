@@ -37,7 +37,7 @@ fn non_root() -> Result<(), String> {
     // SAFETY: `geteuid` has no preconditions.
     if unsafe { libc::geteuid() } == 0 {
         return Err(
-            "this test needs a non-root user, and this process is root; set COSCA_TEST_NON_ROOT=0 to turn it off"
+            "this test needs a non-root user, and this process is root; set COSCA_TEST_NON_ROOT=0 to have it ignored"
                 .to_owned(),
         );
     }

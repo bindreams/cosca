@@ -151,7 +151,7 @@ fn a_spawn_dropped_after_its_task_finished_drops_the_child_off_the_runtime_threa
     cmd.stdin(stdin).expect("stdin");
     let dropped_here = Rc::new(Cell::new(false));
     rt.block_on(async {
-        let _teardown_here = graceful_hooks::at(HookPoint::AfterDropKill, {
+        let _teardown_here = graceful_hooks::at(HookPoint::BetweenKillAndWait, {
             let dropped_here = Rc::clone(&dropped_here);
             move || dropped_here.set(true)
         });
@@ -170,7 +170,7 @@ fn a_spawn_dropped_after_its_task_finished_drops_the_child_off_the_runtime_threa
     // assertion below can fail.
     let control_here = Rc::new(Cell::new(false));
     rt.block_on(async {
-        let _teardown_here = graceful_hooks::at(HookPoint::AfterDropKill, {
+        let _teardown_here = graceful_hooks::at(HookPoint::BetweenKillAndWait, {
             let control_here = Rc::clone(&control_here);
             move || control_here.set(true)
         });

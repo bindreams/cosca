@@ -7,7 +7,7 @@ use crate::child::spawn::fault::{self, SpawnPoint};
 use crate::containment::windows::fault::{force_next, set_before_job_kill, Step};
 use crate::error::{ChildFate, Error};
 use crate::test_child::Console;
-use crate::test_frozen::{InitialThread, Remote};
+use crate::test_frozen::{InitialThread, Remote, ResumeOnDrop};
 use crate::{ContainMode, Containment};
 
 const ERROR_ACCESS_DENIED: u32 = 5;
@@ -482,12 +482,15 @@ fn a_child_whose_resume_failed_and_that_has_no_job_is_killed_by_its_handle() {
     let mut cmd = writes_marker(&dir.path().join("ran"), ContainMode::BestEffort);
     let mark = crate::log_capture::mark();
     let _assign = force_next(Step::Assign, ERROR_READ_FAULT);
-    let watch = ChildWatch::arm();
-    // Under the first mutant nothing kills the frozen child: end it before the wait, so the count fails
-    // and nothing hangs.
-    let _taken_as_killed = fault::set_between_kill_and_wait({
-        let child = std::rc::Rc::clone(&watch.remote);
-        move || child.borrow().as_ref().expect("the watch opened the child").end()
+    let frozen = std::rc::Rc::new(std::cell::Cell::new(None));
+    let watch = ChildWatch::arm_then({
+        let frozen = std::rc::Rc::clone(&frozen);
+        move |pid| frozen.set(Some(ResumeOnDrop(InitialThread::of(pid))))
+    });
+    // Under the first mutant nothing kills the frozen child: resumed before the wait, it ends by itself,
+    // so the count fails and nothing hangs. The resume of a killed child does nothing.
+    let _resumed = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::BetweenKillAndWait, move || {
+        drop(frozen.take())
     });
 
     let FailedResume {

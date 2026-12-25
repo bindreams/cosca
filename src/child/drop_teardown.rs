@@ -241,8 +241,6 @@ impl Child {
                 unwalked: killed.unwalked,
             };
             if self.tree.root_ended() {
-                #[cfg(test)]
-                crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::AfterDropKill);
                 let subject = self.proc.teardown_subject();
                 let wait = self
                     .proc
@@ -448,8 +446,6 @@ impl Child {
     /// The reap of a root its tree's kill ended, which is sent nothing. A front's reap is worded as the
     /// front's.
     fn begin_reap(&mut self, parts: DropParts) -> BeginOutcome<Remains, DropWait> {
-        #[cfg(test)]
-        crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::AfterDropKill);
         let (id, subject) = match parts.at {
             LookedAt::Front(_) => (None, crate::elevation::front::front_named(Some(self.pid()))),
             LookedAt::Child => (self.id, self.proc.teardown_subject()),

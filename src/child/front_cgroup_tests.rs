@@ -166,12 +166,12 @@ type Once = Box<dyn FnOnce()>;
 
 /// Releases `held` at the first of: a successful `cgroup.kill` write returning on this thread, the
 /// drain wait about to block, or the child wait after a kill taken as delivered
-/// (`set_between_kill_and_wait`). A kill that sent nothing then makes the fixture end by itself, so
+/// (`HookPoint::BetweenKillAndWait`). A kill that sent nothing then makes the fixture end by itself, so
 /// the test fails by assertion. The children [`observe`](Self::observe)d are then waited for
 /// unreaped and their ends recorded for [`assert_killed`](Self::assert_killed). A delivered
 /// `SIGKILL` is already pending, so it beats the release.
 ///
-/// The wait seam is one-shot, so a test that needs it for anything else gives that to
+/// `BetweenKillAndWait` takes one hook, so a test that needs it for anything else gives that to
 /// [`release_by_cgroup_kill_and_at_wait`] instead of arming it beside this.
 ///
 /// A child that the teardown reaps cannot have its status read afterwards, so it must be observed.
@@ -229,7 +229,7 @@ pub(crate) fn release_by_cgroup_kill_and_at_wait(
         let fire = Rc::clone(&fire);
         move || fire(false)
     });
-    let before_wait = crate::child::spawn::fault::set_between_kill_and_wait({
+    let before_wait = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::BetweenKillAndWait, {
         let fire = Rc::clone(&fire);
         move || {
             at_wait();
@@ -880,7 +880,7 @@ fn cgroup_a_failed_password_write_terminates_a_front_that_refuses_signals(#[fixt
     let reaps = crate::child::spawn::fault::record_teardown_reaps();
     // Closed at the teardown's wait: a front nothing killed then exits 0, and the status below fails.
     let stdin = std::rc::Rc::new(std::cell::Cell::new(Some(stdin)));
-    let _released = crate::child::spawn::fault::set_between_kill_and_wait({
+    let _released = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::BetweenKillAndWait, {
         let stdin = std::rc::Rc::clone(&stdin);
         move || drop(stdin.take())
     });
@@ -1024,7 +1024,7 @@ fn cgroup_drop_of_a_front_moved_out_during_its_kill_leaves_it_unreaped(#[fixture
     let pid = child.pid();
     let stdin = std::rc::Rc::new(std::cell::Cell::new(Some(stdin)));
     let _moving = crate::containment::cgroup::fault::set_before_kill_write(move || move_out_of_its_leaf(pid));
-    let _released = crate::child::spawn::fault::set_between_kill_and_wait({
+    let _released = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::BetweenKillAndWait, {
         let stdin = std::rc::Rc::clone(&stdin);
         move || drop(stdin.take())
     });
@@ -1106,7 +1106,7 @@ pub(crate) enum LeafKill {
 
 /// A failed front spawn: its error, the front's pid, and the front's stdin, which the test holds
 /// so that only a kill ends the front. A teardown's wait on the front releases it first (see
-/// `set_between_kill_and_wait`), so a wait on a front no kill reached ends it with status 0 instead
+/// `HookPoint::BetweenKillAndWait`), so a wait on a front no kill reached ends it with status 0 instead
 /// of hanging.
 pub(crate) struct HeldFailure {
     pub(crate) err: crate::error::Error,
@@ -1136,8 +1136,8 @@ pub(crate) fn failed_held_front_spawns(kill: LeafKill) -> [HeldFailure; 2] {
             .expect("stdin");
         cmd.set_elevation_report(sudo_report());
         // Releases the front: a teardown's wait on a front no kill reached ends it with status 0,
-        // instead of hanging. The seam is one-shot, so each case gives this to the one guard that
-        // arms it.
+        // instead of hanging. `BetweenKillAndWait` takes one hook, so each case gives this to the one
+        // guard that arms it.
         let release_front = || {
             let stdin = Rc::clone(&stdin);
             move || drop(stdin.borrow_mut().take())
@@ -1151,7 +1151,8 @@ pub(crate) fn failed_held_front_spawns(kill: LeafKill) -> [HeldFailure; 2] {
             LeafKill::Lands | LeafKill::LandsNestedHidden | LeafKill::LandsReadThroughProc
         );
         let released_by_the_leaf = lands.then(|| Rc::new(release_by_cgroup_kill(release_front())));
-        let _released = (kill == LeafKill::MissesMovedFront).then(|| fault::set_between_kill_and_wait(release_front()));
+        let _released = (kill == LeafKill::MissesMovedFront)
+            .then(|| crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::BetweenKillAndWait, release_front()));
         // The spawn has returned from std, so the front has run its placement: it is in its leaf.
         // Both failures come after this point.
         // A namesake front leaves the leaf empty, and an empty leaf is removed without a kill: a

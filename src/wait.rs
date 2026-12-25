@@ -14,10 +14,9 @@ pub(crate) mod macos;
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 compile_error!("cosca::wait is implemented only for Linux, macOS, and Windows");
 
-/// Force the NEXT grace-watch on THIS thread to fail (consumed by the entry of each driver,
-/// [`crate::os_process::drive`] and `tokio::drive`, and by the cores of `Child::graceful_shutdown` and
-/// `Child::graceful_shutdown_tree`, in `child::graceful::shutdown`),
-/// so the watch-error escalation ordering is testable. Same take-semantics contract as the treewalk fault seam.
+/// Force the NEXT grace-watch on THIS thread to fail, so the watch-error escalation ordering is testable.
+/// [`crate::os_process::drive::enter`] takes it.
+/// Same take-semantics contract as the treewalk fault seam.
 #[cfg(test)]
 pub(crate) mod fault {
     use std::cell::Cell;

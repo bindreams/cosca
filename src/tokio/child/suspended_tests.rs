@@ -122,7 +122,7 @@ mod on_windows {
 
     fn teardown_on_this_thread() -> TeardownHere {
         let ran = std::rc::Rc::new(std::cell::Cell::new(false));
-        let armed = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::AfterDropKill, {
+        let armed = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::BetweenKillAndWait, {
             let ran = std::rc::Rc::clone(&ran);
             move || ran.set(true)
         });

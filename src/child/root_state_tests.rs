@@ -137,7 +137,7 @@ mod linux {
         let recorder = record_kill_group();
         let (mut child, writer) = session_blocker_over(None, crate::test_child::without_group_signal());
         // Released once the drop's root kill returned, so a drop that sent none ends it with 0.
-        let blocker = crate::child::spawn::fault::release_at_drop_kill(writer);
+        let blocker = crate::child::spawn::fault::release_between_kill_and_wait(writer);
         let pid = child.pid();
         let sends = Capture::start();
         let mark = crate::log_capture::mark();

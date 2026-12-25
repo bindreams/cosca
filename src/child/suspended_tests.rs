@@ -379,13 +379,13 @@ mod on_windows {
 
     /// For a frozen child that the code under test tears down (a drop, a failed resume): release the
     /// stdin `writer` and resume the frozen thread after the teardown's kill. An unsent kill lets
-    /// the blocker exit 0, which `assert_reaps_killed` rejects.
+    /// the blocker exit 0, which `assert_killed` rejects.
     fn release_at_teardown_kill(
         frozen: &crate::child::SuspendedChild,
         writer: crate::PipeWriter,
     ) -> crate::child::spawn::fault::TeardownBlocker {
         let thread = InitialThread::of(frozen.pid());
-        crate::child::spawn::fault::release_at_drop_kill((writer, ResumeOnDrop(thread)))
+        crate::child::spawn::fault::release_between_kill_and_wait((writer, ResumeOnDrop(thread)))
     }
 
     /// Kill `child`, then release its stdin: it exits 0 on EOF, so an unsent kill shows.
@@ -772,7 +772,10 @@ mod on_windows {
                 // Armed legs release the writer once the drop's kill returned; the others keep it,
                 // so only a kill could end the child.
                 let (teardown, held) = if kill_on_drop {
-                    (Some(crate::child::spawn::fault::release_at_drop_kill(writer)), None)
+                    (
+                        Some(crate::child::spawn::fault::release_between_kill_and_wait(writer)),
+                        None,
+                    )
                 } else {
                     (None, Some(writer))
                 };
@@ -788,7 +791,7 @@ mod on_windows {
 
                 if let Some(teardown) = teardown {
                     remote.wait_for_death();
-                    teardown.assert_reaps_killed();
+                    teardown.assert_killed();
                 } else {
                     assert!(
                         !remote.is_dead_now(),
@@ -853,7 +856,7 @@ mod on_windows {
                 remote.wait_for_death();
                 let root_kills = u32::from(contain.is_none());
                 assert_eq!(teardowns.count(), root_kills, "{shape}, kill_on_drop({kill_on_drop})");
-                teardown.assert_reaps_killed();
+                teardown.assert_killed();
             }
         }
     }
@@ -872,7 +875,7 @@ mod on_windows {
         drop(frozen);
 
         remote.wait_for_death();
-        teardown.assert_reaps_killed();
+        teardown.assert_killed();
     }
 
     // Failure =====
@@ -895,7 +898,7 @@ mod on_windows {
             "{err:?}"
         );
         assert_eq!(id.is_alive(), crate::identity::Liveness::Dead);
-        teardown.assert_reaps_killed();
+        teardown.assert_killed();
     }
 
     /// The failed resume of a frozen child reported as a launch that leaves no front does not say it
@@ -925,7 +928,7 @@ mod on_windows {
                 ),
                 "{via:?}: {err:?}"
             );
-            teardown.assert_reaps_killed();
+            teardown.assert_killed();
         }
     }
 
@@ -1095,7 +1098,7 @@ mod on_windows {
 
         assert!(err.fate().is_some(), "got {err:?}");
         assert_eq!(id.is_alive(), crate::identity::Liveness::Dead);
-        teardown.assert_reaps_killed();
+        teardown.assert_killed();
     }
 
     // The command =====
@@ -1113,7 +1116,7 @@ mod on_windows {
 
             assert_eq!(cmd.get_kill_on_drop(), kill_on_drop);
             assert!(cmd.flags_request().suspended.is_none());
-            teardown.assert_reaps_killed();
+            teardown.assert_killed();
         }
     }
 
@@ -1124,7 +1127,7 @@ mod on_windows {
         let frozen = cmd.spawn_suspended().expect("spawn suspended");
         let teardown = release_at_teardown_kill(&frozen, writer);
         drop(frozen);
-        teardown.assert_reaps_killed();
+        teardown.assert_killed();
 
         // A spawn takes the stdio configuration out of the command. Without its own piped stdin the
         // second blocker would read the harness's stdin and, where that is at EOF, exit at once.
@@ -1166,7 +1169,7 @@ mod on_windows {
         let other = blocker().spawn().expect("an ordinary spawn while one is frozen");
         end(other);
         drop(frozen);
-        teardown.assert_reaps_killed();
+        teardown.assert_killed();
     }
 
     #[skuld::test]

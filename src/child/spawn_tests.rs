@@ -1485,7 +1485,7 @@ fn a_child_reaped_elsewhere_after_the_teardowns_kill_is_killed() {
         let pid = std::rc::Rc::clone(&pid);
         move || pid.set(fault::spawn_pid())
     });
-    let _foreign_reap = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::AfterDropKill, move || {
+    let _foreign_reap = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::BetweenKillAndWait, move || {
         let pid = pid.get();
         assert_ne!(pid, 0, "the spawn noted the child's pid");
         drop(writer);
