@@ -156,6 +156,66 @@ fn graceful_shutdown_tree_kills_the_members_its_sigterm_walk_found_after_the_roo
     drop(stdin);
 }
 
+/// A root (`cat`) that a `SIGTERM` ends, and below it a subshell that ignores `SIGTERM` and reads a line from
+/// the shared stdin. On that line it starts a second shell, and that one a `cat` on the same stdin. Prints
+/// `r` once the subshell runs, and `f` once both are forked.
+const FORKS_ON_A_LINE_ARGV: &[&str] = &[
+    "sh",
+    "-c",
+    "exec 3<&0; { trap '' TERM; echo r; read -r _ <&3; sh -c 'cat <&3 & echo f; wait' & wait; } & exec cat",
+];
+
+/// A process that a listed member starts after the root exited is in no listing the call made before its sweep.
+/// The sweep finds it by its parent, the member, which still runs, and kills it with what is below it.
+///
+/// Mutants: nothing is listed below a held member; only its direct children are.
+#[skuld::test]
+fn graceful_shutdown_tree_kills_what_a_listed_member_started_after_the_root_exited() {
+    use std::cell::RefCell;
+    use std::io::{Read as _, Write as _};
+    use std::rc::Rc;
+
+    let contain = |cmd: &mut crate::Command| _ = cmd.contain_with(ContainMode::TreeWalk);
+    let (child, mut stdin, mut stdout) = crate::test_child::ready_tree(FORKS_ON_A_LINE_ARGV.iter().copied(), contain);
+    let root = child.id().expect("the root's identity");
+    let [subshell] = root.children(Recursive::No).expect("the root's child")[..] else {
+        panic!("the root has one child, the subshell");
+    };
+    let started = Rc::new(RefCell::new(None));
+    let hook = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::AfterTerminate, {
+        let (started, pid) = (Rc::clone(&started), child.pid());
+        move || {
+            // The root reads the same stdin, so the line goes out once it is gone.
+            wait_until_zombie(pid);
+            stdin.write_all(b"\n").expect("tell the subshell to fork");
+            let mut forked = [0u8; 2];
+            stdout.read_exact(&mut forked).expect("the second shell's line");
+            assert_eq!(&forked, b"f\n");
+            let below = subshell.children(Recursive::Yes).expect("what the subshell started");
+            *started.borrow_mut() = Some((below, stdin));
+        }
+    });
+    let sends = crate::send_log::Capture::start();
+
+    let status = child.graceful_shutdown_tree(Duration::ZERO);
+
+    drop(hook);
+    let killed = sends.killed_pids();
+    let (below, stdin) = started.take().expect("the hook ran");
+    assert_eq!(below.len(), 2, "premise: the second shell and its `cat`: {below:?}");
+    for member in [subshell].iter().chain(&below) {
+        assert_eq!(member.is_alive(), Liveness::Dead, "{member:?} is killed: {status:?}");
+        assert_eq!(
+            killed.iter().filter(|pid| **pid == member.pid()).count(),
+            1,
+            "{member:?} is sent one SIGKILL: {killed:?}"
+        );
+    }
+    assert_sigtermed(status.expect("everything below the listed member is killed"));
+    assert_eq!(drop_warns(child), Vec::<String>::new());
+    drop(stdin);
+}
+
 /// A kill of the tree while a graceful shutdown runs, after the root exited, ends every member the
 /// shutdown's own `SIGTERM` walk listed. The kill cannot say what they forked and is `Unassessable`; the
 /// shutdown, whose walk was made while the root ran, answers the root's status once they are gone, and
@@ -201,8 +261,8 @@ fn graceful_shutdown_tree_answers_the_roots_status_after_another_kill_ended_the_
 }
 
 /// The same, with a kill whose walk could not be made: it ends the members the shutdown's own walk listed, and
-/// the root has exited, so the shutdown answers the root's status. Whether a `wait` collected the exit before the
-/// kill makes no difference.
+/// finds nothing below them in a process table it can read by then. The root has exited, so the shutdown answers
+/// the root's status. Whether a `wait` collected the exit before the kill makes no difference.
 ///
 /// Mutant: a root whose own kill finds it gone is not known to have ended, and the members the kill ended take
 /// the shutdown's list out.
@@ -211,24 +271,28 @@ fn graceful_shutdown_tree_answers_the_roots_status_after_a_kill_that_made_no_wal
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    let init = std::fs::read("/proc/1/stat").expect("the stat of pid 1");
     let mut refused = Vec::new();
     for waited in [false, true] {
         let row = format!("the exit collected before the kill: {waited}");
-        let kernel = Arc::new(FakeKernel::over(&HostKernel));
+        // Each process table reads the `stat` of pid 1 once: the shutdown's `SIGTERM` walk, then the kill's walk,
+        // which fails there, then every later table.
+        let kernel = Arc::new(
+            FakeKernel::over(&HostKernel)
+                .on_read_after("1/stat", 1, Err(libc::EIO))
+                .on_read_after("1/stat", 2, Ok(&init)),
+        );
         let (child, stdin, survivors) = survivor_tree_over(&kernel);
         let child = Rc::new(child);
         let killed = Rc::new(RefCell::new(None));
         let hook = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::AfterTerminate, {
-            let (child, killed, kernel) = (Rc::clone(&child), Rc::clone(&killed), Arc::clone(&kernel));
+            let (child, killed) = (Rc::clone(&child), Rc::clone(&killed));
             move || {
                 wait_until_zombie(child.pid());
                 if waited {
                     assert_sigtermed(child.wait().expect("the root has exited"));
                 }
-                kernel.state_pids(Err(libc::EIO));
                 *killed.borrow_mut() = Some(child.kill_tree());
-                // The shutdown's own sweep can walk again.
-                kernel.state_pids(Ok(&[child.pid()]));
             }
         });
 

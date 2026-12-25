@@ -203,7 +203,8 @@ pub(crate) fn unread_listing() -> Listing {
 
 /// A tree walk's mechanism, and a member that no kill through it reaches: its kernel refuses the open of
 /// the member. `kills`: how many kills of the member the test makes, each a row on Windows, where the
-/// pid must open and is this process's, by an identity it does not have.
+/// pid must open and is this process's, by an identity it does not have. The look below the member that comes
+/// before each kill lists no process there, and is refused the member as the kill is.
 pub(crate) fn walker_and_unreachable_member(kills: usize) -> (Mechanism, ProcessId) {
     use crate::identity::FakeKernel;
     #[cfg(windows)]
@@ -211,7 +212,10 @@ pub(crate) fn walker_and_unreachable_member(kills: usize) -> (Mechanism, Process
         let refused = windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_ACCESS_DENIED.0);
         let pid = std::process::id();
         let kernel = (0..kills).fold(FakeKernel::new(), |kernel, _| {
-            kernel.on_creation_token(pid, Err(refused))
+            kernel
+                .on_processes(Ok(Vec::new()))
+                .on_creation_token(pid, Err(refused))
+                .on_creation_token(pid, Err(refused))
         });
         (pid, kernel)
     };

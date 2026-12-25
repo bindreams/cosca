@@ -430,7 +430,8 @@ fn a_drop_whose_walk_was_not_made_says_what_it_killed_instead() {
     use crate::os_process::fake::{failed_signal, Answer};
     use crate::signal::Sent;
 
-    const MEMBERS: &str = "; the members this handle held were killed by identity (pid 77, 78)";
+    const MEMBERS: &str =
+        "; the members this handle held, and what ran below them, were killed by identity (pid 77, 78)";
     const ROOT: &str = "the root is killed regardless, so its other descendants may be orphaned";
     crate::log_capture::install();
     let held = [77, 78].map(|pid| ProcessId::from_parts_for_test(pid, Key::for_test(1)));

@@ -530,7 +530,8 @@ impl RootEnded {
 /// A walk of this handle that met a process it could not read, a kill's, a `SIGTERM` walk's or the one that
 /// lists the members a `WM_CLOSE` asks, makes the tree [`ProcessUnread`](UnvouchedKind::ProcessUnread) from any state, and no settlement leaves that
 /// kind: the process has no identity to look for, what it started was never listed, and the end of its
-/// parent takes it out of every later walk. Members go on being held and killed over it. Otherwise a
+/// parent takes it out of every later walk. So does a held member that was killed while what runs below it could
+/// not be listed. Members go on being held and killed over it. Otherwise a
 /// settlement, from any state:
 ///
 /// - leaves members with identities (held ones still left, or new ones): holds them, and keeps an
@@ -544,8 +545,8 @@ impl RootEnded {
 /// - otherwise (a gone root, a walk not made, or a skipped kill whose sweep left nothing: none saw a
 ///   member running) keeps the vouching, except that held members that all dropped out leave a `Never`
 ///   tree `Unvouched`. A held member ran on after it was found, from a kill that was refused or a
-///   `SIGTERM` walk that reached it, and may have forked: killing it again by identity does not
-///   reach its children.
+///   `SIGTERM` walk that reached it, and may have forked. A kill by identity takes what runs below a member
+///   that is there, but one already gone leaves nothing to walk from.
 ///
 /// The kind of an `Unvouched` state is the latest fact:
 ///
@@ -754,8 +755,9 @@ fn listed_after(
 /// did not make (a gone root's or an unmade walk's error is not a member seen running);
 /// `root_seen_running`, the walk left the root (whatever then ended it), which is `running`;
 /// `exit_unread`, the walk killed all it found but could not read whether the root's exit had begun,
-/// which leaves nothing running and the tree unvouched; `process_unread`, the walk met a process it could
-/// not read ([`Unkilled::process_unread`]), which is `running`.
+/// which leaves nothing running and the tree unvouched; `process_unread`, a process could not be read, or not
+/// looked below ([`Unkilled::process_unread`]), by the walk or by the kill of the held members, so also where no
+/// walk ran, which is `running`.
 fn next(
     prev: &TreeState,
     walked: bool,
@@ -770,12 +772,12 @@ fn next(
         "a root seen running is something left running"
     );
     debug_assert!(
-        !exit_unread || (walked && !running),
-        "an unread exit flag is a walk that left nothing running"
+        !exit_unread || (walked && (!running || process_unread)),
+        "an unread exit flag is a walk that left nothing running, but for a process unread below a held member"
     );
     debug_assert!(
-        !process_unread || (walked && running),
-        "a process a walk could not read is something it left running"
+        !process_unread || running,
+        "a process that could not be read is something left running"
     );
     if process_unread || prev.vouching == Vouching::Unvouched(UnvouchedKind::ProcessUnread) {
         return (Vouching::Unvouched(UnvouchedKind::ProcessUnread), left_now);
@@ -870,7 +872,7 @@ impl TreeKilled {
             if !unwalked.members.is_empty() {
                 let pids: Vec<String> = unwalked.members.iter().map(|id| id.pid().to_string()).collect();
                 killed.push(format!(
-                    "the members this handle held were killed by identity (pid {})",
+                    "the members this handle held, and what ran below them, were killed by identity (pid {})",
                     pids.join(", ")
                 ));
             }
@@ -1009,7 +1011,8 @@ pub(crate) struct Unkilled {
     /// The root, when a walk left it. Only a `TreeWalk` walk can: the root's own death then settles it.
     /// Boxed so that a `Result` of an `Unkilled` stays small.
     pub(crate) root: Option<Box<Error>>,
-    /// Whether a `TreeWalk` walk met a process it could not read, which the members then name too.
+    /// Whether a `TreeWalk` kill met a process it could not read, or could not look below a held member it
+    /// killed, which the members then name too.
     pub(crate) process_unread: bool,
 }
 
@@ -1151,7 +1154,8 @@ pub(crate) enum UnvouchedKind {
     /// reparented out of the walk were never looked for.
     ExitUnread,
     /// A walk of this handle, a kill's, a `SIGTERM` walk's or a member listing's, met a process it could not
-    /// read ([`Unkilled::process_unread`], [`TreeKilled::record_process_unread`]). No settlement leaves this
+    /// read, or a kill could not look below a held member it killed ([`Unkilled::process_unread`],
+    /// [`TreeKilled::record_process_unread`]). No settlement leaves this
     /// kind ([`TreeState`]).
     ProcessUnread,
 }
@@ -1161,8 +1165,8 @@ impl UnvouchedKind {
     fn found(self) -> &'static str {
         match self {
             UnvouchedKind::HeldMembersGone => {
-                "the members an earlier kill left, or a cooperative walk reached, are gone now, but no later walk has \
-                 checked what they forked"
+                "the members an earlier kill left, or a cooperative walk reached, are gone now, so whether anything \
+                 else the tree started still runs is unknown"
             }
             UnvouchedKind::RootSeenRunning => {
                 "the walk found the root running, and what the root forked meanwhile was never looked for"
@@ -1175,8 +1179,8 @@ impl UnvouchedKind {
                  of the walk were never looked for"
             }
             UnvouchedKind::ProcessUnread => {
-                "a walk of the tree met a process that it could not read, and whether that process, or what it \
-                 started, still runs is unknown"
+                "a walk of the tree met a process that it could not read, or could not look below, and whether that \
+                 process, or what it started, still runs is unknown"
             }
         }
     }
@@ -1213,7 +1217,7 @@ impl UnvouchedKind {
         match self {
             UnvouchedKind::HeldMembersGone => {
                 "the members an earlier kill left, or a cooperative walk reached, are gone; the tree could not be walked \
-                 from its exited root, so what they forked is unknown"
+                 from its exited root, so whether anything else the tree started still runs is unknown"
             }
             UnvouchedKind::RootSeenRunning => {
                 "the root an earlier walk found running is gone; the tree could not be walked from it, so what it \
@@ -1228,8 +1232,8 @@ impl UnvouchedKind {
                  could not be walked from it, so children its exit may have reparented are unknown"
             }
             UnvouchedKind::ProcessUnread => {
-                "a walk of the tree met a process that it could not read, and whether that process, or what it \
-                 started, still runs is unknown; the tree could not be walked from its exited root"
+                "a walk of the tree met a process that it could not read, or could not look below, and whether that \
+                 process, or what it started, still runs is unknown; the tree could not be walked from its exited root"
             }
         }
     }
@@ -1560,8 +1564,8 @@ impl TreeKilled {
     /// is gone or killed by identity and waited for, the tree is vouched for, `Killed`, and the answer `Ok`; a
     /// walk that found nothing is an empty listing. Another kill keeps or drops the list by the rules on
     /// [`listed_after`]. The limits are those of [`TreeWalk`](crate::Containment::TreeWalk): a process forked after
-    /// the listing, or already unlinked from the root, that no walk meets is not seen. Over a list that does not
-    /// stand, the answer is the held members' own.
+    /// the listing, or already unlinked from the root, that neither a walk nor the look below a held member meets is
+    /// not seen. Over a list that does not stand, the answer is the held members' own.
     ///
     /// Over a tree whose walk met a process it could not read
     /// ([`ProcessUnread`](UnvouchedKind::ProcessUnread)) no kill that ran answers `Ok`: one that left nothing
@@ -1642,9 +1646,9 @@ impl TreeKilled {
         };
         // A member the walk saw running un-vouches the tree, whatever ended it afterwards: it may have
         // forked first. Only the answer follows the root's end.
-        let running = (result.is_err() && !looked_for_no_member) || root_left.is_some();
-        let root_seen_running = matches!(&result, Err(left) if left.root.is_some());
         let process_unread = matches!(&result, Err(left) if left.process_unread);
+        let running = (result.is_err() && !looked_for_no_member) || root_left.is_some() || process_unread;
+        let root_seen_running = matches!(&result, Err(left) if left.root.is_some());
         let (vouching, held) = next(
             state,
             ran,

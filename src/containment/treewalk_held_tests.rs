@@ -1,19 +1,23 @@
 //! The held members of a tree: the settlement of a kill does not try again the ones its own walk handled,
 //! whatever the walk's kill of each came to, and each one it leaves is held by its own identity, whatever
-//! its pid. Linux only: a [`FakeKernel`] counts the kernel's opens and refuses them.
+//! its pid. A held member that it kills goes with what runs below it. Linux only: a [`FakeKernel`] counts the
+//! kernel's opens and refuses them.
 
 use std::sync::Arc;
 
 use crate::child::front_cgroup_tests::pidfd_of;
+use crate::containment::dispatch::{TreeKillOutcome, TreeKilled, TreeStatus, UnvouchedKind};
+use crate::containment::mechanism::{Contains as _, KillLeftOutcome};
 use crate::containment::{Call, KillTree, Mechanism, Tree};
 use crate::error::Error;
 use crate::identity::exit_begun_tests::await_exit_without_reaping;
 use crate::identity::{ticks_id, FakeKernel, HostKernel, Key, ProcessId};
 use crate::test_child::over_fake::whole_listing;
-use crate::test_child::{release_unsignalled, stat_of_a_new_owner};
+use crate::test_child::{await_member_ready, release_unsignalled, stat_of_a_new_owner, StdChild};
+use crate::Recursive;
 
 use super::treewalk_view_tests::{live_member_with_descendant, release_with_a_signalled_root};
-use super::{with_earlier, Left, Sighting, Walker};
+use super::{with_earlier, Left, Sighting, WalkToken, Walker};
 
 /// A kernel in which `root` and `descendant` are told by their `/proc` start time.
 fn kernel_of(root: ProcessId, descendant: ProcessId) -> FakeKernel<'static> {
@@ -98,13 +102,17 @@ fn a_held_member_that_refuses_the_walks_kill_is_not_tried_again() {
     assert_eq!(opened[1], opened[0], "the opens of a held member and of one not held");
 }
 
-/// Two held members under one reused pid, both refused by a kill, are held each by its own identity.
+/// Two held members under one reused pid, both refused by a kill, are held each by its own identity. What runs
+/// below them could not be listed either, which adds no entry: the next kill lists again.
 ///
-/// Mutants: a refused held member is left with no identity; it is left with the first identity under its pid.
+/// Mutants: a refused held member is left with no identity; it is left with the first identity under its pid; a
+/// member left gets a second entry for what is below it.
 #[skuld::test]
 fn members_left_under_a_reused_pid_are_held_each_by_its_own_identity() {
     let members = [1, 2].map(|start| ProcessId::from_parts_for_test(7, Key::for_test(start)));
-    let refusing = FakeKernel::new().on_pidfd_open(7, Err(rustix::io::Errno::MFILE));
+    let refusing = FakeKernel::new()
+        .open_proc_fails(rustix::io::Errno::MFILE)
+        .on_pidfd_open(7, Err(rustix::io::Errno::MFILE));
 
     let left = with_earlier(&refusing, members.map(Left::Resolved).into(), Ok(()))
         .0
@@ -123,12 +131,13 @@ fn a_process_never_read_and_a_member_read_under_its_pid_are_two() {
     let (child, root, descendant) = live_member_with_descendant();
     let (root, descendant) = (ticks_id(root.pid()), ticks_id(descendant.pid()));
     let pid = descendant.pid();
-    // Each kill's snapshot reads the member's `stat` once. The first two kills cannot open it; to the third it
-    // is gone.
+    // The walk of each kill reads the member's `stat` once. Each of the last two, which hold the member, reads it
+    // twice more to look below it: in a second table, and to prove the member. The first two kills cannot open it;
+    // to the third it is gone.
     let kernel = FakeKernel::over(&HostKernel)
         .live_without_pidfs(root.pid(), pidfd_of(root.pid()))
         .on_pidfd_open(pid, Err(rustix::io::Errno::MFILE))
-        .on_pidfd_open_after_reads(pid, &format!("{pid}/stat"), 3, Err(rustix::io::Errno::SRCH));
+        .on_pidfd_open_after_reads(pid, &format!("{pid}/stat"), 5, Err(rustix::io::Errno::SRCH));
     let tree = Tree::contained(Mechanism::Walk(Walker::over(root, kernel)));
     let kill = || {
         let call = Call {
@@ -159,4 +168,131 @@ fn a_process_never_read_and_a_member_read_under_its_pid_are_two() {
         "{after_exit:?}"
     );
     release_with_a_signalled_root("kill", child, libc::SIGKILL);
+}
+
+// Below a held member =====
+
+/// A live shell with two `cat` children, all on one stdin that the shell's guard holds: the shell's identity
+/// and theirs.
+fn member_with_two_children() -> (StdChild, ProcessId, [ProcessId; 2]) {
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg("exec 3<&0; cat <&3 3<&- & cat <&3 3<&- & echo $$; wait")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    let mut child = StdChild::spawn(&mut cmd);
+    await_member_ready(&mut child);
+    let member = ProcessId::of(child.id()).found().expect("the live member resolves");
+    let children = member.children(Recursive::No).expect("the member's children");
+    let children = children.try_into().expect("the member has two children");
+    (child, member, children)
+}
+
+/// The kill of a held member and of one of its two children kills the other child too, and names each of the
+/// three once, for the call's wait. This process adopts the orphans and does not reap them, so a second kill of
+/// one would find it.
+///
+/// Mutants: what was found is not waited for; a held process found again is killed twice.
+#[skuld::test]
+fn what_runs_below_a_held_member_is_killed_and_waited_for_once() {
+    let Some(_done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(what_runs_below_a_held_member_is_killed_and_waited_for_once),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    // SAFETY: `prctl` of this process, which runs this test alone.
+    assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
+    let (_child, member, [held, found]) = member_with_two_children();
+
+    let (answer, killed) = with_earlier(&HostKernel, [member, held].map(Left::Termed).into(), Ok(()));
+
+    answer.expect("all three are killed");
+    assert_eq!(killed, [member, held, found]);
+}
+
+/// A process found below a held member whose own kill is refused is left by name and held by its identity, so
+/// the next kill, which can open it, kills it though its parent is gone.
+///
+/// Mutant: a found process that is left is not held.
+#[skuld::test]
+fn a_process_found_below_a_held_member_that_refuses_its_kill_is_held_for_the_next() {
+    let (mut child, member, found) = live_member_with_descendant();
+    let (member, found) = (ticks_id(member.pid()), ticks_id(found.pid()));
+    // The table and the walk read the found process's `stat`; its kill cannot.
+    let refusing = kernel_of(member, found).on_read_after(&format!("{}/stat", found.pid()), 2, Err(libc::EACCES));
+    let refusing = Walker::over(ProcessId::current(), refusing);
+    let opening = Walker::over(ProcessId::current(), kernel_of(member, found));
+
+    let KillLeftOutcome { result, left, killed } = refusing.kill_left(Ok(()), vec![Left::Termed(member)]);
+
+    let unkilled = result.expect_err("the found process is left");
+    let [left_one] = &unkilled.members[..] else {
+        panic!("one process is left: {unkilled:?}");
+    };
+    assert!(
+        matches!(&left_one.error, Error::MemberNotKilled { pid, .. } if *pid == found.pid()),
+        "{unkilled:?}"
+    );
+    assert!(!unkilled.process_unread, "it was read, and is held: {unkilled:?}");
+    assert_eq!(killed, [member]);
+
+    let again = opening.kill_left(Ok(()), left);
+
+    again.result.expect("the found process can be opened now");
+    assert_eq!(again.killed, [found]);
+    child.wait().expect("reap the member");
+}
+
+/// A held member is killed whether or not what runs below it can be looked for, and where it cannot the call is
+/// an error with the OS cause, and the tree is not vouched for again: over a gone root although the call's own
+/// list stands, and over a walk that killed all it found and could not read the root's exit flag.
+///
+/// Mutants: a failed listing counts as an empty one; a process below that could not be read is dropped; the tree
+/// is not recorded as having met one.
+#[skuld::test]
+fn a_held_member_whose_descendants_cannot_be_looked_for_is_killed_and_the_tree_is_not_vouched_for() {
+    type Unlistable = fn(FakeKernel<'static>, ProcessId) -> FakeKernel<'static>;
+    type Walked = fn(u32, WalkToken) -> TreeKillOutcome;
+    let no_table: Unlistable = |kernel, _| kernel.on_pids(Err(libc::EIO));
+    let unreadable: Unlistable =
+        |kernel, descendant| kernel.on_pidfd_open(descendant.pid(), Err(rustix::io::Errno::MFILE));
+    let gone_root: Walked = |root, call| TreeKillOutcome::NoRoot(root, Some(call));
+    let exit_unread: Walked = |_, _| {
+        TreeKillOutcome::ExitUnread(Error::Unassessable {
+            detail: "the exit flag could not be read".into(),
+            source: None,
+        })
+    };
+    let rows = [
+        ("no process table", no_table, gone_root, libc::EIO),
+        ("an unreadable process", unreadable, gone_root, libc::EMFILE),
+        (
+            "no process table, an unread exit flag",
+            no_table,
+            exit_unread,
+            libc::EIO,
+        ),
+    ];
+    for (row, unlistable, walked, errno) in rows {
+        let (child, member, descendant) = live_member_with_descendant();
+        let root = ProcessId::current();
+        let kernel = unlistable(FakeKernel::over(&HostKernel), descendant);
+        let mechanism = Mechanism::Walk(Walker::over(root, kernel));
+        let killed = TreeKilled::default();
+        let call = WalkToken::new();
+        killed.hold(whole_listing(vec![member]), Some(&call));
+
+        let settled = killed.settle(Some(&mechanism), walked(root.pid(), call));
+
+        let error = settled.answer.expect_err(row);
+        assert_eq!(crate::error::first_os_code(&error), Some(errno), "{row}: {error:?}");
+        assert_eq!(settled.killed_again, [member], "{row}");
+        assert_eq!(
+            killed.status(),
+            TreeStatus::Unvouched(UnvouchedKind::ProcessUnread),
+            "{row}"
+        );
+        release_with_a_signalled_root(row, child, libc::SIGKILL);
+    }
 }

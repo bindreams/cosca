@@ -528,7 +528,9 @@ fn a_foreign_graceful_sweep_over_a_running_root_is_unassessable_for_a_process_it
 }
 
 // The answer does not depend on whether the root outlived the grace: over a root that exited in it, the
-// call kills the process its `SIGTERM` walk read, and is `Unassessable` for the other.
+// call kills the process its `SIGTERM` walk read and, below it, the other, and is `Unassessable` for the other:
+// what it started before may have been reparented since. Its pidfd is refused until a snapshot of the sweep reads
+// its `stat`, the second read of it.
 //
 // Mutant: what the `SIGTERM` walk could not read is not recorded beside the members it holds.
 #[cfg(target_os = "linux")]
@@ -537,7 +539,15 @@ fn a_foreign_graceful_sweep_over_an_exited_root_is_unassessable_for_a_process_it
     use crate::identity::{FakeKernel, HostKernel, Liveness};
     let mut tree = survivor_tree();
     let (middle, lowest) = middle_and_lowest(&tree);
-    let kernel = FakeKernel::over(&HostKernel).on_pidfd_open(lowest.pid(), Err(rustix::io::Errno::MFILE));
+    let pid = lowest.pid();
+    let kernel = FakeKernel::over(&HostKernel)
+        .on_pidfd_open(pid, Err(rustix::io::Errno::MFILE))
+        .on_pidfd_open_after_reads(
+            pid,
+            &format!("{pid}/stat"),
+            2,
+            Ok(crate::child::front_cgroup_tests::pidfd_of(pid)),
+        );
     let settling = tree
         .process
         .begin_graceful(&crate::identity::spawn_kernel(kernel))
@@ -549,12 +559,9 @@ fn a_foreign_graceful_sweep_over_an_exited_root_is_unassessable_for_a_process_it
     let said = answer.as_ref().err().map(ToString::to_string).unwrap_or_default();
     assert!(said.contains("met a process that it could not read"), "{answer:?}");
     assert_unassessable_over(answer, lowest);
-    assert_eq!(lowest.is_alive(), Liveness::Alive, "it was sent nothing");
-    assert_eq!(
-        middle.id().is_alive(),
-        Liveness::Dead,
-        "the process it read is killed by identity"
-    );
+    for member in [middle.id(), lowest] {
+        assert_eq!(member.is_alive(), Liveness::Dead, "the sweep killed {member:?}");
+    }
     tree.child.wait().expect("reap the root");
 }
 

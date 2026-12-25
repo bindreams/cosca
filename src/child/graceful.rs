@@ -434,27 +434,28 @@ impl Child {
     /// **A `TreeWalk` whose root exits within the grace.** The kernel reparents the root's children
     /// at its exit, so the sweep cannot walk to them from its pid. The `SIGTERM` walk, made while the
     /// root ran, is the call's listing of the tree: the sweep kills the members it listed that are
-    /// still running by their identities and waits for them, and the call returns the root's real
-    /// status when every one is gone or killed. A root with no descendants is an empty listing. Members that an
-    /// earlier stop through this handle reached, and that this walk no longer finds under the root, belong to the
-    /// listing too. The limits are [`kill_tree`](Child::kill_tree)'s: a process forked after the listing, here the
-    /// `SIGTERM` walk, is not seen, nor is one already unlinked from the root
-    /// ([`TreeWalk`](crate::Containment::TreeWalk)), such as a child of a member that exited after an earlier stop.
-    /// The call is [`Error::Unassessable`](crate::error::Error::Unassessable) if its
-    /// sweep, or a [`kill_tree`](Child::kill_tree) from another thread, meets such a process under a root whose exit
-    /// has begun, or if that `kill_tree` ends members while the root may still run: others may be running. A
-    /// `kill_tree` after the root's exit is itself `Unassessable`, having listed nothing while the root ran, but does
-    /// not change this call's answer. After a walk that met a process it could not read, the members are still killed
-    /// by identity, but the call is never `Ok`: it is the sweep's own error, or
+    /// still running by their identities, with what runs below them, and waits for them, and the call returns the
+    /// root's real status when every one is gone or killed. A root with no descendants is an empty listing. Members
+    /// that an earlier stop through this handle reached, and that this walk no longer finds under the root, belong to
+    /// the listing too. A process forked after the `SIGTERM` walk is killed by the sweep if it is still linked, parent
+    /// by parent, to the running root or to a listed member that still runs. One whose parent has exited is not found,
+    /// such as a child of a member that ended within the grace, and can run on after an `Ok`
+    /// ([`TreeWalk`](crate::Containment::TreeWalk)). The call is
+    /// [`Error::Unassessable`](crate::error::Error::Unassessable) if its sweep, or a [`kill_tree`](Child::kill_tree)
+    /// from another thread, meets a process not listed under a root whose exit has begun, if either kills a listed
+    /// member and cannot list what runs below it, or if that `kill_tree` ends members while the root may still run:
+    /// others may be running. A `kill_tree` after the root's exit is itself `Unassessable`, having listed nothing
+    /// while the root ran, but does not otherwise change this call's answer. After a walk that met a process it could
+    /// not read, the members are still killed by identity, but the call is never `Ok`: it is the sweep's own error, or
     /// [`Error::Unassessable`](crate::error::Error::Unassessable) when the sweep left nothing else, with the
-    /// `SIGTERM`'s error naming that process below it. A root already exited before the call sends nothing and
-    /// answers as `kill_tree` does. A root that outlives the grace is walked and killed as usual, and the members
-    /// reparented meanwhile are killed by identity too. A sweep whose walk cannot be made (the process table cannot
-    /// be read) kills nothing of its own, the root included: the call is that walk's error. While the handle sees the
-    /// root running, the members the `SIGTERM` walk listed, and any other it holds, are kept for the retry (a later
-    /// `kill_tree`, or the drop), whose walk from the root reaches them and what they forked since, or whose kill by
-    /// identity reaches the ones reparented meanwhile. Once the handle sees the root exited no walk reaches anything:
-    /// the call kills them by identity and waits for them.
+    /// `SIGTERM`'s error naming that process below it. A root already exited before the call sends nothing and answers
+    /// as `kill_tree` does. A root that outlives the grace is walked and killed as usual, and the members reparented
+    /// meanwhile are killed by identity too, with what runs below them. A sweep whose walk cannot be made (the process
+    /// table cannot be read) kills nothing of its own, the root included: the call is that walk's error. While the
+    /// handle sees the root running, the members the `SIGTERM` walk listed, and any other it holds, are kept for the
+    /// retry (a later `kill_tree`, or the drop), whose walk from the root reaches them and what they forked since, or
+    /// whose kill by identity reaches the ones reparented meanwhile. Once the handle sees the root exited no walk
+    /// reaches anything: the call kills them by identity and waits for them.
     ///
     /// **macOS, a root the handle cannot vouch for** is signalled as for
     /// [`terminate_tree`](Child::terminate_tree) and swept as for [`kill_tree`](Child::kill_tree). A

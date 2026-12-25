@@ -351,15 +351,16 @@ impl Process {
     /// As for a `Child` on a `TreeWalk` tree ([`Child::graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree)): the members the call's
     /// own `SIGTERM` walk found are killed by identity if the root exits within the grace, and the call
     /// is `Ok` when that walk read every process it met and every one is gone. A process forked after that
-    /// walk is not seen, and may still run after an `Ok`. Where the call's own sweep does meet one under a root
-    /// whose exit has begun, it kills it and the call is [`Error::Unassessable`]: what else was forked since may
-    /// still run. A root that had exited before the call is
-    /// [`Error::Unassessable`]. A foreign handle keeps nothing for a retry: the members the call's own
-    /// `SIGTERM` walk found are killed by identity on every sweep, walked or not. When the sweep's walk
+    /// walk is killed by the sweep if it is still linked, parent by parent, to the running root or to a member that
+    /// walk found and that still runs. One whose parent has exited is not found, and can run on after an `Ok`. Where
+    /// the call's own sweep meets a process forked since under a root whose exit has begun, it kills it and the call
+    /// is [`Error::Unassessable`]: what else was forked since may still run. A root that had exited before the call is
+    /// [`Error::Unassessable`]. A foreign handle keeps nothing for a retry: the members the call's own `SIGTERM` walk
+    /// found are killed by identity on every sweep, walked or not. When the sweep's walk
     /// cannot be made (the process table cannot be read), they are killed and waited for, the root's
-    /// reparented ones included, and the call is the walk's error. Children one of them forked after
-    /// that walk are not seen (the limit of [`kill_tree`](Process::kill_tree)), nor does a retry find them:
-    /// their parent's death took them out of the root's tree. The root is not killed, and a retry walks from
+    /// reparented ones included, and the call is the walk's error. What one of them started after that
+    /// walk is killed with it if the process table can be read by then. If it cannot, it is left, and no retry finds
+    /// it: its parent's death took it out of the root's tree. The root is not killed, and a retry walks from
     /// it.
     ///
     /// A caller that cannot wait without a bound uses

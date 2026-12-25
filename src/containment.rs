@@ -114,11 +114,11 @@ pub enum Containment {
     /// [`spawn_lock`](crate::spawn_lock).
     FdMarker,
     /// Identity-aware descendant enumeration at teardown. It reaches only the processes linked to the
-    /// root by parent when it reads the process list. Not reached, each with its subtree:
+    /// root by parent, or, for a member the handle holds from an earlier walk, to that member, when it reads the
+    /// process list. Not reached, each with its subtree:
     ///
     /// - a process forked after that read;
-    /// - a process that an intermediate parent's earlier exit unlinked from the root (a daemon's double
-    ///   fork);
+    /// - a process that an intermediate parent's earlier exit unlinked (a daemon's double fork);
     /// - a child whose parent, the root included, gives up its pid before the walk has proved it as
     ///   that child's parent, or on Unix exits before the walk has read the child;
     /// - on Linux, a process that `/proc` hides (a `hidepid` mount option other than 0);
