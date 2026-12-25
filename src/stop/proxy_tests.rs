@@ -209,12 +209,12 @@ fn a_sent_answer_is_ok_and_the_proxy_is_asked_for_this_child_and_event() {
         stop::send_console_event_via_proxy(&StopTarget::from(&child), event).expect("Sent is Ok");
         assert_proxy_answered(child.pid(), event, ProxyAnswer::Sent);
         let ran = fixture.ran().expect("the fixture proxy ran");
-        let record = child.id().expect(IDENTITY_READ).to_record().expect("a record");
+        let id = child.id().expect(IDENTITY_READ);
         assert_eq!(
             ProxyArgs::parse(&ran.argv),
             Ok(ProxyArgs {
-                target: record.pid,
-                target_key: record.token,
+                target: id.pid(),
+                target_key: id.key().raw(),
                 event,
                 caller: std::process::id(),
             }),

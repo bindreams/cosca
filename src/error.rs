@@ -97,57 +97,47 @@ pub enum ElevationErrorKind {
     CommandTooLong,
 }
 
-/// Why a [`ProcessIdRecord`](crate::identity::ProcessIdRecord) could not be produced from,
-/// or turned back into, a [`ProcessId`](crate::identity::ProcessId).
+/// Why the current [`Session`](crate::identity::Session) could not be read, or why a stored session
+/// ([`Session::check`](crate::identity::Session::check)) or id
+/// ([`UncheckedProcessId::check`](crate::identity::UncheckedProcessId::check)) is refused.
 ///
-/// No variant says anything about whether the process is running — that is
-/// [`ProcessId::is_alive`](crate::identity::ProcessId::is_alive). These are all statements
-/// about whether a saved token can be *compared* on this host at all.
+/// No variant says whether the process runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
-pub enum RecordErrorKind {
-    /// The record's format version is not one this build knows how to read.
-    #[error("unknown record format version")]
+pub enum SessionErrorKind {
+    /// The stored session, or an older record read as one, has a format version this build does not read.
+    #[error("unknown format version")]
     UnknownVersion,
-    /// The record was written on a different OS. Start tokens are not comparable across
-    /// platforms — Linux's are per-boot values (a pidfd inode or boot-relative jiffies), macOS's a
-    /// per-boot counter (`p_uniqueid`), Windows's an absolute timestamp — so comparing across
-    /// platforms is meaningless.
-    #[error("the record was written on a different platform")]
+    /// The ids were stored on another OS, whose keys are other numbers.
+    #[error("stored on another platform")]
     ForeignPlatform,
-    /// The record's pid cannot name a single process on this platform: zero anywhere, or
-    /// above `i32::MAX` on Unix, where it would wrap negative and address a whole process
-    /// *group*. A restored identity is used for `kill(2)` and `pidfd_open`, so this is
-    /// rejected up front rather than left to fail — or, worse, succeed — later.
-    #[error("the record's pid cannot name a single process")]
-    InvalidPid,
-    /// Linux and macOS: the record was written in a different boot session, where the token's
-    /// counter (the pidfd inodes, the jiffies, the unique ids) started over. The saved token would
-    /// alias onto an unrelated process.
-    #[error("the record was written in a different boot session")]
+    /// The stored session has this version and platform but lacks its boot, has a blank one or two of them, or on
+    /// Linux lacks its pid namespace. cosca writes one boot and that namespace, so the file was damaged, edited,
+    /// merged with an older one or written by another program.
+    #[error("the stored session is incomplete")]
+    Incomplete,
+    /// The ids were stored in another boot. A key of that boot can be another process's in this one. A file shared
+    /// with another machine, a virtual one included, can name processes that still run there.
+    #[error("stored in another boot")]
     ForeignBootSession,
-    /// Linux and macOS: the record carries no boot identifier, so its boot session cannot be
-    /// checked.
-    #[error("the record carries no boot session identifier")]
-    MissingBootSession,
-    /// Linux: the record was written in a different pid namespace, where the same pid
-    /// number names a different process.
-    #[error("the record was written in a different pid namespace")]
+    /// Linux: the boot ids differ, but at least one is not the kernel's own: a container runtime (systemd-nspawn,
+    /// LXC) mounted a file over it. The ids are of an earlier start of this container, or of this same boot, stored
+    /// on the host, in another container or under another mount of `/proc`; cosca cannot tell which. Forget them only
+    /// if your program knows that nothing outside this container, or under another `/proc` in it, uses its file.
+    #[error("stored under a boot id that cannot be compared with the current one")]
+    IncomparableBootSession,
+    /// Linux: the ids were stored in another pid namespace, where a pid names another process.
+    #[error("stored in another pid namespace")]
     ForeignPidNamespace,
-    /// Linux: the record carries no pid namespace identifier.
-    #[error("the record carries no pid namespace identifier")]
-    MissingPidNamespace,
-    /// Linux: the record names a kind of token this build does not know.
-    #[error("the record's kind of token is unknown")]
-    UnknownTokenKind,
-    /// Linux: the record carries no kind of token, so it cannot be told which this is.
-    #[error("the record carries no kind of token")]
-    MissingTokenKind,
-    /// This host's own boot session could not be read, so a record could neither be written nor
-    /// checked. The only variant that is not about the record's contents; the failing path and the
-    /// OS error are in the error's `detail` and `source`.
-    #[error("this host's boot session could not be read")]
-    ScopeUnreadable,
+    /// Linux before 6.9: the ids were stored in another time namespace, where the same process has another start
+    /// time, or only one of the two sessions names one. Only from
+    /// [`UncheckedProcessId::check`](crate::identity::UncheckedProcessId::check).
+    #[error("stored in another time namespace")]
+    ForeignTimeNamespace,
+    /// This host's own session could not be read, which says nothing of the stored one. The file or call that
+    /// failed is in the error's `detail`, and its cause is the `source`.
+    #[error("the current session is unreadable")]
+    Unreadable,
 }
 
 /// A non-empty, ordered list of the errors that one operation's failure is made of, built only by
@@ -468,11 +458,10 @@ pub enum Error {
         detail: String,
         source: Arc<Error>,
     },
-    /// A persisted process identity could not be produced or restored — see
-    /// [`RecordErrorKind`] for why. `source` carries the OS error when the failure was a
-    /// failed read of this host's boot session rather than a rejected record.
-    IdentityRecord {
-        kind: RecordErrorKind,
+    /// The session that stored process ids are relative to could not be read, or is another one: see
+    /// [`SessionErrorKind`]. `source` is the cause of a failed read.
+    Session {
+        kind: SessionErrorKind,
         detail: String,
         source: Option<Arc<Error>>,
     },
@@ -592,9 +581,7 @@ impl std::fmt::Display for Error {
             Error::NotThreadGroupLeader { pid, detail, .. } => {
                 write!(f, "pid {pid} names a live thread, not a thread-group leader; {detail}")
             }
-            Error::IdentityRecord { kind, detail, .. } => {
-                write!(f, "persisted process identity is not usable here ({kind}): {detail}")
-            }
+            Error::Session { kind, detail, .. } => write!(f, "process identity session: {kind}: {detail}"),
             Error::MayHaveStarted {
                 fate,
                 wrapper_elevated,
@@ -632,7 +619,7 @@ impl std::error::Error for Error {
             | Error::Elevation { source, .. }
             | Error::Unassessable { source, .. }
             | Error::TimedOut { source, .. }
-            | Error::IdentityRecord { source, .. } => source.as_deref().map(|source| source as _),
+            | Error::Session { source, .. } => source.as_deref().map(|source| source as _),
             Error::NoConsole { .. } => None,
             Error::MemberNotKilled { source, .. }
             | Error::Communicate { source, .. }
@@ -1233,7 +1220,7 @@ impl Error {
                 members,
                 source: Some(joined(source, peers)),
             },
-            Error::IdentityRecord { kind, detail, source } => Error::IdentityRecord {
+            Error::Session { kind, detail, source } => Error::Session {
                 kind,
                 detail,
                 source: Some(joined(source, peers)),
@@ -1440,7 +1427,7 @@ impl Error {
                 detail: append(detail),
                 source,
             },
-            Error::IdentityRecord { kind, detail, source } => Error::IdentityRecord {
+            Error::Session { kind, detail, source } => Error::Session {
                 kind,
                 detail: append(detail),
                 source,
