@@ -330,9 +330,6 @@ fn look_at(kernel: &dyn Kernel, fd: std::os::fd::BorrowedFd<'_>) -> Look {
 /// What showed a read of a pid that the pid changed holder while it was read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HolderChange {
-    /// The pidfd opened for the pid shows its target reaped.
-    Reaped,
-    Opened,
     /// A `PIDFD_THREAD`-only pidfd's pid opens again as another holder or none (see [`held_pidfs`]).
     ThreadReplaced,
     /// A `stat` read failed with `ESRCH` while `kill(pid, 0)` finds a task ([`StatOutcome::Replaced`]).
@@ -346,8 +343,6 @@ pub(crate) enum HolderChange {
 impl std::fmt::Display for HolderChange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            HolderChange::Reaped => "the process its pidfd names was reaped",
-            HolderChange::Opened => "pidfd_open took the pid after refusing it",
             HolderChange::ThreadReplaced => "the thread its pidfd names no longer holds the pid",
             HolderChange::StatReplaced => "the task whose stat was read is gone and another holds the pid",
             HolderChange::InodeReplaced => "the process that held the pid before its stat read no longer holds it",
@@ -437,13 +432,31 @@ pub(crate) enum OfOpenedOutcome<H> {
     Unopened { liveness: Liveness },
     /// No process holds the pid.
     Gone,
-    /// The read could not tell, for this cause.
-    Unknown(UnknownCause),
+    /// The read could not tell, for this cause. `opened`: the pidfd an open by the pid gave beside a `stat` read
+    /// that could not (before Linux 6.9). It names the process that held the pid at that open.
+    Unknown {
+        cause: UnknownCause,
+        opened: Option<prove::Opened>,
+    },
     /// The read saw the pid change holder. It says nothing of who holds the pid now.
     Overtaken(HolderChange),
 }
 
 impl<H> OfOpenedOutcome<H> {
+    /// A read that could not tell, with no pidfd beside it.
+    fn unknown(cause: UnknownCause) -> Self {
+        OfOpenedOutcome::Unknown { cause, opened: None }
+    }
+
+    /// This answer of a `stat` read, with `opened`, the pidfd an open beside the read gave, kept where the read could
+    /// not tell.
+    fn beside(self, opened: Option<prove::Opened>) -> Self {
+        match self {
+            OfOpenedOutcome::Unknown { cause, .. } => OfOpenedOutcome::Unknown { cause, opened },
+            told => told,
+        }
+    }
+
     /// `read`, a read that found no `stat`.
     fn unread(read: StatOutcome) -> Self {
         debug_assert!(
@@ -453,8 +466,8 @@ impl<H> OfOpenedOutcome<H> {
         match read {
             StatOutcome::Gone => OfOpenedOutcome::Gone,
             StatOutcome::Replaced => OfOpenedOutcome::Overtaken(HolderChange::StatReplaced),
-            StatOutcome::Found(_) => OfOpenedOutcome::Unknown(UnknownCause::default()),
-            StatOutcome::Unknown(cause) => OfOpenedOutcome::Unknown(cause),
+            StatOutcome::Found(_) => OfOpenedOutcome::unknown(UnknownCause::default()),
+            StatOutcome::Unknown(cause) => OfOpenedOutcome::unknown(cause),
         }
     }
 }
@@ -469,14 +482,16 @@ pub(super) fn of_opened(kernel: &dyn Kernel, pid: RawPid) -> OfOpenedOutcome<Key
                     matches!(task, Task::GroupLeader),
                     "a pidfd that opened names a group leader"
                 );
-                held_ticks(kernel, pid, opened)
+                // The answer is the pidfd opened between the two `stat` reads.
+                drop(opened);
+                bracketed_open(kernel, pid, task)
             }
             Look::Gone => OfOpenedOutcome::Gone,
-            Look::Unknown(cause) => OfOpenedOutcome::Unknown(cause),
+            Look::Unknown(cause) => OfOpenedOutcome::unknown(cause),
         },
-        Err(NoPidfd::Thread) => unopened(kernel, pid),
+        Err(NoPidfd::Thread) => bracketed_open(kernel, pid, Task::Thread),
         Err(NoPidfd::Gone) => OfOpenedOutcome::Gone,
-        Err(NoPidfd::Unknown(cause)) => OfOpenedOutcome::Unknown(cause),
+        Err(NoPidfd::Unknown(cause)) => OfOpenedOutcome::unknown(cause),
     }
 }
 
@@ -492,7 +507,7 @@ fn held_pidfs(kernel: &dyn Kernel, pid: RawPid, ino: u64, opened: prove::Opened)
         match prove::prove(kernel, pid, ino) {
             Proof::Holds { fd, thread } => prove::Opened { fd, thread },
             Proof::Lost => return OfOpenedOutcome::Overtaken(HolderChange::ThreadReplaced),
-            Proof::Unknown(call) => return OfOpenedOutcome::Unknown(UnknownCause::of_call(call)),
+            Proof::Unknown(call) => return OfOpenedOutcome::unknown(UnknownCause::of_call(call)),
         }
     } else {
         opened
@@ -503,80 +518,60 @@ fn held_pidfs(kernel: &dyn Kernel, pid: RawPid, ino: u64, opened: prove::Opened)
     }
 }
 
-/// The `Ticks` key of the process `opened` names, which was opened by `pid`: its `stat` read through
-/// one `/proc` dirfd, then the pidfd's fdinfo read there ([`proc_view::pidfd_numbers`]). A target
-/// the fdinfo shows reaped may have left the pid to another process before the `stat` read:
-/// [`OfOpenedOutcome::Overtaken`], and so is a `stat` read that saw the holder change
-/// ([`StatOutcome::Replaced`]). A target the fdinfo numbers as `pid` held it through the read, and the
-/// `stat`, or its failure, was its own; a view not shown to be ours, or a `/proc` that does not open,
-/// answers with its reason ([`unviewable`]).
-fn held_ticks(kernel: &dyn Kernel, pid: RawPid, opened: prove::Opened) -> OfOpenedOutcome<Key> {
-    let read = match kernel.open_proc() {
-        Ok(dir) => {
-            let read = pid_file::read(kernel, &dir, pid, "stat");
-            match proc_view::pidfd_numbers(kernel, &dir, opened.fd.as_fd(), pid) {
-                Ok(proc_view::Numbering::Matches) => resolve_read(kernel, pid, read),
-                Ok(proc_view::Numbering::Reaped) => return OfOpenedOutcome::Overtaken(HolderChange::Reaped),
-                Err(why) => unviewable(kernel, pid, why),
-            }
-        }
-        Err(why) => unviewable(kernel, pid, why.into()),
-    };
-    match read {
-        StatOutcome::Found(stat) => match starttime_of(pid, &stat) {
-            Some(ticks) => OfOpenedOutcome::Held {
-                id: Key::Ticks(ticks),
-                opened,
-            },
-            None => OfOpenedOutcome::Unknown(UnknownCause::default()),
-        },
-        unread => OfOpenedOutcome::unread(unread),
-    }
-}
-
-/// What holds `pid`, which `pidfd_open` refused with `EINVAL` (before Linux 6.9): its `stat` read,
-/// the pid opened again, and the `stat` read again, through one `/proc` view. An open that now takes
-/// the pid, a read that sees the holder change ([`StatOutcome::Replaced`]), or two start times, is
-/// [`OfOpenedOutcome::Overtaken`]. A first read that shows the pid free is `Gone`, and one that sees
-/// the holder change is `Overtaken`, before the second open; one that says neither
-/// ([`unopened_stat`]) is the answer when the second open refuses the pid too.
-fn unopened(kernel: &dyn Kernel, pid: RawPid) -> OfOpenedOutcome<Key> {
+/// What holds `pid` before Linux 6.9, where an open just said that a `task` does: its `stat` read, the pid opened
+/// again, and the `stat` read again, through one `/proc` view. One start time in both reads is one process, which
+/// held the pid at the open between them: a pidfd that open gives is that process's.
+///
+/// An open that says the other kind of task, a read that sees the holder change ([`StatOutcome::Replaced`]), or two
+/// start times, is [`OfOpenedOutcome::Overtaken`]. A first read that shows the pid free is `Gone`, and one that sees
+/// the holder change is `Overtaken`, before the second open; one that says neither ([`start_in`]) is the answer when
+/// the second open says the same kind of task. An answer that could not tell keeps the second open's pidfd.
+fn bracketed_open(kernel: &dyn Kernel, pid: RawPid, task: Task) -> OfOpenedOutcome<Key> {
     let first = match proc_view::proc_view_with(kernel).into_dir() {
-        Ok(dir) => unopened_stat(kernel, &dir, pid).map(|seen| (dir, seen)),
+        Ok(dir) => start_in(kernel, &dir, pid).map(|(start, _)| (dir, start)),
         Err(why) => Err(OfOpenedOutcome::unread(unviewable(kernel, pid, why))),
     };
     if let Err(answer @ (OfOpenedOutcome::Gone | OfOpenedOutcome::Overtaken(_))) = first {
         return answer;
     }
-    match open(kernel, pid) {
-        Ok(_) => return OfOpenedOutcome::Overtaken(HolderChange::Opened),
-        Err(NoPidfd::Thread) => {}
-        Err(NoPidfd::Gone) => return OfOpenedOutcome::Gone,
-        Err(NoPidfd::Unknown(cause)) => return OfOpenedOutcome::Unknown(cause),
-    }
-    let (dir, (first, _)) = match first {
-        Ok(first) => first,
-        Err(answer) => return answer,
+    let opened = match (open(kernel, pid), task) {
+        (Ok(opened), Task::GroupLeader) => Some(opened),
+        (Err(NoPidfd::Thread), Task::Thread) => None,
+        (Ok(_), Task::Thread) | (Err(NoPidfd::Thread), Task::GroupLeader) => {
+            return OfOpenedOutcome::Overtaken(HolderChange::Kind)
+        }
+        (Err(NoPidfd::Gone), _) => return OfOpenedOutcome::Gone,
+        (Err(NoPidfd::Unknown(cause)), _) => return OfOpenedOutcome::unknown(cause),
     };
-    match unopened_stat(kernel, &dir, pid) {
-        Ok((now, stat)) if now == first => OfOpenedOutcome::Unopened {
-            liveness: running_from_stat(&stat, now, Task::Thread),
+    let (dir, first) = match first {
+        Ok(first) => first,
+        Err(answer) => return answer.beside(opened),
+    };
+    match start_in(kernel, &dir, pid) {
+        Ok((now, stat)) if now == first => match opened {
+            Some(opened) => OfOpenedOutcome::Held {
+                id: Key::Ticks(now),
+                opened,
+            },
+            None => OfOpenedOutcome::Unopened {
+                liveness: running_from_stat(&stat, now, Task::Thread),
+            },
         },
         Ok(_) => OfOpenedOutcome::Overtaken(HolderChange::StartTime),
-        Err(answer) => answer,
+        Err(answer) => answer.beside(opened),
     }
 }
 
-/// One read of `pid`'s `stat` in `dir` for [`unopened`]: the task's start time and `stat`. A read that
+/// One read of `pid`'s `stat` in `dir` for [`bracketed_open`]: the task's start time and `stat`. A read that
 /// sees the holder change is `Err(Overtaken)` ([`StatOutcome::Replaced`]); any other read that finds no
 /// task cannot tell who holds the pid: `Err` of what [`resolve_read`] makes of it, `Gone` or `Unknown`.
 /// A `stat` that `hidepid` hides says nothing of whether a task is there: `ENOENT` under
 /// `hidepid=invisible`, the same as of a task that is gone, or `EPERM` under `hidepid=noaccess`.
-fn unopened_stat(kernel: &dyn Kernel, dir: &ProcDir, pid: RawPid) -> Result<(u64, Vec<u8>), OfOpenedOutcome<Key>> {
+fn start_in(kernel: &dyn Kernel, dir: &ProcDir, pid: RawPid) -> Result<(u64, Vec<u8>), OfOpenedOutcome<Key>> {
     match read_in(kernel, dir, pid) {
         StatOutcome::Found(stat) => match starttime_of(pid, &stat) {
             Some(ticks) => Ok((ticks, stat)),
-            None => Err(OfOpenedOutcome::Unknown(UnknownCause::default())),
+            None => Err(OfOpenedOutcome::unknown(UnknownCause::default())),
         },
         unread => Err(OfOpenedOutcome::unread(unread)),
     }

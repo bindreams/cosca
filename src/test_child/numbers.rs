@@ -35,8 +35,9 @@ impl Numbers {
         id
     }
 
-    /// From now on nothing says who holds the number of `id`. Windows: the process refuses every open, unless by a
-    /// privilege that is dropped here for the whole process, so the test runs [`alone!`].
+    /// From now on nothing says who holds the number of `id`. Linux: a process that runs holds it, and `/proc` hides
+    /// its record, so the open is refused whether or not the process of `id` has exited. Windows: the process refuses
+    /// every open, unless by a privilege that is dropped here for the whole process, so the test runs [`alone!`].
     pub(crate) fn hide(&self, id: ProcessId, alone: &Completion) {
         let pid = id.pid();
         #[cfg(windows)]
@@ -47,7 +48,12 @@ impl Numbers {
         #[cfg(unix)]
         let _ = alone;
         #[cfg(target_os = "linux")]
-        self.rows.state_read(&format!("{pid}/stat"), Err(libc::EACCES));
+        {
+            self.rows.state_read(&format!("{pid}/stat"), Err(libc::EACCES));
+            // The test's own process stands for the holder.
+            let holder = crate::child::front_cgroup_tests::pidfd_of(std::process::id());
+            self.rows.state_pidfd_open(pid, Ok(holder));
+        }
         #[cfg(target_os = "macos")]
         self.rows
             .state_every_unique_info(pid, || crate::identity::UniqRead::Refused(libc::EPERM));

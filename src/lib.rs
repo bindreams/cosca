@@ -213,7 +213,10 @@
 //!   [`Error::Unsupported`](error::Error::Unsupported)) is that error naming `openat2`,
 //!   from a by-pid identity read, wait or kill, and from a spawn inside
 //!   [`Error::MayHaveStarted`](error::Error::MayHaveStarted): a spawn reads the identity once the
-//!   child runs. On 6.9+ a by-pid identity read, an open and a spawn need no view; listing a
+//!   child runs. Before 6.9 a file mounted over this process's own `/proc/self/status` leaves the view
+//!   unproven, and the open of a running process is [`Error::Unassessable`](error::Error::Unassessable).
+//!   Whatever makes `/proc` unreadable there, the open of a process that has exited is `Ok(None)`. On
+//!   6.9+ a by-pid identity read, an open and a spawn need no view; listing a
 //!   process group or the process table, and a start time (`created_at`), still do.
 //!   [`ProcessId::current`](identity::ProcessId::current) needs only a readable `/proc/self/stat`
 //!   before 6.9, and on 6.9+ no `/proc` at all.
