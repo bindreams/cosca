@@ -335,7 +335,8 @@ impl ContainMode {
 /// so [`env_clear`](crate::Command::env_clear) and [`env_remove`](crate::Command::env_remove) do not change
 /// what this setting says. An uncontained spawn passes on what its environment calls leave: after an
 /// `env_clear`, a contained spawn below it is a root of its own, and the teardown of a process group or a
-/// session above does not reach it.
+/// session above does not reach it. A spawn elevated through `sudo`, `doas` or `pkexec` does not pass the mark
+/// on, because these set up the program's environment themselves: contained spawns below it are roots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Nesting {
     /// Mark descendants (default): a contained spawn below this root is
