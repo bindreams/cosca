@@ -1848,7 +1848,7 @@ fn cgroup_a_leaf_records_its_fronts_place_before_its_removal(#[fixture(cgroup)] 
             // leaf's own drain watch (inotify on `cgroup.events`, no timeout) for it.
             assert_eq!(
                 leaf.wait_drained(None).expect("wait for the leaf to drain"),
-                crate::containment::TreeDrain::AllMembersExited
+                crate::containment::drain_edge::EdgeVerdict::AllMembersExited
             );
             std::fs::remove_dir(&leaf_path).expect("remove the drained leaf, as a cgroup manager may");
         }

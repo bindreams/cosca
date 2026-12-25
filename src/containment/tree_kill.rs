@@ -14,9 +14,8 @@ use std::time::Instant;
 
 use crate::child::owned::RootHandle;
 use crate::containment::dispatch::{KillReport, TreeKillOutcome, UnidentifiedKill};
-use crate::containment::drain_edge::DrainEdge;
+use crate::containment::drain_edge::{DrainEdge, EdgeVerdict};
 use crate::containment::kill_remainder::KillRemainder;
-use crate::containment::TreeDrain;
 use crate::error::Error;
 use crate::identity::{Kernel, ProcessId};
 use crate::os_process::{OpenFailure, OsProcess};
@@ -844,9 +843,9 @@ impl<'a> Unseen<'a> {
 
     /// The tree's edge answered `waited`: `MembersRemain` is a drain not seen when the wait had a deadline,
     /// and no verdict when it had none ([`drained`]). A drain settles what was held back for it.
-    fn after_edge(&mut self, waited: Result<TreeDrain, Error>) {
+    fn after_edge(&mut self, waited: Result<EdgeVerdict, Error>) {
         match waited {
-            Ok(TreeDrain::MembersRemain) if self.bounded => self.drain_unseen = true,
+            Ok(EdgeVerdict::MembersRemain) if self.bounded => self.drain_unseen = true,
             waited => match waited.and_then(drained) {
                 Ok(()) => self.settle_held_back(),
                 Err(why) => self.unobserved.push(why.into()),
@@ -963,16 +962,11 @@ fn root_unobserved(cause: Error) -> Error {
 }
 
 /// What a wait for a tree's edge with no deadline comes to: `MembersRemain` is a verdict only of a
-/// deadline's expiry, so one here says the edge did not hold, and the tree is not drained. `RootUnmarked` says
-/// nothing of the tree, so it is no drain either: no edge answers it, only a child's own wait does.
-fn drained(verdict: TreeDrain) -> Result<(), Error> {
+/// deadline's expiry, so one here says the edge did not hold, and the tree is not drained.
+fn drained(verdict: EdgeVerdict) -> Result<(), Error> {
     match verdict {
-        TreeDrain::AllMembersExited | TreeDrain::AllMarkersClosed => Ok(()),
-        TreeDrain::RootUnmarked => Err(Error::Unassessable {
-            detail: "the tree's root dropped the marker and runs on, so the marker's end shows no drain".to_owned(),
-            source: None,
-        }),
-        TreeDrain::MembersRemain => Err(Error::Unassessable {
+        EdgeVerdict::AllMembersExited | EdgeVerdict::AllMarkersClosed => Ok(()),
+        EdgeVerdict::MembersRemain => Err(Error::Unassessable {
             detail: "the tree's drain edge reported members remaining from a wait with no deadline".to_owned(),
             source: None,
         }),

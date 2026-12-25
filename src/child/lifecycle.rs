@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use super::owned::teardown::Disposition;
 use super::owned::{ChildWaitOutcome, OwnedChild};
 use super::Child;
+use crate::containment::drain_edge::EdgeVerdict;
 use crate::containment::TreeDrain;
 use crate::error::{ChildFate, Error};
 use crate::identity::ProcessId;
@@ -389,19 +390,20 @@ impl Child {
         }
     }
 
-    /// What a wait does once the tree's edge answered `drain`. `Continue`: await the root's exit report, then
+    /// What a wait does once the tree's edge answered `verdict`. `Continue`: await the root's exit report, then
     /// answer the held verdict. `Break`: answer it now. Records the drain ([`record_drain`](Child::record_drain));
     /// a root then on record as ended will be reported, any other is outside what drained
-    /// ([`TreeDrain::with_root_outside`]). `MembersRemain` records nothing.
-    pub(crate) fn after_drain(&self, drain: TreeDrain) -> Result<ControlFlow<TreeDrain, TreeDrain>, Error> {
-        if drain == TreeDrain::MembersRemain {
-            return Ok(ControlFlow::Break(drain));
-        }
-        self.record_drain()?;
-        Ok(if self.tree.root_ended() {
-            ControlFlow::Continue(drain)
+    /// ([`EdgeVerdict::tree_drain`]). `MembersRemain` records nothing.
+    pub(crate) fn after_drain(&self, verdict: EdgeVerdict) -> Result<ControlFlow<TreeDrain, TreeDrain>, Error> {
+        let root_shown = verdict != EdgeVerdict::MembersRemain && {
+            self.record_drain()?;
+            self.tree.root_ended()
+        };
+        let answer = verdict.tree_drain(root_shown);
+        Ok(if root_shown {
+            ControlFlow::Continue(answer)
         } else {
-            ControlFlow::Break(drain.with_root_outside())
+            ControlFlow::Break(answer)
         })
     }
 

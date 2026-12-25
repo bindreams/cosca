@@ -278,7 +278,7 @@ async fn exited_by_id_resolves_immediately_on_an_identity_mismatch() {
 #[skuld::test(labels = [crate::test_harness::CGROUP])]
 async fn cgroup_wait_tree_drained_wakes_when_the_leaf_is_removed_without_a_populated_event() {
     use crate::containment::cgroup::test_support::FakeLeaf;
-    use crate::containment::TreeDrain;
+    use crate::containment::drain_edge::EdgeVerdict;
 
     let fake = FakeLeaf::new("cosca-async-removed-while-waited", true);
     let removed = fake.leaf.clone();
@@ -288,7 +288,7 @@ async fn cgroup_wait_tree_drained_wakes_when_the_leaf_is_removed_without_a_popul
     let leaf = crate::containment::cgroup::CgroupLeaf::for_test_at(fake.leaf.clone());
     let drained = crate::containment::drain_edge::cgroup_wait_tree_drained(&leaf, None).await;
 
-    assert_eq!(drained.expect("wait"), TreeDrain::AllMembersExited);
+    assert_eq!(drained.expect("wait"), EdgeVerdict::AllMembersExited);
 }
 
 /// A deadline within tokio's own ~1ms round-up margin of `Instant`'s ceiling must not panic:
@@ -327,7 +327,7 @@ async fn cgroup_wait_tree_drained_does_not_panic_on_a_near_maximum_deadline() {
 #[skuld::test(labels = [crate::test_harness::CGROUP])]
 async fn cgroup_wait_tree_drained_through_arm_at_never_answers_early() {
     use crate::containment::cgroup::test_support::FakeLeaf;
-    use crate::containment::TreeDrain;
+    use crate::containment::drain_edge::EdgeVerdict;
     use std::time::{Duration, Instant};
 
     let fake = FakeLeaf::new("cosca-async-wait-tree-fakeleaf-bounded", true);
@@ -342,7 +342,7 @@ async fn cgroup_wait_tree_drained_through_arm_at_never_answers_early() {
 
     assert_eq!(
         result,
-        TreeDrain::MembersRemain,
+        EdgeVerdict::MembersRemain,
         "a populated leaf that never drains must report MembersRemain once its deadline passes"
     );
     assert!(
@@ -586,7 +586,7 @@ async fn wait_tree_deadline_reports_an_eof_pending_when_the_timer_wins_the_first
     let drain = crate::containment::drain_edge::wait_tree_deadline(marker.as_fd(), deadline)
         .await
         .expect("wait_tree_deadline");
-    assert_eq!(drain, crate::containment::TreeDrain::AllMarkersClosed);
+    assert_eq!(drain, crate::containment::drain_edge::EdgeVerdict::AllMarkersClosed);
 }
 
 /// `wait_tree_deadline` arms the caller's own instant. A real `/bin/sh` holds the
@@ -685,7 +685,7 @@ async fn exited_by_id_serves_its_full_grace_on_tokios_clock_after_an_advance() {
 #[skuld::test(runtime = crate::tokio::test_runtime::paused, labels = [crate::test_harness::CGROUP])]
 async fn cgroup_wait_tree_drained_judges_expiry_on_tokios_clock() {
     use crate::containment::cgroup::test_support::FakeLeaf;
-    use crate::containment::TreeDrain;
+    use crate::containment::drain_edge::EdgeVerdict;
 
     let fake = FakeLeaf::new("cosca-async-expiry-on-tokio-clock", true);
     let leaf = crate::containment::cgroup::CgroupLeaf::for_test_at(fake.leaf.clone());
@@ -697,7 +697,7 @@ async fn cgroup_wait_tree_drained_judges_expiry_on_tokios_clock() {
         Some(expired)
     ));
     match poll_once(fut.as_mut()) {
-        std::task::Poll::Ready(r) => assert_eq!(r.expect("wait"), TreeDrain::MembersRemain),
+        std::task::Poll::Ready(r) => assert_eq!(r.expect("wait"), EdgeVerdict::MembersRemain),
         std::task::Poll::Pending => panic!("a deadline past on tokio's clock must answer at once"),
     }
 }
@@ -725,7 +725,7 @@ async fn wait_tree_deadline_judges_expiry_on_tokios_clock() {
     let drain = crate::containment::drain_edge::wait_tree_deadline(marker.as_fd(), Some(expired))
         .await
         .expect("wait_tree_deadline");
-    assert_eq!(drain, crate::containment::TreeDrain::MembersRemain);
+    assert_eq!(drain, crate::containment::drain_edge::EdgeVerdict::MembersRemain);
     assert!(rx.try_recv().is_err(), "an expired deadline arms nothing");
 
     drop(stdin);

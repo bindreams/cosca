@@ -213,7 +213,7 @@ pub(crate) enum LeafStep<T> {
 
 /// What [`CgroupLeaf::drain_step`] found.
 #[cfg(target_os = "linux")]
-pub(crate) type DrainStep = LeafStep<crate::containment::TreeDrain>;
+pub(crate) type DrainStep = LeafStep<crate::containment::drain_edge::EdgeVerdict>;
 
 /// The answer of a wait on a leaf's state, and what the test probes call its blocks.
 #[cfg(target_os = "linux")]
@@ -230,7 +230,7 @@ pub(crate) trait LeafWaitAnswer {
 }
 
 #[cfg(target_os = "linux")]
-impl LeafWaitAnswer for crate::containment::TreeDrain {
+impl LeafWaitAnswer for crate::containment::drain_edge::EdgeVerdict {
     #[cfg(test)]
     const BLOCK: crate::wait::block_probe::WaitObject<'static> = crate::wait::block_probe::WaitObject::Drain;
     #[cfg(all(test, feature = "tokio"))]
@@ -767,7 +767,7 @@ impl CgroupLeaf {
     pub(crate) fn wait_drained(
         &self,
         deadline: Option<std::time::Instant>,
-    ) -> Result<crate::containment::TreeDrain, crate::error::Error> {
+    ) -> Result<crate::containment::drain_edge::EdgeVerdict, crate::error::Error> {
         block_on_steps(|| self.drain_step(deadline))
     }
 
@@ -791,7 +791,7 @@ impl CgroupLeaf {
         deadline: Option<std::time::Instant>,
         clock: impl FnOnce() -> std::time::Instant,
     ) -> Result<DrainStep, crate::error::Error> {
-        use crate::containment::TreeDrain;
+        use crate::containment::drain_edge::EdgeVerdict;
 
         if let Some(drain) = self.drain_seen()? {
             return Ok(DrainStep::Done(drain));
@@ -799,7 +799,7 @@ impl CgroupLeaf {
         if crate::wait::remaining_at(deadline, clock()) == Some(std::time::Duration::ZERO) {
             #[cfg(test)]
             fault::notify_drain_zero_remaining();
-            return Ok(DrainStep::Done(TreeDrain::MembersRemain));
+            return Ok(DrainStep::Done(EdgeVerdict::MembersRemain));
         }
         let listener = self.watch.listen().map_err(crate::error::Error::Io)?;
         if let Some(drain) = self.drain_seen()? {
@@ -810,11 +810,11 @@ impl CgroupLeaf {
 
     /// `Some(AllMembersExited)` if the leaf has drained or is gone; `None` if it still holds a
     /// member; an error if the pump that would report a change has stopped.
-    fn drain_seen(&self) -> Result<Option<crate::containment::TreeDrain>, crate::error::Error> {
-        use crate::containment::TreeDrain;
+    fn drain_seen(&self) -> Result<Option<crate::containment::drain_edge::EdgeVerdict>, crate::error::Error> {
+        use crate::containment::drain_edge::EdgeVerdict;
 
-        if self.watch.saw_removal() || self.drain_now()? == TreeDrain::AllMembersExited {
-            return Ok(Some(TreeDrain::AllMembersExited));
+        if self.watch.saw_removal() || self.drain_now()? == EdgeVerdict::AllMembersExited {
+            return Ok(Some(EdgeVerdict::AllMembersExited));
         }
         self.watch_failure("drain").map_or(Ok(None), Err)
     }
@@ -835,17 +835,17 @@ impl CgroupLeaf {
     }
 
     /// Whether the leaf has drained, read now through the held leaf directory, without the watch.
-    pub(crate) fn drain_now(&self) -> Result<crate::containment::TreeDrain, crate::error::Error> {
-        use crate::containment::TreeDrain;
+    pub(crate) fn drain_now(&self) -> Result<crate::containment::drain_edge::EdgeVerdict, crate::error::Error> {
+        use crate::containment::drain_edge::EdgeVerdict;
 
         let events = match self.dir.read("cgroup.events") {
             Ok(events) => events,
-            Err(e) if removed_after_drain(&e) => return Ok(TreeDrain::AllMembersExited),
+            Err(e) if removed_after_drain(&e) => return Ok(EdgeVerdict::AllMembersExited),
             Err(e) => return Err(crate::error::Error::Io(e)),
         };
         match parse_populated(&events) {
-            Some(true) => Ok(TreeDrain::MembersRemain),
-            Some(false) => Ok(TreeDrain::AllMembersExited),
+            Some(true) => Ok(EdgeVerdict::MembersRemain),
+            Some(false) => Ok(EdgeVerdict::AllMembersExited),
             None => Err(crate::error::Error::Io(io::Error::other(
                 "cgroup.events has no 'populated' field — unexpected kernel format",
             ))),
@@ -1636,7 +1636,7 @@ impl CgroupLeaf {
             // that is still populated keeps the old single-rmdir, debug-only behaviour — the
             // caller asked for this, so it is not a leak.
             match self.drain_now() {
-                Ok(crate::containment::TreeDrain::AllMembersExited) => {
+                Ok(crate::containment::drain_edge::EdgeVerdict::AllMembersExited) => {
                     self.sweep_and_retry_rmdir(&first, "after a caller-opted-out tree exited on its own");
                 }
                 // Still populated (or unreadable): the tree was never killed.

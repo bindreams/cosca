@@ -189,33 +189,6 @@ pub enum TreeDrain {
     MembersRemain,
 }
 
-impl TreeDrain {
-    /// Whether this verdict is, on its own with no corroboration, positive kernel-confirmed
-    /// proof the whole tree exited — strong enough that a hard sweep afterward would be pure
-    /// overhead and can be skipped. Only `AllMembersExited` qualifies; see this type's own doc
-    /// for why `AllMarkersClosed` does not, and `RootUnmarked` says nothing of the tree. Named for the
-    /// decision, not the mechanism, and matched exhaustively (no wildcard) so adding a future
-    /// variant is a compile error HERE — the one place this decision is made — rather than a silent
-    /// default at every call site that would otherwise need its own copy of this match.
-    pub(crate) fn permits_skipping_sweep(&self) -> bool {
-        match self {
-            TreeDrain::AllMembersExited => true,
-            TreeDrain::AllMarkersClosed | TreeDrain::RootUnmarked | TreeDrain::MembersRemain => false,
-        }
-    }
-
-    /// This verdict of a drain that did not show the root
-    /// ([`DrainEdge::showed_root`](drain_edge::DrainEdge::showed_root)): the root runs outside what drained.
-    /// A marker's then says nothing of the tree. A kernel-owned membership's still holds for every process
-    /// in the tree, which the root has left.
-    pub(crate) fn with_root_outside(self) -> TreeDrain {
-        match self {
-            TreeDrain::AllMarkersClosed | TreeDrain::RootUnmarked => TreeDrain::RootUnmarked,
-            TreeDrain::AllMembersExited | TreeDrain::MembersRemain => self,
-        }
-    }
-}
-
 impl fmt::Display for Containment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {

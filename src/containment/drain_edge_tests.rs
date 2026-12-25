@@ -4,6 +4,41 @@
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::DrainEdge;
+use super::EdgeVerdict;
+use crate::containment::TreeDrain;
+
+/// What a wait answers for each verdict of its edge, with the root shown and not, and which verdicts let a sweep be
+/// skipped.
+///
+/// Mutants: a closed marker keeps its verdict when the root was not shown; a kernel's count becomes `RootUnmarked` (a
+/// root that left its cgroup leaf); a closed marker lets a sweep be skipped.
+#[skuld::test]
+fn only_a_closed_markers_answer_depends_on_whether_the_root_was_shown() {
+    for (verdict, shown, not_shown, skips) in [
+        (
+            EdgeVerdict::AllMembersExited,
+            TreeDrain::AllMembersExited,
+            TreeDrain::AllMembersExited,
+            true,
+        ),
+        (
+            EdgeVerdict::AllMarkersClosed,
+            TreeDrain::AllMarkersClosed,
+            TreeDrain::RootUnmarked,
+            false,
+        ),
+        (
+            EdgeVerdict::MembersRemain,
+            TreeDrain::MembersRemain,
+            TreeDrain::MembersRemain,
+            false,
+        ),
+    ] {
+        assert_eq!(verdict.tree_drain(true), shown, "{verdict:?}, root shown");
+        assert_eq!(verdict.tree_drain(false), not_shown, "{verdict:?}, root not shown");
+        assert_eq!(verdict.permits_skipping_sweep(), skips, "{verdict:?}");
+    }
+}
 
 /// A cgroup leaf's `populated` is kernel-owned membership: its drain proves the leaf empty.
 ///

@@ -1316,7 +1316,7 @@ impl JobHandle {
         &self,
         deadline: Option<std::time::Instant>,
         settled: &Settled,
-    ) -> Result<crate::containment::TreeDrain, crate::error::Error> {
+    ) -> Result<crate::containment::drain_edge::EdgeVerdict, crate::error::Error> {
         wait_drained_past(self, deadline, settled)
     }
 
@@ -1538,8 +1538,8 @@ pub(crate) fn wait_drained_past(
     job_handle: &JobHandle,
     deadline: Option<std::time::Instant>,
     settled: &Settled,
-) -> Result<crate::containment::TreeDrain, crate::error::Error> {
-    use crate::containment::TreeDrain;
+) -> Result<crate::containment::drain_edge::EdgeVerdict, crate::error::Error> {
+    use crate::containment::drain_edge::EdgeVerdict;
 
     let job = HANDLE(job_handle.handle().as_raw_handle());
     loop {
@@ -1549,7 +1549,7 @@ pub(crate) fn wait_drained_past(
         let round = match drain_round(&*job_handle.kernel, job, last_round)? {
             Round::Watch(watch) => match watch.wait(deadline)? {
                 // `wait_until` returns a timeout only once the real deadline has passed.
-                Ended::Deadline => return Ok(TreeDrain::MembersRemain),
+                Ended::Deadline => return Ok(EdgeVerdict::MembersRemain),
                 Ended::Signalled => after_signalled(job, &watch)?,
             },
             round => round,
@@ -1569,14 +1569,14 @@ pub(crate) fn wait_drained_past(
 pub(crate) fn wait_drained_raw(
     job: &JobHandle,
     deadline: Option<std::time::Instant>,
-) -> Result<crate::containment::TreeDrain, crate::error::Error> {
+) -> Result<crate::containment::drain_edge::EdgeVerdict, crate::error::Error> {
     wait_drained_past(job, deadline, &Settled::default())
 }
 
 /// What a round of the drain wait decided.
 pub(crate) enum Round {
     /// The wait is over, with this answer.
-    Answer(crate::containment::TreeDrain),
+    Answer(crate::containment::drain_edge::EdgeVerdict),
     /// No listed pid is a live member, which says nothing of one that joined after the listing: list
     /// again.
     List,
@@ -1690,11 +1690,11 @@ fn confirm_drained(
     job: &JobHandle,
     deadline: Option<std::time::Instant>,
     settled: &Settled,
-) -> Result<crate::containment::TreeDrain, crate::error::Error> {
-    use crate::containment::TreeDrain;
+) -> Result<crate::containment::drain_edge::EdgeVerdict, crate::error::Error> {
+    use crate::containment::drain_edge::EdgeVerdict;
 
     let Some(count) = job.count_to_confirm()? else {
-        return Ok(TreeDrain::AllMembersExited);
+        return Ok(EdgeVerdict::AllMembersExited);
     };
     walk_confirm(
         ConfirmWalk::new(job, count, unsignalled_members(&*job.kernel, job.raw), settled),
@@ -1706,7 +1706,7 @@ fn confirm_drained(
 fn walk_confirm(
     mut walk: ConfirmWalk<'_>,
     deadline: Option<std::time::Instant>,
-) -> Result<crate::containment::TreeDrain, crate::error::Error> {
+) -> Result<crate::containment::drain_edge::EdgeVerdict, crate::error::Error> {
     use crate::containment::tree_kill::wait_for_member;
     use crate::identity::HostKernel;
 
@@ -1728,7 +1728,7 @@ pub(crate) enum ConfirmStep {
     /// a poll: the open still happens), and hand the outcome to [`ConfirmWalk::waited`].
     Wait(ProcessId),
     /// The confirmation's answer.
-    Done(Result<crate::containment::TreeDrain, crate::error::Error>),
+    Done(Result<crate::containment::drain_edge::EdgeVerdict, crate::error::Error>),
 }
 
 /// The confirmation of an empty listing as a step core, which the blocking driver ([`walk_confirm`])
@@ -1825,19 +1825,19 @@ impl<'a> ConfirmWalk<'a> {
         }
     }
 
-    fn answer(&mut self) -> Result<crate::containment::TreeDrain, crate::error::Error> {
-        use crate::containment::TreeDrain;
+    fn answer(&mut self) -> Result<crate::containment::drain_edge::EdgeVerdict, crate::error::Error> {
+        use crate::containment::drain_edge::EdgeVerdict;
 
         if let Some(unobserved) = joined(std::mem::take(&mut self.failures)) {
             return Err(unobserved);
         }
         if self.remain {
-            return Ok(TreeDrain::MembersRemain);
+            return Ok(EdgeVerdict::MembersRemain);
         }
         if !self.left_out {
             self.job.confirmed_at(self.count);
         }
-        Ok(TreeDrain::AllMembersExited)
+        Ok(EdgeVerdict::AllMembersExited)
     }
 }
 
@@ -1969,7 +1969,9 @@ fn drain_round(
         // This listing is the one more listing a last round takes: it names a live member or more,
         // so the tree was not seen drained by the deadline.
         if last_round {
-            return Ok(Round::Answer(crate::containment::TreeDrain::MembersRemain));
+            return Ok(Round::Answer(
+                crate::containment::drain_edge::EdgeVerdict::MembersRemain,
+            ));
         }
         if looks.handles.is_empty() {
             return Ok(Round::List);
@@ -2060,11 +2062,11 @@ impl Looks<'_> {
 /// The one more listing a last round takes when its own is no proof: an empty listing is to be
 /// confirmed ([`Round::Confirm`]), anything else is `MembersRemain`. Nothing follows it.
 fn final_listing(job: HANDLE) -> Result<Round, crate::error::Error> {
-    use crate::containment::TreeDrain;
+    use crate::containment::drain_edge::EdgeVerdict;
 
     Ok(match list_members_or_drained(job)? {
         ControlFlow::Break(()) => Round::Confirm,
-        ControlFlow::Continue(_) => Round::Answer(TreeDrain::MembersRemain),
+        ControlFlow::Continue(_) => Round::Answer(EdgeVerdict::MembersRemain),
     })
 }
 

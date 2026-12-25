@@ -155,7 +155,8 @@ impl Job {
 
     /// Shared body of `wait_tree`/`wait_tree_timeout`.
     fn wait_tree_deadline(&self, deadline: Option<Instant>) -> Result<TreeDrain, Error> {
-        self.0.wait_drained(deadline)
+        // No process leaves a Job, its root included.
+        Ok(self.0.wait_drained(deadline)?.tree_drain(true))
     }
 }
 

@@ -56,7 +56,7 @@
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::time::{Duration, Instant};
 
-use crate::containment::TreeDrain;
+use crate::containment::drain_edge::EdgeVerdict;
 use crate::error::Error;
 use crate::os_process::macos::kqueue::{Event, Kqueue, Subscription, WaitOutcome};
 
@@ -192,7 +192,7 @@ fn interpret_read_event(
     event: Event,
     read_end: BorrowedFd<'_>,
     suppress_drain: bool,
-) -> Result<Option<TreeDrain>, Error> {
+) -> Result<Option<EdgeVerdict>, Error> {
     let Event::Readable { bytes, closed, .. } = event else {
         debug_assert!(
             false,
@@ -201,7 +201,7 @@ fn interpret_read_event(
         return Ok(None);
     };
     if closed {
-        return Ok(Some(TreeDrain::AllMarkersClosed));
+        return Ok(Some(EdgeVerdict::AllMarkersClosed));
     }
     if !suppress_drain {
         drain_pending(read_end, bytes)?;
@@ -210,7 +210,7 @@ fn interpret_read_event(
 }
 
 /// The three outcomes of one non-blocking read of the events pending on an armed marker kqueue, kept
-/// distinct rather than collapsed to `Option<TreeDrain>`: a caller that needs to know whether a
+/// distinct rather than collapsed to `Option<EdgeVerdict>`: a caller that needs to know whether a
 /// REAL, interpreted event occurred (a test proving a watch loop "saw readiness and declined to
 /// drain", as opposed to a spurious wakeup with nothing pending at all) cannot tell those two
 /// `None`-shaped cases apart otherwise. `drain_kqueue` has two production callers: `probe`, which
@@ -221,7 +221,7 @@ fn interpret_read_event(
 #[derive(Debug)]
 pub(crate) enum DrainOutcome {
     /// `EV_EOF` — a terminal verdict.
-    Drained(TreeDrain),
+    Drained(EdgeVerdict),
     /// A genuine non-EOF event was retrieved and interpreted (at/past the low-water clamp) and
     /// did not resolve the wait; its bytes were discarded when `suppress_drain` is false and
     /// left buffered when true.
@@ -231,7 +231,7 @@ pub(crate) enum DrainOutcome {
 }
 
 impl DrainOutcome {
-    fn into_option(self) -> Option<TreeDrain> {
+    fn into_option(self) -> Option<EdgeVerdict> {
         match self {
             DrainOutcome::Drained(verdict) => Some(verdict),
             DrainOutcome::Declined | DrainOutcome::Spurious => None,
@@ -246,7 +246,7 @@ fn interpret_events(
     events: Vec<Event>,
     read_end: BorrowedFd<'_>,
     suppress_drain: bool,
-) -> Result<Option<TreeDrain>, Error> {
+) -> Result<Option<EdgeVerdict>, Error> {
     for event in events {
         if let Some(verdict) = interpret_read_event(event, read_end, suppress_drain)? {
             return Ok(Some(verdict));
@@ -272,7 +272,7 @@ pub(crate) fn drain_kqueue(kq: &Kqueue, read_end: BorrowedFd<'_>, suppress_drain
 
 /// One-shot drain check: exact, not heuristic — arms a private kqueue and reads its
 /// zero-timeout verdict off `EV_EOF`, the same signal `block_until_drained` uses (advisory, per
-/// this module's `TreeDrain::AllMarkersClosed` — see that type's own doc). `drain_kqueue`
+/// this module's `EdgeVerdict::AllMarkersClosed` — see that type's own doc). `drain_kqueue`
 /// returning `DrainOutcome::Declined` or `DrainOutcome::Spurious` (nothing pending, or something
 /// pending but not `EV_EOF`) both fold to `MembersRemain` here, correctly, since
 /// `AllMarkersClosed` is only ever reported when the kernel itself said `EV_EOF`.
@@ -290,11 +290,11 @@ pub(crate) fn drain_kqueue(kq: &Kqueue, read_end: BorrowedFd<'_>, suppress_drain
     not(feature = "tokio"),
     allow(dead_code, reason = "only caller is wait_tree_deadline behind the tokio feature")
 )]
-pub(crate) fn probe(read_end: BorrowedFd<'_>) -> Result<TreeDrain, Error> {
+pub(crate) fn probe(read_end: BorrowedFd<'_>) -> Result<EdgeVerdict, Error> {
     let kq = arm(read_end)?;
     Ok(drain_kqueue(&kq, read_end, true)?
         .into_option()
-        .unwrap_or(TreeDrain::MembersRemain))
+        .unwrap_or(EdgeVerdict::MembersRemain))
 }
 
 /// Block until every marker holder has exited, or until `deadline`.
@@ -316,20 +316,20 @@ pub(crate) fn probe(read_end: BorrowedFd<'_>) -> Result<TreeDrain, Error> {
 /// fresh `remaining(deadline)`, never from a sample taken before the call, which may have blocked
 /// across the deadline: events that arrive with the deadline elapsed stop draining too
 /// (principle 13) — same `suppress_drain` flag, just also true for that reason.
-pub(crate) fn block_until_drained(read_end: BorrowedFd<'_>, deadline: Option<Instant>) -> Result<TreeDrain, Error> {
+pub(crate) fn block_until_drained(read_end: BorrowedFd<'_>, deadline: Option<Instant>) -> Result<EdgeVerdict, Error> {
     let unbounded_wait = crate::wait::remaining(deadline).is_none();
     let kq = arm(read_end)?;
     loop {
         let events = match kq.wait(deadline)? {
             WaitOutcome::Events(events) => events,
-            WaitOutcome::DeadlinePassed => return Ok(TreeDrain::MembersRemain),
+            WaitOutcome::DeadlinePassed => return Ok(EdgeVerdict::MembersRemain),
         };
         let elapsed = crate::wait::remaining(deadline) == Some(Duration::ZERO);
         if let Some(verdict) = interpret_events(events, read_end, unbounded_wait || elapsed)? {
             return Ok(verdict);
         }
         if elapsed {
-            return Ok(TreeDrain::MembersRemain);
+            return Ok(EdgeVerdict::MembersRemain);
         }
     }
 }

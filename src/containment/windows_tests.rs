@@ -51,7 +51,7 @@ fn wait_drained_after_hard_kill_reports_the_drain() {
     let (mut child, job) = spawn_job_member();
     job.hard_kill().expect("hard_kill on a live job");
     let verdict = super::wait_drained_raw(&job, None).expect("wait_drained after hard_kill");
-    assert_eq!(verdict, crate::containment::TreeDrain::AllMembersExited);
+    assert_eq!(verdict, crate::containment::drain_edge::EdgeVerdict::AllMembersExited);
     let status = child.wait().expect("reap the killed member");
     assert!(!status.success(), "the member was killed: {status:?}");
 }
@@ -85,7 +85,7 @@ fn after_the_job_kill_the_drain_answers_only_once_every_member_is_signalled() {
     job.send_kill(None).outcome().into_result().expect("terminate the job");
     let verdict = super::wait_drained_raw(&job, None).expect("wait for the job to drain");
 
-    assert_eq!(verdict, crate::containment::TreeDrain::AllMembersExited);
+    assert_eq!(verdict, crate::containment::drain_edge::EdgeVerdict::AllMembersExited);
     for (pid, handle) in &held {
         // SAFETY: `handle` is open for the call.
         let waited = unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), 0) };
@@ -258,7 +258,7 @@ fn wait_drained_raw_reports_drained_for_an_empty_job() {
     use super::JobHandle;
     let job = JobHandle::create_empty_for_test();
     let verdict = super::wait_drained_raw(&job, None).expect("wait_drained_raw");
-    assert_eq!(verdict, crate::containment::TreeDrain::AllMembersExited);
+    assert_eq!(verdict, crate::containment::drain_edge::EdgeVerdict::AllMembersExited);
 }
 
 /// A listing whose pids are none a live member does not end the drain: a member may have joined after
@@ -269,7 +269,7 @@ fn assert_drained_only_by_a_fresh_listing(listed: Vec<u32>) {
     let job = super::JobHandle::create_empty_for_test();
     let forced = super::fault::force_job_pid_list(listed);
     let verdict = super::wait_drained_raw(&job, None).expect("wait_drained_raw");
-    assert_eq!(verdict, crate::containment::TreeDrain::AllMembersExited);
+    assert_eq!(verdict, crate::containment::drain_edge::EdgeVerdict::AllMembersExited);
     assert_eq!(
         super::fault::job_pid_list_queries(),
         2,
@@ -308,7 +308,7 @@ fn wait_drained_raw_with_an_elapsed_deadline_answers_drained_when_the_one_more_l
 
     let verdict = super::wait_drained_raw(&job, zero).expect("wait_drained_raw");
 
-    assert_eq!(verdict, crate::containment::TreeDrain::AllMembersExited);
+    assert_eq!(verdict, crate::containment::drain_edge::EdgeVerdict::AllMembersExited);
     assert_eq!(super::fault::job_pid_list_queries(), 2, "the listing, and one more");
     drop(forced);
 }
@@ -325,7 +325,7 @@ fn wait_drained_raw_with_an_elapsed_deadline_answers_members_remain_when_the_one
 
     let verdict = super::wait_drained_raw(&job, zero).expect("wait_drained_raw");
 
-    assert_eq!(verdict, crate::containment::TreeDrain::MembersRemain);
+    assert_eq!(verdict, crate::containment::drain_edge::EdgeVerdict::MembersRemain);
     assert_eq!(super::fault::job_pid_list_queries(), 2, "the listing, and one more");
     drop(forced);
     job.hard_kill().expect("end the member");
@@ -343,7 +343,7 @@ fn wait_drained_raw_with_an_elapsed_deadline_answers_members_remain_off_its_own_
 
     let verdict = super::wait_drained_raw(&job, zero).expect("wait_drained_raw");
 
-    assert_eq!(verdict, crate::containment::TreeDrain::MembersRemain);
+    assert_eq!(verdict, crate::containment::drain_edge::EdgeVerdict::MembersRemain);
     assert_eq!(super::fault::job_pid_list_queries(), 1, "the round's own listing only");
     drop(forced);
     job.hard_kill().expect("end the member");
@@ -361,7 +361,7 @@ fn wait_drained_raw_with_an_elapsed_deadline_lists_no_third_time() {
 
     let verdict = super::wait_drained_raw(&job, zero).expect("wait_drained_raw");
 
-    assert_eq!(verdict, crate::containment::TreeDrain::MembersRemain);
+    assert_eq!(verdict, crate::containment::drain_edge::EdgeVerdict::MembersRemain);
     assert_eq!(super::fault::job_pid_list_queries(), 2, "the listing, and one more");
     drop(forced);
 }
@@ -387,7 +387,7 @@ fn wait_drained_raw_with_an_elapsed_deadline_takes_the_listing_that_settles_unpr
 
     let verdict = super::wait_drained_raw(&job, zero).expect("wait_drained_raw");
 
-    assert_eq!(verdict, crate::containment::TreeDrain::MembersRemain);
+    assert_eq!(verdict, crate::containment::drain_edge::EdgeVerdict::MembersRemain);
     assert_eq!(
         super::fault::job_pid_list_queries(),
         2,
@@ -412,7 +412,7 @@ fn wait_drained_raw_with_an_elapsed_deadline_lists_once_more_after_a_signalled_p
     // The member's own child (`more`) is a member too: the job is empty only once it has gone.
     assert_eq!(
         super::wait_drained_raw(&job, None).expect("the job drains"),
-        crate::containment::TreeDrain::AllMembersExited
+        crate::containment::drain_edge::EdgeVerdict::AllMembersExited
     );
     // SAFETY: a standard Win32 call; the handle is closed below.
     let opened = unsafe {
@@ -432,7 +432,7 @@ fn wait_drained_raw_with_an_elapsed_deadline_lists_once_more_after_a_signalled_p
 
     let verdict = super::wait_drained_raw(&job, zero).expect("wait_drained_raw");
 
-    assert_eq!(verdict, crate::containment::TreeDrain::AllMembersExited);
+    assert_eq!(verdict, crate::containment::drain_edge::EdgeVerdict::AllMembersExited);
     assert_eq!(super::fault::job_pid_list_queries(), 2, "the listing, and one more");
     drop(forced);
 }
@@ -448,7 +448,7 @@ fn wait_drained_raw_with_an_elapsed_deadline_answers_drained_for_an_empty_listin
 
     let verdict = super::wait_drained_raw(&job, zero).expect("wait_drained_raw");
 
-    assert_eq!(verdict, crate::containment::TreeDrain::AllMembersExited);
+    assert_eq!(verdict, crate::containment::drain_edge::EdgeVerdict::AllMembersExited);
     assert_eq!(super::fault::job_pid_list_queries(), 1, "exactly one listing");
     drop(forced);
 }
@@ -470,7 +470,7 @@ fn wait_drained_raw_does_not_answer_an_empty_first_listing_while_a_member_runs()
     job.hard_kill().expect("end the member");
     assert_eq!(
         verdict.expect("wait_drained_raw"),
-        crate::containment::TreeDrain::MembersRemain,
+        crate::containment::drain_edge::EdgeVerdict::MembersRemain,
         "the drain was answered off an empty listing while a member's process object was unsignalled"
     );
 }
@@ -502,7 +502,7 @@ fn wait_drained_raw_waits_for_a_member_it_never_opened_past_the_wait_set() {
     job.hard_kill().expect("end the member");
     assert_eq!(
         verdict.expect("wait_drained_raw"),
-        crate::containment::TreeDrain::MembersRemain,
+        crate::containment::drain_edge::EdgeVerdict::MembersRemain,
         "the drain was answered while a member it never opened was unsignalled"
     );
 }
@@ -615,11 +615,11 @@ async fn an_awaited_drain_reads_membership_through_the_jobs_kernel() {
     );
     assert_eq!(
         verdict.expect("an empty settling listing is a drain"),
-        crate::containment::TreeDrain::AllMembersExited
+        crate::containment::drain_edge::EdgeVerdict::AllMembersExited
     );
 }
 
-fn assert_the_list_was_refused(verdict: Result<crate::containment::TreeDrain, crate::error::Error>) {
+fn assert_the_list_was_refused(verdict: Result<crate::containment::drain_edge::EdgeVerdict, crate::error::Error>) {
     let error = verdict.expect_err("an empty listing with no snapshot is not a drain");
     assert!(
         matches!(&error, crate::error::Error::Unassessable { source: Some(_), .. }),
@@ -647,7 +647,7 @@ fn an_empty_listing_of_a_job_that_never_had_a_process_takes_no_snapshot() {
     drop(forced);
     assert_eq!(
         verdict.expect("no snapshot is needed"),
-        crate::containment::TreeDrain::AllMembersExited
+        crate::containment::drain_edge::EdgeVerdict::AllMembersExited
     );
 }
 
@@ -667,7 +667,7 @@ fn a_second_empty_listing_with_no_process_since_takes_no_snapshot() {
     let_member_exit(child);
     assert_eq!(
         super::wait_drained_raw(&job, None).expect("the job drains"),
-        crate::containment::TreeDrain::AllMembersExited
+        crate::containment::drain_edge::EdgeVerdict::AllMembersExited
     );
     assert!(first.all_rows_taken(), "the first drain took its snapshot");
 
@@ -677,7 +677,7 @@ fn a_second_empty_listing_with_no_process_since_takes_no_snapshot() {
 
     assert_eq!(
         verdict.expect("the job drains"),
-        crate::containment::TreeDrain::AllMembersExited
+        crate::containment::drain_edge::EdgeVerdict::AllMembersExited
     );
     assert!(!second.all_rows_taken(), "nothing joined, and yet a snapshot was taken");
 }
@@ -694,7 +694,7 @@ fn a_member_assigned_after_a_confirmed_drain_is_confirmed_too() {
     let_member_exit(child);
     assert_eq!(
         super::wait_drained_raw(&job, None).expect("the job drains"),
-        crate::containment::TreeDrain::AllMembersExited
+        crate::containment::drain_edge::EdgeVerdict::AllMembersExited
     );
     let _second = crate::test_child::spawn_more_blocker_in(&job);
     let forced = super::fault::force_job_pid_list(Vec::new());
@@ -706,7 +706,7 @@ fn a_member_assigned_after_a_confirmed_drain_is_confirmed_too() {
     job.hard_kill().expect("end the member");
     assert_eq!(
         verdict.expect("wait_drained"),
-        crate::containment::TreeDrain::MembersRemain,
+        crate::containment::drain_edge::EdgeVerdict::MembersRemain,
         "the drain stood for a member it never confirmed"
     );
 }
@@ -744,7 +744,7 @@ fn a_drain_that_left_a_settled_member_out_does_not_stand_for_it_later() {
     drop(forced);
     assert_eq!(
         first.expect("the first wait"),
-        crate::containment::TreeDrain::AllMembersExited,
+        crate::containment::drain_edge::EdgeVerdict::AllMembersExited,
         "the settled member is not waited for"
     );
     let error = second.expect_err("the second wait finds the member it may not wait on");
@@ -787,7 +787,7 @@ fn a_snapshot_pid_whose_membership_cannot_be_established_is_skipped() {
     assert!(kernel.all_rows_taken(), "the member's membership was not read");
     assert_eq!(
         verdict.expect("a pid whose membership is unknown is skipped, not an error"),
-        crate::containment::TreeDrain::AllMembersExited
+        crate::containment::drain_edge::EdgeVerdict::AllMembersExited
     );
 }
 
@@ -855,7 +855,7 @@ fn a_member_that_refuses_every_open_from_the_listing_on_is_the_answer_though_the
     );
     assert_eq!(
         super::wait_drained_raw(&job, None).expect("the job drained"),
-        crate::containment::TreeDrain::AllMembersExited
+        crate::containment::drain_edge::EdgeVerdict::AllMembersExited
     );
 }
 
@@ -1389,7 +1389,7 @@ fn wait_drained_raw_lists_again_when_every_listed_pid_is_refused_and_unproved() 
     drop(forced);
     assert_eq!(
         verdict.expect("a refused pid the job cannot be shown to hold is not a failed drain"),
-        crate::containment::TreeDrain::AllMembersExited
+        crate::containment::drain_edge::EdgeVerdict::AllMembersExited
     );
 }
 
@@ -2106,7 +2106,7 @@ fn wait_drained_raw_waits_for_the_members_the_snapshot_names_when_the_listing_em
     );
     assert_eq!(
         verdict.expect("wait_drained_raw"),
-        crate::containment::TreeDrain::AllMembersExited
+        crate::containment::drain_edge::EdgeVerdict::AllMembersExited
     );
 }
 
@@ -2131,7 +2131,7 @@ fn wait_drained_raw_keeps_waiting_for_a_member_that_left_the_listing_in_an_earli
     drop(forced);
     assert_eq!(
         verdict.expect("wait_drained_raw"),
-        crate::containment::TreeDrain::MembersRemain,
+        crate::containment::drain_edge::EdgeVerdict::MembersRemain,
         "the drain was answered while a member's process object was unsignalled"
     );
 }
@@ -2154,7 +2154,7 @@ fn wait_drained_raw_with_an_elapsed_deadline_polls_the_members_its_empty_final_l
     drop(forced);
     assert_eq!(
         verdict.expect("wait_drained_raw"),
-        crate::containment::TreeDrain::MembersRemain,
+        crate::containment::drain_edge::EdgeVerdict::MembersRemain,
         "the drain was answered while a member's process object was unsignalled"
     );
 }
@@ -2200,7 +2200,7 @@ fn wait_drained_raw_tracks_a_real_member_through_exit() {
     // non-empty live member set reports MembersRemain rather than a guessed drain verdict.
     let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
     let verdict = super::wait_drained_raw(&job, Some(past)).expect("wait_drained_raw");
-    assert_eq!(verdict, crate::containment::TreeDrain::MembersRemain);
+    assert_eq!(verdict, crate::containment::drain_edge::EdgeVerdict::MembersRemain);
 
     // Let the child exit on its own terms (EOF on stdin), then confirm the job reports drained
     // once it genuinely has. `Child::wait()` only returns once the OS reports the process gone
@@ -2209,7 +2209,7 @@ fn wait_drained_raw_tracks_a_real_member_through_exit() {
     child.wait().expect("wait for cmd /C more to exit");
 
     let verdict = super::wait_drained_raw(&job, None).expect("wait_drained_raw");
-    assert_eq!(verdict, crate::containment::TreeDrain::AllMembersExited);
+    assert_eq!(verdict, crate::containment::drain_edge::EdgeVerdict::AllMembersExited);
 }
 
 // Deadline contract for `wait_drained_raw`: never report `MembersRemain` before the real
@@ -2233,7 +2233,7 @@ fn wait_drained_raw_arms_the_ceiling_of_the_remaining_duration() {
     let arms = crate::wait::wait_ms_probe::take();
     assert_eq!(
         verdict.expect("a live never-exiting member must not report a wait failure"),
-        crate::containment::TreeDrain::MembersRemain
+        crate::containment::drain_edge::EdgeVerdict::MembersRemain
     );
     assert!(reached, "the call returned before the real deadline");
     let first = arms.first().expect("at least one armed wait");
@@ -2263,7 +2263,7 @@ fn wait_drained_raw_never_reports_members_remain_before_the_deadline() {
     let arms = crate::wait::wait_ms_probe::take();
     assert_eq!(
         verdict.expect("a genuinely-drained job must not report a wait failure"),
-        crate::containment::TreeDrain::AllMembersExited
+        crate::containment::drain_edge::EdgeVerdict::AllMembersExited
     );
     assert!(arms.len() >= 2, "expected a re-arm, got {} arm(s)", arms.len());
 }
@@ -2285,7 +2285,7 @@ fn wait_drained_raw_re_arms_past_a_clamped_timeout() {
     let arms = crate::wait::wait_ms_probe::take();
     assert_eq!(
         verdict.expect("a genuinely-drained job must not report a wait failure"),
-        crate::containment::TreeDrain::AllMembersExited
+        crate::containment::drain_edge::EdgeVerdict::AllMembersExited
     );
     crate::wait::wait_ms_probe::assert_rearmed_with_fresh_remaining(&arms, 5);
 }

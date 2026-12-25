@@ -303,22 +303,19 @@ fn the_roots_state_is_set_by_root_reach_and_kept_by_with_root() {
 }
 
 /// An edge that says members remain, from a wait with no deadline, has not drained the tree: it is an
-/// error, where an edge that says all members exited, or all markers closed, is none. So is a marker its
-/// root dropped.
+/// error, where an edge that says all members exited, or all markers closed, is none.
 ///
-/// Mutant: `drained` takes `MembersRemain` or `RootUnmarked` as a drain. The row tests `drained` alone; that
+/// Mutant: `drained` takes `MembersRemain` as a drain. The row tests `drained` alone; that
 /// `wait` and `wait_async` pass the edge's verdict through it is not shown here.
 #[skuld::test]
 fn an_edge_that_says_members_remain_is_no_drain() {
     use super::drained;
-    use crate::containment::TreeDrain;
+    use crate::containment::drain_edge::EdgeVerdict;
 
-    drained(TreeDrain::AllMembersExited).expect("the edge says every member exited");
-    drained(TreeDrain::AllMarkersClosed).expect("the edge says every marker closed");
-    let err = drained(TreeDrain::MembersRemain).expect_err("a deadline's verdict from a wait with none is no drain");
+    drained(EdgeVerdict::AllMembersExited).expect("the edge says every member exited");
+    drained(EdgeVerdict::AllMarkersClosed).expect("the edge says every marker closed");
+    let err = drained(EdgeVerdict::MembersRemain).expect_err("a deadline's verdict from a wait with none is no drain");
     assert!(err.to_string().contains("members remaining"), "{err}");
-    let err = drained(TreeDrain::RootUnmarked).expect_err("a marker its root dropped shows no drain");
-    assert!(err.to_string().contains("dropped the marker"), "{err}");
 }
 
 /// A root whose look fails is named as the root, not as a member: its exit cannot be observed though its

@@ -231,7 +231,10 @@ fn a_kill_tree_of_a_killed_tree_whose_edge_reads_empty_waits_for_the_member_the_
     assert_eq!(members, &[id], "{timed_out:?}");
     let drain = child.tree.wait_drained(crate::wait::deadline_from(Duration::ZERO));
     assert!(
-        !matches!(drain, Err(_) | Ok(crate::containment::TreeDrain::MembersRemain)),
+        !matches!(
+            drain,
+            Err(_) | Ok(crate::containment::drain_edge::EdgeVerdict::MembersRemain)
+        ),
         "the edge reads empty: {drain:?}"
     );
     let (blocking, blocked) = ended_at_the_block(writer);

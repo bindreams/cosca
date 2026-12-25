@@ -666,7 +666,7 @@ pub(crate) mod fault {
 use std::io;
 
 use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
-use crate::containment::drain_edge::DrainEdge;
+use crate::containment::drain_edge::{DrainEdge, EdgeVerdict};
 use crate::containment::mechanism::{Contains, Release};
 use crate::containment::root::NumberLook;
 use crate::containment::sweep_passes::run_passes;
@@ -963,7 +963,7 @@ impl Marker {
     /// Block until every holder of the marker's write end has EXITED (not reaped), or until
     /// `deadline` — see `marker_eof::block_until_drained`'s own doc for what `deadline` means
     /// and what it guarantees.
-    pub(crate) fn wait_drained(&self, deadline: Option<Instant>) -> Result<crate::containment::TreeDrain, Error> {
+    pub(crate) fn wait_drained(&self, deadline: Option<Instant>) -> Result<EdgeVerdict, Error> {
         crate::containment::marker_eof::block_until_drained(self.read_end(), deadline)
     }
 
