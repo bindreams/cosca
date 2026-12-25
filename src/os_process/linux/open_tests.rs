@@ -3,7 +3,7 @@
 //! twin that states the `pidfd_open` answer on a `FakeKernel`. The real live non-leader tid case lives
 //! in `tests/linux_pidfd_wait.rs`.
 
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::AsRawFd as _;
 
 use rustix::io::Errno;
 use rustix::process::{getpid, pidfd_open, Pid, PidfdFlags};
@@ -353,40 +353,208 @@ fn child_step_exit_codes_round_trip_and_are_distinct() {
     }
 }
 
-/// The SUCCESS path with the fdinfo of this process's own pidfd stated: its `Pid:` is the target as
-/// the mounted procfs numbers it. `ProcessId::current()` is a live target, so the pidfd is real;
-/// the fake hands it out as `pidfd_open`'s answer, so that the stated path names its number.
-fn open_verified_current_with_fdinfo(fdinfo: Result<&[u8], i32>) -> Result<Option<OwnedFd>, Error> {
-    let own = crate::identity::ticks_id(std::process::id());
+// The proof of an opened pidfd before Linux 6.9 =====
+
+/// This process on a host before Linux 6.9, whose `pidfd_open` gives its own pidfd.
+pub(super) fn own_before_pidfs() -> FakeKernel<'static> {
     let pidfd = pidfd_open(getpid(), PidfdFlags::empty()).expect("pidfd_open of this process");
-    let path = format!("thread-self/fdinfo/{}", pidfd.as_raw_fd());
-    let kernel = FakeKernel::over(&HostKernel)
-        .on_pidfd_open(own.pid(), Ok(pidfd))
-        .on_read(&path, fdinfo);
-    open_verified_error_with(&kernel, own)
+    FakeKernel::over(&HostKernel).live_without_pidfs(std::process::id(), pidfd)
 }
 
-/// An fdinfo whose `Pid:` line says `pid` (`-1`: the target was reaped).
-fn fdinfo_naming(pid: i64) -> Vec<u8> {
-    format!("Pid:\t{pid}\n").into_bytes()
-}
-
-/// A pidfd whose fdinfo `Pid:` is not `id.pid()` (another pid, or `0` = invisible) describes a
-/// `/proc` that is not the target's namespace: `Unassessable`, never a stat comparison.
+/// A live process opens, on the real `/proc`.
+///
+/// Mutant: every opened pidfd is `Unassessable`.
 #[skuld::test]
-fn open_verified_is_unassessable_when_the_pidfds_fdinfo_names_another_pid() {
-    crate::log_capture::install();
+fn open_verified_accepts_a_live_target() {
+    let own = crate::identity::ticks_id(std::process::id());
+    let real = open_verified_error_with(&HostKernel, own);
+    assert!(matches!(real, Ok(Some(_))), "got {real:?}");
+}
+
+/// The caller's own `fdinfo` proves nothing and is not read: with every read of it refused, as before Linux
+/// 5.14 to a caller that is not dumpable, a live process opens by its id and by its pid.
+///
+/// Mutant: either open reads the pidfd's `fdinfo`.
+#[skuld::test]
+fn an_open_before_pidfs_reads_no_fdinfo() {
+    /// Above every descriptor number of this test's process.
+    const NUMBERS: i32 = 256;
+
     let own = std::process::id();
-    for named in [0, own + 1] {
-        let mark = crate::log_capture::mark();
-        let result = open_verified_current_with_fdinfo(Ok(&fdinfo_naming(i64::from(named))));
-        assert_unassessable_with_cause(
-            result.map(|fd| fd.is_some()),
-            &["outer pid namespace", &format!("numbers the target {named}")],
-            false,
-            UNASSESSABLE,
-            mark,
-        );
+    let id = crate::identity::ticks_id(own);
+    let mut kernel = own_before_pidfs();
+    for fd in 0..NUMBERS {
+        kernel = kernel.on_read(&format!("thread-self/fdinfo/{fd}"), Err(libc::EACCES));
+    }
+    let by_id = open_verified_error_with(&kernel, id);
+    let by_pid = super::open_pid_with(&kernel, own).map(|opened| opened.map(|(_, fd)| fd));
+    let (Ok(Some(by_id)), Ok(Some(by_pid))) = (&by_id, &by_pid) else {
+        panic!("by id: {by_id:?}, by pid: {by_pid:?}");
+    };
+    for pidfd in [by_id, by_pid] {
+        assert!(pidfd.as_raw_fd() < NUMBERS, "a row states this pidfd's fdinfo");
+    }
+}
+
+/// The running kernel's major and minor version.
+fn kernel_version() -> (u32, u32) {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").expect("the kernel release");
+    let mut parts = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|part| part.parse().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor),
+        _ => panic!("a release that starts with no version: {release}"),
+    }
+}
+
+/// A caller that is not dumpable (a daemon that dropped its uid with no `exec`) opens another process and kills
+/// it. Before Linux 5.14 it may not read its own `fdinfo` without a capability. nextest runs each test in a process
+/// of its own, so the flag stays in this one.
+///
+/// Mutant: either open reads the pidfd's `fdinfo` (caught on a kernel before 5.14).
+#[skuld::test]
+fn a_caller_that_is_not_dumpable_opens_and_kills_a_process() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let (mut child, id) = crate::test_child::live_exiting_member();
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable).expect("PR_SET_DUMPABLE 0");
+    let own = pidfd_open(getpid(), PidfdFlags::empty()).expect("pidfd_open of this process");
+    let fdinfo = std::fs::read_to_string(format!("/proc/thread-self/fdinfo/{}", own.as_raw_fd()));
+    let held = rustix::thread::capabilities(None).expect("capget").effective;
+    if kernel_version() < (5, 14) && held.is_empty() {
+        let refused = fdinfo.expect_err("a process that is not dumpable reads its own fdinfo");
+        assert_eq!(refused.raw_os_error(), Some(libc::EACCES), "{refused:?}");
+    }
+
+    let by_pid = crate::Process::open_pid(id.pid())
+        .expect("the open by pid is not an error")
+        .expect("the live child opens by its pid");
+    assert_eq!(by_pid.id(), id);
+    let by_id = crate::Process::open(id)
+        .expect("the open by id is not an error")
+        .expect("the live child opens by its id");
+    by_id.kill().expect("the kill is delivered");
+
+    let status = child.wait().expect("reap the killed child");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+}
+
+/// A `/proc` of an outer pid namespace says nothing of the pid, though its `stat` shows the id's own start time.
+///
+/// Mutant: the view is not asked (the open succeeds).
+#[skuld::test]
+fn open_verified_is_unassessable_through_an_outer_namespaces_proc_whatever_its_stat_shows() {
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
+    let own = crate::identity::ticks_id(std::process::id());
+    let result = open_verified_error_with(&own_before_pidfs().diverged_view(), own);
+    assert_unassessable_with_cause(
+        result.map(|fd| fd.is_some()),
+        &["outer pid namespace"],
+        false,
+        UNASSESSABLE,
+        mark,
+    );
+}
+
+/// A refused `openat2` of the view's `self/status` is `Unsupported` with the refusing errno as its cause, as a
+/// refused `/proc` open is.
+///
+/// Mutant: a view that could not be read is always `Unassessable`.
+#[skuld::test]
+fn open_verified_is_unsupported_when_the_views_status_read_is_refused() {
+    let own = crate::identity::ticks_id(std::process::id());
+    for errno in [libc::ENOSYS, libc::EPERM, libc::ENODEV] {
+        let kernel = own_before_pidfs().on_read("self/status", Err(errno));
+        match open_verified_error_with(&kernel, own) {
+            Err(ref e @ Error::Unsupported { .. }) => {
+                assert_eq!(crate::error::first_os_code(e), Some(errno), "{e:?}")
+            }
+            other => panic!("{errno}: expected Unsupported, got {other:?}"),
+        }
+    }
+}
+
+/// Where `/proc` does not say who holds the pid (a hidden `stat`, no view), the opened pidfd says whether the
+/// process it names has exited, and then the id's has too: gone. While that runs, the open is `Unassessable`: it
+/// may be another process. The pidfd is a pipe, which reads as an exited process's once its writer is gone.
+///
+/// Mutants: the pidfd is not polled (`Unassessable` for an exited one); every failure is gone (`None` for a running
+/// one).
+#[skuld::test]
+fn an_opened_pid_that_proc_does_not_show_is_gone_once_its_process_has_exited() {
+    let id = fabricated_id();
+    let pid = id.pid();
+    let target = Pid::from_raw(pid as i32).expect("a positive pid");
+    for (unread, exited) in [("stat", true), ("stat", false), ("view", true), ("view", false)] {
+        let (pidfd, writer) = std::io::pipe().expect("a pipe");
+        let _running = (!exited).then_some(writer);
+        let kernel = FakeKernel::over(&HostKernel)
+            .live_without_pidfs(pid, pidfd.into())
+            .on_signal_probe(target, Ok(()));
+        let kernel = match unread {
+            "stat" => kernel.same_view().on_read(&format!("{pid}/stat"), Err(libc::ENOENT)),
+            _ => kernel.unreadable_view(),
+        };
+        let result = open_verified_error_with(&kernel, id);
+        if exited {
+            assert!(matches!(result, Ok(None)), "{unread} unread, exited: {result:?}");
+        } else {
+            assert!(
+                matches!(result, Err(Error::Unassessable { .. })),
+                "{unread} unread, running: {result:?}"
+            );
+        }
+    }
+}
+
+/// Where `/proc` does not say who holds the pid and the `poll` of the opened pidfd fails too, the open by id and
+/// the one by pid are `Unassessable` with both failures, the `/proc` one first. The write end of a pipe with no reader
+/// polls `POLLERR`.
+///
+/// Mutants: a failed poll is gone (`None`); it is dropped (no `POLLERR` in the error).
+#[skuld::test]
+fn an_open_whose_proc_read_and_poll_both_fail_names_both() {
+    let id = fabricated_id();
+    let pid = id.pid();
+    let target = Pid::from_raw(pid as i32).expect("a positive pid");
+    let kernel = |unread: &str| {
+        let (_, unpollable) = std::io::pipe().expect("a pipe");
+        let kernel = FakeKernel::over(&HostKernel)
+            .live_without_pidfs(pid, unpollable.into())
+            .on_signal_probe(target, Ok(()));
+        match unread {
+            "stat" => kernel.same_view().on_read(&format!("{pid}/stat"), Err(libc::EIO)),
+            _ => kernel.unreadable_view(),
+        }
+    };
+    for unread in ["stat", "view"] {
+        let by_id = open_verified_error_with(&kernel(unread), id).map(|fd| fd.is_some());
+        let by_pid = super::open_pid_with(&kernel(unread), pid)
+            .map(|opened| opened.is_some())
+            .map_err(crate::os_process::OpenFailure::into_open_error);
+        for (by, result) in [("id", by_id), ("pid", by_pid)] {
+            let Err(error @ Error::Unassessable { .. }) = result else {
+                panic!("{unread} unread, by {by}: {result:?}");
+            };
+            let failures: Vec<String> = error
+                .failures_below()
+                .into_iter()
+                .map(|e| crate::error::said(e))
+                .collect();
+            assert!(
+                failures.last().is_some_and(|last| last.contains("POLLERR")),
+                "{unread} unread, by {by}: {failures:?}"
+            );
+            if unread == "stat" {
+                assert_eq!(
+                    crate::error::first_os_code(&error),
+                    Some(libc::EIO),
+                    "by {by}: {error:?}"
+                );
+            }
+        }
     }
 }
 
@@ -396,65 +564,14 @@ fn open_verified_is_unassessable_when_the_pidfds_fdinfo_names_another_pid() {
 #[skuld::test]
 fn an_unassessable_verdict_ends_with_what_the_open_left_undone() {
     crate::log_capture::install();
-    let result = open_verified_current_with_fdinfo(Ok(&fdinfo_naming(0)));
-    match result {
+    let own = crate::identity::ticks_id(std::process::id());
+    match open_verified_error_with(&own_before_pidfs().diverged_view(), own) {
         Err(e @ Error::Unassessable { .. }) => assert!(e.to_string().ends_with("; it was not opened"), "{e}"),
         other => panic!("expected Unassessable, got {other:?}"),
     }
 }
 
-/// An fdinfo that cannot be read is `Unassessable` naming the OS error as its cause.
-#[skuld::test]
-fn open_verified_is_unassessable_when_the_pidfds_fdinfo_is_unreadable() {
-    crate::log_capture::install();
-    let mark = crate::log_capture::mark();
-    let result = open_verified_current_with_fdinfo(Err(libc::EACCES));
-    assert_unassessable_with_cause(
-        result.map(|fd| fd.is_some()),
-        &["fdinfo could not be read"],
-        true,
-        UNASSESSABLE,
-        mark,
-    );
-}
-
-/// A refused `openat2` of the fdinfo read is `Unsupported` with the refusing errno as its cause,
-/// as a refused `/proc` open is. Mutant: "the fdinfo's failure is always `Unassessable`".
-#[skuld::test]
-fn open_verified_is_unsupported_when_the_pidfds_fdinfo_read_is_refused() {
-    for errno in [libc::ENOSYS, libc::EPERM, libc::ENODEV] {
-        let result = open_verified_current_with_fdinfo(Err(errno));
-        match result {
-            Err(ref e @ Error::Unsupported { .. }) => {
-                assert_eq!(crate::error::first_os_code(e), Some(errno), "{e:?}")
-            }
-            other => panic!("{errno}: expected Unsupported, got {other:?}"),
-        }
-    }
-}
-
-/// The match case: an fdinfo `Pid:` equal to `id.pid()` proceeds to the start-token comparison
-/// through the same `/proc` dirfd.
-#[skuld::test]
-fn open_verified_accepts_a_live_target_whose_fdinfo_pid_matches() {
-    let stated = open_verified_current_with_fdinfo(Ok(&fdinfo_naming(i64::from(std::process::id()))));
-    assert!(matches!(stated, Ok(Some(_))), "got {stated:?}");
-    let real = open_verified_error_with(&HostKernel, crate::identity::ticks_id(std::process::id()));
-    assert!(
-        matches!(real, Ok(Some(_))),
-        "the real fdinfo must match too, got {real:?}"
-    );
-}
-
-/// A pidfd whose fdinfo says `Reaped`: the target is gone, so `Ok(None)`, not `Unassessable`.
-/// Mutant: "`Reaped` is `Unassessable`".
-#[skuld::test]
-fn open_verified_reports_gone_when_the_pidfds_fdinfo_says_the_target_was_reaped() {
-    let result = open_verified_current_with_fdinfo(Ok(&fdinfo_naming(-1)));
-    assert!(matches!(result, Ok(None)), "got {result:?}");
-}
-
-/// The real race: the target is reaped after `pidfd_open` succeeded and before the fdinfo read.
+/// The real race: the target is reaped after `pidfd_open` succeeded and before its `stat` is read.
 #[skuld::test]
 fn verify_pidfd_target_reports_gone_for_a_target_reaped_after_pidfd_open() {
     let mut child = crate::test_spawn::spawn(&mut std::process::Command::new("true")).expect("spawn true");
@@ -473,12 +590,7 @@ fn open_verified_is_unassessable_when_the_success_paths_exists_is_unknown() {
     crate::log_capture::install();
     let mark = crate::log_capture::mark();
     let own = crate::identity::ticks_id(std::process::id());
-    let pidfd = pidfd_open(getpid(), PidfdFlags::empty()).expect("pidfd_open of this process");
-    let fdinfo = format!("thread-self/fdinfo/{}", pidfd.as_raw_fd());
-    let kernel = FakeKernel::over(&HostKernel)
-        .on_pidfd_open(own.pid(), Ok(pidfd))
-        .on_read(&fdinfo, Ok(&fdinfo_naming(i64::from(own.pid()))))
-        .on_read(&format!("{}/stat", own.pid()), Err(libc::EACCES));
+    let kernel = own_before_pidfs().on_read(&format!("{}/stat", own.pid()), Err(libc::EACCES));
     let result = open_verified_error_with(&kernel, own);
     assert_unassessable_with_cause(
         result.map(|fd| fd.is_some()),
@@ -498,16 +610,13 @@ fn open_of_a_process_whose_pid_was_taken_during_the_read_is_none() {
     let id = fabricated_id();
     let pid = id.pid();
     let pidfd = pidfd_open(getpid(), PidfdFlags::empty()).expect("pidfd_open of this process");
-    let fdinfo = format!("thread-self/fdinfo/{}", pidfd.as_raw_fd());
     let replaced = || {
         FakeKernel::over(&HostKernel)
             .same_view()
             .on_read(&format!("{pid}/stat"), Err(libc::ESRCH))
             .on_signal_probe(Pid::from_raw(pid as i32).expect("a positive pid"), Ok(()))
     };
-    let took = replaced()
-        .on_pidfd_open(pid, Ok(pidfd))
-        .on_read(&fdinfo, Ok(&fdinfo_naming(i64::from(pid))));
+    let took = replaced().on_pidfd_open(pid, Ok(pidfd));
     let refused = replaced().on_pidfd_open(pid, Err(Errno::INVAL));
     for (name, kernel) in [("took", took), ("refused", refused)] {
         let result = open_verified_error_with(&kernel, id);
@@ -520,12 +629,7 @@ fn open_of_a_process_whose_pid_was_taken_during_the_read_is_none() {
 #[skuld::test]
 fn open_verified_carries_the_success_paths_existence_cause() {
     let own = crate::identity::ticks_id(std::process::id());
-    let pidfd = pidfd_open(getpid(), PidfdFlags::empty()).expect("pidfd_open of this process");
-    let fdinfo = format!("thread-self/fdinfo/{}", pidfd.as_raw_fd());
-    let kernel = FakeKernel::over(&HostKernel)
-        .on_pidfd_open(own.pid(), Ok(pidfd))
-        .on_read(&fdinfo, Ok(&fdinfo_naming(i64::from(own.pid()))))
-        .on_read(&format!("{}/stat", own.pid()), Err(libc::EIO));
+    let kernel = own_before_pidfs().on_read(&format!("{}/stat", own.pid()), Err(libc::EIO));
     match open_verified_error_with(&kernel, own) {
         Err(e @ crate::error::Error::Unassessable { .. }) => {
             assert_eq!(crate::error::first_os_code(&e), Some(libc::EIO), "{e:?}");

@@ -3,7 +3,7 @@ use windows::Win32::System::Threading::{
     PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 
-use super::{creation_token, current_token, exit_look, is_running, open_dropping_refused, start_token, Look, Opened};
+use super::{creation_token, current_token, exit_look, is_running, of, open_dropping_refused, Look, Opened};
 use crate::identity::windows_fixture::{spawn_restricted, spawn_restricted_shell};
 use crate::identity::{refusing_the_next_terminate, HostKernel, Key, Liveness, Resolved};
 use crate::os_process::windows::CREATE_PROCESS_ACCESS;
@@ -17,26 +17,22 @@ fn exited_now(id: crate::identity::ProcessId) -> Result<bool, crate::error::Erro
 #[skuld::test]
 fn start_token_of_current_process_is_stable() {
     let pid = std::process::id();
-    let a = start_token(&HostKernel, pid).0;
+    let a = of(&HostKernel, pid).0;
     assert!(matches!(a, Resolved::Found(_)), "our own token must resolve: {a:?}");
-    assert_eq!(
-        a,
-        start_token(&HostKernel, pid).0,
-        "the same pid must yield the same token"
-    );
+    assert_eq!(a, of(&HostKernel, pid).0, "the same pid must yield the same token");
 }
 
 /// `current_token` reads the pseudo-handle, so it must agree with the by-pid read on a
 /// process that permits both — and, unlike it, can never be denied.
 #[skuld::test]
 fn current_token_agrees_with_the_by_pid_read() {
-    assert_eq!(current_token(), start_token(&HostKernel, std::process::id()).0);
+    assert_eq!(current_token(), of(&HostKernel, std::process::id()).0);
 }
 
 #[skuld::test]
 fn is_running_alive_for_self_dead_for_wrong_token() {
     let pid = std::process::id();
-    let Resolved::Found(tok) = start_token(&HostKernel, pid).0 else {
+    let Resolved::Found(tok) = of(&HostKernel, pid).0 else {
         panic!("our own token must resolve");
     };
     assert_eq!(
@@ -133,6 +129,27 @@ fn a_by_pid_read_whose_creation_time_is_refused_keeps_the_os_error() {
     assert!(kernel.all_rows_taken());
 }
 
+/// `exists_with` of a live pid whose creation time is refused is `Unknown`, with the OS error of the refusal as its
+/// cause.
+///
+/// Mutant: `exists` drops the failed read's error from the cause.
+#[skuld::test]
+fn exists_with_a_refused_creation_time_is_unknown_and_keeps_the_os_error() {
+    use windows::core::HRESULT;
+
+    use crate::identity::{Existence, FakeKernel, ProcessId};
+
+    let pid = std::process::id();
+    let id = ProcessId::from_parts_for_test(pid, Key::from_raw(1));
+    let kernel = FakeKernel::new().on_creation_token(pid, Err(HRESULT::from_win32(ERROR_ACCESS_DENIED.0)));
+
+    let (existence, cause) = id.exists_with(&kernel);
+
+    assert_eq!(existence, Existence::Unknown);
+    assert_eq!(cause_code(cause), Some(ERROR_ACCESS_DENIED.0 as i32));
+    assert!(kernel.all_rows_taken());
+}
+
 /// A walk's anchor is proved by the creation time its kernel states: the id's own proves it, and
 /// another is another process at the pid.
 ///
@@ -185,7 +202,7 @@ fn denied_query_limited_reads_unknown_not_gone() {
     let token = creation_token(child.handle()).expect("the owned handle can always read the token");
     assert!(child.is_running(), "precondition: the subject must be live");
     assert_eq!(
-        start_token(&HostKernel, child.pid()).0,
+        of(&HostKernel, child.pid()).0,
         Resolved::Unknown,
         "an access-denied live process must not resolve as Gone"
     );
@@ -211,7 +228,7 @@ fn denied_synchronize_resolves_identity_but_liveness_is_unknown_while_running() 
     let child = spawn_restricted(&done, PROCESS_QUERY_LIMITED_INFORMATION.0);
     let token = creation_token(child.handle()).expect("owned handle reads the token");
     assert!(child.is_running(), "precondition: the subject must be live");
-    assert_eq!(start_token(&HostKernel, child.pid()).0, Resolved::Found(token));
+    assert_eq!(of(&HostKernel, child.pid()).0, Resolved::Found(token));
     assert_eq!(
         is_running(&HostKernel, child.pid(), token),
         Liveness::Unknown,
@@ -248,7 +265,7 @@ fn nonexistent_pid_is_gone_not_unknown() {
     // merely unlikely — the "gone" precondition holds by construction, the way the denied
     // tests assert theirs by fixture.
     let ghost = 0xFFFF_FFF0u32;
-    assert_eq!(start_token(&HostKernel, ghost).0, Resolved::Gone);
+    assert_eq!(of(&HostKernel, ghost).0, Resolved::Gone);
     assert_eq!(is_running(&HostKernel, ghost, Key::from_raw(1)), Liveness::Dead);
 }
 
@@ -487,7 +504,7 @@ fn exit_look_agrees_with_is_running() {
         super::close(handle);
         look
     };
-    let token_of = |pid: u32| match start_token(&HostKernel, pid).0 {
+    let token_of = |pid: u32| match of(&HostKernel, pid).0 {
         Resolved::Found(t) => t,
         other => panic!("pid {pid} resolves: {other:?}"),
     };

@@ -284,7 +284,8 @@ pub enum Error {
     /// variant naming `openat2` from:
     ///
     /// - a by-pid identity read, wait or kill;
-    /// - [`Process::open`](crate::Process::open) below Linux 6.9;
+    /// - [`Process::open`](crate::Process::open) and [`open_pid`](crate::Process::open_pid) below Linux
+    ///   6.9, of a process that runs (one that has exited is `Ok(None)`);
     /// - `parent` and `children` of a [`ProcessId`](crate::identity::ProcessId);
     /// - the group listing of a [`ProcessGroup`](crate::Containment::ProcessGroup) or
     ///   [`Session`](crate::Containment::Session) child's `kill_tree` (and `send_kill_tree`,

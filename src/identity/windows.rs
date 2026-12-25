@@ -1,6 +1,6 @@
 //! Windows process-identity backend.
 //!
-//! - `start_token`: raw creation `FILETIME` (identity, NOT epoch-adjusted).
+//! - `of`: raw creation `FILETIME` (identity, NOT epoch-adjusted).
 //! - `created_at`: that 100 ns-since-1601 value converted to `SystemTime`.
 //! - `ordered_read`: the id's key, read through the caller's kernel, and the `OrderKey` (the
 //!   process sequence number, through the private `NtQueryInformationProcess` class 92), read on
@@ -30,7 +30,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::WindowsProgramming::PUBLIC_OBJECT_BASIC_INFORMATION;
 
-use super::{Key, Liveness, OrderKey, OrderedRead, ParentRead, RawPid, Resolved, UnknownCause};
+use super::{Existence, Key, Liveness, OrderKey, OrderedRead, ParentRead, RawPid, Resolved, UnknownCause};
 
 #[path = "windows/boot.rs"]
 mod boot;
@@ -486,7 +486,8 @@ pub(super) fn current_token() -> Resolved<Key> {
     }
 }
 
-pub(super) fn start_token(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<Key>, UnknownCause) {
+/// The key of the process that holds `pid`: its creation time.
+pub(super) fn of(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<Key>, UnknownCause) {
     let handle = match open_for_query(pid) {
         Ok(handle) => handle,
         Err(read) => return (read, UnknownCause::default()),
@@ -506,6 +507,16 @@ pub(super) fn start_token(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<Key>, U
             (Resolved::Unknown, UnknownCause::of_creation_token_error(e))
         }
     }
+}
+
+/// Whether the process `key` names still holds `pid`.
+pub(super) fn exists(kernel: &dyn Kernel, pid: RawPid, key: Key) -> (Existence, UnknownCause) {
+    let (read, cause) = of(kernel, pid);
+    let held = match read {
+        Resolved::Found(now) if now != key => Resolved::Gone,
+        read => read,
+    };
+    (Existence::of_read(held), cause)
 }
 
 pub(super) fn created_at(start: Key) -> Option<SystemTime> {
