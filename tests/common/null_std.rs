@@ -24,8 +24,8 @@ pub fn reports(backend: &str, nulled: &str) -> Vec<String> {
 
 /// Every route spawned, and its grandchild got the std handles that `set` implies (`all`, or std
 /// handle names joined by `+`, each optionally prefixed `invalid:`), saw fd 3 as expected, and
-/// inherited the stray handle only where the route listed it. The std route is a
-/// plain std spawn, which inherits every inheritable handle, so its stray state is not checked.
+/// inherited the stray handle only where the route listed it. `std` inherits every
+/// inheritable handle, so its stray state is not checked.
 pub fn assert_every_route(backend: &str, set: &str) {
     // `invalid:` sets `INVALID_HANDLE_VALUE` rather than null; the child must see the same.
     let nulled = set.strip_prefix("invalid:").unwrap_or(set);

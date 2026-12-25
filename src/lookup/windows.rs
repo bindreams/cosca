@@ -252,7 +252,7 @@ fn reject_not_fully_qualified(what: &str, path: &Path) -> Result<(), Error> {
 /// set. `GetSystemWindowsDirectoryW`, not `GetWindowsDirectoryW`: under Terminal Services
 /// compatibility the latter can return a per-user directory.
 ///
-/// This function is [`Host::system_dirs`] on a real host: [`find`] and the raw backend pass it,
+/// This function is [`Host::system_dirs`] on a real host: [`find`] and the spawn pass it,
 /// unevaluated, and [`find_in`] hands it on as [`ResolveInput::system_dirs`], so
 /// [`search`] only calls it for a bare name. A located name never reaches this call, so a failed Win32
 /// query cannot break resolving one.
@@ -353,8 +353,8 @@ fn grow_wide_buffer(f: impl Fn(Option<&mut [u16]>) -> u32) -> Result<PathBuf, st
         );
         // `.max(buf.len() + 1)` is load-bearing in RELEASE, where the assert is compiled out: a
         // bare `resize(len, 0)` with `len == buf.len()` is a NO-OP, so `f` would be re-called with
-        // an identical buffer and this loop would spin forever — a hang on every raw-backend
-        // spawn, not a wrong answer. Growing by at least one guarantees progress on every
+        // an identical buffer and this loop would spin forever — a hang on every spawn,
+        // not a wrong answer. Growing by at least one guarantees progress on every
         // iteration, which is what makes the loop terminate without an arbitrary iteration cap.
         buf.resize(len.max(buf.len() + 1), 0);
     }

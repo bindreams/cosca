@@ -525,7 +525,7 @@ pub(super) fn empty_env() -> Env {
     Env::new()
 }
 
-/// The raw backend's directory is completed by the same rule, so a digit-drive process cwd keeps
+/// A spawn's directory is completed by the same rule, so a digit-drive process cwd keeps
 /// its drive for a rooted or relative `current_dir`, and another drive takes its own directory.
 #[skuld::test]
 fn the_base_is_completed_as_win32_completes_current_dir() {
@@ -689,7 +689,7 @@ fn a_verbatim_directory_is_kept_or_refused_never_rewritten() {
     }
 }
 
-/// The raw backend takes a verbatim `raw_executable()` token as written, as `CreateProcessW` loads
+/// A spawn takes a verbatim `raw_executable()` token as written, as `CreateProcessW` loads
 /// it: `\\?\C:\t\tool.exe.` names that file, not its sibling `tool.exe`, and `...` is a file name
 /// there.
 #[skuld::test]

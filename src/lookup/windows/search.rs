@@ -31,7 +31,7 @@ pub(super) struct ResolveInput<'a> {
     /// first failed probe whatever this says.
     pub policy: &'a ErrorPolicy,
     /// How Win32 completes a located name that is verbatim (`\\?\`) only because the cwd base is:
-    /// `GetFullPathNameW`, which the raw backend passes. Win32 normalises a name it completes
+    /// `GetFullPathNameW`, on a real host. Win32 normalises a name it completes
     /// against a verbatim cwd (`sub.\tool.exe` on `\\?\C:\d` is `\\?\C:\d\sub\tool.exe`), and
     /// the candidate is probed and returned as that. [`check_base`] completes the name so too, on a
     /// verbatim or device (`\\.\`) cwd, to refuse one that names no file. Nothing else reaches it: a name

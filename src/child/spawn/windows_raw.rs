@@ -84,7 +84,7 @@ use crate::lookup::windows::{
 use crate::os_process::windows::WindowsProcess;
 use crate::stdio::{Fd, ResolvedStdio};
 
-/// Spawn `cmd` via raw `CreateProcessW`. Handles descriptors 0/1/2 plus arbitrary fd >= 3 (wired
+/// Spawn `cmd` via `CreateProcessW`. Handles descriptors 0/1/2 plus arbitrary fd >= 3 (wired
 /// through the MSVCRT `lpReserved2` table), contained (Job Object / TreeWalk) or uncontained.
 ///
 /// Everything up to `CreateProcessW` fails before the program could start; everything after may
@@ -494,7 +494,7 @@ fn search(program: &Path, cmd: &Command, env: &SpawnEnv) -> Result<Found, Error>
     })
 }
 
-/// The `STARTUPINFOEXW` for a raw spawn, with what it points at.
+/// The `STARTUPINFOEXW` for a spawn, with what it points at.
 ///
 /// Keep it, and the `FdTable` it was built from, alive until after `CreateProcessW`; drop it under
 /// the spawn lock, with the child ends.

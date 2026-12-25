@@ -705,7 +705,7 @@ fn elevation_accepts_no_window() {
 /// `PCWSTR` stops at the first NUL, so every `SHELLEXECUTEINFOW` string field is TRUNCATED rather
 /// than rejected when it contains one. Each truncation changes what an ELEVATED process does:
 /// a different image loads, a different working directory applies, or the argument line is cut
-/// short. The raw `CreateProcessW` backend already refuses all three via its own NUL checks, so
+/// short. The `CreateProcessW` spawn already refuses all three via its own NUL checks, so
 /// leaving them unchecked here would make THIS divergence depend on whether `.elevate()` was
 /// called. A separate, still-open divergence — `ShellExecuteEx` resolving a program
 /// `CreateProcessW` would refuse, whether by PATHEXT-completing an extension-less token or by
@@ -1072,7 +1072,7 @@ fn a_nul_after_a_batch_extension_is_blamed_on_the_nul_not_the_batch_gate() {
 }
 
 /// WHICH field a MULTI-poisoned request names. Every leg above poisons exactly one, so none of
-/// them pins the order. The program is judged first, as on the raw backend, so a poisoned program
+/// them pins the order. The program is judged first, as by the `CreateProcessW` spawn, so a poisoned program
 /// path is named ahead of a poisoned argument or directory.
 #[skuld::test]
 fn a_poisoned_program_path_is_named_before_a_poisoned_argument_or_directory() {
@@ -1109,7 +1109,7 @@ fn a_poisoned_program_path_is_named_before_a_poisoned_argument_or_directory() {
     }
 }
 
-/// The program is judged first, as on the raw backend.
+/// The program is judged first, as by the `CreateProcessW` spawn.
 #[skuld::test]
 fn the_batch_gate_is_named_before_a_poisoned_working_directory() {
     for elevated in [false, true] {
@@ -1122,7 +1122,7 @@ fn the_batch_gate_is_named_before_a_poisoned_working_directory() {
     }
 }
 
-/// The program is judged first, as on the raw backend.
+/// The program is judged first, as by the `CreateProcessW` spawn.
 #[skuld::test]
 fn the_batch_gate_is_named_before_a_poisoned_argument() {
     for elevated in [false, true] {
@@ -1134,16 +1134,16 @@ fn the_batch_gate_is_named_before_a_poisoned_argument() {
     }
 }
 
-/// Every non-empty subset of the fields both backends check for a NUL (program, working directory,
-/// argument) poisoned at once: the elevated launch and the raw `CreateProcessW` backend give the
+/// Every non-empty subset of the fields both routes check for a NUL (program, working directory,
+/// argument) poisoned at once: the elevated launch and the `CreateProcessW` spawn give the
 /// same refusal, so they check the fields in one order and word each refusal alike: a wording
 /// difference reads to a caller as two different defects.
 ///
 /// A clean program is this test
-/// binary: the raw lookup refuses a missing one before the arguments. Every row carries a NUL, so
-/// the raw spawn is refused before `CreateProcessW`.
+/// binary: that spawn's lookup refuses a missing one before the arguments. Every row carries a NUL, so
+/// it is refused before `CreateProcessW`.
 #[skuld::test]
-fn every_poisoned_subset_of_the_shared_fields_gets_one_refusal_on_the_elevated_and_raw_backends() {
+fn every_poisoned_subset_of_the_shared_fields_gets_one_refusal_on_both_routes() {
     let exe = std::env::current_exe().expect("current_exe");
     let poisoned_program = nul_between(&exe.to_string_lossy(), "junk");
     let poisoned_dir = nul_between(r"C:\work", "junk");
@@ -1177,20 +1177,20 @@ fn every_poisoned_subset_of_the_shared_fields_gets_one_refusal_on_the_elevated_a
         let refused = crate::child::spawn::failure::expect_not_started(raw.spawn().expect_err(&label));
         let what = format!("{label}: raw: the NUL refusal");
         let raw = expect_io(&refused, std::io::ErrorKind::InvalidInput, &what).to_string();
-        assert_eq!(elevated, raw, "{label}: the backends name different fields");
+        assert_eq!(elevated, raw, "{label}: the routes name different fields");
     }
 }
 
 /// A program refused on its shape is named before a poisoned working directory or argument, by the
-/// elevated launch, and by the raw backend through either setter and through neither. Every row carries a NUL, so no spawn reaches `CreateProcessW` even if it admits the
-/// program.
+/// elevated launch, and by the `CreateProcessW` spawn through either setter and through neither. Every
+/// row carries a NUL, so no spawn reaches `CreateProcessW` even if it admits the program.
 ///
 /// Mutants: `plan_runas` reads the directory or the arguments before `reject_elevated_program`;
 /// `exact_in` reads the directory before the program; `Name::new` admits a verbatim share-less UNC
 /// name; `target` reads the directory before the program
 /// with neither setter.
 #[skuld::test]
-fn a_shape_refused_program_is_named_before_the_directory_and_the_arguments_on_both_backends() {
+fn a_shape_refused_program_is_named_before_the_directory_and_the_arguments_on_both_routes() {
     use std::ffi::OsString;
 
     for program in [

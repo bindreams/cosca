@@ -171,7 +171,7 @@ fn env_over(cmd: &Command, entries: &[&str]) -> SpawnEnv {
     spawn_env_over(cmd, block, || Ok(PathBuf::from(EXACT_CWD))).unwrap()
 }
 
-/// The entries of the block a raw spawn hands its child.
+/// The entries of the block a spawn hands its child.
 fn block_entries(env: &SpawnEnv) -> Vec<String> {
     let block = String::from_utf16(&env.block).unwrap();
     block
@@ -217,7 +217,7 @@ fn a_contained_roots_child_gets_the_marker_after_the_calls_and_every_entry() {
 // `target`: the Search/Exact distinction, at the one site that applies it ────────────
 //
 // These run on the Windows CI runner rather than the host, because `target` is inside the
-// `cfg(windows)` raw backend — the `Exact` arm touches no Win32 API, but it cannot be compiled
+// `cfg(windows)` spawn — the `Exact` arm touches no Win32 API, but it cannot be compiled
 // off Windows to be reached.
 
 /// [`target`]'s image, against the environment a spawn of `cmd` would read.
@@ -361,7 +361,7 @@ fn a_spawn_of_a_program_that_names_no_file_is_invalid_input() {
 
 #[skuld::test]
 fn target_rejects_an_exact_program_that_names_no_file() {
-    // The raw backend's `Exact` arm passes the path through untouched, so a directory would reach
+    // The `Exact` arm passes the path through untouched, so a directory would reach
     // `lpApplicationName` verbatim. `CreateProcessW` would refuse it anyway, but as an OS error
     // after the spawn is under way; refusing here makes it `InvalidInput`, as on the elevated
     // sink. `C:\t\...` and `C:\t\. ` (one trailing space) name no file only after Win32
@@ -420,7 +420,7 @@ fn target_completes_an_exact_program_that_is_not_a_batch_file() {
 
 #[skuld::test]
 fn target_falls_back_to_the_program_token_when_no_executable_is_set() {
-    // The fd>=3 route: neither setter was called, so `lpApplicationName` would be NULL without
+    // Neither setter was called, so `lpApplicationName` would be NULL without
     // this fallback — and a NULL makes CreateProcessW search, including the calling process's cwd.
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.args(["cmd", "/C", "exit 0"]);
@@ -1174,10 +1174,9 @@ fn a_completed_drive_relative_executable_is_read_as_the_located_name_written_out
 
 // The post-spawn identity read and attach =====
 
-/// A raw-backend blocker only a kill ends: `more.com` on a pipe whose writer the teardown's kill
+/// A blocker only a kill ends: `more.com` on a pipe whose writer the teardown's kill
 /// releases (see [`fault::teardown_blocker_stdin`]), so a teardown that sent no kill reaps a child
-/// that exited 0, which `assert_killed` rejects, instead of waiting on it for ever. `executable()`
-/// routes it to the raw backend.
+/// that exited 0, which `assert_killed` rejects, instead of waiting on it for ever.
 fn raw_blocker() -> (Command, crate::child::spawn::fault::TeardownBlocker) {
     let crate::child::spawn::fault::TeardownBlockerParts {
         argv,
@@ -1193,9 +1192,9 @@ fn raw_blocker() -> (Command, crate::child::spawn::fault::TeardownBlocker) {
     (c, guard)
 }
 
-/// A raw spawn whose attach fails kills and reaps its child, and answers the attach's error.
+/// A spawn whose attach fails kills and reaps its child, and answers the attach's error.
 ///
-/// Mutant: the raw teardown is skipped, leaving the child running; or it sends no kill (the child
+/// Mutant: the teardown is skipped, leaving the child running; or it sends no kill (the child
 /// then exits 0 on its released stdin).
 #[skuld::test]
 fn a_raw_spawn_whose_attach_fails_tears_its_child_down() {
@@ -1213,10 +1212,10 @@ fn a_raw_spawn_whose_attach_fails_tears_its_child_down() {
     fault::assert_child_reaped(fault::take_captured().expect("the seam captured the child"));
 }
 
-/// A raw spawn whose `CreateProcessW` fails, here on an image that is not a program (Windows
+/// A spawn whose `CreateProcessW` fails, here on an image that is not a program (Windows
 /// answers `ERROR_BAD_EXE_FORMAT` or `ERROR_EXE_MACHINE_TYPE_MISMATCH`), did not start one.
 ///
-/// Mutant: the raw backend's `CreateProcessW` failure answers that the program may have started.
+/// Mutant: the `CreateProcessW` failure answers that the program may have started.
 #[skuld::test]
 fn a_raw_spawn_whose_create_process_fails_did_not_start() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1230,7 +1229,7 @@ fn a_raw_spawn_whose_create_process_fails_did_not_start() {
 
 // The refusals before `CreateProcessW` =====
 
-/// Every refusal the raw backend makes before `CreateProcessW` says the program did not start, and
+/// Every refusal the spawn makes before `CreateProcessW` says the program did not start, and
 /// is the refusal's own error: a batch program, a NUL in the working directory or the command line,
 /// an fd table over its limit, and `inherit` on fd 3.
 ///
@@ -1325,8 +1324,8 @@ fn add_handle_list_failure_carries_the_win32_code() {
 /// real ACL denies stops the default search, naming the entry, and `PASS_OVER_DENIED` passes over it to the
 /// `tool.exe` after it, which runs.
 ///
-/// Mutants: the spawn searches under `STOP`, whatever the command says; a command with no `executable()` is
-/// handed to `std::process::Command`, which passes over the entry.
+/// Mutants: the spawn searches under `STOP`, whatever the command says; with no `executable()` the search
+/// passes over the entry, whatever the policy.
 #[skuld::test]
 fn a_spawn_searches_under_the_commands_lookup_policy() {
     use crate::lookup::ErrorPolicy;

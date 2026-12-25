@@ -439,7 +439,7 @@ fn main() {
             outln!("{argv0}");
         }
         "argv0-report" => {
-            // Report argv[0] and the resolved image path on separate lines, so the raw backend
+            // Report argv[0] and the resolved image path on separate lines, so the spawn
             // tests can prove argv[0] is independent of the executable that actually ran.
             let argv0 = std::env::args().next().unwrap_or_default();
             let image = std::env::current_exe().expect("current_exe");
@@ -484,7 +484,7 @@ fn main() {
         }
         "isatty-fd" => {
             // Report whether the given CRT fd is a character device (console) vs a pipe/file, so
-            // the raw backend tests can classify inherited stdio.
+            // the spawn tests can classify inherited stdio.
             let fd: i32 = args[2].parse().unwrap();
             // SAFETY: isatty only queries the fd; it has no preconditions.
             let tty = unsafe { libc::isatty(fd) };

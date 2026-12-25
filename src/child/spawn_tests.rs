@@ -1,7 +1,6 @@
 //! Unit tests for the sync spawn path: error-path teardown (driven by the shared `fault` seam,
-//! defined in `super` and also used by `src/tokio/spawn_tests.rs`), the elevation branch, and the
-//! Windows backend router, and that a refused spawn refuses before it touches our handle
-//! inheritance. In the library (not `tests/`) because the seam is `pub(crate)`/`#[cfg(test)]` and
+//! defined in `super` and also used by `src/tokio/spawn_tests.rs`), the elevation branch,
+//! and that a refused spawn refuses before it touches our handle inheritance. In the library (not `tests/`) because the seam is `pub(crate)`/`#[cfg(test)]` and
 //! only reachable from within the crate. The batch gate's tests are in `spawn/batch_gate_tests.rs`.
 //!
 //! Teardown rows live beside `OwnedChild::tear_down` (`owned_tests`), not here.
@@ -612,7 +611,7 @@ fn a_tree_walk_spawns_tree_walks_through_the_kernel_the_spawn_was_started_with()
     child.wait().expect("reap the root");
 }
 
-/// A Windows raw spawn hands the kernel it was started with to its tree walk: the walk's kill of an
+/// A Windows spawn hands the kernel it was started with to its tree walk: the walk's kill of an
 /// exited root that a delivered kill recorded as ended settles the root through a `creation_token` read
 /// of its handle. A host kernel would answer it with the handle's real token and leave the row. The
 /// handle's kill is a stated `terminate` that ends nothing; the root exits once its stdin closes.
@@ -1946,7 +1945,7 @@ fn a_held_spawn_that_fails_for_another_cause_warns_of_its_refused_identity_check
 /// Every pipe a spawn makes is std's kind: the parent's end overlapped (no synchronous-I/O flag in
 /// the file object's mode), the child's synchronous. A `CreatePipe` end, the pipe this spawn made
 /// before, has the flag on both. The rows are the pipe in both directions, then the parent ends of
-/// real spawns: the std slots, a merge target, and fd >= 3 (the raw backend).
+/// real spawns: the std slots, a merge target, and fd >= 3.
 ///
 /// Mutant: the spawn makes its pipe with `std::io::pipe`.
 #[cfg(windows)]

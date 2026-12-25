@@ -659,10 +659,8 @@ async fn async_unix_fd3_null_is_accepted() {
     assert_eq!(status.code(), Some(0));
 }
 
-// Windows fd >= 3 routes through the async raw `CreateProcessW` backend (Plan 12 Task 8): the
-// MSVCRT fd-table wires the descriptor and the parent end is the overlapped pipe tokio adopts.
-// Its round-trips (both directions) + contained twin live in `tests/raw_windows_async.rs`,
-// alongside the rest of the raw-backend proofs.
+// On Windows the MSVCRT fd-table wires fd >= 3, and the parent end is the overlapped pipe tokio adopts.
+// Its round-trips (both directions) + contained twin live in `tests/raw_windows_async.rs`.
 
 #[cfg(feature = "tokio")]
 /// fd 3 as pipe_out: the testbin's `fd3-write` mode writes a token to fd 3; the parent

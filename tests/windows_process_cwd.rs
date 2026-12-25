@@ -105,7 +105,7 @@ fn a_verbatim_process_cwd_completes_a_relative_name_as_win32_does() {
 
 #[cfg(windows)]
 /// A drive-relative `current_dir` on another drive takes that drive's own directory, `=X:`, by
-/// `DriveDirs`' rule: for each shape of that variable set here, cosca's raw backend runs the child
+/// `DriveDirs`' rule: for each shape of that variable set here, cosca runs the child
 /// where `GetFullPathNameW` and std do. A value the rule does not use falls back to the drive's
 /// root, and `GetFullPathNameW` then rewrites `=X:` to it.
 ///

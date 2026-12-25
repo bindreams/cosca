@@ -303,7 +303,7 @@ pub(crate) fn shell_execute_failure(code: windows::core::HRESULT, inst_app: isiz
 /// rejected: a truncated `lpDirectory` would run the elevated child somewhere other than
 /// `current_dir()` asked for.
 ///
-/// The raw `CreateProcessW` backend refuses the same NUL, so this closes the interior-NUL
+/// The `CreateProcessW` spawn refuses the same NUL, so this closes the interior-NUL
 /// divergence between the elevated and unelevated paths. `ShellExecuteEx` RESOLVING a program
 /// `CreateProcessW` would refuse — completing an extension-less token, or dispatching `.lnk`,
 /// `.vbs`, `.msc`, … through an association — is closed by the gates in `plan_runas`, not here.
@@ -312,9 +312,9 @@ pub(crate) fn shell_execute_failure(code: windows::core::HRESULT, inst_app: isiz
 /// NUL is refused by the batch gate (`reject_batch_path`) and `lpParameters`'s per argv element, in
 /// [`elevated_params`].
 ///
-/// The predicate and its message come from the raw `CreateProcessW` backend rather than being
+/// The predicate and its message come from the `CreateProcessW` spawn rather than being
 /// restated here. Two copies of one sentence is exactly how the wording drifted apart before —
-/// "elevated program path" against "program path" — over a defect neither backend describes
+/// "elevated program path" against "program path" — over a defect neither route describes
 /// differently.
 fn wide_nul(what: &str, s: &OsStr) -> Result<Vec<u16>, Error> {
     ensure_no_nul_wide(what, s)?;

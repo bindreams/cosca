@@ -1,5 +1,5 @@
 //! Spawns from a process cwd that inheriting it (a NULL `lpCurrentDirectory`) and passing its string do
-//! not serve alike: one whose name is gone, and a verbatim one (M13). std passes `NULL` when no
+//! not serve alike: one whose name is gone, and a verbatim one. std passes `NULL` when no
 //! `current_dir` is set; so does cosca, unless the program was read against that cwd.
 
 use std::path::Path;

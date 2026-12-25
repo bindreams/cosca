@@ -1,8 +1,7 @@
 //! A failed spawn's teardown of the child it holds after the spawn: on Linux, through its pidfd when
 //! the identity read or the attach that follows fails (sync and async) and of the child the status
-//! channel shows never ran the program (`fork_spawn`); on Windows, the std and raw
-//! spawns' child over its process handle; on
-//! macOS, over the `MacosChild` the spawn builds from the unique id the child sends.
+//! channel shows never ran the program (`fork_spawn`); on Windows, the spawn's child over its process
+//! handle; on macOS, over the `MacosChild` the spawn builds from the unique id the child sends.
 
 use super::Diagnosis;
 use crate::child::drop_teardown::Torn;

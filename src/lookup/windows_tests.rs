@@ -967,7 +967,7 @@ fn get_system_windows_directory_via_names_its_own_api_on_failure() {
 /// in `search_tests`, exercising the real Windows-specific plumbing
 /// (`GetFullPathNameW` via `normalise_candidate`) rather than a fabricated stand-in.
 ///
-/// This does NOT prove that [`find`] and the raw backend pass `&windows_system_dirs` LAZILY, rather
+/// This does NOT prove that [`find`] and the spawn pass `&windows_system_dirs` LAZILY, rather
 /// than calling `windows_system_dirs()` eagerly: that binding is covered by review, not by a test —
 /// see `windows_system_dirs`'s doc for why no portable test can tell the two apart. This test
 /// proves only that once inside `find_with`, a `system_dirs` closure is never invoked for either of

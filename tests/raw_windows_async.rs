@@ -1,5 +1,4 @@
-//! Async (tokio) raw-`CreateProcessW` backend tests (Plan 12 Tasks 7-8). Windows + tokio only: the
-//! raw backend is a Windows concern, and its async mirror needs the tokio runtime.
+//! The Windows spawn through the async (tokio) API: the twin of `raw_windows.rs`.
 
 #[cfg(all(windows, feature = "tokio"))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -9,7 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 mod common;
 
 #[cfg(all(windows, feature = "tokio"))]
-/// Async twin of sync `executable_independent_of_argv0_on_windows`: the raw backend loads
+/// Async twin of sync `executable_independent_of_argv0_on_windows`: the spawn loads
 /// `executable()` while argv[0] is the command line's first token. `argv0-report` echoes both,
 /// proving the loaded image (`testbin`) differs from the reported argv[0] (`pretend-name`). The
 /// stdout pipe is the overlapped pipe `make_pipe` made, adopted by tokio at take time.
@@ -31,7 +30,7 @@ async fn async_executable_independent_of_argv0() {
     );
 }
 
-// Async raw fd >= 3 via the MSVCRT lpReserved2 table (Plan 12 Task 8) =====
+// Async fd >= 3 via the MSVCRT lpReserved2 table =====
 
 #[cfg(all(windows, feature = "tokio"))]
 /// Async twin of sync `fd3_pipe_out_delivers_child_bytes`: a child-writes pipe on fd 3 delivers the
@@ -107,7 +106,7 @@ async fn an_async_commandline_only_child_gets_fd_3() {
     assert_eq!(s, "commandline-only-fd3");
 }
 
-// Async containment over the raw backend (Plan 12 Task 8) =====
+// Async containment =====
 
 #[cfg(all(windows, feature = "tokio"))]
 /// Async twin of sync `contained_raw_child_is_in_our_job`: a CONTAINED child
@@ -158,7 +157,7 @@ async fn async_contained_raw_child_is_killed_by_kill_tree() {
     assert_eq!(
         child.wait().await.expect("reap").code(),
         Some(1),
-        "kill_tree must kill the raw-backend child (exit code 1), not leave it to exit on EOF"
+        "kill_tree must kill the child (exit code 1), not leave it to exit on EOF"
     );
 }
 

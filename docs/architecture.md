@@ -207,7 +207,7 @@ In order:
      `Prepared::tree_to_kill` chooses that tree: the marker's holders if there is a marker, else a walk
      from the child's unique id for a tree walk's root. A front has no marker and is sent nothing.
      On Windows `held_teardown::tear_down_failed_spawn`
-     ends every failure of the std and raw spawns after their identity read; a refused kill comes back
+     ends every failure of the `CreateProcessW` spawn after its identity read; a refused kill comes back
      in the spawn's failure as an `Unreaped`, and so does a UAC child whose pid cannot be read (ended by the same
      teardown and waited for: a `Child` has a pid). An identity read the OS refuses fails a spawn,
      a UAC launch's included, only if its containment needs the identity; otherwise the child is kept
