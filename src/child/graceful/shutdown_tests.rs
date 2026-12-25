@@ -1058,7 +1058,7 @@ fn a_tree_shutdown_whose_root_refuses_its_kill_reports_the_root_unless_the_grace
 /// A root the grace saw exit, which the sweep's kill did not find in the tree: the call reaps it and answers its status,
 /// though a look at that moment does not show the exit yet (a zombie its tracer holds).
 ///
-/// Mutant: the reap asks the tree's record alone, so the call looks at the root and answers that it runs.
+/// Mutant: the reap asks the root's record alone, so the call looks at the root and answers that it runs.
 #[skuld::test]
 fn a_tree_shutdown_that_saw_the_root_exit_reaps_it_though_its_kill_did_not_find_it() {
     use crate::containment::fake::FakeContains;

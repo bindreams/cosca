@@ -349,7 +349,9 @@ fn a_refused_kill_of_a_root_known_to_have_ended_is_said_at_debug() {
             .reaps(recorded.then(exited));
         let (fake, _) = FakeContains::new(Containment::ProcessGroup, false);
         let mut child = child_with(&root, fake.answering_kills([TreeKillOutcome::Skipped(skip)]));
-        child.tree.drained(recorded);
+        if recorded {
+            child.proc.exit().record_certain();
+        }
         let mark = crate::log_capture::mark();
 
         let remains = child.tear_down_dropped();
@@ -527,7 +529,7 @@ fn a_drop_of_a_front_the_rule_saw_exited_does_not_look_again_when_its_kill_is_re
             failures_of(&remains),
             child.tree.state(),
         );
-        (dropped, child.tree.root_ended())
+        (dropped, child.proc.exit().is_certain())
     };
     for (refusing, finding) in left_to_its_kill().into_iter().zip(left_to_its_kill()) {
         let row = refusing.0;
@@ -567,7 +569,7 @@ fn a_drop_whose_walk_found_no_root_does_not_look_again_when_its_kill_is_refused(
         !failures.iter().any(|failure| failure.contains(&refusal)),
         "{failures:?}"
     );
-    assert!(child.tree.root_ended(), "the root's record");
+    assert!(child.proc.exit().is_certain(), "the root's record");
     assert_eq!(remains.fate, ChildFate::Reaped);
 }
 
@@ -609,7 +611,7 @@ fn a_drop_whose_look_after_a_refused_kill_fails_answers_the_refusal_alone_and_lo
                 "{row}: {:?}",
                 remains.fate
             );
-            assert!(!child.tree.root_ended(), "{row}: nothing shows the root ended");
+            assert!(!child.proc.exit().is_certain(), "{row}: nothing shows the root ended");
             let warns = crate::log_capture::warns_since(mark, "");
             assert!(
                 matches!(warns.as_slice(), [warn] if warn.contains(&refusal) && !warn.contains(&look)),

@@ -25,7 +25,7 @@ fn skipping(skip: Skip) -> Tree {
 fn killed(settled: bool) -> Tree {
     let tree = Tree::none();
     if settled {
-        tree.settle(TreeKillOutcome::Ran(Ok(())))
+        tree.settle(TreeKillOutcome::Ran(Ok(())), None)
             .answer
             .expect("a kill that left nothing");
     }
@@ -328,23 +328,26 @@ fn walking_tree_and_unreachable_member() -> (Tree, crate::identity::ProcessId) {
 /// Members an earlier kill refused, as a settlement holds them.
 fn refused(tree: &Tree, members: &[crate::identity::ProcessId]) {
     use crate::containment::dispatch::{MemberLeft, Unkilled};
-    tree.settle(TreeKillOutcome::Ran(Err(Unkilled {
-        members: members
-            .iter()
-            .map(|&id| MemberLeft {
-                error: crate::error::Error::MemberNotKilled {
-                    pid: id.pid(),
-                    source: std::sync::Arc::new(crate::error::Error::Containment {
-                        detail: "the kill was refused".into(),
-                        source: None,
-                    }),
-                },
-                id: Some(id),
-            })
-            .collect(),
-        root: None,
-        process_unread: false,
-    })))
+    tree.settle(
+        TreeKillOutcome::Ran(Err(Unkilled {
+            members: members
+                .iter()
+                .map(|&id| MemberLeft {
+                    error: crate::error::Error::MemberNotKilled {
+                        pid: id.pid(),
+                        source: std::sync::Arc::new(crate::error::Error::Containment {
+                            detail: "the kill was refused".into(),
+                            source: None,
+                        }),
+                    },
+                    id: Some(id),
+                })
+                .collect(),
+            root: None,
+            process_unread: false,
+        })),
+        None,
+    )
     .answer
     .expect_err("the members were left");
 }
@@ -675,7 +678,7 @@ fn a_skip_is_not_moot_over_a_tree_moved_off_killed() {
     let whys: [fn() -> Why; 1] = [|| Why::untrusted(&crate::signal::RootState::Unpinned)];
     for why in whys {
         let (tree, left) = walking_tree_and_unreachable_member();
-        tree.settle(TreeKillOutcome::Ran(Ok(())))
+        tree.settle(TreeKillOutcome::Ran(Ok(())), None)
             .answer
             .expect("a kill that left nothing");
         assert!(tree.is_killed());

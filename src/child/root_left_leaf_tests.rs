@@ -91,12 +91,12 @@ fn cgroup_wait_tree_timeout_reads_a_moved_roots_place_on_each_call(#[fixture(cgr
     let unreadable = kernel.state_every_pid_read("cgroup", Err(libc::EIO));
     let failed = child.wait_tree_timeout(std::time::Duration::ZERO);
     drop(unreadable);
-    let recorded_after_failure = child.tree.root_ended();
+    let recorded_after_failure = child.proc.exit().is_certain();
     let again = child.wait_tree_timeout(std::time::Duration::ZERO);
     let hidden = kernel.state_every_pid_read("cgroup", Err(libc::ENOENT));
     let waited = child.wait_tree_timeout(std::time::Duration::ZERO);
     drop(hidden);
-    let recorded_hidden = child.tree.root_ended();
+    let recorded_hidden = child.proc.exit().is_certain();
     // SAFETY: the root is this handle's unreaped child, so its pid names it.
     assert_eq!(
         unsafe { libc::kill(child.pid() as i32, libc::SIGKILL) },
@@ -159,7 +159,7 @@ fn a_drain_after_the_roots_end_is_recorded_reads_nothing_of_its_place(#[fixture(
     let hidden = kernel.state_every_pid_read("cgroup", Err(libc::ENOENT));
     let recorded = child.wait_tree_timeout(Duration::ZERO);
     drop(hidden);
-    let recorded_ended = child.tree.root_ended();
+    let recorded_ended = child.proc.exit().is_certain();
 
     let unreadable = kernel.state_every_pid_read("cgroup", Err(libc::EIO));
     let waited = child.wait_tree_timeout(Duration::ZERO);

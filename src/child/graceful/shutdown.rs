@@ -398,9 +398,9 @@ pub(crate) async fn shutdown_tree<W: Waits>(
     drop(shutdown);
     #[cfg(test)]
     fault::run_hook(fault::HookPoint::BeforeReap);
-    // The reap waits for the root only where the grace saw it exit, or the tree's record says it ended: the drain
+    // The reap waits for the root only where the grace saw it exit, or where its exit is certain: the drain
     // showed it in the tree, or a kill reached it.
-    let reapable = if seen == RootSeen::Exited || w.child().tree.root_ended() {
+    let reapable = if seen == RootSeen::Exited || w.child().proc.exit().is_certain() {
         Ok(())
     } else {
         look_at_unreached_root(w.child())
@@ -433,7 +433,7 @@ pub(crate) async fn shutdown_tree<W: Waits>(
 
 /// The call's one look at the root, `child`'s, after `sweep` failed. It does not wait. An exit it sees is kept by the
 /// handle, for its `wait` and its drop. A root it finds running joins a [`Error::TimedOut`]'s `members`, and `detail`
-/// says so, when the tree's record does not say the root ended ([`Tree::root_ended`](crate::containment::Tree::root_ended))
+/// says so, when its exit is not certain ([`RootExit`](crate::containment::RootExit))
 /// and the grace did not see it exit (`seen`): one it saw exit is a zombie whose status cannot be collected yet.
 /// A root the sweep's wait waited for is named by that wait, or was seen to exit. Any other error of the sweep stays
 /// as it is: the untimed call does not name a root it did not wait for. Returns the answer, and the look's own
@@ -447,7 +447,7 @@ fn look_after_failed_sweep(child: &Child, sweep: Error, seen: RootSeen) -> (Erro
                 detail,
                 mut members,
                 source,
-            } if seen != RootSeen::Exited && !child.tree.root_ended() => {
+            } if seen != RootSeen::Exited && !child.proc.exit().is_certain() => {
                 let id = child.id();
                 debug_assert!(
                     !id.is_some_and(|id| members.contains(&id)),

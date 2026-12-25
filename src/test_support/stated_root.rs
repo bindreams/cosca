@@ -87,6 +87,10 @@ impl Root for StatedRoot<'_> {
         self.pid
     }
 
+    fn exit(&self) -> Option<&crate::containment::RootExit> {
+        None
+    }
+
     /// A stated root holds no process: its handle answers as stated, that the root is gone unless told
     /// otherwise.
     fn signal(&self, sig: crate::signal::Sig) -> Result<crate::signal::Sent, crate::error::Error> {

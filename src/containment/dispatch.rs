@@ -2,8 +2,7 @@
 
 use crate::containment::kill_remainder::KillRemainder;
 use crate::containment::mechanism::{Contains, Mechanism};
-use crate::containment::tree_kill::{Earlier, Placing};
-use crate::containment::{ContainMode, ContainRequest, Nesting, Skip, Tree};
+use crate::containment::{ContainMode, ContainRequest, Nesting, RootExit, Skip, Tree};
 use crate::error::{Error, Failures};
 #[cfg(unix)]
 use crate::signal::RootState;
@@ -490,39 +489,17 @@ impl DropView {
 /// A drop reads it after its kill to see whether it has anything to warn about
 /// ([`left_for_drop`](Self::left_for_drop)); a caller that has just run a kill reads the kill's own [`SettleOutcome`].
 ///
-/// Beside the state, the record that the root ended ([`root_ended`](Self::root_ended)), which holds
-/// whatever the state: a kill can end the root and leave a member running; and what the kills reached or could not
-/// observe that no wait has settled ([`KillRemainder`]), which a later kill of a `Killed` tree answers for beside the
-/// edge. A group's member with no identity is not in it; see [`Locked::unidentified`].
+/// Beside the state, what the kills reached or could not observe that no wait has settled ([`KillRemainder`]), which a
+/// later kill of a `Killed` tree answers for beside the edge. A group's member with no identity is not in it; see
+/// [`Locked::unidentified`].
 #[derive(Debug, Default)]
 pub(crate) struct TreeKilled {
     state: std::sync::Mutex<Locked>,
     /// Notified when a claim ends ([`claim`](Self::claim)).
     claim_ended: std::sync::Condvar,
-    /// Set once the root is known not to run, and never cleared: an ended root does not run again.
-    root_ended: RootEnded,
     /// Written before the settlement that may make the tree `Killed` (a re-kill's under its lock), so a reader
     /// that sees `Killed` sees it.
     remainder: KillRemainder,
-}
-
-/// The record that the root does not run: set and never cleared, shared by the tree
-/// ([`TreeKilled::root_ended`]) and the handle that sends the root its kill
-/// ([`OwnedChild`](crate::child::owned::OwnedChild)). The handle writes it at its one send of `SIGKILL`,
-/// when that send made the root's exit certain, so every caller that kills the root through it is
-/// covered; the tree writes it for what a mechanism's kill or a drain showed
-/// ([`Tree::kill`](crate::containment::Tree::kill), [`Tree::drained`](crate::containment::Tree::drained)).
-#[derive(Debug, Default, Clone)]
-pub(crate) struct RootEnded(std::sync::Arc<std::sync::atomic::AtomicBool>);
-
-impl RootEnded {
-    pub(crate) fn record(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    pub(crate) fn is_recorded(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
-    }
 }
 
 /// The settlement of a tree ([`TreeKilled`]): two facts the handle knows, the [`Vouching`] and the
@@ -894,40 +871,10 @@ impl TreeKilled {
         self.status() == TreeStatus::Killed
     }
 
-    /// Records that the root does not run: a kill of this handle reached it, or a drain of the tree
-    /// showed it in the tree. A root not placed ([`root_unplaced`](Self::root_unplaced)) is then settled.
-    pub(crate) fn record_root_ended(&self) {
-        self.root_ended.record();
-    }
-
-    pub(crate) fn root_ended_record(&self) -> RootEnded {
-        self.root_ended.clone()
-    }
-
-    /// Whether the root is recorded as not running ([`record_root_ended`](Self::record_root_ended)): a
-    /// wait for it waits for an exit already caused. Set, it stays set.
-    pub(crate) fn root_ended(&self) -> bool {
-        self.root_ended.is_recorded()
-    }
-
     /// What the kills of this handle left. A kill that finds the tree `Killed` sends nothing and answers for it, as the
     /// kill that left it would have.
     pub(crate) fn remainder(&self) -> &KillRemainder {
         &self.remainder
-    }
-
-    /// Whether a kill that landed left the root to place, and the root is not recorded as ended since.
-    pub(crate) fn root_unplaced(&self) -> bool {
-        self.remainder.root_unplaced(&self.root_ended)
-    }
-
-    /// Records where a later call found what a kill that landed could not place, and answers what the call is left with
-    /// ([`KillRemainder::placed`]).
-    pub(crate) fn placed(&self, placing: Placing) -> Earlier {
-        if let Some(Ok(())) = placing.root {
-            self.record_root_ended();
-        }
-        self.remainder.placed(placing, &self.root_ended)
     }
 
     /// Records that a walk of this handle met a process it could not read: the tree is
@@ -1107,8 +1054,8 @@ impl From<Error> for Unkilled {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TreeStatus {
     /// Not killed by this handle, or killed and seen running on. A tree that drained with no kill is
-    /// here too: a drain kills nothing, and what it showed of the root is
-    /// [`TreeKilled::root_ended`]'s.
+    /// here too: a drain kills nothing, and what it showed of the root is in the root's record
+    /// ([`RootExit`]).
     NotKilled,
     /// Killed by this handle: a later kill sends nothing.
     Killed,
@@ -1469,7 +1416,7 @@ impl<A> Settled<A> {
 
 /// A `kill_tree` sweep's answer, with the wait for what it killed: a caller that returns once the
 /// members have exited [`wait`](Self::wait)s, and one that sends alone takes the [`answer`](Self::answer).
-/// Whether the kill ended the root is the tree's record ([`TreeKilled::root_ended`]), not the sweep's.
+/// Whether the kill made the root's exit certain is in the root's record ([`RootExit`]), not the sweep's.
 pub(crate) struct Swept<'a> {
     /// The call the sweep is a step of, which a warn about its wait names.
     op: &'static str,
@@ -1570,10 +1517,16 @@ impl TreeKilled {
     /// ([`ProcessUnread`](UnvouchedKind::ProcessUnread)) no kill that ran answers `Ok`: one that left nothing
     /// is [`Error::Unassessable`].
     ///
-    /// For a skip, which is made before any walk: its kill handled no held member.
+    /// For a skip, which is made before any walk: its kill handled no held member. `exit`: as for
+    /// [`settle_with_root`](Self::settle_with_root).
     #[cfg_attr(windows, allow(dead_code, reason = "only a Unix skip settles alone"))]
-    pub(crate) fn settle(&self, mechanism: Option<&Mechanism>, report: impl Into<KillReport>) -> Settled {
-        self.settle_with_root(mechanism, report.into(), None)
+    pub(crate) fn settle(
+        &self,
+        mechanism: Option<&Mechanism>,
+        report: impl Into<KillReport>,
+        exit: Option<&RootExit>,
+    ) -> Settled {
+        self.settle_with_root(mechanism, report.into(), None, exit)
     }
 
     /// [`settle`](Self::settle) of a kill that may have walked. A held member the kill handled, by its
@@ -1584,7 +1537,16 @@ impl TreeKilled {
     /// failed with this error, so the root may run. It is something left running: the tree is not vouched
     /// for, even where the call's own walk listed it, and the answer names the root beside what the walk
     /// came to.
-    fn settle_with_root(&self, mechanism: Option<&Mechanism>, report: KillReport, root_left: Option<Error>) -> Settled {
+    ///
+    /// `exit`: the record of the root's exit, which an earlier kill may have written. It decides only which calls'
+    /// lists still stand ([`listed_after`]), so a tree that no walk listed needs none.
+    fn settle_with_root(
+        &self,
+        mechanism: Option<&Mechanism>,
+        report: KillReport,
+        root_left: Option<Error>,
+        exit: Option<&RootExit>,
+    ) -> Settled {
         let KillReport {
             outcome,
             handled,
@@ -1617,7 +1579,7 @@ impl TreeKilled {
         });
         // The walk found the root gone, this kill's answer says it ended, or an earlier kill's record does. Read
         // before the held members are killed: a root that ends only later may have outlived them.
-        let root_known_ended = gone_root || root_ended || self.root_ended();
+        let root_known_ended = gone_root || root_ended || exit.is_some_and(RootExit::is_certain);
         let ran = matches!(
             outcome,
             TreeKillOutcome::Ran(_) | TreeKillOutcome::Answered(_) | TreeKillOutcome::ExitUnread(_)
@@ -1732,7 +1694,7 @@ impl TreeKilled {
     /// stay for the retry, which walks from the running root. The answer is its own error beside every
     /// held member an earlier kill refused and that may still run
     /// ([`refused_still`](crate::containment::treewalk::refused_still)), as a settlement would report
-    /// it. Every other outcome is settled whatever `keeping` says. `root_left`: as for
+    /// it. Every other outcome is settled whatever `keeping` says. `root_left` and `exit`: as for
     /// [`settle_with_root`](Self::settle_with_root).
     pub(crate) fn settle_for_kill_tree(
         &self,
@@ -1740,6 +1702,7 @@ impl TreeKilled {
         report: impl Into<KillReport>,
         keeping: Keeping,
         root_left: Option<Error>,
+        exit: Option<&RootExit>,
     ) -> Settled<Result<(), Error>> {
         match (report.into(), keeping) {
             (
@@ -1779,7 +1742,7 @@ impl TreeKilled {
                 )
             }
             (report, _) => self
-                .settle_with_root(mechanism, report, root_left)
+                .settle_with_root(mechanism, report, root_left, exit)
                 .map(|answer| answer.map(drop)),
         }
     }

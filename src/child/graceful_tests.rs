@@ -108,7 +108,7 @@ fn graceful_tree_watch_error_still_sweeps_and_reaps() {
     );
     assert!(matches!(err, crate::error::Error::Io(_)), "got {err:?}");
     assert!(
-        child.proc.exit_seen(),
+        child.proc.exit_recorded(),
         "root must be swept AND its exit seen despite the watch error"
     );
     let status = child.wait().expect("cached status — already seen by the graceful op");
@@ -135,7 +135,7 @@ fn graceful_lone_watch_error_still_escalates_and_reaps() {
     );
     assert!(matches!(err, crate::error::Error::Io(_)), "got {err:?}");
     assert!(
-        child.proc.exit_seen(),
+        child.proc.exit_recorded(),
         "child must be killed AND its exit seen despite the watch error"
     );
     let status = child.wait().expect("cached status — already seen by the graceful op");
@@ -475,7 +475,7 @@ fn graceful_tree_terminate_refusal_still_sweeps_and_reaps() {
         "{logged:?}"
     );
     assert!(
-        child.proc.exit_seen(),
+        child.proc.exit_recorded(),
         "root must be swept AND its exit seen despite the forced terminate refusal"
     );
 }
@@ -511,7 +511,7 @@ fn graceful_tree_unassessable_per_member_still_sweeps_and_reaps() {
         "the refusal must be logged as discarded, not silently dropped"
     );
     assert!(
-        child.proc.exit_seen(),
+        child.proc.exit_recorded(),
         "root must be swept AND its exit seen despite the forced unassessable state"
     );
 }
@@ -529,7 +529,7 @@ fn graceful_tree_unassessable_with_a_source_still_sweeps_and_reaps() {
         .expect("a successful sweep must supersede the forced check failure");
     crate::test_child::assert_killed("the root", status);
     assert!(
-        child.proc.exit_seen(),
+        child.proc.exit_recorded(),
         "root must be swept AND its exit seen despite the forced check failure"
     );
 }
@@ -934,7 +934,7 @@ fn members_remain_still_reaps_an_already_exited_root(
         "the sweep must have consumed the forced-failure seam"
     );
     assert!(
-        child.proc.exit_seen(),
+        child.proc.exit_recorded(),
         "an already-exited root's exit must be seen even when the sweep fails"
     );
     // The forced sweep failure was a stub, so the TERM-ignoring descendant is still alive, and the
@@ -993,7 +993,7 @@ fn graceful_tree_with_only_unprovable_members_still_sweeps_in_a_cgroup(#[fixture
         "{logged:?}"
     );
     crate::test_child::assert_killed("the root", status);
-    assert!(child.proc.exit_seen(), "the root's exit is seen");
+    assert!(child.proc.exit_recorded(), "the root's exit is seen");
 }
 
 /// The root whose exit the shutdown saw is still a zombie that pins its group's number, so the group
@@ -1048,7 +1048,7 @@ fn graceful_tree_that_left_a_descendant_reaps_the_root_the_walk_killed_and_retur
 
     assert!(matches!(err, crate::error::Error::MembersLeft { .. }), "{err:?}");
     assert!(
-        child.proc.exit_seen(),
+        child.proc.exit_recorded(),
         "the root the walk killed must have its exit seen before the error returns"
     );
     crate::test_child::assert_killed("the root", child.wait().expect("the root's status is kept"));

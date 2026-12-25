@@ -26,6 +26,10 @@ impl Root for ExitsRefusing<'_> {
         self.root.pid()
     }
 
+    fn exit(&self) -> Option<&crate::containment::RootExit> {
+        self.root.exit()
+    }
+
     fn signal(&self, _sig: Sig) -> Result<Sent, Error> {
         drop(self.stdin.take());
         crate::test_child::wait_until_zombie(self.pid());

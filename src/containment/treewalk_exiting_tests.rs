@@ -370,6 +370,7 @@ fn a_begun_root_whose_own_kill_was_left_is_not_ok_once_a_later_kill_ends_it() {
             crate::containment::dispatch::KillReport::from(outcome).root_ended(true),
             crate::containment::dispatch::Keeping::Nothing,
             None,
+            None,
         )
         .answer;
 
@@ -411,14 +412,14 @@ fn an_unreadable_exit_flag_with_everything_killed_is_not_something_left_running(
     let killed = TreeKilled::default();
 
     let outcome = super::hard_kill(&kernel, root, &super::ByIdentity::new(&kernel, root)).outcome();
-    let first = killed.settle(Some(&walker(root)), outcome).answer;
+    let first = killed.settle(Some(&walker(root)), outcome, None).answer;
     assert!(
         matches!(&first, Err(crate::error::Error::Unassessable { detail, .. }) if detail.contains("could not be read")),
         "the read's error is the answer: {first:?}"
     );
 
     let later = killed
-        .settle(Some(&walker(root)), TreeKillOutcome::NoRoot(root.pid(), None))
+        .settle(Some(&walker(root)), TreeKillOutcome::NoRoot(root.pid(), None), None)
         .answer;
     let Err(crate::error::Error::Unassessable { detail, .. }) = &later else {
         panic!("the tree is not vouched for: {later:?}");

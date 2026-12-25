@@ -1529,7 +1529,7 @@ fn a_skipped_kill_comes_before_the_trees_failure_in_the_cleanup(#[fixture(stray_
         });
         child
             .tree
-            .settle(TreeKillOutcome::Ran(Err(left)))
+            .settle(TreeKillOutcome::Ran(Err(left)), None)
             .answer
             .expect_err("the kill left a member");
     });

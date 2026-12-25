@@ -147,7 +147,7 @@ fn a_tree_reaches_only_what_its_mechanism_says_it_reaches() {
 fn a_released_tree_keeps_what_its_kills_settled() {
     let (fake, _) = FakeContains::new(Containment::ProcessGroup, false);
     let mut tree = Tree::contained(Mechanism::Fake(fake));
-    tree.settle(TreeKillOutcome::Ran(Ok(())))
+    tree.settle(TreeKillOutcome::Ran(Ok(())), None)
         .answer
         .expect("a kill that left nothing");
     assert!(tree.is_killed());
@@ -216,7 +216,7 @@ fn a_released_tree_keeps_its_kind() {
     for (mut tree, kind) in trees {
         assert!(tree.release().wait().is_none());
         assert_eq!(tree.containment(), kind);
-        tree.settle(TreeKillOutcome::Ran(Ok(())))
+        tree.settle(TreeKillOutcome::Ran(Ok(())), None)
             .answer
             .expect("a kill that left nothing");
     }
@@ -239,10 +239,12 @@ fn a_released_tree_keeps_its_kind() {
             process_unread: true,
         }))
     };
-    walk.settle(left_running()).answer.expect_err("a member is running");
+    walk.settle(left_running(), None)
+        .answer
+        .expect_err("a member is running");
     assert!(walk.release().wait().is_none());
     assert_eq!(walk.containment(), Containment::TreeWalk);
-    walk.settle(TreeKillOutcome::Ran(Ok(())))
+    walk.settle(TreeKillOutcome::Ran(Ok(())), None)
         .answer
         .expect_err("the walk still knows that it met a process it could not read");
 }
@@ -361,7 +363,7 @@ fn a_released_cgroup_leaf_leaves_a_tree_that_still_reports_and_settles() {
     assert!(tree.release().wait().is_none());
 
     assert_eq!(tree.containment(), Containment::CgroupV2);
-    tree.settle(TreeKillOutcome::Ran(Ok(())))
+    tree.settle(TreeKillOutcome::Ran(Ok(())), None)
         .answer
         .expect("a kill that left nothing");
     #[cfg(feature = "tokio")]
@@ -502,7 +504,7 @@ fn a_listing_that_met_a_process_unread_leaves_no_later_kill_an_ok() {
         let tree = Tree::contained(Mechanism::Fake(fake));
         tree.member_ids(10).expect("a stated list");
         for kill in 1..=2 {
-            let answer = tree.settle(TreeKillOutcome::Ran(Ok(()))).answer;
+            let answer = tree.settle(TreeKillOutcome::Ran(Ok(())), None).answer;
             if unread {
                 assert!(
                     matches!(&answer, Err(Error::Unassessable { detail, .. }) if detail.contains("met a process that it could not read")),

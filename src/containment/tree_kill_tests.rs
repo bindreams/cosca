@@ -725,7 +725,10 @@ fn a_send_only_kill_of_a_kernel_tree_records_the_root_ended() {
 
     child.send_kill_tree().expect("the kill was sent");
 
-    assert!(child.tree.root_ended(), "the send's reach of the root was dropped");
+    assert!(
+        child.proc.exit().is_certain(),
+        "the send's reach of the root was dropped"
+    );
     drop(writer);
     _ = child.wait();
 }

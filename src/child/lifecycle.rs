@@ -385,15 +385,15 @@ impl Child {
     }
 
     /// Whether, after `drain`, the root's exit report is to be waited for: the drain's answer is
-    /// recorded ([`record_drain`](Child::record_drain)), and the tree's record then says whether the root
-    /// ended ([`Tree::root_ended`](crate::containment::Tree::root_ended)), whose report always follows.
+    /// recorded ([`record_drain`](Child::record_drain)), and the root's record then says whether its exit is
+    /// certain ([`RootExit`](crate::containment::RootExit)): its report then always follows.
     /// `MembersRemain` records nothing.
     pub(crate) fn root_report_follows(&self, drain: crate::containment::TreeDrain) -> Result<bool, Error> {
         if drain == crate::containment::TreeDrain::MembersRemain {
             return Ok(false);
         }
         self.record_drain()?;
-        Ok(self.tree.root_ended())
+        Ok(self.proc.exit().is_certain())
     }
 
     /// Like [`wait_tree`](Child::wait_tree) but bounded by `timeout`. `TreeDrain::MembersRemain`

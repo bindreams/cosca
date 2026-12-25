@@ -297,7 +297,7 @@ mod linux {
             matches!(kill, crate::containment::dispatch::TreeKillOutcome::Skipped(_)),
             "the number-named kill must be skipped"
         );
-        child.tree.settle(kill).answer.expect("a skip is not an error");
+        child.tree.settle(kill, None).answer.expect("a skip is not an error");
 
         assert!(!child.tree.is_killed(), "a skipped kill must not mark the tree killed");
         assert_eq!(recorder.killed(), Vec::<i32>::new());
@@ -324,7 +324,7 @@ mod linux {
             .expect_err("the number may name another process");
 
         fake.assert_peeks_exhausted();
-        assert!(child.tree.root_ended(), "{failure:?}");
+        assert!(child.proc.exit().is_certain(), "{failure:?}");
         assert_eq!(sends.entries(), vec![(pid, Sig::Kill, Via::Pidfd)]);
         assert_eq!(
             recorder.killed(),

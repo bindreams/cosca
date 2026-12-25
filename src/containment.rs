@@ -448,13 +448,13 @@ pub(crate) use dispatch::{child_marker_op, MarkerOp};
 pub(crate) use mechanism::{Contains, Mechanism};
 #[cfg(all(test, unix))]
 pub(crate) use root::Refusal;
-pub(crate) use root::Root;
 #[cfg(target_os = "linux")]
 pub(crate) use root::RootPidfd;
 #[cfg(unix)]
 pub(crate) use root::Seen;
 #[cfg(unix)]
 pub(crate) use root::{check_number, NotItsGroup};
+pub(crate) use root::{Root, RootExit};
 #[cfg(windows)]
 pub(crate) use skip::earlier_of;
 pub(crate) use skip::{SendAnswer, Skip, TerminateOutcome, TreeStop, UnsentKind};

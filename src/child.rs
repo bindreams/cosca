@@ -194,7 +194,7 @@ pub struct Child {
 
 impl Child {
     pub(crate) fn from_parts(
-        mut proc: OwnedChild,
+        proc: OwnedChild,
         id: Option<ProcessId>,
         pipes: BTreeMap<Fd, ParentEnd>,
         attachment: crate::containment::Attachment,
@@ -207,8 +207,6 @@ impl Child {
             id.is_none_or(|id| proc.pid() == Some(id.pid())),
             "a child's process and identity name one pid"
         );
-        // The root's handle writes the tree's record at its one send of the root's kill.
-        proc.link_tree(attachment.tree.root_ended_record());
         Child {
             proc: ChildSlot::new(proc),
             id,
@@ -728,21 +726,26 @@ impl Child {
         None
     }
 
-    /// Records in the tree what a drain of it showed of the root
-    /// ([`Tree::drained`](crate::containment::Tree::drained)), as the drain edge reads it
-    /// ([`DrainEdge::showed_root`](crate::containment::drain_edge::DrainEdge::showed_root)). Every caller
-    /// that sees a drain calls this and then reads
-    /// [`Tree::root_ended`](crate::containment::Tree::root_ended). A failed read records nothing, so the
-    /// next caller reads again; a root already recorded ended is not read.
+    /// Records what a drain of the tree showed of the root, whatever kill came before it: a root that was in the tree
+    /// that drained has exited too, so its exit is certain ([`RootExit`](crate::containment::RootExit)). The drain edge
+    /// reads whether it was ([`DrainEdge::showed_root`](crate::containment::drain_edge::DrainEdge::showed_root)), which
+    /// holds while no other process moves the root across the leaf around that read (a stated limit: see
+    /// [`wait_tree`](Child::wait_tree)). A root not shown is outside the tree now, which does not say whether an
+    /// earlier kill reached it: one that kill left to place stays so. A drain kills nothing: the tree's state stays as it was.
+    ///
+    /// Every caller that sees a drain calls this and then reads the record. A failed read of the root's place records
+    /// nothing, so the next caller reads again; a root whose exit is certain already is not read.
     pub(crate) fn record_drain(&self) -> Result<(), Error> {
-        if self.tree.root_ended() {
+        if self.proc.exit().is_certain() {
             return Ok(());
         }
         let Some(edge) = self.tree.drain_edge() else {
             debug_assert!(false, "a drain was seen on a tree with no drain edge");
             return Ok(());
         };
-        self.tree.drained(edge.showed_root(&self.proc)?);
+        if edge.showed_root(&self.proc)? {
+            self.proc.exit().record_certain();
+        }
         Ok(())
     }
 
@@ -756,8 +759,8 @@ impl Child {
     }
 
     /// The sweep behind both: the rule, then the tree's one kill ([`Tree::kill`](crate::containment::Tree::kill)),
-    /// which ends the root with the rest. The root is waited for through this handle when the tree's record says
-    /// it ended ([`Tree::root_ended`](crate::containment::Tree::root_ended)), unless its exit was seen before the
+    /// which ends the root with the rest. The root is waited for through this handle when its exit is
+    /// certain ([`RootExit`](crate::containment::RootExit)), unless that exit was seen before the
     /// kill, or launchd adopted it during the sweep: that zombie is not this process's to wait on.
     #[cfg_attr(not(unix), allow(unused_variables, reason = "only a Unix skip words its call"))]
     fn sweep(
@@ -832,7 +835,7 @@ impl Child {
                     None => answer,
                 };
                 // Read after the sweep, which can be long: a root orphaned meanwhile is a zombie launchd holds.
-                let waited = need != KillNeed::Exited && self.tree.root_ended() && !self.root_is_unpinned();
+                let waited = need != KillNeed::Exited && self.proc.exit().is_certain() && !self.root_is_unpinned();
                 let wait = wait.in_group_of(self.proc.hold(self.pid()));
                 Swept::new(
                     op,

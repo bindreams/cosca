@@ -55,7 +55,7 @@ fn a_completed_kill_that_did_not_reach_the_root_does_not_wait_for_it() {
 }
 
 /// A second `kill_tree` over a tree whose kill did not reach the root sends nothing and still does not
-/// wait for the root: the tree's record says no kill reached it.
+/// wait for the root: its record says no kill reached it.
 ///
 /// Mutant: a tree already killed is taken to have had its root ended, which is then waited for.
 #[skuld::test]
@@ -579,7 +579,7 @@ fn a_walk_with_no_root_records_the_root_ended_when_its_kill_made_the_exit_certai
             [Sig::Kill],
             "{row}: the root was killed through its handle"
         );
-        assert_eq!(child.tree.root_ended(), ended, "{row}: the root's record");
+        assert_eq!(child.proc.exit().is_certain(), ended, "{row}: the root's record");
     }
 }
 
@@ -612,7 +612,7 @@ fn a_skip_that_kills_the_root_alone_records_the_root_ended_when_its_kill_was_del
         _ = child.send_kill_tree();
 
         assert_eq!(root.signal_calls(), [Sig::Kill], "{row}: the root was killed alone");
-        assert_eq!(child.tree.root_ended(), ended, "{row}: the root's record");
+        assert_eq!(child.proc.exit().is_certain(), ended, "{row}: the root's record");
     }
 }
 
@@ -694,6 +694,81 @@ fn a_kill_that_made_no_walk_keeps_a_calls_list_unless_the_roots_own_kill_failed(
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+/// A kill ends a member that a graceful shutdown listed, and says nothing of the root itself. The shutdown's list then
+/// stands only where an earlier kill through the root's handle made the root's exit certain: else the root may run, and
+/// start others.
+///
+/// Mutant: the tree's kill settles without the root's record.
+#[skuld::test]
+fn a_kill_that_says_nothing_of_the_root_keeps_a_shutdowns_list_over_a_root_killed_before() {
+    use crate::containment::treewalk::{Sighting, WalkToken};
+    use crate::containment::{Call, KillTree};
+    use crate::identity::{Key, ProcessId};
+
+    type Outcome = fn() -> TreeKillOutcome;
+    let kills: &[(&str, Outcome)] = &[
+        ("a walk that could not read the root's exit flag", || {
+            TreeKillOutcome::ExitUnread(Error::Unassessable {
+                detail: "the root's exit flag could not be read".into(),
+                source: None,
+            })
+        }),
+        #[cfg(unix)]
+        ("a skip that sends the root nothing", || {
+            use crate::containment::{Refusal, Skip, Why};
+            TreeKillOutcome::Skipped(Skip {
+                action: format!("walk the process table from the root's pid (root pid {ABSENT_PID})"),
+                why: Why::MayNameAnother(Refusal::Unpinned(ABSENT_PID), None),
+                root_alone: false,
+                no_holder_reached: false,
+                holders: None,
+            })
+        }),
+    ];
+    let member = ProcessId::from_parts_for_test(8, Key::for_test(1));
+    let mut wrong = Vec::new();
+    for (kill, outcome) in kills {
+        for killed_before in [true, false] {
+            let sent = killed_before.then_some(Ok(Sent::Delivered));
+            let root = root_looking([]).signals(sent.into_iter().chain([Ok(Sent::Gone)]));
+            let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
+            let child = child_with(
+                &root,
+                fake.missing_the_root()
+                    .answering_kills([outcome(), TreeKillOutcome::NoRoot(ABSENT_PID, None)])
+                    .killing_again([member]),
+            );
+            let shutdown = WalkToken::new();
+            let listing = crate::test_child::over_fake::whole_listing(vec![member]);
+            child.tree.hold_walked(Sighting::Listing(listing), Some(&shutdown));
+            if killed_before {
+                child.proc.signal(Sig::Kill).expect("the kill was delivered");
+            }
+            let handle = child.proc.hold(child.pid());
+            let kill_of = |walk| {
+                let walk_follows = &|| false;
+                let killed = child
+                    .tree
+                    .kill(Some(&handle), Call { walk, walk_follows }, KillTree::SendOnly);
+                killed.answer
+            };
+
+            _ = kill_of(None);
+            let swept = kill_of(Some(&shutdown));
+
+            let as_stated = match &swept {
+                Ok(()) => killed_before,
+                Err(Error::Unassessable { .. }) => !killed_before,
+                Err(_) => false,
+            };
+            if !as_stated {
+                wrong.push((*kill, killed_before, swept));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 /// `kill_tree` over an elevation front the rule found exited, whose root kill the OS refuses (a root-owned
 /// zombie keeps its credentials), as `outcome` sends the kill to the root alone. The refusal is the exit's
 /// own: the root's record is written, and `kill_tree` does not look for the exit again, for the refusal or to wait.
@@ -714,7 +789,7 @@ fn kill_tree_over_an_exited_front_whose_kill_is_refused(containment: Containment
         [Sig::Kill],
         "the root was killed through its handle"
     );
-    assert!(child.tree.root_ended(), "the root's record");
+    assert!(child.proc.exit().is_certain(), "the root's record");
     assert_eq!(root.looks(), 0, "the exit the rule saw is not looked for again");
 }
 
@@ -780,7 +855,7 @@ fn a_tree_kill_of_a_front_the_rule_saw_exited_does_not_look_again_when_its_kill_
         matches!(&killed, Err(Error::Unassessable { detail, source: None }) if detail.contains("has exited")),
         "{killed:?}"
     );
-    assert!(child.tree.root_ended(), "the root's record");
+    assert!(child.proc.exit().is_certain(), "the root's record");
     assert_ne!(child.tree.state(), TreeStatus::Killed, "no walk vouches for the tree");
     drop(stdin);
 }
@@ -807,7 +882,7 @@ fn a_walk_not_made_over_a_front_the_rule_saw_exited_is_not_left_for_a_later_walk
     _ = child.send_kill_tree();
 
     assert_eq!(root.signal_calls(), [Sig::Kill], "the root's own kill");
-    assert!(child.tree.root_ended(), "the root's record");
+    assert!(child.proc.exit().is_certain(), "the root's record");
 }
 
 /// A skip leaves the root to its own kill, which is refused, and the look whether it has exited fails. The tree's

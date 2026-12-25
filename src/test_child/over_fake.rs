@@ -122,8 +122,6 @@ pub(crate) fn elevated_with(backend: crate::elevation::Backend, root: &FakeProce
 /// `child`, whose tree is `mechanism`'s.
 pub(crate) fn in_tree(mut child: Child, mechanism: Mechanism) -> Child {
     child.tree = Tree::contained(mechanism);
-    // The new tree is the one the root's handle writes to, as at a spawn.
-    child.proc.link_tree(child.tree.root_ended_record());
     child
 }
 

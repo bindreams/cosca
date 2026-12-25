@@ -1,4 +1,4 @@
-//! The tree's record that the root ended ([`Tree::root_ended`](crate::containment::Tree::root_ended)) is
+//! The record that the root's exit is certain ([`RootExit`](crate::containment::RootExit)) is
 //! written by the one send of the root's `SIGKILL`, the handle's own, so every caller that kills the root
 //! through the handle is covered: a root-only `kill`, a graceful shutdown's escalation, a kill sent
 //! through the handle by any other route. Each row drives a `Child` over a root of stated answers.
@@ -24,15 +24,15 @@ fn root_answering(sent: Result<Sent, std::io::Error>) -> FakeProcess {
 fn a_root_only_kill_that_was_delivered_records_that_the_root_ended() {
     let uncontained = root_answering(Ok(Sent::Delivered));
     let child = child_over(&uncontained);
-    assert!(!child.tree.root_ended(), "nothing has been sent yet");
+    assert!(!child.proc.exit().is_certain(), "nothing has been sent yet");
     child.kill().expect("the kill was delivered");
-    assert!(child.tree.root_ended(), "an uncontained child's root-only kill");
+    assert!(child.proc.exit().is_certain(), "an uncontained child's root-only kill");
 
     let contained = root_answering(Ok(Sent::Delivered));
     let (fake, _) = FakeContains::new(Containment::Session, false);
     let child = child_with(&contained, fake);
     child.kill().expect("the kill was delivered");
-    assert!(child.tree.root_ended(), "a contained child's root-only kill");
+    assert!(child.proc.exit().is_certain(), "a contained child's root-only kill");
 }
 
 /// A graceful shutdown that escalates to the kill records that the root ended: the kill is the handle's
@@ -49,7 +49,7 @@ fn a_graceful_shutdown_that_kills_the_root_records_that_it_ended() {
         .expect("the root exited after the kill");
 
     assert_eq!(root.signal_calls().last(), Some(&Sig::Kill), "the root was killed");
-    assert!(child.tree.root_ended());
+    assert!(child.proc.exit().is_certain());
 }
 
 /// The `kill_root_only` an escalation through the root's pidfd uses records the same way.
@@ -66,7 +66,7 @@ fn a_kill_through_kill_root_only_records_that_the_root_ended() {
         .kill_root_only(Some(&child.tree))
         .expect("the kill was delivered");
 
-    assert!(child.tree.root_ended());
+    assert!(child.proc.exit().is_certain());
 }
 
 /// Any send of `SIGKILL` through the handle that was delivered records it, whoever sends it.
@@ -79,7 +79,7 @@ fn a_kill_delivered_through_the_handle_records_that_the_root_ended() {
 
     child.proc.signal(Sig::Kill).expect("the kill was delivered");
 
-    assert!(child.tree.root_ended());
+    assert!(child.proc.exit().is_certain());
 }
 
 /// A kill the OS refused, or that found the root gone, sends nothing to it: it records nothing.
@@ -90,7 +90,7 @@ fn a_kill_that_was_refused_or_found_the_root_gone_records_nothing() {
     let refused = root_answering(Err(std::io::ErrorKind::PermissionDenied.into()));
     let child = child_over(&refused);
     child.proc.signal(Sig::Kill).expect_err("the kill was refused");
-    assert!(!child.tree.root_ended(), "a refused kill");
+    assert!(!child.proc.exit().is_certain(), "a refused kill");
 
     let gone = root_answering(Ok(Sent::Gone));
     let child = child_over(&gone);
@@ -98,7 +98,7 @@ fn a_kill_that_was_refused_or_found_the_root_gone_records_nothing() {
         .proc
         .signal(Sig::Kill)
         .expect("a root already gone is not an error");
-    assert!(!child.tree.root_ended(), "a root already gone");
+    assert!(!child.proc.exit().is_certain(), "a root already gone");
 }
 
 /// A cooperative signal ends nothing: delivered, it records nothing.
@@ -115,5 +115,5 @@ fn a_cooperative_signal_records_nothing() {
         .signal(Sig::Graceful(crate::Signal::Term))
         .expect("the signal was delivered");
 
-    assert!(!child.tree.root_ended());
+    assert!(!child.proc.exit().is_certain());
 }

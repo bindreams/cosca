@@ -589,7 +589,7 @@ async fn members_remain_still_reaps_an_already_exited_root(
         "the sweep must have consumed the forced-failure seam"
     );
     assert!(
-        child.inner.proc.exit_seen(),
+        child.inner.proc.exit_recorded(),
         "an already-exited root's exit must be seen even when the sweep fails"
     );
     // The forced sweep failure was a stub, so the TERM-ignoring descendant is still alive, and the

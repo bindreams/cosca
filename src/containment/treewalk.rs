@@ -1191,6 +1191,10 @@ impl Root for ByIdentity<'_> {
         self.id.pid()
     }
 
+    fn exit(&self) -> Option<&crate::containment::RootExit> {
+        None
+    }
+
     fn signal(&self, sig: Sig) -> Result<Sent, Error> {
         match open_by_identity(self.kernel, self.id)? {
             Some(os) => os.signal(sig),

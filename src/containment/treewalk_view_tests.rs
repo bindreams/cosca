@@ -838,7 +838,9 @@ fn a_complete_kill_after_one_that_met_a_process_unread_is_unassessable() {
         crate::test_support::stated_root::StatedRoot::with_state(root.pid(), || crate::signal::RootState::Unreaped);
     let tree = Tree::contained(Mechanism::Walk(super::Walker::over(root, HostKernel)));
 
-    let first = tree.settle(super::hard_kill(&kernel, root, &owner).outcome()).answer;
+    let first = tree
+        .settle(super::hard_kill(&kernel, root, &owner).outcome(), None)
+        .answer;
     assert_not_killed(first.map(drop), descendant.pid(), &["identity could not be read"]);
     let root = ProcessId::of(root.pid()).found().expect("the root runs on");
     let (report, wait) = super::hard_kill(&HostKernel, root, &super::ByIdentity::new(&HostKernel, root)).split();
@@ -847,7 +849,7 @@ fn a_complete_kill_after_one_that_met_a_process_unread_is_unassessable() {
         "premise: the later walk is complete: {report:?}"
     );
 
-    let later = tree.settle(report.outcome).answer;
+    let later = tree.settle(report.outcome, None).answer;
 
     assert!(matches!(later, Err(Error::Unassessable { .. })), "{later:?}");
     wait.wait(None).expect("the kill reached the descendant");
@@ -879,7 +881,7 @@ fn a_held_member_the_kills_walk_could_not_open_is_one_process_of_the_answer() {
             None,
         );
 
-        let settled = tree.settle(super::hard_kill(&kernel, root, &owner).outcome());
+        let settled = tree.settle(super::hard_kill(&kernel, root, &owner).outcome(), None);
 
         let answer = settled.answer.expect_err("what the walk met was never looked below");
         if opens_again {

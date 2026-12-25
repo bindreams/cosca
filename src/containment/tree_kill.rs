@@ -330,7 +330,7 @@ impl RootReach {
 
 /// What a [`KillWait`] does about the root, which its owner holds.
 enum RootEnd<'a> {
-    /// It is not waited for here, whether or not the mechanism's kill reached it: the tree records the reach
+    /// It is not waited for here, whether or not the mechanism's kill reached it: the root's handle has the record
     /// ([`Tree::kill`](crate::containment::Tree::kill)), and a caller that holds its owner's handle waits
     /// through it for one that was reached ([`with_root`](KillWait::with_root)).
     NotWaited(RootReach),

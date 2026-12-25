@@ -200,8 +200,8 @@ impl Child {
     }
 
     /// The first half of [`tear_down`](Self::tear_down), which never blocks. A contained child's one kill
-    /// is its tree's ([`Tree::kill`](crate::containment::Tree::kill)); the root is then reaped if the
-    /// tree's record says it ended ([`Tree::root_ended`](crate::containment::Tree::root_ended)), and
+    /// is its tree's ([`Tree::kill`](crate::containment::Tree::kill)); the root is then reaped if its
+    /// exit is certain ([`RootExit`](crate::containment::RootExit)), and
     /// looked at once, never waited for, if not. On Windows a root in a job whose kill failed is not
     /// looked at: it counts as killed, since the job's close ends it. An uncontained root's one kill is
     /// its own handle's. An unreaped root stays a zombie, pinning its number, until its teardown
@@ -240,7 +240,7 @@ impl Child {
                 tree: Some(killed.answer),
                 unwalked: killed.unwalked,
             };
-            if self.tree.root_ended() {
+            if self.proc.exit().is_certain() {
                 let subject = self.proc.teardown_subject();
                 let wait = self
                     .proc
@@ -384,7 +384,7 @@ impl Child {
             ended(ChildFate::Gone);
             return BeginOutcome::Done(parts.finish(self, TeardownOutcome::collected(ChildFate::Gone)));
         }
-        if self.tree.root_ended() {
+        if self.proc.exit().is_certain() {
             // The wait's fate is an end, whatever it answers.
             ended(ChildFate::Killed);
             return self.begin_reap(parts);

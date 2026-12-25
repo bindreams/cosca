@@ -2,8 +2,8 @@
 
 use std::collections::hash_map::{Entry, HashMap};
 
-use crate::containment::dispatch::RootEnded;
 use crate::containment::tree_kill::{Earlier, Listed, Placing, Unnamed, Unobservable};
+use crate::containment::RootExit;
 use crate::identity::ProcessId;
 
 /// What a later waiting kill of the tree answers for besides the drain edge, whatever that edge proves: the edge can say
@@ -24,7 +24,7 @@ struct Remainder {
     recorded: u64,
     /// What no later call can look for, in the order met. Never taken out.
     unobservable: Vec<Unobservable>,
-    /// A kill that landed left the root to place. Only the record that the root ended settles it
+    /// A kill that landed left the root to place. Only the record that its exit is certain settles it
     /// ([`root_unplaced`](Self::root_unplaced)).
     root: bool,
 }
@@ -72,9 +72,9 @@ impl Remainder {
         })
     }
 
-    /// Whether the root is to be placed: one recorded in `ended` is settled.
-    fn root_unplaced(&self, ended: &RootEnded) -> bool {
-        self.root && !ended.is_recorded()
+    /// Whether the root is to be placed: one whose exit is certain by its record, `exit`, is settled.
+    fn root_unplaced(&self, exit: Option<&RootExit>) -> bool {
+        self.root && !exit.is_some_and(RootExit::is_certain)
     }
 
     /// Whether no kill left anything it could not observe.
@@ -130,14 +130,15 @@ impl KillRemainder {
     }
 
     /// [`Remainder::root_unplaced`], under the lock.
-    pub(crate) fn root_unplaced(&self, ended: &RootEnded) -> bool {
-        self.lock().root_unplaced(ended)
+    pub(crate) fn root_unplaced(&self, exit: Option<&RootExit>) -> bool {
+        self.lock().root_unplaced(exit)
     }
 
     /// Records where a later call found the members of [`unplaced`](Self::unplaced), and answers what the call is left
     /// with. One that another call took out, or showed reached, meanwhile stays as that call left it, and is no failure
-    /// of this call, though it could not place it. The caller has recorded the root as ended, if `placing` says so.
-    pub(crate) fn placed(&self, placing: Placing, root_ended: &RootEnded) -> Earlier {
+    /// of this call, though it could not place it. If `placing` says that the root does not run, the caller has
+    /// recorded it in `exit`.
+    pub(crate) fn placed(&self, placing: Placing, exit: Option<&RootExit>) -> Earlier {
         let mut held = self.lock();
         for member in &placing.reached {
             if let Some((_, standing)) = held.members.get_mut(member) {
@@ -145,7 +146,7 @@ impl KillRemainder {
             }
         }
         let root = placing.root.and_then(Result::err);
-        let root = root.filter(|_| held.root_unplaced(root_ended));
+        let root = root.filter(|_| held.root_unplaced(exit));
         let members = placing.unplaced.into_iter();
         let members = members.filter(|unplaced| held.is_unplaced(unplaced.member.id));
         Earlier {

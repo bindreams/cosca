@@ -718,7 +718,7 @@ impl OwnedChild {
                     disposition,
                 );
                 // The exit is recorded for good: asking again answers it, and blocks on nothing.
-                if self.exit_seen() {
+                if self.exit_recorded() {
                     let settlement = Settlement::new(self.wait(None), wait.pending.reached);
                     return BeginOutcome::Done(wait.outcome(self, &settlement));
                 }

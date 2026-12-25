@@ -409,7 +409,7 @@ pub(crate) use call::{SkipCall, SkippedKill};
 mod call {
     use super::{Skip, Why};
     use crate::containment::dispatch::{Keeping, KillReport, SettleOutcome, Settled, TreeKillOutcome};
-    use crate::containment::Tree;
+    use crate::containment::{RootExit, Tree};
     use crate::error::Error;
     use crate::signal::{Sent, Sig};
     use std::sync::Arc;
@@ -466,17 +466,19 @@ mod call {
         /// [`Tree::settle`], the only writer of it, and a `Graceful` never. Nothing was sent by the
         /// root's number, and what names the tree by identity (a macOS fd marker's holders) was signalled
         /// by the mechanism. `root`: the signal to the root through its handle, if the caller sent one
-        /// ([`Skip::root_alone`], [`Skip::root_pinned`]). Logs nothing.
+        /// ([`Skip::root_alone`], [`Skip::root_pinned`]). `exit`: the root's record, which only a `Kill`'s
+        /// settlement reads. Logs nothing.
         pub(crate) fn settle(
             tree: &Tree,
             signal: Sig,
             mut skip: Skip,
             root: Option<Result<Sent, Error>>,
+            exit: Option<&RootExit>,
         ) -> (Settled<Result<(), Error>>, SkippedKill) {
             let swept = skip.holders.is_some();
             let went = SkipCall::went(signal, &skip.holders, skip.no_holder_reached, &root);
             let root_ended = matches!(root, Some(Ok(_)));
-            let (settled, over_killed) = SkipCall::settle_skip(tree, signal, skip.holders.take(), root_ended);
+            let (settled, over_killed) = SkipCall::settle_skip(tree, signal, skip.holders.take(), root_ended, exit);
             let skipped = SkippedKill {
                 skip,
                 swept,
@@ -508,7 +510,7 @@ mod call {
             skip: Skip,
             root: Option<Result<Sent, Error>>,
         ) -> Settled<Result<(), Error>> {
-            let (Settled { answer, killed_again }, skipped) = SkippedKill::settle(tree, self.signal, skip, root);
+            let (Settled { answer, killed_again }, skipped) = SkippedKill::settle(tree, self.signal, skip, root, None);
             Settled {
                 answer: self.word(answer, skipped),
                 killed_again,
@@ -606,11 +608,12 @@ mod call {
             signal: Sig,
             holders: Option<Result<(), Error>>,
             root_ended: bool,
+            exit: Option<&RootExit>,
         ) -> (Settled<Result<(), Error>>, bool) {
             match signal {
                 Sig::Kill => {
                     let report = KillReport::from(TreeKillOutcome::SkippedHolders(holders)).root_ended(root_ended);
-                    let Settled { answer, killed_again } = tree.settle(report);
+                    let Settled { answer, killed_again } = tree.settle(report, exit);
                     let over_killed = matches!(answer, Ok(SettleOutcome::Skipped { over_killed: true }));
                     (
                         Settled {

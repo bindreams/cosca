@@ -463,7 +463,7 @@ fn wait_tree_over_a_leaf_is_refused_whether_or_not_the_roots_exit_is_reported() 
         let mut inner = child_over(&root(reported));
         inner.tree = Tree::contained(Mechanism::Cgroup(CgroupLeaf::for_test_at(leaf.leaf.clone())));
         // The drain then reads nothing of the root's place, which a fake has none of.
-        inner.tree.drained(true);
+        inner.proc.exit().record_certain();
         let child = Child { inner };
         // Dropped before the child, also when an assertion fails.
         let _emptied = Emptied(&leaf);
@@ -514,7 +514,7 @@ fn send_signal_to_a_freezing_tree_asks_for_the_time_driver_by_the_calls_duration
     let leaf = FakeLeaf::new("cosca-send-signal-drivers", false);
     let mut inner = child_over(&root(true));
     inner.tree = Tree::contained(Mechanism::Cgroup(CgroupLeaf::for_test_at(leaf.leaf.clone())));
-    inner.tree.drained(true);
+    inner.proc.exit().record_certain();
     let walk = WalkToken::new();
     for (grace, timeout, asks) in rows {
         let case = format!("grace: {grace:?}, timeout: {timeout:?}");
