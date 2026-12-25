@@ -365,7 +365,7 @@ fn drop_kills_and_reaps_the_child() {
     cmd.stdout(crate::Stdio::null()).expect("set stdout null");
     let (stdin, writer) = crate::test_child::held_writer_stdin();
     cmd.stdin(stdin).expect("set stdin");
-    let teardown = crate::child::spawn::fault::release_at_drop_kill(writer);
+    let teardown = crate::child::spawn::fault::release_between_kill_and_wait(writer);
     let child = cmd.spawn().expect("spawn");
     let id = child.id().expect(crate::test_child::IDENTITY_READ);
     assert_eq!(
@@ -401,7 +401,7 @@ fn drop_kills_a_tree_contained_by(
     // Containment was established, so a tree that survives the drop is a missing kill and not a
     // missing mechanism.
     assert_eq!(child.containment(), expected);
-    let teardown = crate::child::spawn::fault::release_at_drop_kill(stdin);
+    let teardown = crate::child::spawn::fault::release_between_kill_and_wait(stdin);
 
     drop(child);
 

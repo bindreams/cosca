@@ -18,7 +18,7 @@ fn a_seccomp_refused_openat2_makes_a_treewalk_drop_kill_the_root_and_warn_of_orp
                 .spawn(|| {
                     let (child, stdin) = crate::test_child::held_treewalk_blocker();
                     assert_eq!(child.containment(), crate::containment::Containment::TreeWalk);
-                    let blocker = crate::child::spawn::fault::release_at_drop_kill(stdin);
+                    let blocker = crate::child::spawn::fault::release_between_kill_and_wait(stdin);
                     let id = child.id().expect(crate::test_child::IDENTITY_READ);
                     deny_openat2_on_this_thread(errno);
                     let mark = crate::log_capture::mark();

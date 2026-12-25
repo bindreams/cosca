@@ -611,19 +611,19 @@ fn child_graceful_ops_report_success_for_a_child_that_shares_no_console() {
 }
 
 /// Dropping a `Child` with a Job Object tree kills the grandchild as well as the root. Both
-/// sockets are released once the drop's root kill returned, so a drop that sent nothing lets each
-/// member leave on its own with 0, which the code assertions reject, instead of hanging the drop's
-/// reap of the root. A drop whose job kill ended the root first never reaches that release.
+/// sockets are released between the job's kill and the drop's wait for the root, so a kill that sent
+/// nothing lets each member leave on its own with 0, which the code assertions reject, instead of
+/// hanging that wait.
 #[skuld::test]
 fn drop_kills_a_job_object_tree() {
     let (child, root_sock, grand) = spawn_tree(Handler::Default, Handler::Default, crate::ContainMode::Strongest);
     assert_eq!(child.containment(), Containment::JobObject);
     let Grandchild { sock, exit, .. } = grand;
-    let teardown = crate::child::spawn::fault::release_at_drop_kill((root_sock, sock));
+    let teardown = crate::child::spawn::fault::release_between_kill_and_wait((root_sock, sock));
 
     drop(child);
 
-    teardown.assert_reaps_killed();
+    teardown.assert_killed();
     assert_eq!(exit.wait_for_exit_code(), 1, "the drop must kill the grandchild");
 }
 
