@@ -1,6 +1,6 @@
 //! Test-only helper spawned by the crate's integration tests. std-only, with
 //! exceptions that use the `cosca` crate: the `report-nested-kill-tree` mode, to exercise
-//! the real nested-member `kill_tree` path, `spawn-dump-env-block` and `spawn-with-null-std`, to
+//! the real nested-member `kill_tree` path, the `nested-chain*` modes, `spawn-dump-env-block` and `spawn-with-null-std`, to
 //! see what a Windows child is handed, the frozen-spawn modes of `frozen.rs`, and the measurement
 //! modes (`handles-probe`, `std-loads`, `std-loads-dup`). Behavior is selected by [`TESTBIN_MODE_ENV`]
 //! when set, else by argv[1]; the variable keeps the mode when a test shifts argv (`dump-argv`).
@@ -87,6 +87,12 @@ mod new_console;
 #[cfg(windows)]
 #[path = "frozen.rs"]
 mod frozen;
+
+#[path = "mode_command.rs"]
+mod mode_command;
+
+#[path = "nested_chain.rs"]
+mod nested_chain;
 
 #[cfg(windows)]
 #[path = "env_block.rs"]
@@ -1211,6 +1217,8 @@ fn main() {
             f.write_all(token.as_bytes()).unwrap();
             f.flush().unwrap();
         }
+        "nested-chain" => nested_chain::root(&args[2], &args[3], &args[4]),
+        "nested-chain-middle" => nested_chain::middle(&args[2], &args[3], &args[4]),
         "report-nested-kill-tree" => {
             // This process is itself spawned CONTAINED (so NESTED_ENV is set). A crate
             // spawn here is a nested member (Tree::Delegated), whose kill_tree() must

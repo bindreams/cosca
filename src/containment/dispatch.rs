@@ -1856,12 +1856,11 @@ pub(crate) enum MarkerOp {
 /// What a spawn of `req` does to the nesting marker, for an inherited environment that carries it
 /// or not (`marker_present`).
 ///
-/// A contained root's child has the marker exactly when the root marks, so an opaque nested `Session`
-/// removes the inherited one. Any other spawn leaves it alone. A nested spawn whose env ops drop the
-/// marker (`env_clear`, `env_remove`) passes none to its child, whose contained spawns are then roots,
-/// outside the ancestor's teardown.
+/// A contained spawn's child, root or nested, has the marker exactly when the spawn marks, whatever its env
+/// ops do. An uncontained spawn leaves the marker alone: one whose env ops drop it (`env_clear`,
+/// `env_remove`) passes none on, and the contained spawns below it are roots.
 pub(crate) fn child_marker_op(req: &ContainRequest, marker_present: bool) -> MarkerOp {
-    if req.mode.is_none() || !is_root_spawn(marker_present, req.mode) {
+    if req.mode.is_none() {
         return MarkerOp::Keep;
     }
     match req.nesting {

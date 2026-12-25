@@ -544,14 +544,12 @@ pub fn escape_report_field(value: &str) -> String {
 
 /// Read the one report line a testbin mode writes before it blocks. Panics if the report is lost, as when
 /// the writer panics after connecting.
-#[cfg(windows)]
 pub fn read_report_line(sock: &TcpStream) -> String {
     try_read_report_line(sock).expect("read report line")
 }
 
 /// [`read_report_line`] that returns its failure instead of panicking. A connection that ends before the line's
 /// `\n` is [`UnexpectedEof`](std::io::ErrorKind::UnexpectedEof).
-#[cfg(windows)]
 pub fn try_read_report_line(sock: &TcpStream) -> std::io::Result<String> {
     use std::io::BufRead;
     let mut reader = std::io::BufReader::new(sock.try_clone().expect("clone report socket"));

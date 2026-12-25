@@ -343,15 +343,13 @@ fn a_nested_windows_spawn_is_never_a_root() {
     }
 }
 
-/// A unix spawn sets the nesting marker exactly when it is contained, a root and marks. An opaque root
-/// removes an inherited one; every other spawn leaves it alone.
+/// A contained spawn that marks sets the nesting marker, root or nested; an opaque one removes an inherited
+/// marker. An uncontained spawn leaves it alone, whatever its nesting.
 ///
-/// Mutants: an uncontained spawn marks; a nested non-`Session` spawn marks; a nested `Session` spawn
-/// does not; an opaque request marks; an opaque nested `Session` keeps the inherited marker; a nested
-/// spawn removes it; the marking or removing depends on `Session` for a root that inherited no marker.
-#[cfg(unix)]
+/// Mutants: an uncontained spawn marks or removes; a nested spawn that marks keeps what its calls left; an
+/// opaque one only sets none, and keeps the inherited marker; any of these depends on the mode.
 #[skuld::test]
-fn a_unix_child_gets_the_marker_when_contained_root_and_marking() {
+fn a_contained_child_has_the_marker_exactly_when_the_spawn_marks() {
     use crate::containment::{child_marker_op, ContainMode, ContainRequest, MarkerOp, Nesting};
 
     let strongest = Some(ContainMode::Strongest);
@@ -361,11 +359,12 @@ fn a_unix_child_gets_the_marker_when_contained_root_and_marking() {
         (strongest, Nesting::Mark, false, MarkerOp::Set),
         (None, Nesting::Mark, false, MarkerOp::Keep),
         (None, Nesting::Mark, true, MarkerOp::Keep),
-        (strongest, Nesting::Mark, true, MarkerOp::Keep),
+        (None, Nesting::Opaque, true, MarkerOp::Keep),
+        (strongest, Nesting::Mark, true, MarkerOp::Set),
         (session, Nesting::Mark, false, MarkerOp::Set),
         (session, Nesting::Mark, true, MarkerOp::Set),
         (strongest, Nesting::Opaque, false, MarkerOp::Keep),
-        (strongest, Nesting::Opaque, true, MarkerOp::Keep),
+        (strongest, Nesting::Opaque, true, MarkerOp::Remove),
         (session, Nesting::Opaque, false, MarkerOp::Keep),
         (session, Nesting::Opaque, true, MarkerOp::Remove),
     ];

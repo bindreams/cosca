@@ -139,14 +139,17 @@ fn a_child_gets_every_entry_its_command_does_not_name() {
 }
 
 /// The calls apply in the order they were made, then the marker: `env_clear` drops what was inherited and
-/// set before it, and a contained root's marker survives it. An opaque root's child loses an inherited one.
+/// set before it, and the marker of a contained spawn, root or nested, survives it. The child of an opaque
+/// one loses an inherited marker. An uncontained spawn's child has what the calls leave.
 ///
-/// Mutants: the marker is set before the calls; `Clear` is ignored; an opaque root keeps the marker.
+/// Mutants: the marker is set before the calls; `Clear` is ignored; an opaque spawn keeps the marker; a
+/// nested one that marks leaves it cleared; an uncontained one sets it again.
 #[skuld::test]
 fn the_calls_apply_in_order_and_then_the_marker() {
-    let session = |nesting| {
-        let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
-        cmd.contain_with(crate::ContainMode::Session).nesting(nesting);
+    let uncontained = || crate::test_child::command(crate::test_child::Console::Hidden);
+    let contained = |mode, nesting| {
+        let mut cmd = uncontained();
+        cmd.contain_with(mode).nesting(nesting);
         cmd
     };
     let entries = |cmd: &crate::Command, inherited: Env| {
@@ -158,7 +161,7 @@ fn the_calls_apply_in_order_and_then_the_marker() {
             .collect();
         (env.join(" "), marker_present)
     };
-    let mut cleared = session(Nesting::Mark);
+    let mut cleared = contained(crate::ContainMode::Session, Nesting::Mark);
     cleared
         .env("B", "1")
         .env_clear()
@@ -169,11 +172,22 @@ fn the_calls_apply_in_order_and_then_the_marker() {
         entries(&cleared, env_of([("I", "1")])),
         ("A=3 __COSCA_GROUP_ROOT=1".to_owned(), false)
     );
-    assert_eq!(
-        entries(
-            &session(Nesting::Opaque),
-            env_of([("Z", "1"), (NESTED_ENV, "1"), ("A", "2")])
-        ),
-        ("Z=1 A=2".to_owned(), true)
-    );
+    let nested = || env_of([("Z", "1"), (NESTED_ENV, "1"), ("A", "2")]);
+    for mode in [crate::ContainMode::Session, crate::ContainMode::Strongest] {
+        assert_eq!(
+            entries(&contained(mode, Nesting::Opaque), nested()),
+            ("Z=1 A=2".to_owned(), true),
+            "{mode:?}"
+        );
+        let mut cleared = contained(mode, Nesting::Mark);
+        cleared.env_clear().env("B", "1");
+        assert_eq!(
+            entries(&cleared, nested()),
+            ("B=1 __COSCA_GROUP_ROOT=1".to_owned(), true),
+            "{mode:?}"
+        );
+    }
+    let mut cleared = uncontained();
+    cleared.env_clear().env("B", "1");
+    assert_eq!(entries(&cleared, nested()), ("B=1".to_owned(), true));
 }
