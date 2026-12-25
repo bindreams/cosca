@@ -255,8 +255,14 @@ impl<'a> FakeKernel<'a> {
 
     /// The next registration `what` is refused with `errno` (a pid past `P_REF_DEAD` answers `ESRCH`).
     pub(crate) fn on_subscribe_refused(self, what: Subscription, errno: i32) -> Self {
-        self.subscribes.push(what, Err(errno));
+        self.state_subscribe_refused(what, errno);
         self
+    }
+
+    /// [`on_subscribe_refused`](Self::on_subscribe_refused) after the kernel is shared; see
+    /// [`state_unique_info`](Self::state_unique_info).
+    pub(crate) fn state_subscribe_refused(&self, what: Subscription, errno: i32) {
+        self.subscribes.push(what, Err(errno));
     }
 
     /// The next pid listing answers `answer`: the pids, or the errno it fails with. One row answers one

@@ -3,7 +3,7 @@
 //! that against a rewrite of its signal path.
 
 use crate::test_child::pid_reuse::{in_fresh_pid_ns, reap_behind_and_reuse, sigusr1_and_wait};
-use crate::test_child::reaped_elsewhere::assert_one_reaped_elsewhere_warn;
+use crate::test_child::reaped_elsewhere::{assert_says_the_group_was_skipped, REAPED_ELSEWHERE};
 use crate::test_child::Console;
 use crate::test_groups::{namespaces, pidfd_group_signal};
 
@@ -129,7 +129,7 @@ fn spawn_group_blocker() -> (crate::Child, crate::PipeWriter) {
 }
 
 /// A root reaped behind its handle's back, its pid reused: `kill_tree` sends no `killpg` by the
-/// number and answers `Unassessable`, with one `warn` naming the group.
+/// number and answers `Unassessable`, whose `detail` names the group.
 ///
 /// Mutant: `killpg` sent.
 fn kill_tree_after_a_foreign_reap_and_reuse_body() {
@@ -145,13 +145,12 @@ fn kill_tree_after_a_foreign_reap_and_reuse_body() {
         .kill_tree()
         .expect_err("a group whose root was reaped elsewhere is not assessable");
 
-    assert!(matches!(err, crate::error::Error::Unassessable { .. }), "{err:?}");
     assert_eq!(
         recorder.killed(),
         Vec::<i32>::new(),
         "no killpg by a reaped root's number"
     );
-    assert_one_reaped_elsewhere_warn(mark, pid);
+    assert_says_the_group_was_skipped(&err, mark, REAPED_ELSEWHERE, pid);
     assert_eq!(
         sigusr1_and_wait(reuser),
         Some(libc::SIGUSR1),
@@ -180,16 +179,13 @@ fn terminate_tree_after_a_foreign_reap_and_reuse_body() {
         .terminate_tree()
         .expect_err("a group whose root was reaped elsewhere is not assessable");
 
-    assert!(
-        matches!(err.error(), crate::error::Error::Unassessable { .. }),
-        "{err:?}"
-    );
+    let err = err.error();
     assert_eq!(
         recorder.termed(),
         Vec::<i32>::new(),
         "no SIGTERM by a reaped root's number"
     );
-    assert_one_reaped_elsewhere_warn(mark, pid);
+    assert_says_the_group_was_skipped(err, mark, REAPED_ELSEWHERE, pid);
     assert_eq!(
         sigusr1_and_wait(reuser),
         Some(libc::SIGUSR1),
@@ -204,7 +200,7 @@ in_fresh_pid_ns!(
 );
 
 /// `graceful_shutdown_tree` of a root reaped behind its handle's back, its pid reused: neither the
-/// `SIGTERM` nor a kill goes out by the number, and the call ends at once with one `warn` naming
+/// `SIGTERM` nor a kill goes out by the number, and the call ends at once with an error that names
 /// the group.
 ///
 /// Mutant: a foreign reap answered as `Trusted`.
@@ -222,7 +218,6 @@ fn graceful_shutdown_tree_after_a_foreign_reap_and_reuse_body() {
         .graceful_shutdown_tree(std::time::Duration::ZERO)
         .expect_err("a group whose root was reaped elsewhere is not assessable");
 
-    assert!(matches!(err, crate::error::Error::Unassessable { .. }), "{err:?}");
     assert_eq!(
         termed.termed(),
         Vec::<i32>::new(),
@@ -233,7 +228,7 @@ fn graceful_shutdown_tree_after_a_foreign_reap_and_reuse_body() {
         Vec::<i32>::new(),
         "no killpg by a reaped root's number"
     );
-    assert_one_reaped_elsewhere_warn(mark, pid);
+    assert_says_the_group_was_skipped(&err, mark, REAPED_ELSEWHERE, pid);
     assert_eq!(
         sigusr1_and_wait(reuser),
         Some(libc::SIGUSR1),

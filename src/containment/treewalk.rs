@@ -360,7 +360,6 @@ impl Walk {
         };
         Err(first.with_peers_or_unassessable(
             || "the walk could not assess every candidate".to_owned(),
-            None,
             unassessed.map(|(_, why)| Arc::new(why)),
         ))
     }

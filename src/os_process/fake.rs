@@ -188,7 +188,7 @@ impl FakeProcess {
 
     /// Answer `may_fail` to [`OsChild::wait_may_fail`]. Without it, a fake over a real child answers
     /// that child's, and any other panics.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(not(target_os = "macos"), feature = "tokio"))]
     pub(crate) fn with_wait_may_fail(self, may_fail: bool) -> Self {
         self.script().wait_may_fail = Some(may_fail);
         self

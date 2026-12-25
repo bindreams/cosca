@@ -4,10 +4,10 @@ use crate::pipe::{ParentEnd, PipeReader, PipeWriter};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use crate::child::owned::teardown::{Disposition, Reach};
+use crate::child::owned::teardown::Reach;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::command::Command;
-use crate::containment::dispatch::{Swept, TeardownCaller};
+use crate::containment::dispatch::Swept;
 use crate::containment::treewalk::WalkToken;
 use crate::containment::{Call, Containment, KillTree, TreeKilledNow};
 #[cfg(unix)]
@@ -273,7 +273,7 @@ impl Child {
 
     /// Tears down a child whose spawn did not commit (a refused disarm, see
     /// [`commit_kill_on_drop`](Self::commit_kill_on_drop), or a failed password write) as a failed run's
-    /// is, whatever `kill_on_drop` says. `caller` leads the warn. Waits for a child the kill reached to be
+    /// is, whatever `kill_on_drop` says. `caller` leads the report. Waits for a child the kill reached to be
     /// reaped.
     pub(crate) fn tear_down_refused_commit(
         mut self,
@@ -573,11 +573,10 @@ impl Child {
     /// **A root reaped by something else.** A process group, and a macOS fd marker's group and
     /// walk, are named by the root's pid. If the root's own handle shows it was reaped by another
     /// reaper in the process, that pid may name another process: nothing is sent by it, and the call
-    /// returns [`Error::Unassessable`], with a `warn` naming what
-    /// it skipped, or the error of a failed marker holders' sweep (below), such as
-    /// [`Error::Containment`]. A root whose handle cannot say is
-    /// answered the same way, except that on Linux the root itself is still signalled through its
-    /// pidfd, which names it exactly, and the `warn` says so: `kill_tree` kills it,
+    /// returns [`Error::Unassessable`] naming what it skipped. If the marker holders' sweep failed
+    /// (below), it returns that sweep's error instead, such as [`Error::Containment`]. A root whose
+    /// handle cannot say is answered the same way, except that on Linux the root itself is still signalled through its
+    /// pidfd, which names it exactly, and the error says so: `kill_tree` kills it,
     /// [`terminate_tree`](Child::terminate_tree) sends it the `SIGTERM`, and
     /// [`graceful_shutdown_tree`](Child::graceful_shutdown_tree) sends the `SIGTERM`, then the kill if
     /// it is still running after the grace; on macOS it is answered as in the paragraph above. An fd
@@ -950,7 +949,7 @@ impl Child {
     /// that still has a member is signalled as usual through the root's pidfd, and the call is
     /// `Ok`. Otherwise the root is sent the `SIGTERM` through its pidfd, which names it exactly,
     /// nothing goes out by its number, and the call returns
-    /// [`Error::Unassessable`], with one `warn` saying so.
+    /// [`Error::Unassessable`], saying so.
     ///
     /// **`TreeWalk`: a root whose exit has begun** (reaped, a zombie, or still exiting), or whose exit
     /// flag cannot be read, and whose walk finds no member, is
@@ -1268,7 +1267,7 @@ impl Child {
 impl Drop for Child {
     fn drop(&mut self) {
         if self.kill_on_drop {
-            _ = self.tear_down(TeardownCaller::Drop, Disposition::Leave);
+            self.tear_down_dropped();
         }
     }
 }

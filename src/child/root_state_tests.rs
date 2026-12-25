@@ -32,8 +32,6 @@ fn state_after_own_wait_is_unreaped_without_a_warn() {
 /// Mutant: a root whose number names no process is taken for reaped.
 #[skuld::test]
 fn a_teardown_of_an_uncontained_root_whose_every_look_is_refused_is_unknown() {
-    use crate::child::owned::teardown::Disposition;
-    use crate::containment::dispatch::TeardownCaller;
     use crate::error::ChildFate;
     use crate::os_process::fake::ReapAnswer;
 
@@ -49,9 +47,7 @@ fn a_teardown_of_an_uncontained_root_whose_every_look_is_refused_is_unknown() {
     });
 
     let mark = crate::log_capture::mark();
-    let torn = child.tear_down(TeardownCaller::Drop, Disposition::Leave);
-    // Already torn down: `Drop` must not do it again.
-    child.kill_on_drop = false;
+    let torn = child.tear_down_dropped();
 
     fake.assert_peeks_exhausted();
     assert_eq!(torn.fate, ChildFate::Unknown);
@@ -176,15 +172,16 @@ mod linux {
         );
     }
 
-    /// The warn is labelled by the caller: a failed spawn's cleanup does not call itself a drop.
+    /// A failed spawn's cleanup of an unknown root has the handle's failure in the spawn's error, and warns
+    /// of nothing.
     ///
-    /// Mutants: the report hardcodes "Child::drop"; the cleanup leaves the handle armed, so its drop
-    /// warns "already reaped" about a `Child` the caller never received.
+    /// Mutants: the cleanup warns too; the cleanup leaves the handle armed, so its drop warns "already
+    /// reaped" about a `Child` the caller never received.
     ///
     /// Over a kernel without `PIDFD_SIGNAL_PROCESS_GROUP`, so the failed peek skips the group's kill
     /// and the root is killed alone through its handle; with the flag the recorder stops the only kill.
     #[skuld::test]
-    fn the_unknown_warn_names_its_caller() {
+    fn an_unknown_root_of_a_failed_spawn_is_in_its_error() {
         crate::log_capture::install();
         let _recorder = record_kill_group();
         let (mut child, writer) = session_blocker_over(None, crate::test_child::without_group_signal());
@@ -200,17 +197,17 @@ mod linux {
 
         fake.assert_peeks_exhausted();
         blocker.assert_killed();
-        // The cleanup's error and the Unknown warn report it; the handle it drops afterwards is
-        // disarmed and says nothing more.
-        let warns = warns_since(mark, "");
-        assert_eq!(warns.len(), 1, "{warns:?} ({err:?})");
-        assert!(warns[0].starts_with("finish_elevated:"), "{warns:?}");
+        // The handle the cleanup drops afterwards is disarmed and says nothing either.
+        assert_eq!(warns_since(mark, ""), Vec::<String>::new(), "the error says it");
+        let cleanup = crate::test_child::cleanup_of(&crate::error::Error::from(err));
+        let said = crate::error::said(&**cleanup.first());
+        assert!(said.contains("forced peek failure"), "{said}");
     }
 
-    /// The cleanup's records are worded from the read that stopped the tree's kill: the look saw the root
+    /// The cleanup's failure is of the read that stopped the tree's kill: the look saw the root
     /// unreaped, and the check right before the group's send could not say.
     ///
-    /// Mutant: the note is worded from the look, which trusts the number.
+    /// Mutant: the skip is taken from the look, which trusts the number.
     #[skuld::test]
     fn a_cleanup_whose_check_before_the_send_fails_is_worded_from_the_check() {
         crate::log_capture::install();
@@ -229,12 +226,10 @@ mod linux {
 
         fake.assert_peeks_exhausted();
         blocker.assert_killed();
-        let warns = warns_since(mark, "");
-        assert_eq!(warns.len(), 1, "{warns:?} ({err:?})");
-        assert!(
-            warns[0].starts_with("finish_elevated: RootState::Unknown") && warns[0].contains("forced peek failure"),
-            "{warns:?}"
-        );
+        assert_eq!(warns_since(mark, ""), Vec::<String>::new(), "the error says it");
+        let cleanup = crate::test_child::cleanup_of(&crate::error::Error::from(err));
+        let said = crate::error::said(&**cleanup.first());
+        assert!(said.contains("forced peek failure"), "{said}");
     }
 
     /// An unknown root behind a live elevation front the drop leaves running is one event, so one
@@ -521,7 +516,7 @@ mod macos {
     /// that skip left undone.
     ///
     /// Mutants: `finish_elevated` signals and waits on the root regardless; the skip is not in the
-    /// cleanup.
+    /// cleanup; it is warned of beside the error; the `detail` does not say that the root was left alone.
     #[skuld::test]
     fn finish_elevated_leaves_an_orphaned_root_alone() {
         crate::log_capture::install();
@@ -538,15 +533,23 @@ mod macos {
                 .expect_err("the spawn fails"),
         );
         let cleanup = crate::test_child::cleanup_of(&err);
+        let detail = crate::test_child::detail_of(&err);
         let (_, fate) = crate::child::spawn::failure::expect_may_have_started_with(err);
         drop(writer);
 
+        assert!(
+            detail.contains(&format!("child {pid} is not pinned by this process"))
+                && detail.contains("neither signalled nor waited on"),
+            "{detail}"
+        );
         fake.assert_peeks_exhausted();
         assert_eq!(sends.via(Via::Handle), vec![]);
         assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
         assert!(
             matches!(&**cleanup.first(), crate::error::Error::Unassessable { detail, .. }
-                if detail.contains("did not walk") && detail.contains(&format!("root pid {pid}"))),
+                if detail.contains("did not walk")
+                    && detail.contains(&format!("root pid {pid}"))
+                    && detail.contains("launchd")),
             "{cleanup:?}"
         );
         assert_eq!(
@@ -554,8 +557,6 @@ mod macos {
             crate::error::ChildFate::Gone,
             "a launchd-held zombie, sent nothing, is gone"
         );
-        let warns = warns_since(mark, "");
-        assert_eq!(warns.len(), 1, "{warns:?}");
-        assert!(warns[0].contains("launchd"), "{warns:?}");
+        assert_eq!(warns_since(mark, ""), Vec::<String>::new(), "the error says it");
     }
 }

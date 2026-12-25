@@ -310,8 +310,8 @@ impl SuspendedChild {
     /// the child was killed right before it, which then shows in [`Child::wait`].
     ///
     /// `unreaped` is `None`, unless the job's kill ended the child but the wait for its exit failed (Windows, the
-    /// disarm refusal): then it is `Some`, uncollected. A child whose kill is refused and that still runs is left and
-    /// warned, with `fate` `Running`, since its initial thread may stay frozen and waiting for it could block for ever.
+    /// disarm refusal): then it is `Some`, uncollected. A child whose kill is refused and that still runs is left,
+    /// with `fate` `Running`, since its initial thread may stay frozen and waiting for it could block for ever.
     /// A refused job kill (Windows) does not leave it running: the job's close ends it, with `fate` `Killed`.
     pub fn resume(self) -> Result<Child, Error> {
         let SuspendedChild {
@@ -354,7 +354,7 @@ pub(crate) enum ResumeFailure {
 }
 
 impl ResumeFailure {
-    /// Who tears the child down after this failure, leading the teardown's one warn.
+    /// Who tears the child down after this failure, leading the teardown's report.
     pub(crate) fn teardown_caller(&self) -> TeardownCaller {
         match self {
             ResumeFailure::NotStarted(_) => TeardownCaller::NotStartedResume,
@@ -376,8 +376,8 @@ pub(crate) fn exec_outcome(waited: Result<Result<(), Error>, Error>) -> Result<(
 /// The error of a resume of the child `pid` that failed as `failure` says, after the child was torn
 /// down by [`teardown_caller`](ResumeFailure::teardown_caller) as `torn_down` says (`Err`: the
 /// teardown did not run). A failed release or wait is [`failed_after_teardown`]'s error. A program
-/// that did not start is its bare cause, as a spawn's not-started failure is. The teardown's own
-/// warn said what it did; a teardown that did not run is warned here, with the cause.
+/// that did not start is its bare cause, as a spawn's not-started failure is, with no place for the
+/// teardown: its report is warned of here, and so is a teardown that did not run, with the cause.
 pub(crate) fn resume_failed(
     failure: ResumeFailure,
     pid: u32,
@@ -389,11 +389,16 @@ pub(crate) fn resume_failed(
         ResumeFailure::Wait(e) => e,
         ResumeFailure::NotStarted(cause) => {
             let fate = match torn_down {
-                Ok(Torn { fate, unreaped, .. }) => {
+                Ok(Torn {
+                    fate, unreaped, report, ..
+                }) => {
                     debug_assert!(
                         unreaped.is_none(),
                         "a resume tears its child down with Disposition::Leave, which hands nothing back"
                     );
+                    if let Some(report) = report {
+                        log::warn!("{report}");
+                    }
                     fate
                 }
                 Err(not_run) => {

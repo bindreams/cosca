@@ -36,10 +36,13 @@ fn every_in_child_step_takes_effect() {
     let (stdin_read, stdin_write) = std::io::pipe().expect("pipe");
     let (stdout_read, stdout_write) = std::io::pipe().expect("pipe");
     #[cfg(target_os = "linux")]
-    let mut leaf = {
+    let mut contained = {
         let leaf_path = dir.path().join("leaf");
         std::fs::create_dir(&leaf_path).expect("create the leaf");
-        crate::containment::cgroup::CgroupLeaf::for_test_at(leaf_path)
+        crate::containment::cgroup::test_support::prepared(
+            Some(crate::ContainMode::BestEffort),
+            Some(crate::containment::cgroup::CgroupLeaf::for_test_at(leaf_path)),
+        )
     };
     #[cfg(target_os = "linux")]
     let (mut procs_read, procs_write) = std::io::pipe().expect("pipe");
@@ -75,7 +78,7 @@ fn every_in_child_step_takes_effect() {
     steps.enter(std::ffi::CString::new(dir.path().as_os_str().as_bytes()).expect("no NUL"));
 
     #[cfg(target_os = "linux")]
-    let started = super::spawn_sh_placed(&script, steps, &mut leaf).expect("spawn");
+    let started = super::spawn_sh_contained(&script, steps, &mut contained).expect("spawn");
     #[cfg(target_os = "macos")]
     let started = super::spawn_sh(&script, steps).expect("spawn");
 
@@ -87,6 +90,7 @@ fn every_in_child_step_takes_effect() {
         procs_read.read_to_string(&mut written).expect("read the placement");
         assert_eq!(written, "0", "the placement step writes \"0\" to its cgroup.procs fd");
         // The spawn recorded the child's report on the leaf: a verdict of a placed child is `Ok`.
+        let leaf = contained.placement_leaf().expect("the spawn left the leaf in place");
         leaf.take_placement(crate::containment::ChildHandle {
             pid: started.pid,
             pidfd: started.owned.pidfd().expect("a pidfd box"),

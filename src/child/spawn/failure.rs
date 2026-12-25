@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use crate::child::drop_teardown::Torn;
+use crate::child::owned::teardown::HANDED_BACK;
 use crate::error::{ChildFate, Error, Failures};
 use crate::Unreaped;
 
@@ -185,25 +186,38 @@ impl SpawnFailure {
 
 /// The error of a run-to-completion helper (`output`, `status`, `read`) that failed after its spawn
 /// succeeded: the program may have started, and `torn` says what its teardown left of the child: its
-/// fate, the child itself if the teardown could not end it (handed back), and what failed in the
-/// teardown, which goes beside the cause. `behind_front` is whether the child is an elevation front.
+/// fate and what to say beyond it, the child itself if the teardown could not end it (handed back),
+/// and what failed in the teardown, which goes beside the cause. `behind_front` is whether the child is an elevation front.
 pub(crate) fn after_the_spawn(cause: Error, torn: Torn, behind_front: bool) -> Error {
     Error::from(failed_after_the_spawn(cause, torn, behind_front))
 }
 
 /// [`after_the_spawn`], as the [`SpawnFailure`] a spawn returns.
 pub(crate) fn failed_after_the_spawn(cause: Error, torn: Torn, behind_front: bool) -> SpawnFailure {
-    let Torn {
-        fate,
-        unreaped,
-        cleanup,
-    } = torn;
-    let failure = SpawnFailure::started(cause, fate, unreaped).with_cleanup(cleanup);
+    let failure = failed_after_steps(cause, None, torn);
     if behind_front {
         failure.behind_front()
     } else {
         failure
     }
+}
+
+/// The failure of a spawn for `cause`, after which the program may have started, its child torn down as
+/// `torn` says. `earlier` is what failed in the steps before that teardown (a kill of its tree), and goes
+/// first in the failure's `cleanup`.
+pub(crate) fn failed_after_steps(cause: Error, earlier: Option<Failures>, torn: Torn) -> SpawnFailure {
+    let Torn {
+        fate,
+        unreaped,
+        detail,
+        cleanup,
+        // Everything in it is in the failure.
+        report: _,
+    } = torn;
+    SpawnFailure::started(cause, fate, unreaped)
+        .with_detail(detail)
+        .with_cleanup(earlier)
+        .with_cleanup(cleanup)
 }
 
 /// [`failed_after_the_spawn`] for a `cause` that called for a teardown of the child, whose result is
@@ -213,15 +227,14 @@ pub(crate) fn failed_after_the_spawn(cause: Error, torn: Torn, behind_front: boo
 /// (`Running { id: None }` would say cosca left the child alone before its identity was read.)
 pub(crate) fn failed_after_teardown(cause: Error, behind_front: bool, torn_down: Result<Torn, Error>) -> SpawnFailure {
     let torn = torn_down.unwrap_or_else(|cancelled| Torn {
-        fate: ChildFate::Unknown,
-        unreaped: None,
         cleanup: Failures::collect([Arc::new(cancelled)]),
+        ..Torn::left(ChildFate::Unknown)
     });
     failed_after_the_spawn(cause, torn, behind_front)
 }
 
 /// The failure of a spawn whose attach failed with `cause` after its child was torn down as `torn`
-/// says, which `detail` and `attach_cleanup` add to (see [`Error::MayHaveStarted`]). `not_started`:
+/// says, which `attach_cleanup` adds to (see [`Error::MayHaveStarted`]). `not_started`:
 /// the attach says the program never ran.
 ///
 /// A not-started attach failure is always [`NotStartedWithChild`]: nothing is handed back, and the
@@ -232,27 +245,18 @@ pub(crate) fn failed_after_teardown(cause: Error, behind_front: bool, torn_down:
 pub(crate) fn failed_attach(
     not_started: bool,
     cause: Error,
-    detail: Option<String>,
     attach_cleanup: Option<Failures>,
     torn: Torn,
 ) -> SpawnFailure {
-    let Torn {
-        fate,
-        unreaped,
-        cleanup,
-    } = torn;
     if not_started {
         debug_assert!(
-            unreaped.is_none() && detail.is_none() && attach_cleanup.is_none() && cleanup.is_none(),
+            torn.unreaped.is_none() && torn.detail.is_none() && attach_cleanup.is_none() && torn.cleanup.is_none(),
             "a child that never ran has nothing to hand back, detail or clean up after the attach, and \
              its teardown's failures were said in the spawn's warn"
         );
-        return SpawnFailure::NotStartedWithChild { cause, fate };
+        return SpawnFailure::NotStartedWithChild { cause, fate: torn.fate };
     }
-    SpawnFailure::started(cause, fate, unreaped)
-        .with_detail(detail)
-        .with_cleanup(attach_cleanup)
-        .with_cleanup(cleanup)
+    failed_after_steps(cause, attach_cleanup, torn)
 }
 
 // Only the Unix tests take a `SpawnFailure` apart; the rest read the public `Error`.
@@ -366,8 +370,17 @@ pub(crate) fn expect_not_started(error: Error) -> Error {
 }
 
 impl From<SpawnFailure> for Error {
+    /// The error a call returns: a child in it is handed back.
     fn from(failure: SpawnFailure) -> Error {
-        match failure {
+        failure.into_error_placing(HANDED_BACK)
+    }
+}
+
+impl SpawnFailure {
+    /// This failure as an error. If it holds the child, its `detail`, which it then has, ends with `placed`, where
+    /// the child goes.
+    pub(crate) fn into_error_placing(self, placed: &str) -> Error {
+        match self {
             SpawnFailure::NotStarted(error) => {
                 debug_assert!(
                     !matches!(error, Error::MayHaveStarted { .. }),
@@ -405,6 +418,11 @@ impl From<SpawnFailure> for Error {
                     }),
                     "a child handed back is `Running` with its identity, `Unknown` or `Killed`, got {fate:?}"
                 );
+                debug_assert!(
+                    unreaped.is_none() || detail.is_some(),
+                    "a child handed back has no `detail` to say where it goes ({fate:?})"
+                );
+                let detail = detail.map(|said| if unreaped.is_some() { said + placed } else { said });
                 Error::MayHaveStarted {
                     fate,
                     wrapper_elevated,

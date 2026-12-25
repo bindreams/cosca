@@ -84,6 +84,7 @@ mod on_windows {
     use crate::Containment;
 
     const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_INVALID_HANDLE: u32 = 6;
 
     /// A windowless blocker that exits 0 once its stdin closes; `raw` routes it to the raw
     /// `CreateProcessW` backend by giving it an `executable()`.
@@ -934,6 +935,74 @@ mod on_windows {
         frozen.child.inner.tree = crate::containment::Tree::contained(crate::containment::Mechanism::Job(job));
         frozen.wanted_kill_on_drop = false;
         (frozen, writer)
+    }
+
+    /// Drops the `resume` of `frozen`, whose teardown on the pool finds its job's kill refused, unread at
+    /// `when`: exactly one warn is logged, on any thread. It names the child, its fate and the refusal, and
+    /// not `cause`, what the resume itself failed with.
+    fn expect_one_warn_of_a_dropped_resume(
+        frozen: crate::tokio::SuspendedChild,
+        when: crate::tokio::test_runtime::Unread,
+        cause: &str,
+    ) {
+        let pid = frozen.pid();
+        let mark = crate::log_capture::mark();
+        crate::tokio::test_runtime::drop_unread(when, || {
+            // Queued ahead of the teardown, on the pool's one thread. The fault is that thread's, so its
+            // guard is not dropped: the teardown spends it.
+            drop(::tokio::task::spawn_blocking(|| {
+                std::mem::forget(force_next(Step::JobKill, ERROR_INVALID_HANDLE));
+            }));
+            frozen.resume()
+        });
+
+        let warned = crate::log_capture::warns_on_any_thread_since(mark);
+        assert_eq!(warned.len(), 1, "{when:?}: {warned:?}");
+        for part in [
+            "after its future was dropped",
+            &format!("the job's close ends child {pid}"),
+            "TerminateJobObject",
+            &format!("(child {pid}: its child was killed, its exit not collected)"),
+        ] {
+            assert!(warned[0].contains(part), "{when:?}: no {part:?} in {:?}", warned[0]);
+        }
+        assert!(!warned[0].contains(cause), "{when:?}: {cause:?} in {:?}", warned[0]);
+    }
+
+    /// A resume that fails and whose future is dropped before it reads its teardown's answer: that a child
+    /// may be left, and why, is said once.
+    ///
+    /// Mutants: the teardown's answer is dropped without a word; the teardown warns of its own too; the
+    /// warn has no fate.
+    #[skuld::test]
+    fn the_teardown_of_a_failed_resume_whose_future_was_dropped_is_warned_of_once() {
+        use crate::tokio::test_runtime::Unread;
+        crate::log_capture::install();
+        let rt = crate::tokio::test_runtime::single_thread_pool_runtime();
+        for when in [Unread::BeforeTheTask, Unread::AfterTheTask] {
+            let mut cmd = blocker(false);
+            let _writer = hold_stdin(&mut cmd);
+            cmd.contain();
+            let frozen = rt.block_on(cmd.spawn_suspended()).expect("spawn suspended");
+            let _resume = force_next(Step::Resume, ERROR_ACCESS_DENIED);
+
+            expect_one_warn_of_a_dropped_resume(frozen, when, "could not resume the frozen child");
+        }
+    }
+
+    /// The same for a resume whose job refused the disarm.
+    ///
+    /// Mutants: as for the failed resume.
+    #[skuld::test]
+    fn the_teardown_of_a_refused_disarm_whose_future_was_dropped_is_warned_of_once() {
+        use crate::tokio::test_runtime::Unread;
+        crate::log_capture::install();
+        let rt = crate::tokio::test_runtime::single_thread_pool_runtime();
+        for when in [Unread::BeforeTheTask, Unread::AfterTheTask] {
+            let (frozen, _writer) = frozen_with_a_refusing_job(&rt);
+
+            expect_one_warn_of_a_dropped_resume(frozen, when, "SetInformationJobObject");
+        }
     }
 
     #[skuld::test]

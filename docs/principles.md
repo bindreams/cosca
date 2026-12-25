@@ -273,11 +273,10 @@ nothing of the group, so the root's state answers that check, as below 6.9. Belo
 path keeps its own rule. A tree call, a drop
 and the cleanup of an elevated spawn that cannot finish send by the group's number, checked against
 the root's state, and send nothing once that check fails. The
-cleanup of an abandoned spawn does the same while its child is unreaped, and sends the group of a
-reaped child nothing. The cleanup of a spawn that fails at its identity read sends the group
-nothing, whatever the root's state. These last two `warn` once that members of the root's process
-group may be left running. On macOS, which has no exact kill of a group, the cleanup of a group
-root whose spawn fails at its identity read warns the same; if the root is contained with an fd
+cleanup of an abandoned spawn and that of a spawn that fails at its identity read send the group
+nothing, whatever the root's state, and the errors of both say that members of the root's process
+group may be left running. On macOS, which has no exact kill of a group, the error of a group root
+whose spawn fails at its identity read says the same; if the root is contained with an fd
 marker, the marker's holders are killed first, by their own identities. A tree walk's root with no
 marker has its descendants killed first instead, by a walk from the unique id the child reported.
 On Linux a member's identity is told through a pidfd on every kernel (its inode on 6.9+), so a
@@ -378,6 +377,8 @@ Handled outcomes are logged by class:
 - A failed kill or signal that no returned error carries logs at least at `warn` and names the
   resource. A mechanism failure may log at `error`. The cooperative signal of a call dropped before it
   answered is the exception above.
+- A refused kill of a child that is then known to have ended, or that another kill reached, changes
+  nothing: `debug`.
 - A drop that leaves behind something the caller did not ask to keep logs at least at `warn` and
   names it. A deliberate `detach()` or `kill_on_drop(false)` is not such a leftover.
 

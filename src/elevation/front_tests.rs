@@ -181,7 +181,7 @@ fn a_live_front_outside_a_cgroup_is_closed_with_unkillable_naming_it() {
         let detail = refusal_detail(g);
         assert!(detail.contains(&format!("pid {PID} is")), "{detail}");
         assert!(detail.contains(name), "{detail}");
-        assert!(detail.contains("no kill was sent"), "{detail}");
+        assert!(detail.contains("; it was sent no kill of its own."), "{detail}");
         assert_eq!(
             detail.contains("direct exec"),
             name != "osascript",
@@ -303,27 +303,6 @@ fn a_front_whose_cgroup_read_is_refused_has_the_refusal_as_its_cause() {
     assert_refused_by_a_refusal(&refusal(g));
     let (r, _) = reached_asking(Ok(false), Err(refused_read()));
     assert_refused_by_a_refusal(&r.expect_err("not shown reached"));
-}
-
-/// The reason a cgroup kill missed a front is worded without the front, for a caller that names it:
-/// the reason's words, then its cause.
-///
-/// Mutant: the reason is the refusal's whole text.
-#[cfg(unix)]
-#[skuld::test]
-fn a_front_unreached_by_its_cgroup_kill_has_its_reason_in_words_of_its_own() {
-    let unplaced = super::cgroup_kill_reached(Front::Sudo, PID, || Ok(false), || Err(Error::Io(os_error())));
-    assert_eq!(
-        unplaced.expect_err("not shown reached").why(),
-        format!(
-            "nothing shows the cgroup kill reached it (its cgroup could not be read) ({})",
-            crate::error::Report(&Error::Io(os_error()))
-        )
-    );
-    assert_eq!(
-        super::cgroup_not_killed(Front::Sudo, PID).why(),
-        "its cgroup was not killed"
-    );
 }
 
 #[skuld::test]
@@ -525,12 +504,21 @@ fn a_front_in_its_leaf_after_the_kill_was_reached() {
     assert!(r.is_ok() && asked == "eu", "{r:?} {asked}");
 }
 
-/// A front neither exited nor in its leaf left it before the kill: refused, and named.
+/// A front neither exited nor in its leaf left it before the kill: refused, and named. The cgroup's kill was sent, so
+/// the refusal denies only one of the front's own.
+///
+/// Mutant: the refusal says that no kill was sent.
 #[skuld::test]
 fn a_front_outside_its_leaf_after_the_kill_was_not_reached() {
     let (r, _) = reached_asking(Ok(false), Ok(false));
     let detail = refusal_detail(Gate::Closed(r.expect_err("not reached")));
-    assert!(detail.contains("left the cgroup before its kill"), "{detail}");
+    assert!(
+        detail.ends_with(
+            "; it was sent no kill of its own. Only a cgroup (Linux containment) that holds it reaches the program. \
+             (it reads as having left the cgroup before its kill, which did not reach it)"
+        ),
+        "{detail}"
+    );
 }
 
 /// The two failed reads of a refusal, as its cause: both are the `source` (a `Several`, the first

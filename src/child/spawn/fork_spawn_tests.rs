@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, IntoRawFd as _, RawFd};
 
 use super::channel_number_tests::MISSING;
 use super::platform::conclude;
@@ -16,10 +16,13 @@ use crate::child::spawn::in_child::InChild;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
 use crate::child::spawn::SpawnFailure;
+use crate::containment::cgroup::test_support::prepared;
 use crate::containment::cgroup::{CgroupLeaf, NotEntered, NotPlaced};
+use crate::containment::{ContainMode, Prepared};
 use crate::error::Error;
 use crate::os_process::linux::fork::{fails_with, CloneKind, Fork, ForkFn, NewChild};
 use crate::test_child::expect_io;
+use crate::test_groups::{cgroup, Group};
 use crate::test_own_process::{child_completion, own_process, run, test_filter, test_path};
 use crate::test_stdio::RestoreStdio;
 use crate::Stdio;
@@ -151,23 +154,13 @@ pub(super) unsafe fn hand_over(_kind: CloneKind) -> Result<Fork, i32> {
         .ok_or(libc::EAGAIN)
 }
 
-/// [`start_via`] over `fork`, for a program that is never run. `placement`: the spawn's leaf and
-/// whether its slot refuses a failed write.
-fn start_over(fork: ForkFn, placement: Option<(&mut CgroupLeaf, bool)>) -> Result<Started, SpawnFailure> {
-    let (placement, refusing_placement) = match placement {
-        Some((channel, refusing)) => (Some(channel), refusing),
-        None => (None, false),
-    };
-    start_of(fork, &program_of("/bin/true", &["true"]), placement, refusing_placement)
+/// [`start_via`] over `fork` in the containment `contained`, for a program that is never run.
+fn start_over(fork: ForkFn, contained: &mut Prepared) -> Result<Started, SpawnFailure> {
+    start_of(fork, &program_of("/bin/true", &["true"]), contained)
 }
 
-/// [`start_via`] over `fork` of `program`, with no steps.
-pub(super) fn start_of(
-    fork: ForkFn,
-    program: &Program,
-    placement: Option<&mut CgroupLeaf>,
-    refusing_placement: bool,
-) -> Result<Started, SpawnFailure> {
+/// [`start_via`] over `fork` of `program` in the containment `contained`, with no steps.
+pub(super) fn start_of(fork: ForkFn, program: &Program, contained: &mut Prepared) -> Result<Started, SpawnFailure> {
     let lock = crate::child::spawn::spawn_lock();
     start_via(
         fork,
@@ -177,8 +170,7 @@ pub(super) fn start_of(
         OnFailure {
             policy: SpawnPolicy::SYNC,
             elevation: None,
-            placement,
-            refusing_placement,
+            prepared: contained,
         },
         lock,
     )
@@ -240,21 +232,23 @@ fn assert_torn_down(started: Result<Started, SpawnFailure>, pid: u32) -> String 
 fn a_child_that_ended_before_exec_is_torn_down_and_the_spawn_did_not_start() {
     let child = hand_over_an_ended_child();
     let pid = child.id();
-    assert_torn_down(start_over(hand_over, None), pid);
+    assert_torn_down(start_over(hand_over, &mut prepared(None, None)), pid);
     drop(child);
 }
 
-/// A test leaf in `dir`, whose `cgroup.procs` the verdict can read.
-fn test_leaf(dir: &std::path::Path) -> CgroupLeaf {
+/// The containment of a root spawned as `mode` says, with a test leaf in `dir`, whose `cgroup.procs` the verdict
+/// can read.
+fn with_test_leaf(mode: ContainMode, dir: &std::path::Path) -> Prepared {
     let leaf_path = dir.join("cosca-fork-spawn-leaf");
     std::fs::create_dir(&leaf_path).expect("create the leaf");
     std::fs::write(leaf_path.join("cgroup.procs"), "").expect("write cgroup.procs");
-    CgroupLeaf::for_test_at(leaf_path)
+    prepared(Some(mode), Some(CgroupLeaf::for_test_at(leaf_path)))
 }
 
-/// What `leaf`'s verdict says of the spawn's child, for any child: `Ok` is a placed one, the error says
+/// What the verdict of the leaf of `contained` says of the spawn's child, for any child: `Ok` is a placed one, the error says
 /// what it reported.
-fn verdict_of(leaf: &mut CgroupLeaf) -> Result<(), NotEntered> {
+fn verdict_of(contained: &mut Prepared) -> Result<(), NotEntered> {
+    let leaf = contained.placement_leaf().expect("the spawn left the leaf in place");
     let pidfd = crate::containment::cgroup::test_support::pidfd_of(std::process::id());
     leaf.take_placement(crate::containment::cgroup::test_support::handle_of(
         std::process::id(),
@@ -266,23 +260,12 @@ fn verdict_of(leaf: &mut CgroupLeaf) -> Result<(), NotEntered> {
 }
 
 /// A spawn of `/bin/true` through the real clone, whose child runs the placement step on `procs_fd`
-/// (`refusing`: a failed write ends it), then `more`'s steps, with `leaf` to record its report on.
+/// (`refusing`: a failed write ends it), then `more`'s steps, in the containment `contained`. The parent expects a
+/// refusing child of a `Strongest` one.
 fn start_placed(
-    leaf: &mut CgroupLeaf,
+    contained: &mut Prepared,
     procs_fd: RawFd,
     refusing: bool,
-    more: impl FnOnce(&mut InChild),
-) -> Result<Started, SpawnFailure> {
-    start_placed_expecting(leaf, procs_fd, refusing, refusing, more)
-}
-
-/// [`start_placed`] for a spawn whose parent expects a refusing child (`expects_refusal`) of a child that
-/// does not, or the other way round.
-fn start_placed_expecting(
-    leaf: &mut CgroupLeaf,
-    procs_fd: RawFd,
-    refusing: bool,
-    expects_refusal: bool,
     more: impl FnOnce(&mut InChild),
 ) -> Result<Started, SpawnFailure> {
     let program = program_of("/bin/true", &["true"]);
@@ -298,8 +281,7 @@ fn start_placed_expecting(
         OnFailure {
             policy: SpawnPolicy::SYNC,
             elevation: None,
-            placement: Some(leaf),
-            refusing_placement: expects_refusal,
+            prepared: contained,
         },
         lock,
     )
@@ -322,9 +304,9 @@ fn failing_fd_map(steps: &mut InChild) {
 #[skuld::test]
 fn a_child_that_placed_itself_and_ended_before_exec_is_torn_down() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut leaf = test_leaf(dir.path());
+    let mut contained = with_test_leaf(ContainMode::Strongest, dir.path());
     let sink = File::options().write(true).open("/dev/null").expect("open /dev/null");
-    let failure = match start_placed(&mut leaf, sink.as_raw_fd(), true, failing_fd_map) {
+    let failure = match start_placed(&mut contained, sink.as_raw_fd(), true, failing_fd_map) {
         Ok(started) => panic!("a child whose fd map failed started: pid {}", started.pid),
         Err(failure) => failure,
     };
@@ -334,7 +316,7 @@ fn a_child_that_placed_itself_and_ended_before_exec_is_torn_down() {
         "{cause:?}"
     );
     assert_eq!(
-        verdict_of(&mut leaf),
+        verdict_of(&mut contained),
         Ok(()),
         "the child placed itself before its fd map failed"
     );
@@ -348,11 +330,11 @@ fn a_child_that_placed_itself_and_ended_before_exec_is_torn_down() {
 #[skuld::test]
 fn a_child_that_reported_a_failed_placement_and_went_on_is_not_blamed_on_it() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut leaf = test_leaf(dir.path());
+    let mut contained = with_test_leaf(ContainMode::BestEffort, dir.path());
     crate::containment::cgroup::fault::set_force_placement_write_result(
         crate::containment::cgroup::fault::ForcedWrite::FailsWith(libc::EBUSY),
     );
-    let failure = match start_placed(&mut leaf, -1, false, failing_fd_map) {
+    let failure = match start_placed(&mut contained, -1, false, failing_fd_map) {
         Ok(started) => panic!("a child whose fd map failed started: pid {}", started.pid),
         Err(failure) => failure,
     };
@@ -361,7 +343,7 @@ fn a_child_that_reported_a_failed_placement_and_went_on_is_not_blamed_on_it() {
         matches!(&cause, Error::Io(e) if e.raw_os_error() == Some(libc::EBADF)),
         "the fd map's EBADF, not the placement's EBUSY: {cause:?}"
     );
-    assert_eq!(verdict_of(&mut leaf), Err(NotEntered::WriteFailed(libc::EBUSY)));
+    assert_eq!(verdict_of(&mut contained), Err(NotEntered::WriteFailed(libc::EBUSY)));
 }
 
 /// A child whose refusing placement failed ended in its placement step: it is handed to the attach as it
@@ -372,11 +354,11 @@ fn a_child_that_reported_a_failed_placement_and_went_on_is_not_blamed_on_it() {
 #[skuld::test]
 fn a_child_whose_placement_was_refused_is_handed_to_the_attach() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut leaf = test_leaf(dir.path());
+    let mut contained = with_test_leaf(ContainMode::Strongest, dir.path());
     crate::containment::cgroup::fault::set_force_placement_write_result(
         crate::containment::cgroup::fault::ForcedWrite::FailsWith(libc::EBUSY),
     );
-    let started = start_placed(&mut leaf, -1, true, |_| {})
+    let started = start_placed(&mut contained, -1, true, |_| {})
         .unwrap_or_else(|failure| panic!("a refused placement is the attach's to read: {failure:?}"));
     assert_eq!(
         crate::child::spawn::in_child::exit_code(&started),
@@ -384,7 +366,7 @@ fn a_child_whose_placement_was_refused_is_handed_to_the_attach() {
         "the refused child ended in its placement step"
     );
     drop(started);
-    assert_eq!(verdict_of(&mut leaf), Err(NotEntered::WriteFailed(libc::EBUSY)));
+    assert_eq!(verdict_of(&mut contained), Err(NotEntered::WriteFailed(libc::EBUSY)));
 }
 
 /// A child that ended in its placement step, with a record that says so, did not start, and the failure
@@ -400,11 +382,11 @@ fn a_child_whose_placement_was_refused_is_handed_to_the_attach() {
 #[skuld::test]
 fn a_child_that_ended_in_its_placement_step_says_so() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut leaf = test_leaf(dir.path());
+    let mut contained = with_test_leaf(ContainMode::BestEffort, dir.path());
     crate::containment::cgroup::fault::set_force_placement_write_result(
         crate::containment::cgroup::fault::ForcedWrite::FailsWith(libc::EBUSY),
     );
-    let failure = match start_placed_expecting(&mut leaf, -1, true, false, |_| {}) {
+    let failure = match start_placed(&mut contained, -1, true, |_| {}) {
         Ok(started) => panic!("a child that ended in its placement step started: pid {}", started.pid),
         Err(failure) => failure,
     };
@@ -430,12 +412,12 @@ fn a_child_that_ended_in_its_placement_step_says_so() {
 #[skuld::test]
 fn a_child_that_ended_before_it_reported_its_placement_is_torn_down() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut leaf = test_leaf(dir.path());
+    let mut contained = with_test_leaf(ContainMode::Strongest, dir.path());
     let child = hand_over_a_child_that_exited_with(1);
     let pid = child.id();
-    let said = assert_torn_down(start_over(hand_over, Some((&mut leaf, true))), pid);
+    let said = assert_torn_down(start_over(hand_over, &mut contained), pid);
     assert!(!said.contains("placement"), "{said}");
-    assert_eq!(verdict_of(&mut leaf), Err(NotEntered::NotReported));
+    assert_eq!(verdict_of(&mut contained), Err(NotEntered::NotReported));
     drop(child);
 }
 
@@ -452,15 +434,16 @@ fn a_child_that_ended_before_it_reported_its_placement_is_torn_down() {
 )]
 fn a_child_with_a_leaf_that_reached_its_exec_without_a_report_asserts() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut leaf = test_leaf(dir.path());
-    let started = start_via_the_real_clone(&mut leaf);
+    let mut contained = with_test_leaf(ContainMode::BestEffort, dir.path());
+    let started = start_via_the_real_clone(&mut contained);
     #[cfg(not(debug_assertions))]
-    assert_eq!(verdict_of(&mut leaf), Err(NotEntered::NotReported));
+    assert_eq!(verdict_of(&mut contained), Err(NotEntered::NotReported));
     drop(started);
 }
 
-/// A spawn of `/bin/true` through the real clone with no placement step, for `leaf`.
-fn start_via_the_real_clone(leaf: &mut CgroupLeaf) -> Result<Started, SpawnFailure> {
+/// A spawn of `/bin/true` through the real clone with no placement step, in the containment
+/// `contained`.
+fn start_via_the_real_clone(contained: &mut Prepared) -> Result<Started, SpawnFailure> {
     let program = program_of("/bin/true", &["true"]);
     let lock = crate::child::spawn::spawn_lock();
     start_via(
@@ -471,8 +454,7 @@ fn start_via_the_real_clone(leaf: &mut CgroupLeaf) -> Result<Started, SpawnFailu
         OnFailure {
             policy: SpawnPolicy::SYNC,
             elevation: None,
-            placement: Some(leaf),
-            refusing_placement: false,
+            prepared: contained,
         },
         lock,
     )
@@ -492,35 +474,34 @@ fn an_unreadable_status_channel_is_a_started_spawn_with_a_warning() {
     crate::log_capture::install();
     let mark = crate::log_capture::mark();
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut leaf = test_leaf(dir.path());
+    let mut contained = with_test_leaf(ContainMode::BestEffort, dir.path());
     let child = hand_over_an_ended_child();
     let pid = child.id();
     let handed = HANDED_OVER
         .with(|handed| handed.borrow_mut().take())
         .expect("a handed-over child");
-    let (mut status, _write) = super::fork_exec::channel(CloneKind::Vfork, &[]).expect("a status channel");
+    let (status, _write) = super::fork_exec::channel(CloneKind::Vfork, &[]).expect("a status channel");
     let read_end = status.as_fd().as_raw_fd();
     let directory = File::open("/").expect("open a directory");
     // SAFETY: `dup2` of an open descriptor onto the channel's read end, which only `status` owns; it stays
     // open for `status`'s drop.
     assert_eq!(unsafe { libc::dup2(directory.as_raw_fd(), read_end) }, read_end);
-    let started = conclude(
+    let (started, _status) = conclude(
         handed,
-        &mut status,
+        status,
         None,
         None,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         OnFailure {
             policy: SpawnPolicy::SYNC,
             elevation: None,
-            placement: Some(&mut leaf),
-            refusing_placement: false,
+            prepared: &mut contained,
         },
     )
     .unwrap_or_else(|failure| panic!("an unreadable status channel failed the spawn: {failure:?}"));
     assert_eq!(started.pid, pid);
     assert_eq!(
-        verdict_of(&mut leaf),
+        verdict_of(&mut contained),
         Err(NotEntered::Unknown(libc::EISDIR)),
         "the leaf records that the placement is unknown, with the read's errno"
     );
@@ -549,7 +530,7 @@ fn a_status_channel_that_cannot_be_opened_is_not_started_with_emfile_and_no_chil
         return;
     };
     let restore = crate::test_child::exhaust_fds(&done);
-    let failure = start_over(no_clone, None);
+    let failure = start_over(no_clone, &mut prepared(None, None));
     drop(restore);
     match failure.err().expect("no descriptor, no spawn").expect_not_started() {
         Error::Io(e) => assert_eq!(e.raw_os_error(), Some(libc::EMFILE), "{e:?}"),
@@ -560,10 +541,14 @@ fn a_status_channel_that_cannot_be_opened_is_not_started_with_emfile_and_no_chil
 thread_local! {
     /// The pid of the child [`clone_then_refuse_new_descriptors`] made.
     static CLONED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// The numbers the status channel's read and write ends take, in a spawn whose table is full once its clone
+    /// has run ([`start_with_an_unmovable_pidfd`]).
+    static CHANNEL: std::cell::Cell<Option<(RawFd, RawFd)>> = const { std::cell::Cell::new(None) };
 }
 
-/// The real clone, after which this process takes no descriptor at 3 or above: the descriptor limit is
-/// 3 from here on, so the move of the pidfd out of a stdio slot fails.
+/// The real clone, after which this process takes no descriptor at 3 or above, so the move of the pidfd out
+/// of a stdio slot fails. With [`CHANNEL`] set, every number under the descriptor limit is taken, the channel's
+/// read end's among them: one closed is free again. Otherwise the limit is 3, and none is.
 ///
 /// # Safety
 ///
@@ -573,6 +558,29 @@ unsafe fn clone_then_refuse_new_descriptors(kind: CloneKind) -> Result<Fork, i32
     let forked = unsafe { crate::os_process::linux::fork::fork_with_pidfd(kind) }?;
     if let Fork::Parent(child) = &forked {
         CLONED.set(Some(child.pid.unsigned_abs()));
+        let stderr = rustix::stdio::stderr();
+        let lowered = CHANNEL.get().map_or(3, |(read, write)| {
+            let [read_end, write_end] = [read, write].map(|fd| {
+                // SAFETY: the spawn holds both ends of its channel across the clone.
+                let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+                let flags = rustix::fs::fcntl_getfl(fd).expect("the channel is open");
+                (
+                    rustix::fs::fstat(fd).expect("the channel is open").st_ino,
+                    flags & rustix::fs::OFlags::ACCMODE,
+                )
+            });
+            assert_eq!(read_end.0, write_end.0, "both numbers are of one pipe");
+            assert_eq!(
+                (read_end.1, write_end.1),
+                (rustix::fs::OFlags::RDONLY, rustix::fs::OFlags::WRONLY)
+            );
+            assert!(read < write, "the channel's read end is under the limit");
+            // The pidfd took slot 0. This takes slot 1, as the application may; `RestoreStdio` replaces it.
+            let slot = rustix::io::fcntl_dupfd_cloexec(stderr, 0).expect("fill the other stdio slot");
+            assert_eq!(slot.into_raw_fd(), 1);
+            // The spawn closes the write end next: the limit is its number, so that it does not come free.
+            write as libc::rlim_t
+        });
         // The hard limit stays, so the test can put the soft one back.
         let mut limit = libc::rlimit {
             rlim_cur: 0,
@@ -581,16 +589,20 @@ unsafe fn clone_then_refuse_new_descriptors(kind: CloneKind) -> Result<Fork, i32
         // SAFETY: reads and lowers this process's own limit.
         unsafe {
             libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
-            limit.rlim_cur = 3;
+            limit.rlim_cur = lowered;
             libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
         }
+        assert!(
+            rustix::io::fcntl_dupfd_cloexec(stderr, 3).is_err(),
+            "every number under the limit is taken"
+        );
     }
     Ok(forked)
 }
 
-/// A pidfd the spawn cannot move out of a stdio slot (the descriptor limit leaves no number at 3 or
-/// above) is a failed spawn of a child that may be running: the spawn says so, tears the child down
-/// through the pidfd it still holds, and leaves nothing of it.
+/// A pidfd the spawn cannot move out of a stdio slot (every number under the descriptor limit is taken) is a
+/// failed spawn of a child that may be running: the spawn says so, tears the child down through the pidfd it
+/// still holds, and leaves nothing of it.
 ///
 /// Mutants: a failed move is ignored and the pidfd is kept in the slot; the child is left running.
 #[skuld::test]
@@ -602,14 +614,22 @@ fn a_pidfd_that_cannot_be_moved_above_stdio_fails_the_spawn_and_ends_the_child()
         return;
     };
     let program = program_of("/bin/sleep", &["sleep", "1000"]);
-    assert_unmovable_pidfd_ends_the_child(start_with_an_unmovable_pidfd(&done, &program, None));
+    assert_unmovable_pidfd_ends_the_child(start_with_an_unmovable_pidfd(
+        &done,
+        &program,
+        InChild::default(),
+        &mut prepared(None, None),
+        None,
+    ));
 }
 
-/// A child whose pidfd cannot be moved still tells its leaf where it placed itself: the spawn fails, the
-/// child is torn down, and the leaf, which the failed spawn's `Drop` kills through when the child entered
-/// it, holds the report.
+/// A child whose pidfd cannot be moved still tells its leaf where it placed itself: the spawn fails, and the
+/// leaf the child entered is killed through before the child is torn down. Every descriptor number is taken, so
+/// the write of `cgroup.kill` lands only because the status channel is closed first: the test leaf holds no
+/// `cgroup.procs` descriptor, whose close would free a second number.
 ///
-/// Mutant: the placement report is read only when the pidfd moved.
+/// Mutants: the placement report is read only when the pidfd moved; the leaf is left to its drop; the channel
+/// stays open through the teardown.
 #[skuld::test]
 fn a_child_whose_pidfd_cannot_be_moved_still_tells_its_leaf_where_it_placed_itself() {
     let Some(done) = own_process(
@@ -619,38 +639,98 @@ fn a_child_whose_pidfd_cannot_be_moved_still_tells_its_leaf_where_it_placed_itse
         return;
     };
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut leaf = test_leaf(dir.path());
+    let mut contained = with_test_leaf(ContainMode::BestEffort, dir.path());
+    let leaf_path = contained.placement_leaf().expect("a leaf").path().to_path_buf();
     let sink = File::options().write(true).open("/dev/null").expect("open /dev/null");
+    let mut steps = InChild::default();
+    // SAFETY: `sink` stays open until the spawn has returned.
+    unsafe { steps.place(sink.as_raw_fd(), false) };
     let program = program_of("/bin/sleep", &["sleep", "1000"]);
-    assert_unmovable_pidfd_ends_the_child(start_with_an_unmovable_pidfd(
+    let started = start_with_an_unmovable_pidfd(&done, &program, steps, &mut contained, None);
+    let (_detail, cleanup) = assert_unmovable_pidfd_ends_the_child(started);
+    assert!(cleanup.is_none(), "the leaf's kill was not refused: {cleanup:?}");
+    assert_eq!(
+        std::fs::read(leaf_path.join("cgroup.kill")).expect("the leaf's kill was written"),
+        crate::containment::cgroup::KILL_PAYLOAD
+    );
+}
+
+/// A child whose pidfd cannot be moved and whose containment is its process group: the group is ended through the
+/// unmoved pidfd, before the child. Where nothing kills it (here, a kernel that does not take the flag), the
+/// error says that its members may be left running, and why.
+///
+/// Mutants: the group is not ended; the error does not say that members may be left running.
+#[skuld::test]
+fn a_child_whose_pidfd_cannot_be_moved_has_its_group_ended_or_said_to_be_left() {
+    let Some(done) = own_process(
+        test_path!(a_child_whose_pidfd_cannot_be_moved_has_its_group_ended_or_said_to_be_left),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let mut steps = InChild::default();
+    steps.session();
+    let program = program_of("/bin/sleep", &["sleep", "1000"]);
+    let refused = crate::containment::unix::fault::refuse_group_sends();
+    let (detail, cleanup) = assert_unmovable_pidfd_ends_the_child(start_with_an_unmovable_pidfd(
         &done,
         &program,
-        Some((&mut leaf, sink.as_raw_fd())),
+        steps,
+        &mut prepared(Some(ContainMode::Session), None),
+        None,
     ));
-    assert_eq!(verdict_of(&mut leaf), Ok(()), "the child reported its placement");
+    drop(refused);
+    let pid = CLONED.get().expect("the clone ran");
+    let detail = detail.expect("the error says what is left");
+    assert!(
+        detail.contains(&format!(
+            "members of the process group of pid {pid} may be left running"
+        )),
+        "{detail}"
+    );
+    let cleanup = cleanup.expect("the unkilled group is in the error");
+    assert!(
+        cleanup.iter().len() == 1
+            && crate::error::said(&**cleanup.first()).contains("killing the process group of pid"),
+        "{cleanup:?}"
+    );
 }
 
 /// [`start_via`] over [`clone_then_refuse_new_descriptors`] with stdio slot 0 closed, so the clone's pidfd
-/// takes it and cannot be moved. `placement`: a leaf, and the descriptor its child's placement step writes.
+/// takes it, and a full descriptor table, so it cannot be moved. The child runs `steps`, in the containment
+/// `contained`, launched as `elevation` says. The slots are put back before it returns, over the pidfd of a child
+/// still held: see [`start_holding_an_unmovable_pidfd`].
 fn start_with_an_unmovable_pidfd(
     done: &crate::test_own_process::Completion,
     program: &Program,
-    placement: Option<(&mut CgroupLeaf, RawFd)>,
+    steps: InChild,
+    contained: &mut Prepared,
+    elevation: Option<crate::elevation::ElevationReport>,
 ) -> Result<Started, SpawnFailure> {
-    let mut steps = InChild::default();
-    let leaf = placement.map(|(leaf, procs_fd)| {
-        // SAFETY: the caller keeps `procs_fd` open until the spawn has returned.
-        unsafe { steps.place(procs_fd, false) };
-        leaf
-    });
+    start_holding_an_unmovable_pidfd(done, program, steps, contained, elevation).1
+}
+
+/// [`start_with_an_unmovable_pidfd`], for a child the spawn may hand back: it is waited for through the pidfd in
+/// slot 0, which the guard's drop puts this process's stdin over.
+fn start_holding_an_unmovable_pidfd(
+    done: &crate::test_own_process::Completion,
+    program: &Program,
+    steps: InChild,
+    contained: &mut Prepared,
+    elevation: Option<crate::elevation::ElevationReport>,
+) -> (RestoreStdio, Result<Started, SpawnFailure>) {
     let mut before = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
     // SAFETY: reads this process's own limit.
     assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut before) }, 0);
-    // The clone's pidfd takes the closed slot.
-    let restore = RestoreStdio::close(done, &[0]);
+    // The channel is made in the two closed slots and moved above them, its read end first; the clone's pidfd
+    // then takes slot 0.
+    let restore = RestoreStdio::close(done, &[0, 1]);
+    let free = [(); 2].map(|()| rustix::io::fcntl_dupfd_cloexec(rustix::stdio::stderr(), 3).expect("a free number"));
+    CHANNEL.set(Some((free[0].as_raw_fd(), free[1].as_raw_fd())));
+    drop(free);
     let lock = crate::child::spawn::spawn_lock();
     let failure = start_via(
         clone_then_refuse_new_descriptors,
@@ -659,16 +739,14 @@ fn start_with_an_unmovable_pidfd(
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         OnFailure {
             policy: SpawnPolicy::SYNC,
-            elevation: None,
-            placement: leaf,
-            refusing_placement: false,
+            elevation,
+            prepared: contained,
         },
         lock,
     );
     // SAFETY: puts this process's own soft limit back.
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &before) }, 0);
-    drop(restore);
-    failure
+    (restore, failure)
 }
 
 /// A pidfd the spawn could not move is moved (or fails the spawn) before the status channel is read: even a
@@ -688,21 +766,168 @@ fn the_pidfd_is_moved_above_stdio_before_the_status_channel_is_read() {
     let mut cmd = crate::Command::new();
     cmd.raw_executable(MISSING).arg("missing");
     let program = crate::test_support::program(&cmd, &crate::Env::new());
-    assert_unmovable_pidfd_ends_the_child(start_with_an_unmovable_pidfd(&done, &program, None));
+    assert_unmovable_pidfd_ends_the_child(start_with_an_unmovable_pidfd(
+        &done,
+        &program,
+        InChild::default(),
+        &mut prepared(None, None),
+        None,
+    ));
+}
+
+/// An elevation front whose pidfd cannot be moved is sent nothing, whether a leaf or its process group contains it,
+/// and is handed back running: the error says why. The leaf is killed through. Its subtree cannot be read, as it is
+/// made of ordinary files, and the failed read is in the `cleanup`.
+///
+/// Mutants: the front is torn down as any other child; its process group is ended; the leaf's subtree is not captured,
+/// or its failed read is dropped.
+#[skuld::test]
+fn a_front_whose_pidfd_cannot_be_moved_is_sent_nothing_and_handed_back() {
+    use crate::elevation::front::{what_it_is, Front};
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let Some(done) = own_process(
+        test_path!(a_front_whose_pidfd_cannot_be_moved_is_sent_nothing_and_handed_back),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let program = program_of("/bin/sleep", &["sleep", "1000"]);
+    let sink = File::options().write(true).open("/dev/null").expect("open /dev/null");
+    for in_leaf in [true, false] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut steps = InChild::default();
+        let mut contained = if in_leaf {
+            // SAFETY: `sink` stays open until the spawn has returned.
+            unsafe { steps.place(sink.as_raw_fd(), false) };
+            with_test_leaf(ContainMode::BestEffort, dir.path())
+        } else {
+            steps.session();
+            prepared(Some(ContainMode::Session), None)
+        };
+        let leaf_path = contained.placement_leaf().map(|leaf| leaf.path().to_path_buf());
+        let failing = crate::containment::cgroup::fault::fail_subtree(libc::ENOSYS);
+        let report = crate::child::front_kill_tests::sudo_report();
+        let (_slots, started) = start_holding_an_unmovable_pidfd(&done, &program, steps, &mut contained, report);
+        drop(failing);
+
+        let pid = CLONED.get().expect("the clone ran");
+        // The first fatal signal is the one a process ends by, so this one shows that none came before it.
+        // SAFETY: `kill` of the child this spawn made, which nothing has reaped.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        let error = match started {
+            Ok(_) => panic!("the spawn kept a pidfd in a stdio slot"),
+            Err(failure) => Error::from(failure),
+        };
+        let detail = crate::test_child::detail_of(&error);
+        let Error::MayHaveStarted { cleanup, .. } = &error else {
+            panic!("the front may be running: {error:?}");
+        };
+        let failures: Vec<_> = cleanup
+            .iter()
+            .flat_map(|failures| failures.iter())
+            .map(|failure| crate::error::first_os_code(&**failure))
+            .collect();
+        let (cause, fate, front) = crate::test_child::expect_handed_back(error, ());
+        assert_eq!(front.wait().signal(), Some(libc::SIGTERM), "the front was sent nothing");
+        assert_eq!(fate, crate::error::ChildFate::Running { id: None }, "{cause:?}");
+        let unread = if in_leaf {
+            "; its leaf's subtree cannot be read, so it is not known whether it was still in its cgroup"
+        } else {
+            ""
+        };
+        assert_eq!(
+            detail,
+            format!(
+                "elevation front pid {pid} is running and unreaped: its spawn failed, and it was sent no kill of its \
+                 own, as it is {}; the elevated program may be running{unread}; handed back to the caller in the error",
+                what_it_is(Front::Sudo)
+            )
+        );
+        let expected: &[Option<i32>] = if in_leaf { &[Some(libc::ENOSYS)] } else { &[] };
+        assert_eq!(failures, expected, "in a leaf: {in_leaf}");
+        if let Some(leaf_path) = leaf_path {
+            assert_eq!(
+                std::fs::read(leaf_path.join("cgroup.kill")).expect("the leaf's kill was written"),
+                crate::containment::cgroup::KILL_PAYLOAD
+            );
+        }
+    }
+}
+
+/// The same failure of a child in a real leaf, with every descriptor number taken: the leaf is killed, drained and
+/// removed, and its child is reaped, an elevation front too, whose place is recorded before the removal.
+///
+/// Mutants: the leaf's `cgroup.procs` descriptor and the status channel stay open through the teardown, so nothing
+/// more opens; the front is not watched, so no place is recorded.
+#[skuld::test]
+fn cgroup_a_child_whose_pidfd_cannot_be_moved_is_ended_with_its_leaf(#[fixture(cgroup)] _group: &Group) {
+    let Some(done) = own_process(
+        test_path!(cgroup_a_child_whose_pidfd_cannot_be_moved_is_ended_with_its_leaf),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let program = program_of("/bin/sleep", &["sleep", "1000"]);
+    for is_front in [false, true] {
+        let kernel = crate::identity::spawn_kernel(crate::identity::HostKernel);
+        let leaf = crate::containment::cgroup::try_create_leaf(&kernel, None).expect("create a real leaf");
+        let (leaf_path, placed) = (leaf.path().to_path_buf(), leaf.placed_for_test());
+        let mut steps = InChild::default();
+        // SAFETY: the leaf holds the descriptor until the spawn has its placement verdict.
+        unsafe { steps.place(leaf.procs_fd(), true) };
+        let mut contained = prepared(Some(ContainMode::Strongest), Some(leaf));
+        let report = is_front.then(crate::child::front_kill_tests::sudo_report).flatten();
+        let (_slots, started) = start_holding_an_unmovable_pidfd(&done, &program, steps, &mut contained, report);
+
+        let pid = CLONED.get().expect("the clone ran");
+        let error = match started {
+            Ok(_) => panic!("the spawn kept a pidfd in a stdio slot"),
+            Err(failure) => Error::from(failure),
+        };
+        let said = format!("{error:?}");
+        let Error::MayHaveStarted {
+            fate,
+            detail,
+            cleanup,
+            unreaped,
+            ..
+        } = error
+        else {
+            panic!("the child may be running: {said}");
+        };
+        if unreaped.is_some() {
+            // Its drop waits for it.
+            // SAFETY: `kill` of the child this spawn made, which the error holds unreaped.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        drop(unreaped);
+        assert_eq!(fate, crate::error::ChildFate::Reaped, "{said}");
+        assert!(cleanup.is_none() && detail.is_none(), "{said}");
+        assert!(!leaf_path.exists(), "the leaf is removed: {said}");
+        assert_eq!(placed.of(pid), is_front.then_some(true), "{said}");
+    }
 }
 
 /// The spawn failed as a child that may be running, for the failed move of its pidfd, and the child it made
-/// is ended and reaped.
-fn assert_unmovable_pidfd_ends_the_child(failure: Result<Started, SpawnFailure>) {
-    let (cause, _fate) = match failure {
+/// is ended and reaped. Answers the failure's `detail` and `cleanup`.
+fn assert_unmovable_pidfd_ends_the_child(
+    failure: Result<Started, SpawnFailure>,
+) -> (Option<String>, Option<crate::error::Failures>) {
+    let failure = match failure {
         Ok(started) => {
             // Ends the child, so the drop of its box that the panic runs does not wait for the sleeper.
             // SAFETY: `kill` of the child this spawn made, which nothing has reaped.
             unsafe { libc::kill(started.pid as libc::pid_t, libc::SIGKILL) };
             panic!("the spawn kept a pidfd in a stdio slot (child {})", started.pid)
         }
-        Err(failure) => failure.expect_may_have_started_with(),
+        Err(failure) => failure,
     };
+    let SpawnFailure::MayHaveStarted { detail, cleanup, .. } = &failure else {
+        panic!("the child may be running: {failure:?}");
+    };
+    let said = (detail.clone(), cleanup.clone());
+    let (cause, _fate) = failure.expect_may_have_started_with();
     assert!(
         crate::error::Report(&cause)
             .to_string()
@@ -724,6 +949,7 @@ fn assert_unmovable_pidfd_ends_the_child(failure: Result<Started, SpawnFailure>)
         (-1, Some(libc::ECHILD)),
         "the teardown through the unmoved pidfd ended and reaped the child"
     );
+    said
 }
 
 /// What the spawn says of a clone the kernel refused: `Unsupported` for the two errnos that are a
@@ -737,7 +963,7 @@ fn a_refused_clone_is_unsupported_and_any_other_is_the_clones_own_io() {
         (|_| fails_with(libc::EPERM), "EPERM"),
     ];
     for (fork, name) in refusals {
-        let failure = match start_over(fork, None) {
+        let failure = match start_over(fork, &mut prepared(None, None)) {
             Ok(_) => panic!("a refused clone made a child"),
             Err(failure) => failure,
         };
@@ -753,7 +979,7 @@ fn a_refused_clone_is_unsupported_and_any_other_is_the_clones_own_io() {
             other => panic!("{name}: expected Unsupported, got {other:?}"),
         }
     }
-    let failure = match start_over(|_| fails_with(libc::EAGAIN), None) {
+    let failure = match start_over(|_| fails_with(libc::EAGAIN), &mut prepared(None, None)) {
         Ok(_) => panic!("a failed clone made a child"),
         Err(failure) => failure,
     };
@@ -1142,8 +1368,7 @@ pub(super) fn start_held_of(
         OnFailure {
             policy: SpawnPolicy::SYNC,
             elevation: None,
-            placement: None,
-            refusing_placement: false,
+            prepared: &mut prepared(None, None),
         },
         lock,
     )

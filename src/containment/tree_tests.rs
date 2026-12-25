@@ -107,7 +107,7 @@ fn a_consumer_drives_a_tree_only_through_what_its_mechanism_answers() {
     assert!(tree.would_reach(1, None).expect("stated"));
     tree.disarm().expect("nothing to neutralize");
     #[cfg(unix)]
-    tree.release().wait();
+    assert!(tree.release().wait().is_none());
     #[cfg(unix)]
     assert_eq!(*sends.lock().unwrap(), ["kill", "disarm", "release"]);
     #[cfg(not(unix))]
@@ -152,7 +152,7 @@ fn a_released_tree_keeps_what_its_kills_settled() {
         .expect("a kill that left nothing");
     assert!(tree.is_killed());
 
-    tree.release().wait();
+    assert!(tree.release().wait().is_none());
 
     assert!(tree.is_killed(), "the release reset the settlement");
 }
@@ -214,7 +214,7 @@ fn a_released_tree_keeps_its_kind() {
         (Tree::contained(Mechanism::Fake(fake)), Containment::Session),
     ];
     for (mut tree, kind) in trees {
-        tree.release().wait();
+        assert!(tree.release().wait().is_none());
         assert_eq!(tree.containment(), kind);
         tree.settle(TreeKillOutcome::Ran(Ok(())))
             .answer
@@ -240,7 +240,7 @@ fn a_released_tree_keeps_its_kind() {
         }))
     };
     walk.settle(left_running()).answer.expect_err("a member is running");
-    walk.release().wait();
+    assert!(walk.release().wait().is_none());
     assert_eq!(walk.containment(), Containment::TreeWalk);
     walk.settle(TreeKillOutcome::Ran(Ok(())))
         .answer
@@ -268,7 +268,7 @@ fn a_released_tree_is_not_actionable_and_has_no_drain_edge() {
         ))),
     ];
     for mut tree in trees {
-        tree.release().wait();
+        assert!(tree.release().wait().is_none());
         let err = tree.require_contained().expect_err("a released tree is not actionable");
         assert!(matches!(err, Error::Unsupported { .. }), "{err:?}");
         assert!(tree.drain_edge().is_none());
@@ -290,7 +290,7 @@ fn a_send_on_a_released_tree_that_kept_its_mechanism_asserts() {
         1,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
     )));
-    tree.release().wait();
+    assert!(tree.release().wait().is_none());
     let asserts = |send: &dyn Fn()| catch_unwind(AssertUnwindSafe(send)).is_err();
     assert!(asserts(&|| _ = tree.kill_unsettled(None)), "kill did not assert");
     assert!(
@@ -351,10 +351,14 @@ fn a_wait_on_a_tree_with_no_containment_advises_no_tree_call() {
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_released_cgroup_leaf_leaves_a_tree_that_still_reports_and_settles() {
-    let leaf = crate::containment::cgroup::CgroupLeaf::placeholder_for_test();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let leaf_path = dir.path().join("cosca-released-leaf");
+    std::fs::create_dir(&leaf_path).expect("create the leaf");
+    // A tree is given its leaf once the spawn has taken the leaf's verdict.
+    let leaf = crate::containment::cgroup::test_support::entered_leaf_at(leaf_path);
     let mut tree = Tree::contained(Mechanism::Cgroup(leaf));
 
-    tree.release().wait();
+    assert!(tree.release().wait().is_none());
 
     assert_eq!(tree.containment(), Containment::CgroupV2);
     tree.settle(TreeKillOutcome::Ran(Ok(())))

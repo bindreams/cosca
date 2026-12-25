@@ -143,6 +143,16 @@ impl TreeName {
     }
 }
 
+/// What [`Prepared::tear_down`] came to, for the failed spawn's error.
+#[cfg(target_os = "linux")]
+pub(crate) struct ContainmentTeardown {
+    /// Each kill that failed, in the order they were made.
+    pub(crate) failures: Option<Failures>,
+    /// The root's pid when its process group was the containment and nothing killed it, for the error's note
+    /// ([`note_group_left_running`](crate::child::spawn::note_group_left_running)).
+    pub(crate) left_running: Option<u32>,
+}
+
 impl Prepared {
     /// macOS: says at `warn`, once, that this spawn's marker could not be installed, if it could not. For
     /// the spawn to call with `spawn_lock` released and no child started.
@@ -260,31 +270,33 @@ impl Prepared {
     }
 
     /// Linux: ends the containment of a spawn that failed after its clone and before its attach made a
-    /// tree, once the leaf's verdict is taken. The spawn tears `child` itself down after it.
+    /// tree, once the leaf's verdict is taken. The spawn tears `child` itself down after it. What failed is the
+    /// caller's to report.
     ///
     /// The process group goes first, if it is the containment ([`group_is_containment`](Self::group_is_containment))
-    /// and `child` is no elevation front, which is sent nothing: `SIGKILL` through `child`'s pidfd
-    /// ([`kill_group_through_pidfd`]), which names the group exactly, whoever reaped the root. Then the
-    /// leaf ([`tear_down_leaf`](Self::tear_down_leaf)). Answers with each kill that failed, in that order,
-    /// for the caller to report.
+    /// and `child` is no elevation front, whose group is sent nothing and is not said to be left: `SIGKILL`
+    /// through `child`'s pidfd ([`kill_group_through_pidfd`]), which names the group exactly, whoever reaped the
+    /// root. Then the leaf ([`tear_down_leaf`](Self::tear_down_leaf)).
     #[cfg(target_os = "linux")]
-    pub(crate) fn tear_down(self, child: ChildHandle<'_>) -> Option<Failures> {
-        let group = if self.group_is_containment() && !self.front {
-            kill_group_through_pidfd(&*self.kernel, child.pidfd, Some(child.pid))
-                .err()
-                .map(|unkilled| unkilled.into_failure(child.pid))
-        } else {
-            None
-        };
-        Failures::merged(Failures::collect(group), self.tear_down_leaf())
+    pub(crate) fn tear_down(&mut self, child: ChildHandle<'_>) -> ContainmentTeardown {
+        let unkilled = (self.group_is_containment() && !self.front)
+            .then(|| kill_group_through_pidfd(&*self.kernel, child.pidfd, Some(child.pid)).err())
+            .flatten();
+        ContainmentTeardown {
+            failures: Failures::merged(
+                Failures::collect(unkilled.map(|unkilled| unkilled.into_failure(child.pid))),
+                self.tear_down_leaf(),
+            ),
+            left_running: unkilled.map(|_| child.pid),
+        }
     }
 
     /// Linux: the part of [`tear_down`](Self::tear_down) for a child that never ran its program, so left
     /// nothing in its process group: removes the leaf, killed through if it is occupied and the child may
     /// have entered it. Answers with a refused `cgroup.kill`, for the caller to report.
     #[cfg(target_os = "linux")]
-    pub(crate) fn tear_down_leaf(self) -> Option<Failures> {
-        Failures::collect(self.cgroup_leaf.and_then(|leaf| leaf.tear_down_failed_spawn()))
+    pub(crate) fn tear_down_leaf(&mut self) -> Option<Failures> {
+        Failures::collect(self.cgroup_leaf.take().and_then(|leaf| leaf.tear_down_answering()))
     }
 
     /// The spawn forked the elevation front `pid`: its process group is sent nothing by
@@ -357,7 +369,7 @@ pub(crate) enum TeardownCaller {
 }
 
 impl TeardownCaller {
-    /// The prefix of the caller's log lines.
+    /// The prefix of the caller's report and log lines.
     pub(crate) fn label(self) -> &'static str {
         match self {
             TeardownCaller::Drop => "Child::drop",
@@ -379,17 +391,6 @@ impl TeardownCaller {
             | TeardownCaller::FailedRun
             | TeardownCaller::NotStartedResume
             | TeardownCaller::FinishElevated => "this teardown",
-        }
-    }
-
-    /// Whether the caller's error has no place for the teardown's failures, so its one warn says
-    /// them: a clause that carries a failure is said at warn, whatever its own level.
-    pub(crate) fn warns_every_failure(self) -> bool {
-        match self {
-            TeardownCaller::NotStartedResume => true,
-            TeardownCaller::Drop | TeardownCaller::FailedRun | TeardownCaller::FailedSpawn => false,
-            #[cfg(unix)]
-            TeardownCaller::FinishElevated => false,
         }
     }
 }
@@ -859,14 +860,12 @@ impl TreeKilled {
                 killed.push("the root is killed regardless, so its other descendants may be orphaned".to_owned());
             }
         }
-        let after = if killed.is_empty() {
-            String::new()
-        } else {
-            format!("; {}", killed.join(", and "))
-        };
+        let noted = (!killed.is_empty()).then(|| killed.join(", and "));
+        let after = noted.as_ref().map(|noted| format!("; {noted}")).unwrap_or_default();
         Some(TreeLeft {
             text: format!("contained-tree teardown did not fully succeed: {left}{after}"),
             failure,
+            noted,
         })
     }
 
@@ -1768,8 +1767,10 @@ impl TreeKilled {
 /// What a drop or a failed run's teardown found left of its contained tree
 /// ([`TreeKilled::left_for_drop`]).
 pub(crate) struct TreeLeft {
-    /// The text of the teardown's warn.
+    /// The text of the teardown's report.
     pub(crate) text: String,
+    /// What `text` says that `failure` does not: what was killed over a walk not made.
+    pub(crate) noted: Option<String>,
     /// What is left, as an error: the tree kill's failure, or an `Unassessable` for a tree that is
     /// only not vouched for.
     pub(crate) failure: Error,
@@ -2130,6 +2131,9 @@ pub(crate) fn prepare(
 pub(crate) struct AttachFailure {
     pub(crate) cause: Error,
     pub(crate) cleanup: Option<Failures>,
+    /// Linux: that cleanup's [`ContainmentTeardown::left_running`], for the `detail` of the spawn's error.
+    #[cfg(target_os = "linux")]
+    pub(crate) left_running: Option<u32>,
     /// The program never ran, and the attach proves it: on Linux the child's own report (a
     /// `Strongest` child stopped before `exec` because its placement in its leaf was refused, or a
     /// child in any mode sent no report, which its steps only leave unsent by ending the child
@@ -2140,6 +2144,8 @@ pub(crate) struct AttachFailure {
         allow(dead_code, reason = "read only by the Linux and Windows arms of the spawn")
     )]
     pub(crate) not_started: bool,
+    /// The cause is the error of the failed identity read, which the mechanism cannot do without.
+    pub(crate) needs_identity: bool,
     /// Windows: the root's initial thread, held suspended by the proof that the program never ran,
     /// until the caller has ended the process (see [`ProvenRoot`](crate::containment::windows::ProvenRoot)).
     /// Boxed so that a `Result` of an `AttachFailure` stays small (`clippy::result_large_err`).
@@ -2186,7 +2192,10 @@ pub(crate) fn not_started_failure(
     Ok(AttachFailure {
         cause,
         cleanup: None,
+        #[cfg(target_os = "linux")]
+        left_running: None,
         not_started: true,
+        needs_identity: false,
         #[cfg(windows)]
         proven: None,
     })
@@ -2200,7 +2209,7 @@ pub(crate) fn not_started_failure(
 /// error's source, and a failed read of `cgroup.procs` for the diagnosis a second cause beside it.
 #[cfg(target_os = "linux")]
 fn unproven_failure(
-    prepared: Prepared,
+    mut prepared: Prepared,
     reason: crate::containment::cgroup::NotPlaced,
     errno: i32,
     child: ChildHandle<'_>,
@@ -2214,7 +2223,7 @@ fn unproven_failure(
         .as_ref()
         .expect("only a child with a leaf has a placement to prove");
     let path = leaf.path().display().to_string();
-    let cleanup = prepared.tear_down(child);
+    let ContainmentTeardown { failures, left_running } = prepared.tear_down(child);
     let cause = Error::Containment {
         detail: format!(
             "cgroup v2: the spawn could not read the child's status channel, so it is not known whether the \
@@ -2224,8 +2233,19 @@ fn unproven_failure(
     }
     .with_peers(reason.into_read_failure().map(Error::io_cause));
     AttachFailure {
-        cleanup,
+        cleanup: failures,
+        left_running,
         ..AttachFailure::from(cause)
+    }
+}
+
+impl AttachFailure {
+    /// The failure of a mechanism that names the tree by the root's identity, whose read failed with `cause`.
+    fn needs_identity(cause: Error) -> AttachFailure {
+        AttachFailure {
+            needs_identity: true,
+            ..AttachFailure::from(cause)
+        }
     }
 }
 
@@ -2234,7 +2254,10 @@ impl From<Error> for AttachFailure {
         AttachFailure {
             cause,
             cleanup: None,
+            #[cfg(target_os = "linux")]
+            left_running: None,
             not_started: false,
+            needs_identity: false,
             #[cfg(windows)]
             proven: None,
             #[cfg(windows)]
@@ -2298,7 +2321,10 @@ fn attach_tree(
                 // TreeWalk root: no kernel container / process group; teardown is
                 // by identity: the one the spawn verified against the child's handle.
                 if matches!(prepared.mode, Some(ContainMode::TreeWalk)) {
-                    return Ok(Tree::contained(Mechanism::Walk(Walker::new(id?, prepared.kernel))));
+                    return Ok(Tree::contained(Mechanism::Walk(Walker::new(
+                        id.map_err(AttachFailure::needs_identity)?,
+                        prepared.kernel,
+                    ))));
                 }
 
                 let raw_pid = pid;
@@ -2391,12 +2417,15 @@ fn attach_tree(
                 };
                 let marker = prepared.marker.expect("only a root with a marker is named by it");
                 return Ok(Tree::contained(Mechanism::Marker(
-                    crate::containment::fdmarker::Marker::new(marker, id?, pgid),
+                    crate::containment::fdmarker::Marker::new(marker, id.map_err(AttachFailure::needs_identity)?, pgid),
                 )));
             }
             // No process group; identity teardown.
             TreeName::Walk => {
-                return Ok(Tree::contained(Mechanism::Walk(Walker::new(id?, prepared.kernel))));
+                return Ok(Tree::contained(Mechanism::Walk(Walker::new(
+                    id.map_err(AttachFailure::needs_identity)?,
+                    prepared.kernel,
+                ))));
             }
             // The child made itself the leader of its group or session before exec, so pgid == pid, and
             // killpg tears either down.
@@ -2436,7 +2465,10 @@ fn attach_tree(
             // TreeWalk root: no job; identity teardown, with CTRL_BREAK to the group as cooperative
             // term when the root leads one (the default for a contained spawn).
             if matches!(prepared.mode, Some(ContainMode::TreeWalk)) {
-                return Ok(Tree::contained(Mechanism::Walk(Walker::new(id?, prepared.kernel))));
+                return Ok(Tree::contained(Mechanism::Walk(Walker::new(
+                    id.map_err(AttachFailure::needs_identity)?,
+                    prepared.kernel,
+                ))));
             }
             // A frozen root is assigned its job and left suspended. It gets no `TreeWalk` fallback:
             // a frozen root without a job would have nothing to kill it if its owner died.
@@ -2459,7 +2491,10 @@ fn attach_tree(
                     // containment.
                     // The root leads its own group unless the caller opted out, so `terminate`'s
                     // CTRL_BREAK still reaches it.
-                    return Ok(Tree::contained(Mechanism::Walk(Walker::new(id?, prepared.kernel))));
+                    return Ok(Tree::contained(Mechanism::Walk(Walker::new(
+                        id.map_err(AttachFailure::needs_identity)?,
+                        prepared.kernel,
+                    ))));
                 }
                 Err(failure) => return Err(failure),
             }

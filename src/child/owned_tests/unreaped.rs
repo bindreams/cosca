@@ -412,7 +412,10 @@ fn the_let_go_line_is_pinned_for_every_look() {
     use log::Level::{Debug, Warn};
 
     let status = std::process::ExitStatus::default().to_string();
-    let boom = format!("the wait failed: {}", crate::error::io_said("boom"));
+    let boom = format!(
+        "the wait failed{LEFT} ({})",
+        crate::error::io_said("waiting for the child: boom")
+    );
     let not_exited = format!("child 4242 was dropped without wait or leak; it had not exited yet{LEFT}");
     let rows: [(Result<ChildWaitOutcome, Error>, log::Level, Vec<&str>); 5] = [
         (Ok(ChildWaitOutcome::Exited(exit())), Warn, vec!["reaped it", &status]),
@@ -422,11 +425,7 @@ fn the_let_go_line_is_pinned_for_every_look() {
             vec!["reaped by someone else"],
         ),
         (Ok(ChildWaitOutcome::Foreign(Foreign::Orphaned)), Warn, vec!["launchd"]),
-        (
-            Err(Error::Io(std::io::Error::other("boom"))),
-            Warn,
-            vec![boom.as_str(), LEFT],
-        ),
+        (Err(Error::Io(std::io::Error::other("boom"))), Warn, vec![boom.as_str()]),
         (Ok(ChildWaitOutcome::DeadlinePassed), Warn, vec![not_exited.as_str()]),
     ];
     for (look, level, says) in rows {
