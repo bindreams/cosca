@@ -3653,12 +3653,12 @@ fn a_drop_over_an_unvouched_tree_warns_of_what_settle_found() {
         assert!(!warn.contains("skipped the kill"), "{warn}");
     }
 
-    // A walk that saw the root running and left it, whose end the call did not see: the root was seen
-    // running, whatever the kind the tree had.
+    // A walk that left the root, whose end the call did not see: the root was not reached, whatever the kind the tree
+    // had.
     let (root_running, answer) = skipping(Some((root_left(), false)));
     answer.expect("settled").expect_err("the root is running");
     let warn = warned(&root_running);
-    assert!(warn.contains("found the root running"), "{warn}");
+    assert!(warn.contains("did not reach the root"), "{warn}");
     assert!(!warn.contains("had ended"), "{warn}");
     assert!(!warn.contains("members"), "{warn}");
 
@@ -3669,7 +3669,7 @@ fn a_drop_over_an_unvouched_tree_warns_of_what_settle_found() {
     for _ in 0..2 {
         let warn = warned(&root_only);
         assert!(warn.contains("could not be vouched for"), "{warn}");
-        assert!(warn.contains("found the root running"), "{warn}");
+        assert!(warn.contains("did not reach the root"), "{warn}");
         assert!(warn.contains("never looked for"), "{warn}");
         assert!(!warn.contains("had ended"), "{warn}");
         assert!(!warn.contains("members"), "{warn}");
@@ -3688,7 +3688,7 @@ fn a_drop_over_an_unvouched_tree_warns_of_what_settle_found() {
 /// happened, so a gone root afterwards says the tree could not be walked, not that nothing was
 /// killed. The answer follows the root's end: `Ok` once it ended, the root's error while it runs. The
 /// kind the state stores is the root seen running, whatever the kind it had and whether or not the
-/// root had ended: the latest fact names it, so a gone root afterwards says the root was found running,
+/// root had ended: the latest fact names it, so a gone root afterwards says the root was not reached,
 /// not that members an earlier kill left are gone.
 ///
 /// Mutants: the state goes to or stays never settled, after which a gone root says nothing was
@@ -3778,7 +3778,7 @@ fn a_walk_that_saw_the_root_running_unvouches_the_tree_whatever_ended_it_afterwa
                 "{label}"
             );
 
-            let want = "found running";
+            let want = "an earlier walk did not reach";
             let mut texts = Vec::new();
             for _ in 0..2 {
                 let gone = killed

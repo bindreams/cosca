@@ -302,8 +302,7 @@ impl Settled {
 /// Whether a mechanism's kill reached the root, as what the kill sent shows it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RootReach {
-    /// Something the kill found shows it did not, and it tried no send of the root's own: the root was not in the
-    /// tree.
+    /// Nothing the kill did shows that it reached the root, and it tried no send of the root's own.
     #[default]
     NotReached,
     /// A send that names the root, or one the root was found to have taken, reached it.
@@ -426,6 +425,27 @@ impl<'a> TreeKill<'a> {
     pub(crate) fn root_reach(mut self, reach: RootReach) -> TreeKill<'a> {
         self.wait.wait.root = RootEnd::NotWaited(reach);
         self
+    }
+
+    /// The last look of a kill given no handle on its root, whom nobody else asks: a root that the kill left, and that
+    /// `exited` says has exited by now, is not left.
+    pub(crate) fn looking_at_the_root(mut self, exited: impl FnOnce() -> bool) -> TreeKill<'a> {
+        let TreeKillOutcome::Ran(Err(left)) = &mut self.report.outcome else {
+            return self;
+        };
+        if left.root.is_none() || !exited() {
+            return self;
+        }
+        if let Some(failure) = left.root.take() {
+            log::debug!(
+                "the root that the kill left has exited, so its failure is not reported: {report}",
+                report = crate::error::Report(&*failure)
+            );
+        }
+        if left.members.is_empty() {
+            self.report.outcome = TreeKillOutcome::Ran(Ok(()));
+        }
+        self.root_reach(RootReach::Ended)
     }
 
     /// What the kill did, without its wait.

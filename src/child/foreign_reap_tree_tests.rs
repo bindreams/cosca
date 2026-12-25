@@ -207,7 +207,8 @@ fn a_drop_reaps_a_root_its_handle_cannot_read_whichever_read_failed() {
             "{row}: the drop reaped the root"
         );
         fake.assert_peeks_exhausted();
-        // A macOS marker's later pass sends the group the kill that its first pass did not, and the root its resend, so only the sends up to the root's first kill are the same on every run there.
+        // A macOS marker's later pass may send what a failed first pass did not, so on macOS only the sends up to the
+        // root's first kill are the same on every run.
         let steps = sends.ordered_steps();
         let to_group = steps
             .iter()

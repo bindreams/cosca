@@ -499,7 +499,7 @@ impl Child {
     /// kill refused (above). Once those
     /// members are gone, a gone root is `Unassessable` on every later call, saying the members an earlier kill left are
     /// gone and the tree could not be walked: the tree cannot be vouched for again. A walk that left
-    /// only the root is a `MembersLeft` of the root, and the walk saw the root running and what it
+    /// only the root is a `MembersLeft` of the root, and what the root
     /// forked meanwhile was never looked for, so the tree is unvouched in the same way: a later
     /// `kill_tree` over the gone root is `Unassessable`, and the drop warns.
     ///

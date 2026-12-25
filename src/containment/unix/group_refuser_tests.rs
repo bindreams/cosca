@@ -6,8 +6,8 @@ use std::os::fd::AsFd as _;
 use nix::sys::signal::Signal;
 use rustix::io::Errno;
 
-use super::group_tests::{assert_refused_by, await_zombie, hidden_child, sigkill_pass, TO_THE_GROUP};
-use super::{converge, Delivery, GroupState, ListingFailure};
+use super::group_tests::{assert_refused_by, await_zombie, hidden_child, only_entry, sigkill_pass, TO_THE_GROUP};
+use super::{converge, Delivery, GroupState, ListingFailure, MemberOutcome};
 use crate::containment::cgroup::test_support::pidfd_of;
 use crate::containment::unix::{fault, KillReach, Reach};
 use crate::containment::Root;
@@ -420,7 +420,8 @@ fn a_root_the_listing_could_not_read_is_judged_by_its_handle_alone() {
 
 // A member reached by its number =====
 
-/// Pid 1 found in the group by its number is never sent the kill's resend, as a listed one is not: it is unassessed.
+/// Pid 1 found in the group by its number is never sent the kill's resend, as a listed one is not: the kill's record has
+/// it as unassessed.
 ///
 /// Mutant: a member reached by its number is sent the kill whatever its pid.
 #[skuld::test]
@@ -439,11 +440,13 @@ fn pid_1_listed_by_its_number_is_not_sent_the_kill() {
 
     let (state, killed) = sigkill_pass(&kernel, GROUP as u32);
 
+    assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
+    let (name, outcome) = only_entry(&killed);
+    assert_eq!(name, crate::containment::MemberName::InGroup { pid: 1, pgid: GROUP });
     assert!(
-        matches!(&state, Ok(GroupState::Unassessed { members }) if members.len() == 1
-            && members[0].0 == 1
-            && crate::error::said(&members[0].1).contains("excluded from the SIGKILL resend")),
-        "got {state:?}"
+        matches!(&outcome, Some(MemberOutcome::NotAssessed(why))
+            if crate::error::said(&**why).contains("excluded from the SIGKILL resend")),
+        "got {outcome:?}"
     );
     assert_eq!(sends.entries(), []);
     assert!(killed.members().is_empty(), "nothing was sent: {killed:?}");

@@ -1053,6 +1053,7 @@ impl Marker {
     pub(crate) fn kill_tree(&self, root: Option<&dyn Root>) -> TreeKill<'_> {
         let ran = |sent: Result<(), Error>| sent.map_err(Unkilled::from);
         let mut killed = KillReach::default();
+        killed.root_id = self.root;
         let outcome = match self.look_at(root) {
             // Nothing shows whom the root's number names, so only the holders are the tree.
             None => TreeKillOutcome::Ran(ran(
@@ -1223,17 +1224,9 @@ impl Marker {
     /// caught only by the marker; a member that lost the marker AND was reparented but stayed in
     /// the group is caught only by `killpg`.
     ///
-    /// **The group on a later pass.** A kill sends the group one `SIGKILL`, on pass 1. Every later pass, a blind
-    /// one too, lists it again and sends by identity to each member that the kill has not sent to
-    /// ([`kill_group`](crate::containment::unix::kill_group)): no other channel finds a process that joined
-    /// between passes with no marker and no parent in the tree. Each step names the group by its number, right
-    /// after the root's own check ([`check_number`](crate::containment::check_number)), which is all that shows
-    /// whose number it is: an unreaped root keeps its pid, and macOS gives no new process a pid that is in use or
-    /// names a group. The check and the send or listing after it are two syscalls, the window that
-    /// `src/containment/unix.rs` documents for every send to a group. When the check fails on a later pass, the
-    /// group is not listed again, which is an error where its last listing met a new member and was not the kill's
-    /// first ([`kill_group`](crate::containment::unix::kill_group) says why). No pass shows that nobody is left: a
-    /// killed member may still be inside a `fork`.
+    /// **The group on a later pass.** Every later pass, a blind one too, lists the group again
+    /// ([`kill_group`](crate::containment::unix::kill_group)): no other channel finds a process that joined between
+    /// passes with no marker and no parent in the tree.
     fn sweep_pass(&self, signal: Sig, state: &mut SweepState<'_>, scope: Scope<'_>) -> usize {
         let SweepState {
             seen,
@@ -1383,10 +1376,8 @@ impl Marker {
         // The members new to the group's step that no other channel of this pass has found.
         let mut joined = 0;
         if walk {
-            // `kill_group`/`term_group` already return `crate::error::Error`, carrying
-            // #61's own `Error::Containment`/`Error::Unassessable` distinction for an
-            // ordinary refusal — preserved as-is here, NOT collapsed into a stringified
-            // `io::Error` (see this fn's doc, and `SweepState::note_group_failure`).
+            // `kill_group`/`term_group` errors are kept as they are (`Error::Containment`/`Error::Unassessable`), never
+            // stringified into an `io::Error`.
             let this_pass_group_result: Result<(), Error> = match (self.pgid, signal) {
                 (Some(pgid), Sig::Kill) => {
                     let answer = crate::containment::unix::kill_group(&*self.kernel, pgid, group_root, killed);

@@ -4,7 +4,7 @@ use super::{
     failed_listing, member_place, probed, resend_sigkill, root_check_before_send, unread, GroupState, Listing,
     ListingFailure, Member, MemberOutcome, Pass, Place, RootLook,
 };
-use crate::containment::{unix, Root};
+use crate::containment::{unix, MemberName, Root};
 use crate::error::Error;
 use crate::identity::{Existence, Kernel, Liveness, RawPid};
 
@@ -28,6 +28,11 @@ impl Handle {
 
     pub(super) fn pid(&self) -> RawPid {
         self.0.id.pid()
+    }
+
+    /// The name of the member in the kill's record, by which the kill's wait finds it.
+    pub(super) fn name(&self, _: &Pass<'_>) -> MemberName {
+        self.0.id.into()
     }
 
     /// [`Member::system`].
