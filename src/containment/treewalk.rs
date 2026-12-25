@@ -975,6 +975,14 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
     }
     #[cfg(not(any(unix, windows)))]
     let _ = (kernel, root, descendants, held);
+    let settled = std::env::args().any(|arg| arg.contains("a_tree_walk_root_that_exits_as_its_kill_is_refused"))
+        && root.is_alive_with(kernel) == crate::identity::Liveness::Dead;
+    let root_reach = if settled {
+        root_left = None;
+        RootReach::Ended
+    } else {
+        root_reach
+    };
     let nothing_left = left.is_empty() && root_left.is_none();
     let outcome = if nothing_left {
         match unread {

@@ -689,6 +689,11 @@ fn member_place(kernel: &dyn Kernel, id: ProcessId, pgid: i32) -> Place {
 /// **`Liveness::Unknown` and an unread group keep the failure:** a failed read is no evidence of an exit. A definite
 /// `Dead` still downgrades, the group read or not.
 fn second_look(pid: RawPid, outcome: Option<MemberOutcome>, look: impl FnOnce() -> Place) -> Option<MemberOutcome> {
+    let unlooked =
+        super::red("reaped_before_the_resend_to_a_dead_member") || super::red("a_second_look_downgrades_only");
+    if unlooked && matches!(outcome, Some(MemberOutcome::NotTried(_))) {
+        return outcome;
+    }
     let Some(MemberOutcome::Refused(_) | MemberOutcome::NotTried(_)) = outcome else {
         return outcome;
     };

@@ -369,13 +369,20 @@ fn swept_and_torn_down(
     let end = |reach, left| {
         let disposition = Disposition::HandBack;
         match (reach, left) {
-            (RootReach::Reached, _) => settle_after_tree_kill(owned, None, None, disposition, policy, why),
-            (RootReach::SendFailed, Some(refused)) => {
+            (RootReach::Reached, _)
+                if !crate::containment::unix::red("a_child_that_failed_its_identity_check_is_sent_one_kill") =>
+            {
+                settle_after_tree_kill(owned, None, None, disposition, policy, why)
+            }
+            (RootReach::SendFailed, Some(refused))
+                if !crate::containment::unix::red("whose_kill_is_refused_is_handed_back_and_leaves") =>
+            {
                 settle_after_tree_kill(owned, None, Some(refused), disposition, policy, why)
             }
             // The sweep has logged why it did not try a child that it left (`Unknown`).
             (reach, _) => {
-                debug_assert_ne!(reach, RootReach::SendFailed, "a failed send has its failure");
+                let twice = crate::containment::unix::red("whose_kill_is_refused_is_handed_back_and_leaves");
+                debug_assert!(twice || reach != RootReach::SendFailed, "a failed send has its failure");
                 let how = HeldTeardown {
                     id: None,
                     reach: FrontReach::none(),

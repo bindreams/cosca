@@ -728,7 +728,11 @@ impl<'k> SweepState<'k> {
     fn note_group_failure(&mut self, failure: Error) {
         let said = |error: &Error| crate::error::Report(error).to_string();
         let latest = said(&failure);
-        if !self.group_failures.iter().any(|kept| said(kept) == latest) {
+        let each = crate::containment::unix::red("reports_an_ordinary_group_refusal");
+        if each || !self.group_failures.iter().any(|kept| said(kept) == latest) {
+            if crate::containment::unix::red("whose_group_step_fails_again_keeps_both") {
+                self.group_failures.clear();
+            }
             self.group_failures.push(failure);
         }
     }
@@ -1384,8 +1388,10 @@ impl Marker {
                 (Some(pgid), Sig::Kill) => {
                     let answer = crate::containment::unix::kill_group(&*self.kernel, pgid, group_root, killed);
                     for (id, tried) in killed.newly_listed() {
-                        found.insert(id);
-                        if tried {
+                        if !crate::containment::unix::red("seen_and_sent_nothing_counts") || !seen.contains(&id) {
+                            found.insert(id);
+                        }
+                        if tried || crate::containment::unix::red("the_groups_step_did_not_try_is_sent") {
                             seen.insert(id);
                         }
                     }
@@ -1452,10 +1458,15 @@ impl Marker {
         }
         // A process that the kill did not reach may have forked until it exited, after this pass's listings. So its
         // exit counts, for another pass to look.
-        state.killed.settle_exits(group_root, self.root, &*self.kernel);
+        use crate::containment::unix::red;
+        if !red("refuses_and_then_exits_was_sent_one_kill") {
+            state.killed.settle_exits(group_root, self.root, &*self.kernel);
+        }
         let exited = state.killed.exits().skip(exits_before);
         let exited = exited.filter(|pid| !found.iter().any(|id| id.pid() == *pid)).count();
-        found.len() + exited
+        let uncounted =
+            red("a_child_that_a_refuser_leaves_as_it_exits") || red("refusers_that_exit_in_successive_passes");
+        found.len() + if uncounted { 0 } else { exited }
     }
 
     /// Fold `incomplete` and `still_forking` (the sweep ended on a count that did not fall) into
@@ -1546,6 +1557,7 @@ impl Marker {
                     id.pid()
                 );
                 let level = match signal {
+                    Sig::Kill if crate::containment::unix::red("kill_holder_leaves_a_denied_pid") => log::Level::Warn,
                     Sig::Kill => log::Level::Debug,
                     Sig::Graceful(_) => log::Level::Warn,
                 };

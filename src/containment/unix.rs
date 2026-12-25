@@ -265,6 +265,13 @@ impl KillReach {
     /// Adds the process `pid` to [`exits`](Self::exits) if its entry was a failure, `before`, and is `Ended`, `after`.
     fn note_exit(&mut self, pid: RawPid, before: Option<MemberOutcome>, after: Option<&MemberOutcome>) {
         use MemberOutcome::{Ended, NotAssessed, NotTried, Refused};
+        #[cfg(any(test, target_os = "macos"))]
+        if red("whose_roots_check_fails_is_an_error_only_after")
+            && !matches!(before, Some(Refused(_)))
+            && self.last_listing.as_ref().is_some_and(|listing| listing.first)
+        {
+            return;
+        }
         if let (Some(Refused(_) | NotAssessed(_) | NotTried(_)), Some(Ended)) = (before, after) {
             self.exits.push(pid);
         }
@@ -329,6 +336,7 @@ impl KillReach {
             Some((_, MemberOutcome::NotTried(_))) => RootReach::Unknown,
         };
         let entries = self.outcomes.into_iter().map(|(name, outcome)| (name.pid(), outcome));
+        let entries = entries.filter(|_| !red("a_holder_that_refuses_a_holders_only_sweep"));
         let (root_entry, root_left) = match self.root {
             Some((pid, outcome)) if root.is_some() => (Some((pid, Some(outcome))), None),
             Some((pid, outcome)) => {
@@ -399,7 +407,7 @@ impl KillReach {
         let mut entry = Some(outcome.clone());
         group::settle_exit(&mut entry, pid, || {
             let Some(root) = root else {
-                return dead(root_id);
+                return !red("a_marked_child_that_exits_as_its_kill_is_refused") && dead(root_id);
             };
             root.exited().unwrap_or_else(|look| {
                 log::debug!(
@@ -422,6 +430,11 @@ fn refusal_first(failures: impl Iterator<Item = Error>) -> Option<Error> {
     let mut left = left.into_iter();
     let first = left.next()?;
     Some(first.with_peers(left.map(Arc::new)))
+}
+
+/// RED, never merge: whether this process runs a test whose name holds `mutant`.
+pub(crate) fn red(mutant: &str) -> bool {
+    std::env::args().any(|arg| arg.contains(mutant))
 }
 
 /// Hard-kill the whole process group, then confirm the group actually came
@@ -689,6 +702,9 @@ fn group_look(root: &dyn Root) -> NumberLook {
     let look = crate::containment::root::look(root);
     #[cfg(target_os = "linux")]
     let look = crate::containment::root::through_the_pidfd(look, root);
+    if red("kill_tree_decides_on_one_look") {
+        _ = crate::containment::root::look(root);
+    }
     #[cfg(test)]
     crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::AfterRootLook);
     look

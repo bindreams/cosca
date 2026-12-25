@@ -917,7 +917,14 @@ fn sweep_tree<R>(
         Err(left) => left.beside_the_roots_end(),
     };
     let among = wait.members().iter().any(|id| id.pid() == pid);
-    let between = between(wait.root_reach(), root_left);
+    use crate::containment::unix::red;
+    use crate::containment::RootReach;
+    let reach = match wait.root_reach() {
+        _ if among && red("with_the_number_of_a_child_found_gone") => RootReach::Reached,
+        RootReach::Ended if red("root_reaped_before_the_walks_send") => RootReach::Reached,
+        reach => reach,
+    };
+    let between = between(reach, root_left);
     TreeSweep {
         answer,
         waited: wait_for_killed_members(wait.without_root(), pid, policy),
