@@ -597,11 +597,22 @@ fn spawn_unelevated_runs_a_plain_child() {
     c.args(["true"]);
     #[cfg(windows)]
     c.args(["cmd", "/C", "exit 0"]);
+    #[cfg(windows)]
     let kill_on_drop = c.get_kill_on_drop();
     #[cfg(windows)]
     let env = super::windows_raw::spawn_env(&c).unwrap();
+    #[cfg(unix)]
+    let mut fds = std::mem::take(c.fds_mut());
     let child = super::spawn_unelevated(
+        #[cfg(unix)]
+        &c,
+        #[cfg(unix)]
+        &mut fds,
+        #[cfg(unix)]
+        super::Invocation::of(&c),
+        #[cfg(windows)]
         &mut c,
+        #[cfg(windows)]
         kill_on_drop,
         SpawnPolicy::SYNC,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
@@ -2123,27 +2134,61 @@ fn only_a_console_device_handle_is_a_console_end() {
     }
 }
 
-/// A POSIX child's argv starts with the name `executable()` keeps, else with the program, and the
-/// arguments follow as given.
+/// The program is what `executable()` names, else word 0, and the child's argv is the caller's words, from
+/// `args` and from a `commandline()` alike.
 ///
-/// Mutant: `Invocation::argv` always starts with the program.
+/// Mutants: beside `executable()`, word 0 is dropped from the argv or taken as the program.
 #[cfg(unix)]
 #[skuld::test]
-fn a_posix_argv_starts_with_the_name_executable_keeps_else_the_program() {
+fn a_posix_argv_is_the_callers_words_whichever_names_the_program() {
     use std::ffi::OsStr;
 
-    let mut plain = Command::new();
-    plain.args(["name", "a", "b c"]);
-    let mut named = Command::new();
-    named.args(["name", "a", "b c"]).executable("/bin/sh");
-    for (cmd, program) in [(&plain, "name"), (&named, "/bin/sh")] {
-        let invocation = super::invocation(cmd).expect("an invocation");
+    let words = || {
+        let mut cmd = Command::new();
+        cmd.args(["./name", "a", "b c"]);
+        cmd
+    };
+    let line = || {
+        let mut cmd = Command::new();
+        cmd.commandline("./name a 'b c'");
+        cmd
+    };
+    for (what, make) in [("args", &words as &dyn Fn() -> Command), ("commandline", &line)] {
+        let plain = make();
+        let mut named = make();
+        named.executable("/bin/sh");
+        for (cmd, program) in [(&plain, "./name"), (&named, "/bin/sh")] {
+            let exec = super::Invocation::of(cmd)
+                .find(&crate::Env::new(), &crate::lookup::ErrorPolicy::STOP)
+                .expect("a located name is not looked up");
 
-        assert_eq!(invocation.program, OsStr::new(program));
-        assert_eq!(
-            invocation.argv(),
-            [OsStr::new("name"), OsStr::new("a"), OsStr::new("b c")]
-        );
+            assert_eq!(exec.program, OsStr::new(program), "{what}");
+            assert_eq!(exec.argv, ["./name", "a", "b c"].map(OsStr::new), "{what}");
+        }
+    }
+}
+
+/// A command that names no program says why. `executable()` names one for an empty argv only.
+///
+/// Mutants: one answer for every input; `executable()` stands in for a missing or an empty line.
+#[cfg(unix)]
+#[skuld::test]
+fn a_posix_command_with_no_program_says_why() {
+    type Set = fn(&mut Command);
+    let rows: [(Set, &str); 5] = [
+        (|_| {}, "no program specified"),
+        (|c| _ = c.executable("/bin/true"), "no program specified"),
+        (|c| _ = c.args(Vec::<&str>::new()), "empty argv"),
+        (|c| _ = c.commandline(" "), "empty command line"),
+        (|c| _ = c.executable("/bin/true").commandline(" "), "empty command line"),
+    ];
+    for (row, (set, words)) in rows.into_iter().enumerate() {
+        let mut cmd = crate::test_child::command(Console::Hidden);
+        set(&mut cmd);
+        match cmd.spawn().map(drop) {
+            Err(crate::error::Error::Io(e)) => assert_eq!(e.to_string(), words, "row {row}"),
+            other => panic!("row {row}: {other:?}"),
+        }
     }
 }
 

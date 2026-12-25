@@ -573,7 +573,7 @@ fn an_interior_nul_is_refused_as_a_nul() {
 
 /// Off Windows `.bat` is an ordinary suffix, and no spawn asks the gate.
 ///
-/// Mutant: `invocation` asks it on every host.
+/// Mutant: `Invocation::find` asks it on every host.
 #[cfg(unix)]
 #[skuld::test]
 fn a_posix_host_runs_its_own_executable_named_bat() {

@@ -4,16 +4,17 @@
 //! `chdir` and exec read it, and their error is the launch's. Either way the child of the fork-exec core only
 //! execs the path.
 //!
-//! [`Exec`] is an invocation whose program is that path, and the only thing a [`Program`] is made from.
-//! Every launch takes one. [`Program`] is what the exec of the core's child is given, built in the parent so
+//! [`Invocation`] is the command as its caller wrote it. [`Exec`] is what the child execs, made from it, and the
+//! only thing a [`Program`] is made from. Every launch takes one. [`Program`] is what the exec of the core's child is given, built in the parent so
 //! that the child allocates nothing;
 //! `Program::exec` is the exec, in `program/{linux,macos}.rs`. Neither retries an `ENOEXEC` through `/bin/sh`.
 
-use std::ffi::{CString, OsStr};
-use std::ops::Deref;
-use std::os::unix::ffi::OsStrExt;
+use std::borrow::Cow;
+use std::ffi::{CString, OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::Path;
 
-use super::Invocation;
+use crate::command::{Arguments, Command, ExecutableSpec};
 use crate::error::Error;
 use crate::lookup::{self, ErrorPolicy, NameKind};
 use crate::Env;
@@ -22,49 +23,122 @@ use crate::Env;
 #[cfg_attr(target_os = "macos", path = "program/macos.rs")]
 mod platform;
 
-impl Invocation {
-    /// The invocation whose program is the one path the child execs, by the [kind](lookup::classify) of its
-    /// name:
+/// What a command's caller wrote of the program and its arguments, read once. It alone says which word is the
+/// program and which position an argument has: the spawn's check
+/// ([`ensure_deliverable`](super::ensure_deliverable)) and its launch ([`find`](Invocation::find)) take the same
+/// reading.
+pub(crate) struct Invocation<'a> {
+    executable: Option<&'a ExecutableSpec>,
+    /// The argv as written, or the words of a `commandline()`: a word's index is its position. For a command
+    /// that has none, the error of its launch.
+    words: Result<Vec<Cow<'a, OsStr>>, Error>,
+    /// `current_dir()` as given.
+    cwd: Option<&'a Path>,
+}
+
+impl<'a> Invocation<'a> {
+    pub(crate) fn of(cmd: &'a Command) -> Invocation<'a> {
+        let words = match cmd.get_arguments() {
+            Arguments::Empty => Err(no_program("no program specified")),
+            Arguments::Argv(argv) => Ok(argv.iter().map(|word| Cow::Borrowed(word.as_os_str())).collect()),
+            Arguments::CommandLine(line) => match crate::quote::posix::split(line.as_bytes()) {
+                Ok(words) if words.is_empty() => Err(no_program("empty command line")),
+                Ok(words) => Ok(words
+                    .into_iter()
+                    .map(|word| Cow::Owned(OsString::from_vec(word)))
+                    .collect()),
+                Err(error) => Err(error.into()),
+            },
+        };
+        Invocation {
+            executable: cmd.get_executable(),
+            words,
+            cwd: cmd.get_current_dir(),
+        }
+    }
+
+    /// The program as written: `executable()`'s or `raw_executable()`'s, else word 0.
+    pub(super) fn program(&self) -> Option<Cow<'a, OsStr>> {
+        match self.executable {
+            Some(executable) => Some(Cow::Borrowed(executable.path().as_os_str())),
+            None => self.words.as_ref().ok()?.first().cloned(),
+        }
+    }
+
+    /// Every word that is not the program, with its position. Beside an `executable()` word 0 is one of them:
+    /// it is the child's `argv[0]`.
+    pub(super) fn arguments(&self) -> impl Iterator<Item = (usize, &OsStr)> + '_ {
+        let first = usize::from(self.executable.is_none());
+        self.words
+            .iter()
+            .flatten()
+            .map(|word| word.as_ref())
+            .enumerate()
+            .skip(first)
+    }
+
+    /// The launch of the one path the child execs, by the [kind](lookup::classify) of the program's name:
     ///
     /// - A bare name is the file [`lookup::find`] finds for a child with the environment `env` under `policy`.
     ///   A spawn passes its child's environment and its command's policy
-    ///   ([`on_lookup_error`](crate::Command::on_lookup_error)). `argv[0]` stays the name the caller wrote:
-    ///   `arg0` is set to it unless `executable()` set it. `ENOENT` for a miss; otherwise the search's error.
+    ///   ([`on_lookup_error`](crate::Command::on_lookup_error)). `ENOENT` for a miss; otherwise the search's
+    ///   error.
     /// - A name with a `/` stays as written and is not looked up: the child reads it after it enters its
     ///   directory, and it may go through that directory and the child's descriptors, which are not this
     ///   process's.
     ///
-    /// `InvalidInput` for a name [`lookup::classify`] refuses. An exactly named program is its own file.
-    pub(crate) fn find(mut self, env: &Env, policy: &ErrorPolicy) -> Result<Exec, Error> {
-        if self.exact {
-            return Ok(Exec(self));
+    /// `InvalidInput` for a name [`lookup::classify`] refuses. An exactly named program is its own file, in a
+    /// form no exec searches ([`anchor_posix`](lookup::exact::anchor_posix)).
+    ///
+    /// The child's `argv[0]` is word 0 as written, or the program as written where there are no words.
+    pub(crate) fn find(self, env: &Env, policy: &ErrorPolicy) -> Result<Exec<'a>, Error> {
+        let written = self.program();
+        let mut argv = self.words?;
+        let Some(written) = written else {
+            return Err(no_program("empty argv"));
+        };
+        if argv.is_empty() {
+            argv.push(written.clone());
         }
-        match lookup::classify(&self.program)? {
+        if let Some(ExecutableSpec::Exact(_)) = self.executable {
+            let anchored = lookup::exact::anchor_posix(&written, self.cwd)?;
+            return Ok(Exec {
+                program: Cow::Owned(anchored.program.into_os_string()),
+                argv,
+                cwd: anchored.cwd.map(Cow::Owned),
+            });
+        }
+        let program = match lookup::classify(&written)? {
             NameKind::Bare => {
-                let found = lookup::find(&self.program, self.cwd.as_deref(), env, policy)?;
-                let Some(target) = found else {
+                let Some(target) = lookup::find(&written, self.cwd, env, policy)? else {
                     // A spawn's caller branches on the errno.
                     return Err(Error::Io(std::io::Error::from_raw_os_error(libc::ENOENT)));
                 };
-                let written = std::mem::replace(&mut self.program, target.file.into_os_string());
-                self.arg0.get_or_insert(written);
+                Cow::Owned(target.file.into_os_string())
             }
-            NameKind::Relative | NameKind::Absolute => {}
-        }
-        Ok(Exec(self))
+            NameKind::Relative | NameKind::Absolute => written,
+        };
+        Ok(Exec {
+            program,
+            argv,
+            cwd: self.cwd.map(Cow::Borrowed),
+        })
     }
 }
 
-/// An invocation whose program is the path to exec: the file the one search found for a bare name, or the
-/// name as written. Made only by [`Invocation::find`].
-pub(crate) struct Exec(Invocation);
+/// The error of a command that names no program.
+fn no_program(why: &'static str) -> Error {
+    Error::Io(std::io::Error::other(why))
+}
 
-impl Deref for Exec {
-    type Target = Invocation;
-
-    fn deref(&self) -> &Invocation {
-        &self.0
-    }
+/// What the child execs, and where. Made only by [`Invocation::find`].
+pub(crate) struct Exec<'a> {
+    /// The path to exec: the file the one search found for a bare name, else the name as written (an exact
+    /// one anchored).
+    pub(crate) program: Cow<'a, OsStr>,
+    pub(crate) argv: Vec<Cow<'a, OsStr>>,
+    /// The directory to run in: `current_dir()` as given.
+    pub(super) cwd: Option<Cow<'a, Path>>,
 }
 
 /// The program to execute, with everything an exec is given, built before the fork so that the
@@ -90,8 +164,8 @@ unsafe impl Sync for Program {}
 impl Program {
     /// The exec of `exec`'s file, with its argv and every entry of `env`, in order. None of them
     /// holds a NUL ([`cstring`]).
-    pub(crate) fn of(exec: &Exec, env: &Env) -> Program {
-        Program::new(&exec.program, &exec.argv(), env)
+    pub(crate) fn of(exec: &Exec<'_>, env: &Env) -> Program {
+        Program::new(&exec.program, &exec.argv, env)
     }
 
     /// The file the child execs.
@@ -104,7 +178,7 @@ impl Program {
     /// The file `path`, which the child execs (a name with no `/` is read against the child's directory,
     /// not searched for), `argv` (its first element is `argv[0]`), and every entry of `env`, in
     /// order.
-    fn new(path: &OsStr, argv: &[&OsStr], env: &Env) -> Program {
+    fn new(path: &OsStr, argv: &[Cow<'_, OsStr>], env: &Env) -> Program {
         let path = cstring(path);
         let argv: Vec<CString> = argv.iter().map(|arg| cstring(arg)).collect();
         let env = entries(env);

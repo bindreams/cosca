@@ -3,7 +3,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::child::spawn::invocation;
+use crate::child::spawn::program::Invocation;
 use crate::lookup::env::env_of;
 use crate::lookup::ErrorPolicy;
 use crate::test_child::Console;
@@ -38,8 +38,8 @@ fn a_located_name_is_the_program_as_written_and_is_not_looked_up() {
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
-        let exec = invocation(&cmd)
-            .and_then(|invocation| invocation.find(&crate::Env::new(), &ErrorPolicy::STOP))
+        let exec = Invocation::of(&cmd)
+            .find(&crate::Env::new(), &ErrorPolicy::STOP)
             .expect("a located name is not looked up");
         PathBuf::from(&exec.program)
     };
@@ -60,7 +60,7 @@ fn a_miss_is_enoent() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.args(["tool"]);
     let env = env_of([("PATH", bin.path())]);
-    match invocation(&cmd).and_then(|invocation| invocation.find(&env, &ErrorPolicy::STOP)) {
+    match Invocation::of(&cmd).find(&env, &ErrorPolicy::STOP) {
         Err(crate::error::Error::Io(e)) => assert_eq!(e.raw_os_error(), Some(libc::ENOENT), "{e:?}"),
         Err(other) => panic!("expected a miss, got {other:?}"),
         Ok(exec) => panic!("expected a miss, found {:?}", exec.program),
@@ -133,7 +133,7 @@ fn fixture_a_spawn_passes_over_a_denied_entry_under_pass_over_denied() {
 /// Mutants: the code is read from the top error only (a stop has none); a miss or a refused name is
 /// given another code.
 ///
-/// [`Invocation::find`]: crate::child::spawn::Invocation::find
+/// [`Invocation::find`]: crate::child::spawn::program::Invocation::find
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn the_errno_of_a_lookup_error_is_its_code_down_the_chain_or_einval() {
@@ -148,8 +148,8 @@ fn the_errno_of_a_lookup_error_is_its_code_down_the_chain_or_einval() {
         let mut cmd = crate::Command::new();
         cmd.arg(program).current_dir(root.path());
         let env = env_of(path.map(|path| ("PATH", path)));
-        match invocation(&cmd).and_then(|invocation| invocation.find(&env, &ErrorPolicy::STOP)) {
-            Ok(exec) => panic!("{program:?} was found: {:?}", exec.argv()),
+        match Invocation::of(&cmd).find(&env, &ErrorPolicy::STOP) {
+            Ok(exec) => panic!("{program:?} was found: {:?}", exec.argv),
             Err(error) => error,
         }
     };

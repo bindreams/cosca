@@ -12,8 +12,6 @@ pub(crate) use crate::child::spawn::failure::failed_after_the_spawn;
 pub(crate) use crate::child::spawn::failure::{after_the_spawn, failed_after_teardown, Classify, SpawnFailure};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::Child;
-#[cfg(unix)]
-use crate::command::{Arguments, ExecutableSpec};
 use crate::command::{Command, EnvOp};
 use crate::elevation::front::TrackedKind;
 #[cfg(target_os = "macos")]
@@ -30,6 +28,8 @@ use crate::stdio::{Direction, Fd, ResolvedStdio};
 pub(crate) type ChildEnd = std::os::unix::io::OwnedFd;
 #[cfg(unix)]
 use crate::child::owned::teardown::Reach;
+#[cfg(unix)]
+use program::Invocation;
 #[cfg(windows)]
 pub(crate) use windows_child_end::ChildEnd;
 
@@ -64,10 +64,20 @@ pub(crate) fn spawn_uncommitted<K: crate::identity::Kernel + Send + 'static>(
 /// caller's own name for it (an elevation tool's command line shifts the arguments). In order: the program, the
 /// arguments, the environment, `current_dir`, the program of `Auth::Askpass`.
 ///
+/// `invocation` is the reading of `cmd`. A `commandline()` that does not split has no words to check:
+/// [`Invocation::find`] refuses it.
+///
 /// Windows checks the other fields where it reads them.
-pub(crate) fn ensure_deliverable(cmd: &Command) -> Result<(), Error> {
+pub(crate) fn ensure_deliverable(cmd: &Command, #[cfg(unix)] invocation: &Invocation<'_>) -> Result<(), Error> {
     #[cfg(unix)]
-    ensure_deliverable_argv(cmd)?;
+    {
+        if let Some(program) = invocation.program() {
+            crate::lookup::refuse_nul(&program)?;
+        }
+        for (position, argument) in invocation.arguments() {
+            ensure_no_nul(format_args!("argument {position}"), argument)?;
+        }
+    }
     for op in cmd.env_ops() {
         match op {
             EnvOp::Set(key, value) => crate::lookup::env::ensure_child_pair(key, value)?,
@@ -87,37 +97,6 @@ pub(crate) fn ensure_deliverable(cmd: &Command) -> Result<(), Error> {
     Ok(())
 }
 
-/// [`ensure_deliverable`] for the program and the arguments. A `commandline()` that does not split has no
-/// words to check: [`invocation`] refuses it.
-#[cfg(unix)]
-fn ensure_deliverable_argv(cmd: &Command) -> Result<(), Error> {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-
-    let words;
-    let argv: Vec<&OsStr> = match cmd.get_arguments() {
-        Arguments::Empty => Vec::new(),
-        Arguments::Argv(argv) => argv.iter().map(|arg| arg.as_os_str()).collect(),
-        Arguments::CommandLine(line) => {
-            words = crate::quote::posix::split(line.as_bytes()).unwrap_or_default();
-            words.iter().map(|word| OsStr::from_bytes(word)).collect()
-        }
-    };
-    let mut argv = argv.into_iter().enumerate();
-    // With no `executable()`, argv[0] is the program.
-    let program = match cmd.get_executable() {
-        Some(executable) => Some(executable.path().as_os_str()),
-        None => argv.next().map(|(_, argv0)| argv0),
-    };
-    if let Some(program) = program {
-        crate::lookup::refuse_nul(program)?;
-    }
-    for (index, arg) in argv {
-        ensure_no_nul(format_args!("argument {index}"), arg)?;
-    }
-    Ok(())
-}
-
 /// `InvalidInput` saying that `what` holds a NUL, if `value` does.
 #[cfg(unix)]
 fn ensure_no_nul(what: impl std::fmt::Display, value: &std::ffi::OsStr) -> Result<(), Error> {
@@ -130,6 +109,25 @@ fn ensure_no_nul(what: impl std::fmt::Display, value: &std::ffi::OsStr) -> Resul
     Ok(())
 }
 
+/// Unix: hands `spawn` the one reading of `cmd`, once every field its caller wrote is found deliverable
+/// ([`ensure_deliverable`]).
+///
+/// `spawn` gets the descriptors apart, so that it can take them while the reading borrows the command. What it
+/// leaves of them stays `cmd`'s.
+#[cfg(unix)]
+fn with_invocation<T>(
+    cmd: &mut Command,
+    spawn: impl FnOnce(&Command, &mut BTreeMap<Fd, ResolvedStdio>, Invocation<'_>) -> Result<T, SpawnFailure>,
+) -> Result<T, SpawnFailure> {
+    let mut fds = std::mem::take(cmd.fds_mut());
+    let invocation = Invocation::of(cmd);
+    let spawned = ensure_deliverable(cmd, &invocation)
+        .not_started()
+        .and_then(|()| spawn(cmd, &mut fds, invocation));
+    *cmd.fds_mut() = fds;
+    spawned
+}
+
 /// [`spawn_uncommitted`] over the erased kernel.
 fn spawn_over(
     cmd: &mut Command,
@@ -138,16 +136,18 @@ fn spawn_over(
 ) -> Result<Child, SpawnFailure> {
     assert_spawn_lock_not_held();
     // Once, before the routes split (elevated or not).
+    #[cfg(windows)]
     ensure_deliverable(cmd).not_started()?;
+    #[cfg(windows)]
     let kill_on_drop = cmd.get_kill_on_drop();
     // One reading before the routes split; see `windows_raw::SpawnEnv`.
     #[cfg(windows)]
     let env = windows_raw::spawn_env(cmd).not_started()?;
-    // A Unix spawn reads this process's environment once, here: the elevation backend's `PATH`, the
-    // nesting marker, the `PATH` searched and the child's environment are all made from this reading,
-    // so another thread's `set_var` is either wholly in it or wholly absent.
+    // A Unix spawn reads this process's environment once, on the route it takes: the elevation backend's
+    // `PATH`, the nesting marker, the `PATH` searched and the child's environment are all made from this
+    // reading, so another thread's `set_var` is either wholly in it or wholly absent.
     #[cfg(unix)]
-    let inherited = crate::Env::from_process().not_started()?;
+    let read_env = || crate::Env::from_process().not_started();
     // Elevation runs BEFORE spawn_unelevated's std::mem::take(cmd.fds_mut()), so the
     // effect layers see/modify cmd's descriptors while they are still there (the honest Windows
     // reject gate and the POSIX derived-command build both depend on it).
@@ -158,6 +158,8 @@ fn spawn_over(
         }
         #[cfg(unix)]
         {
+            ensure_deliverable(cmd, &Invocation::of(cmd)).not_started()?;
+            let inherited = read_env()?;
             let crate::elevation::posix::PosixRewrite {
                 mut derived,
                 password_write,
@@ -169,7 +171,8 @@ fn spawn_over(
             // BackendUnavailable ONLY when the backend path is the culprit (the bad cwd of a
             // sudo, doas or pkexec yields the same kind and stays a plain Io). An already-elevated derived
             // (sanitized original) has no backend path, so it is never remapped.
-            let r = spawn_unelevated(&mut derived, kill_on_drop, policy, kernel, inherited);
+            let mut fds = std::mem::take(derived.fds_mut());
+            let r = spawn_unelevated(&derived, &mut fds, Invocation::of(&derived), policy, kernel, inherited);
             let child = match backend_path.as_deref() {
                 Some(bp) => r.map_err(|f| f.map(|e| crate::elevation::remap_derived_spawn_error(e, bp)))?,
                 None => r?,
@@ -189,16 +192,12 @@ fn spawn_over(
             }));
         }
     }
-    spawn_unelevated(
-        cmd,
-        kill_on_drop,
-        policy,
-        kernel,
-        #[cfg(unix)]
-        inherited,
-        #[cfg(windows)]
-        &env,
-    )
+    #[cfg(unix)]
+    return with_invocation(cmd, |cmd, fds, invocation| {
+        spawn_unelevated(cmd, fds, invocation, policy, kernel, read_env()?)
+    });
+    #[cfg(windows)]
+    spawn_unelevated(cmd, kill_on_drop, policy, kernel, &env)
 }
 
 /// Finish a POSIX elevated spawn whose deferred password write returned `written`.
@@ -227,11 +226,15 @@ pub(crate) fn finish_elevated(child: Child, written: Result<(), Error>) -> Resul
 /// Every failure says whether the program could have started; see [`SpawnFailure`]. One that
 /// says so is marked as a front's when the command's report names one.
 ///
-/// On Unix `inherited` is this process's environment as the spawn read it; the spawn reads no other.
+/// On Unix `fds` are `cmd`'s descriptors, which the spawn takes, and `invocation` is the reading of `cmd`.
+/// `inherited` is this process's environment as the spawn read it; the spawn reads no other.
 /// On Windows `env` is the spawn's one reading, with `current_dir` completed ([`windows_raw::spawn_env`]).
 pub(crate) fn spawn_unelevated(
-    cmd: &mut Command,
-    kill_on_drop: bool,
+    #[cfg(unix)] cmd: &Command,
+    #[cfg(unix)] fds: &mut BTreeMap<Fd, ResolvedStdio>,
+    #[cfg(unix)] invocation: Invocation<'_>,
+    #[cfg(windows)] cmd: &mut Command,
+    #[cfg(windows)] kill_on_drop: bool,
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
     #[cfg(unix)] inherited: crate::Env,
@@ -241,9 +244,7 @@ pub(crate) fn spawn_unelevated(
     let elevation = cmd.elevation_report().cloned();
     let behind_front = TrackedKind::of(elevation.as_ref()).front().is_some();
     #[cfg(unix)]
-    let spawned = spawn_reported(cmd, kill_on_drop, policy, elevation, kernel, inherited, Ordinary);
-    #[cfg(unix)]
-    let spawned = spawned.map(|(child, ())| child);
+    let spawned = spawn_reported(cmd, fds, invocation, policy, kernel, inherited, Ordinary).map(|(child, ())| child);
     #[cfg(windows)]
     let spawned = windows_raw::spawn_raw(cmd, env, kill_on_drop, policy, elevation, kernel);
     spawned.map_err(|failure| if behind_front { failure.behind_front() } else { failure })
@@ -259,18 +260,17 @@ pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
 ) -> Result<(Child, hold::Hold), SpawnFailure> {
     assert_spawn_lock_not_held();
     debug_assert!(!cmd.get_elevate(), "a held spawn is never elevated");
-    ensure_deliverable(cmd).not_started()?;
-    let kill_on_drop = cmd.get_kill_on_drop();
-    let elevation = cmd.elevation_report().cloned();
-    spawn_reported(
-        cmd,
-        kill_on_drop,
-        policy,
-        elevation,
-        crate::identity::spawn_kernel(kernel),
-        crate::Env::from_process().not_started()?,
-        fork_spawn::Held,
-    )
+    with_invocation(cmd, |cmd, fds, invocation| {
+        spawn_reported(
+            cmd,
+            fds,
+            invocation,
+            policy,
+            crate::identity::spawn_kernel(kernel),
+            crate::Env::from_process().not_started()?,
+            fork_spawn::Held,
+        )
+    })
 }
 
 /// How [`spawn_reported`] starts its child, and what it hands back beside it.
@@ -325,32 +325,30 @@ impl Start for Ordinary {
     fn unheld(self) {}
 }
 
-/// Unix: [`spawn_unelevated`] for the report `elevation` the command carries, which the child's box holds,
-/// started as `start` says.
+/// Unix: [`spawn_unelevated`], started as `start` says. The child's box holds the elevation report the command
+/// carries.
 #[cfg(unix)]
 fn spawn_reported<S: Start>(
-    cmd: &mut Command,
-    kill_on_drop: bool,
+    cmd: &Command,
+    fds: &mut BTreeMap<Fd, ResolvedStdio>,
+    invocation: Invocation<'_>,
     policy: SpawnPolicy,
-    elevation: Option<crate::elevation::ElevationReport>,
     kernel: crate::identity::SpawnKernel,
     inherited: crate::Env,
     start: S,
 ) -> Result<(Child, S::Hold), SpawnFailure> {
+    let elevation = cmd.elevation_report().cloned();
     #[cfg(target_os = "linux")]
     let front = TrackedKind::of(elevation.as_ref()).front();
     // Taken, not borrowed, so the caller's file closes in this process once the child has its copy.
-    let fds = std::mem::take(cmd.fds_mut());
+    let fds = std::mem::take(fds);
 
     let mut steps = in_child::InChild::default();
     let (env, marker_present) = child_env::child_env_of(cmd, inherited);
     let exec = {
         // Before anything is made (stdio, a cgroup leaf), so a bare name that is nowhere fails the spawn
         // with nothing to tear down.
-        let exec = invocation(cmd)
-            .not_started()?
-            .find(&env, cmd.get_on_lookup_error())
-            .not_started()?;
+        let exec = invocation.find(&env, cmd.get_on_lookup_error()).not_started()?;
         if let Some(dir) = &exec.cwd {
             enter_in_child(&mut steps, dir);
         }
@@ -570,7 +568,7 @@ fn spawn_reported<S: Start>(
         owned,
         id_read,
         parent_ends,
-        kill_on_drop,
+        cmd.get_kill_on_drop(),
         attachment,
         policy,
         cmd.stop_action(),
@@ -941,7 +939,7 @@ pub(crate) fn spawn_lock_held_by_this_thread() -> bool {
 /// macOS: the program of `exec` with the environment `env` names, stopped by its exec if `cmd` asks for a
 /// start-suspended child.
 #[cfg(target_os = "macos")]
-fn program_for(cmd: &Command, exec: &program::Exec, env: &crate::Env) -> Result<program::Program, Error> {
+fn program_for(cmd: &Command, exec: &program::Exec<'_>, env: &crate::Env) -> Result<program::Program, Error> {
     let program = program::Program::of(exec, env);
     if cmd.flags_request().suspended == Some(crate::Suspension::StartSuspended) {
         program.start_suspended()
@@ -956,132 +954,6 @@ fn program_for(cmd: &Command, exec: &program::Exec, env: &crate::Env) -> Result<
 #[cfg(unix)]
 fn enter_in_child(steps: &mut in_child::InChild, dir: &std::path::Path) {
     steps.enter(program::cstring(dir.as_os_str()));
-}
-
-/// Unix: the program to load and the directory to run it in.
-#[cfg(unix)]
-struct Resolved {
-    program: std::ffi::OsString,
-    /// The directory to run it in: `current_dir()` as given.
-    cwd: Option<std::path::PathBuf>,
-    /// The program is an `Exact` one, which [`Invocation::find`] leaves as it is.
-    exact: bool,
-}
-
-// Pick the executable file to load (`executable` overrides argv[0]/first-token). An `Exact` program
-// arrives in a form no exec searches (see `crate::lookup::exact::anchor_posix`).
-#[cfg(unix)]
-fn resolve_program(cmd: &Command, fallback: std::ffi::OsString) -> Result<Resolved, Error> {
-    let as_given = |exe: Option<&std::path::Path>| Resolved {
-        program: exe.map_or(fallback, |p| p.as_os_str().to_os_string()),
-        cwd: cmd.get_current_dir().map(std::path::Path::to_path_buf),
-        exact: false,
-    };
-    if let Some(ExecutableSpec::Exact(p)) = cmd.get_executable() {
-        let a = crate::lookup::exact::anchor_posix(p.as_os_str(), cmd.get_current_dir())?;
-        return Ok(Resolved {
-            program: a.program.into_os_string(),
-            cwd: a.cwd,
-            exact: true,
-        });
-    }
-    Ok(as_given(cmd.get_executable().map(ExecutableSpec::path)))
-}
-
-// Program + the trailing args (argv mode). `executable` overrides the loaded file; argv[0] is the
-// conventional program name otherwise. `Invocation::arg0` keeps argv[0] beside an `executable`.
-#[cfg(unix)]
-fn resolve_program_argv<'a>(
-    cmd: &'a Command,
-    argv: &'a [std::ffi::OsString],
-) -> Result<(Resolved, &'a [std::ffi::OsString]), Error> {
-    if argv.is_empty() && cmd.get_executable().is_none() {
-        return Err(Error::Io(std::io::Error::other("empty argv")));
-    }
-    let fallback = if argv.is_empty() {
-        std::ffi::OsString::new()
-    } else {
-        argv[0].clone()
-    };
-    let program = resolve_program(cmd, fallback)?;
-    let rest = if argv.is_empty() { argv } else { &argv[1..] };
-    Ok((program, rest))
-}
-
-/// Unix: what a command runs: the program to load, the directory to run it in, and the arguments. Made only
-/// by [`invocation`].
-#[cfg(unix)]
-pub(crate) struct Invocation {
-    program: std::ffi::OsString,
-    /// `argv[0]`, when `executable()` overrides the loaded file: the user's own name for the
-    /// program, which the loaded path would otherwise replace. `None`: `argv[0]` is `program`.
-    arg0: Option<std::ffi::OsString>,
-    /// The arguments after `argv[0]`.
-    args: Vec<std::ffi::OsString>,
-    /// The directory to run in; see `Resolved::cwd`.
-    cwd: Option<std::path::PathBuf>,
-    /// The caller named the program exactly (`raw_executable`), so [`find`](Invocation::find) leaves it as
-    /// it is.
-    exact: bool,
-}
-
-#[cfg(unix)]
-impl Invocation {
-    /// The child's argv: `arg0`, else the program, then the arguments.
-    pub(crate) fn argv(&self) -> Vec<&std::ffi::OsStr> {
-        let arg0 = self.arg0.as_deref().unwrap_or(self.program.as_os_str());
-        std::iter::once(arg0)
-            .chain(self.args.iter().map(std::ffi::OsString::as_os_str))
-            .collect()
-    }
-}
-
-/// Unix: what `cmd` runs. A spawn has refused a NUL before this ([`ensure_deliverable`]).
-#[cfg(unix)]
-pub(crate) fn invocation(cmd: &Command) -> Result<Invocation, Error> {
-    match cmd.get_arguments() {
-        Arguments::Empty => Err(Error::Io(std::io::Error::other("no program specified"))),
-        Arguments::Argv(argv) => {
-            let (Resolved { program, cwd, exact }, rest) = resolve_program_argv(cmd, argv)?;
-            Ok(Invocation {
-                program,
-                arg0: cmd.get_executable().map(|exe| {
-                    argv.first()
-                        .map_or(exe.path().as_os_str(), std::ffi::OsString::as_os_str)
-                        .to_owned()
-                }),
-                args: rest.to_vec(),
-                cwd,
-                exact,
-            })
-        }
-        Arguments::CommandLine(line) => invocation_of_commandline(cmd, line),
-    }
-}
-
-#[cfg(unix)]
-fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsStr) -> Result<Invocation, Error> {
-    use std::ffi::OsString;
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    let words = crate::quote::posix::split(line.as_bytes())?;
-    // `OsStringExt::from_vec` already yields an OsString; do NOT wrap it in
-    // `OsString::from(..)` (that is redundant and fails type inference).
-    let mut argv: Vec<OsString> = words.into_iter().map(OsString::from_vec).collect();
-    if argv.is_empty() {
-        return Err(Error::Io(std::io::Error::other("empty command line")));
-    }
-    let Resolved { program, cwd, exact } = resolve_program(cmd, argv[0].clone())?;
-    // When executable() overrides the loaded file, argv[0] from the command
-    // line is the user's intended name.
-    let arg0 = cmd.get_executable().map(|_| argv[0].clone());
-    let args = argv.split_off(1);
-    Ok(Invocation {
-        program,
-        arg0,
-        args,
-        cwd,
-        exact,
-    })
 }
 
 /// What [`resolve_stdio`] makes of a spawn's slots.
