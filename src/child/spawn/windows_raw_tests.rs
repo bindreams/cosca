@@ -1,8 +1,6 @@
-//! Unit tests for the Windows spawn's pre-spawn program gate
-//! ([`super::reject_batch_program`]) and command-line builder
-//! ([`super::raw_program_and_line`]), which run before resolution and decide what a malformed
-//! program token or argument is BLAMED on. Driven directly rather than through `spawn_raw`, so no
-//! child is created and the verdict is the checks' alone.
+//! Unit tests for the Windows spawn's choice of program ([`super::target`]) and command-line builder
+//! ([`super::raw_program_and_line`]), which decide what a malformed program token or argument is
+//! BLAMED on, and for the refusals `spawn` makes before `CreateProcessW`.
 
 use super::*;
 use crate::command::Command;
@@ -27,10 +25,9 @@ fn assert_not_found<T: std::fmt::Debug>(name: &str, got: Result<T, Error>) {
     expect_io(&got.expect_err(name), std::io::ErrorKind::NotFound, name);
 }
 
-/// Every way a caller can name a program, in one place: `reject_batch_program` reads
-/// `executable()` or `raw_executable()` when set and otherwise the argv[0] / command-line first
-/// token, so each arm needs its own leg. For `raw_executable()` the gate is the only release-build
-/// refusal of a NUL: `check_exact` only debug-asserts it.
+/// Every way a caller can name a program, in one place: [`target`] reads `executable()` or
+/// `raw_executable()` when set and otherwise the argv[0] / command-line first token, so each arm
+/// needs its own leg.
 fn commands_with_token(token: &OsString) -> Vec<(&'static str, Command)> {
     let mut by_argv = crate::test_child::command(Console::Hidden);
     by_argv.args([token.clone()]);
@@ -44,7 +41,10 @@ fn commands_with_token(token: &OsString) -> Vec<(&'static str, Command)> {
     by_raw_executable.raw_executable(token).args(["ordinary.exe"]);
 
     let mut by_commandline = crate::test_child::command(Console::Hidden);
-    by_commandline.commandline(token.clone());
+    let mut line = OsString::from("\"");
+    line.push(token);
+    line.push("\" --flag");
+    by_commandline.commandline(line);
 
     vec![
         ("argv[0]", by_argv),
@@ -55,18 +55,13 @@ fn commands_with_token(token: &OsString) -> Vec<(&'static str, Command)> {
 }
 
 /// `C:\tools\setup` + NUL + `.bat`. Win32 truncates it to `C:\tools\setup`, which is no batch file
-/// at all, so neither gate may blame CVE-2024-24576 — the caller would be sent to audit a vector
+/// at all, so the refusal may not blame CVE-2024-24576 — the caller would be sent to audit a vector
 /// they do not carry, over a token that launches a program they did not name.
 #[skuld::test]
 fn a_nul_before_a_batch_extension_is_diagnosed_as_a_nul_not_a_batch_refusal() {
     let token = nul_between(r"C:\tools\setup", ".bat");
-    // Premise: the shared gate refuses this as a NUL as well, never as a batch file — so an
-    // `Unsupported` reaching the caller could only be the batch rule misfiring.
-    let what = "the shared gate";
-    let refused = crate::child::spawn::reject_batch_path(std::path::Path::new(&token)).expect_err(what);
-    expect_io(&refused, std::io::ErrorKind::InvalidInput, what);
     for (via, c) in commands_with_token(&token) {
-        let refused = reject_batch_program(&c).expect_err(via);
+        let refused = image(&c).expect_err(via);
         let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, via).to_string();
         assert!(
             !msg.contains('\0'),
@@ -75,26 +70,14 @@ fn a_nul_before_a_batch_extension_is_diagnosed_as_a_nul_not_a_batch_refusal() {
     }
 }
 
-/// The batch gate must still refuse a clean `.bat`. Without this leg the ordering could be
-/// "satisfied" by deleting the gate outright and every NUL test here would stay green.
-#[skuld::test]
-fn a_clean_batch_token_is_still_refused_as_a_batch() {
-    for (via, c) in commands_with_token(&OsString::from(r"C:\tools\setup.bat")) {
-        assert!(
-            matches!(reject_batch_program(&c), Err(Error::Unsupported { .. })),
-            "{via}: a clean .bat must still be refused by the batch gate"
-        );
-    }
-}
-
-/// A NUL in the program token is blamed on the program, as every spawn route blames it: the shared
-/// gate refuses it, naming the program path. A message naming the environment would send the caller
-/// to audit `env()` over a defect in `args()` or `executable()`.
+/// A NUL in the program token is blamed on the program, as every spawn route blames it. A message
+/// naming the environment would send the caller to audit `env()` over a defect in `args()` or
+/// `executable()`.
 #[skuld::test]
 fn a_nul_in_the_program_token_is_not_blamed_on_the_environment() {
     let token = nul_between("setup.bat", "junk");
     for (via, c) in commands_with_token(&token) {
-        let refused = reject_batch_program(&c).expect_err(via);
+        let refused = image(&c).expect_err(via);
         let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, via).to_string();
         assert!(
             msg.contains("program path"),
@@ -342,8 +325,8 @@ fn target_rejects_an_empty_exact_program() {
     expect_io(&image(&cmd).expect_err(what), std::io::ErrorKind::InvalidInput, what);
 }
 
-/// End to end, the batch gate's token check runs first, and it refuses a name that names no file
-/// with the same `InvalidInput` `raw_executable()` and `executable()` document.
+/// End to end, a name that names no file is the `InvalidInput` that `raw_executable()` and
+/// `executable()` document.
 #[skuld::test]
 fn a_spawn_of_a_program_that_names_no_file_is_invalid_input() {
     for n in [r"C:\t\dir\", ".", "..", "C:", r"x\.."] {
@@ -386,25 +369,6 @@ fn target_completes_an_exact_program_as_the_loader_does() {
     );
 }
 
-/// `CreateProcessW` loads the name Win32 normalises the token to, so a batch file reached only
-/// through normalisation is refused as a plainly-spelled one is — by the token gate, the raw
-/// backend's one batch check, which judges that name.
-#[skuld::test]
-fn the_token_gate_refuses_an_exact_batch_reached_through_win32_normalisation() {
-    // Trailing dot; one trailing space; a file named `.bat`, which has no extension to `Path`.
-    for n in ["setup.bat.", "setup.bat ", r"C:\t\.bat"] {
-        let mut cmd = crate::test_child::command(Console::Hidden);
-        cmd.raw_executable(n).args(["tool"]);
-        match reject_batch_program(&cmd) {
-            Err(Error::Unsupported { platform, detail, .. }) => {
-                assert_eq!(platform, "windows");
-                assert!(detail.contains("CVE-2024-24576"), "{n:?}: {detail}");
-            }
-            other => panic!("{n:?} reaches a batch file and must be refused, got {other:?}"),
-        }
-    }
-}
-
 /// Negative control: a name that merely contains `.bat` loads, completed.
 #[skuld::test]
 fn target_completes_an_exact_program_that_is_not_a_batch_file() {
@@ -428,10 +392,7 @@ fn target_falls_back_to_the_program_token_when_no_executable_is_set() {
     assert!(image.is_absolute(), "the fallback must resolve too, got {image:?}");
 }
 
-// `program_token`: which string the gate judges when `executable()` is unset =====
-
-// With no `executable()`, `program_token` alone picks the string `reject_batch_program` judges, so a
-// wrong pick skips the gate entirely.
+// `program_token`: which string is the program when `executable()` is unset =====
 
 /// The argv arm reads `argv.first()`. Probes put the batch name FIRST with clean names after it,
 /// and a clean name first with a batch name after it — a lone element cannot tell `first()` from
@@ -441,20 +402,14 @@ fn program_token_reads_the_first_argv_element() {
     let mut refused = crate::test_child::command(Console::Hidden);
     refused.args(["x.bat", "ordinary.exe", "tail.exe"]);
     assert_eq!(program_token(&refused), Some(PathBuf::from("x.bat")));
-    assert!(
-        matches!(reject_batch_program(&refused), Err(Error::Unsupported { .. })),
-        "argv[0] is a batch file"
-    );
 
     let mut allowed = crate::test_child::command(Console::Hidden);
     allowed.args(["ordinary.exe", "x.bat", "y.cmd"]);
     assert_eq!(program_token(&allowed), Some(PathBuf::from("ordinary.exe")));
-    reject_batch_program(&allowed).expect("only argv[0] is the program");
 }
 
 /// The command-line arm reads `first_token_wide` — different extraction code from the argv arm,
-/// with quoting of its own. A whole-line read would judge `x.bat --flag` (no batch suffix) and let
-/// the first probe through; a last-token read would miss it the same way.
+/// with quoting of its own.
 #[skuld::test]
 fn program_token_reads_the_first_command_line_token() {
     for (line, token) in [
@@ -465,30 +420,127 @@ fn program_token_reads_the_first_command_line_token() {
         let mut c = crate::test_child::command(Console::Hidden);
         c.commandline(line);
         assert_eq!(program_token(&c), Some(PathBuf::from(token)), "{line:?}");
-        assert!(
-            matches!(reject_batch_program(&c), Err(Error::Unsupported { .. })),
-            "{line:?}: the first token is a batch file"
-        );
     }
 
     let mut allowed = crate::test_child::command(Console::Hidden);
     allowed.commandline(r#"ordinary.exe x.bat "y.cmd""#);
     assert_eq!(program_token(&allowed), Some(PathBuf::from("ordinary.exe")));
-    reject_batch_program(&allowed).expect("only the first token is the program");
 }
 
-/// End to end: `spawn()` must refuse before any child exists.
+// The batch gate =====
+
+/// A directory with a batch file under each name a row below launches.
+fn batch_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in [
+        "x.bat",
+        "x.cmd",
+        ".bat",
+        "y.exe",
+        "y.exe:payload.bat",
+        "x.bat:s",
+        "x.bat:y.exe",
+    ] {
+        std::fs::write(dir.path().join(name), b"@echo off\r\n").expect(name);
+    }
+    dir
+}
+
+/// The refusal of a spawn that started nothing.
+fn spawn_refusal(what: &str, cmd: &mut Command) -> Error {
+    crate::child::spawn::failure::expect_not_started(cmd.spawn().map(drop).expect_err(what))
+}
+
+/// Every spelling `CreateProcessW` starts cmd.exe on (measured) is refused, however the caller names
+/// the program.
+///
+/// Mutants: the gate lets one of the spellings through; `raw_executable()` is not gated.
 #[skuld::test]
-fn a_spawn_without_an_executable_is_gated_on_its_program_token() {
-    let mut by_argv = crate::test_child::command(Console::Hidden);
-    by_argv.args(["x.bat", "--flag"]);
-    let mut by_line = crate::test_child::command(Console::Hidden);
-    by_line.commandline("x.bat --flag");
-    for (via, mut c) in [("argv", by_argv), ("commandline", by_line)] {
-        let err = crate::child::spawn::failure::expect_not_started(
-            c.spawn().expect_err("a batch program token must be refused"),
-        );
-        assert!(matches!(err, Error::Unsupported { .. }), "{via}: got {err:?}");
+fn every_name_that_starts_cmd_is_refused_on_every_route() {
+    let dir = batch_dir();
+    let dir = dir.path().to_str().expect("a UTF-8 temp directory");
+    for name in ["x.bat", "X.BAT", "x.cmd", ".bat", "y.exe:payload.bat"] {
+        for prefix in ["", r"\\?\", r"\\.\"] {
+            let token = OsString::from(format!(r"{prefix}{dir}\{name}"));
+            for (via, mut c) in commands_with_token(&token) {
+                let what = format!("{via} {token:?}");
+                let refused = spawn_refusal(&what, &mut c);
+                assert!(matches!(refused, Error::Unsupported { .. }), "{what}: {refused:?}");
+            }
+        }
+    }
+    // Win32 trims these to `x.bat`: a trailing dot, one trailing space, both.
+    for name in ["x.bat.", "x.bat ", "x.bat. ."] {
+        for prefix in ["", r"\\.\"] {
+            let token = OsString::from(format!(r"{prefix}{dir}\{name}"));
+            for (via, mut c) in commands_with_token(&token) {
+                let what = format!("{via} {token:?}");
+                let refused = spawn_refusal(&what, &mut c);
+                assert!(matches!(refused, Error::Unsupported { .. }), "{what}: {refused:?}");
+            }
+        }
+    }
+}
+
+/// The gate judges the file the lookup found, so a missing batch file is a miss. `raw_executable()`
+/// looks nothing up: the path it would load is refused as it is.
+///
+/// Mutants: the gate runs before the lookup; `raw_executable()` is not gated.
+#[skuld::test]
+fn a_missing_batch_is_not_found_unless_the_program_is_exact() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (via, mut c) in commands_with_token(&dir.path().join("x.bat").into_os_string()) {
+        let refused = spawn_refusal(via, &mut c);
+        if via == "raw_executable()" {
+            assert!(matches!(refused, Error::Unsupported { .. }), "{via}: {refused:?}");
+        } else {
+            expect_io(&refused, std::io::ErrorKind::NotFound, via);
+        }
+    }
+}
+
+/// A bare `tool.bat` is searched for as `tool.bat.exe`, which is no batch file.
+///
+/// Mutant: the gate judges the token.
+#[skuld::test]
+fn a_bare_batch_name_runs_the_exe_it_finds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let findstr = image(crate::test_child::command(Console::Hidden).executable("findstr")).expect("findstr");
+    std::fs::copy(findstr, dir.path().join("cosca-gate-probe.bat.exe")).expect("copy");
+    let mut c = crate::test_child::command(Console::Hidden);
+    c.executable("cosca-gate-probe.bat")
+        .args(["findstr", "/?"])
+        .env("PATH", dir.path());
+    c.stdout(crate::Stdio::null()).expect("stdout");
+    let child = c.spawn().expect("the .exe found for the name is no batch file");
+    child.wait().expect("wait");
+}
+
+/// Windows starts nothing for another stream of a batch file, whatever it holds: the gate leaves these to
+/// `CreateProcessW`, whose own error comes back.
+///
+/// Mutant: the gate refuses a batch name before a `:`.
+#[skuld::test]
+fn a_stream_of_a_batch_starts_no_cmd() {
+    let dir = batch_dir();
+    let dir = dir.path().to_str().expect("a UTF-8 temp directory");
+    for name in [
+        "x.bat:s",
+        "x.bat:",
+        "x.bat::$DATA",
+        "x.bat:y.exe",
+        "y.exe:payload.bat:$DATA",
+    ] {
+        for prefix in ["", r"\\?\"] {
+            let token = format!(r"{prefix}{dir}\{name}");
+            let mut c = crate::test_child::command(Console::Hidden);
+            c.raw_executable(&token).args(["x"]);
+            let refused = spawn_refusal(&token, &mut c);
+            assert!(
+                crate::error::first_os_code(&refused).is_some(),
+                "{token:?}: {refused:?}"
+            );
+        }
     }
 }
 

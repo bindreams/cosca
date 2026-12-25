@@ -194,8 +194,8 @@ fn an_empty_current_dir_is_an_invalid_filename() {
 }
 
 #[cfg(windows)]
-/// A `.bat`/`.cmd` reached via `executable()` is rejected BEFORE resolution (CVE-2024-24576): a
-/// batch program has cmd.exe escaping semantics the raw quoter does not implement.
+/// A `.bat`/`.cmd` found via `executable()` is refused (CVE-2024-24576): a batch program has cmd.exe
+/// escaping semantics the raw quoter does not implement.
 #[skuld::test]
 fn batch_script_via_executable_is_unsupported() {
     let dir = tempfile::tempdir().unwrap();
@@ -344,10 +344,8 @@ fn a_drive_relative_executable_is_completed_against_the_working_directory() {
 /// End-to-end proof of the gate's ORDERING, through `spawn()` rather than the gate alone. A token
 /// carrying an interior NUL must come back as the NUL whichever side of the batch rule it falls:
 ///
-/// - `x` + NUL + `.bat` has `extension() == "bat"`, so without the NUL-first ordering the batch gate
-///   claims it — CVE-2024-24576 for a prefix that is not a batch file.
-/// - `x.bat` + NUL + `junk` has `extension() == "bat\0junk"`, so the batch gate is blind and,
-///   without the NUL check, the refusal degrades to resolution's `NotFound`.
+/// - `x` + NUL + `.bat` ends in `.bat`, but Win32 would load `x`, which is not a batch file.
+/// - `x.bat` + NUL + `junk` does not, but Win32 would load `x.bat`.
 ///
 /// Both refusals precede resolution, so nothing is spawned and no batch file need exist.
 #[skuld::test]

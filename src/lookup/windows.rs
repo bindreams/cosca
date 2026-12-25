@@ -740,7 +740,7 @@ pub(crate) fn api_string(path: &Path, long_paths: bool) -> Result<PathBuf, Error
 }
 
 /// The checks on a `raw_executable()` token as written, before it is completed. The token holds no
-/// NUL: the spawn's batch gate refused one first, so the shape below is judged on the whole string.
+/// NUL: each launch path refused one first, so the shape below is judged on the whole string.
 fn check_exact(program: &Path) -> Result<(), Error> {
     debug_assert_no_nul_wide("raw_executable() path", program.as_os_str());
     // The shape is checked TWICE, on purpose, because the two checks catch different things.

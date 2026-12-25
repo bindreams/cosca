@@ -101,16 +101,15 @@ pub(crate) fn spawn_raw(
     let fds = std::mem::take(cmd.fds_mut());
     let cmd = &*cmd;
 
-    // .bat/.cmd rejected on the raw program token BEFORE resolution, so a bad/nonexistent batch
-    // path still errors loudly (CVE-2024-24576) rather than surfacing as a spawn failure.
-    reject_batch_program(cmd).not_started()?;
-
     let target = target(cmd, spawn_env).not_started()?;
     debug_assert_no_nul_wide("program image", target.file.as_os_str());
+    let long_paths = long_paths_enabled();
+    let app = api_string(&target.file, long_paths).not_started()?;
+    // On the string `CreateProcessW` is handed, which names the file whatever the caller wrote.
+    reject_batch_path(&app).not_started()?;
+    let app_name = to_wide_nul(app.as_os_str());
     let mut cmdline = raw_program_and_line(cmd).not_started()?; // each token NUL-checked
     cmdline.push(0);
-    let long_paths = long_paths_enabled();
-    let app_name = to_wide_nul(api_string(&target.file, long_paths).not_started()?.as_os_str());
 
     // A Strongest root is spawned CREATE_SUSPENDED, then job-assigned and resumed in `attach_or_fault`.
     let req = cmd.contain_request();
@@ -419,7 +418,8 @@ fn spawn_step(
 /// otherwise, a drive-relative name on another drive included.
 ///
 /// A command with no program (neither setter, and no `argv[0]` or command-line first token) is
-/// refused here, so `lpApplicationName` is never NULL. A NULL makes `CreateProcessW` search for
+/// refused here, so `lpApplicationName` is never NULL. So is an interior NUL in the program, before
+/// anything reads the name: Win32 would stop at it and load another file. A NULL makes `CreateProcessW` search for
 /// the image itself, the calling process's current directory included: the binary-planting hole
 /// (CWE-426/427) this lookup closes.
 ///
@@ -434,14 +434,17 @@ fn spawn_step(
 /// - neither setter — [`program_token`] supplies `argv[0]` or the command line's first token, and THAT
 ///   is looked up as `Search` is.
 ///
-/// No arm is batch-checked here: [`reject_batch_program`] has judged the token by the name Win32
-/// normalises it to; the lookup only adds a directory (and may append `.exe`), and Win32 normalises
-/// a verbatim result as it did the name, so it never turns an accepted name into a `.bat`/`.cmd`.
+/// The file may be a batch file: [`spawn_raw`] refuses it by [`reject_batch_path`].
 pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<SpawnTarget, Error> {
+    let token = cmd
+        .get_executable()
+        .map(|exe| exe.path().to_path_buf())
+        .or_else(|| program_token(cmd))
+        .ok_or_else(|| no_program(cmd))?;
+    ensure_no_nul_wide("program path", token.as_os_str())?;
     let found = match cmd.get_executable() {
-        Some(ExecutableSpec::Search(p)) => search(p, cmd, env),
-        Some(ExecutableSpec::Exact(p)) => exact_in(p, || env.run_dir().map(Path::to_path_buf), &env.drive_dirs()),
-        None => search(&program_token(cmd).ok_or_else(|| no_program(cmd))?, cmd, env),
+        Some(ExecutableSpec::Exact(_)) => exact_in(&token, || env.run_dir().map(Path::to_path_buf), &env.drive_dirs()),
+        Some(ExecutableSpec::Search(_)) | None => search(&token, cmd, env),
     }?;
     // Asked whatever names the program: a refused `current_dir` fails the spawn.
     let dir = env.run_dir()?;
@@ -582,20 +585,6 @@ fn set_inherit(h: HANDLE) -> Result<(), Error> {
     // SAFETY: `h` is a live child-end handle we own; SetHandleInformation only toggles its flags.
     unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
         .map_err(|e| Error::Io(win32_io_error(e)))
-}
-
-/// Reject a `.bat`/`.cmd` program by the token that determines the loaded image: `executable()` or
-/// `raw_executable()` if set, else the `argv[0]` / command-line first token. Runs before resolution.
-/// The shared gate refuses an interior NUL in the token too, first.
-pub(crate) fn reject_batch_program(cmd: &Command) -> Result<(), Error> {
-    let token = cmd
-        .get_executable()
-        .map(|exe| exe.path().to_path_buf())
-        .or_else(|| program_token(cmd));
-    if let Some(prog) = token {
-        reject_batch_path(&prog)?;
-    }
-    Ok(())
 }
 
 /// The program token (`argv[0]` / command-line first token) when `executable()` is unset. `None`

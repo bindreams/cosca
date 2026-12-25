@@ -349,6 +349,7 @@ In order:
    (`windows_raw::spawn_raw`), whichever setter names its program. That spawn finds its program by
    `lookup::windows::find_in`, handed the child's environment, and completes a `raw_executable()`
    program by `lookup::windows::exact_in`, both against that directory. It hands Win32 the program by
-   `lookup::windows::api_string`, and the directory too when `current_dir` is set or the program was
+   `lookup::windows::api_string`, refuses a batch file by that string (`batch_gate`), and hands over the
+   directory too when `current_dir` is set or the program was
    read against it; otherwise the child inherits this process's.
    A drive's `=X:` and the directory a relative program is read against are the child's in both.

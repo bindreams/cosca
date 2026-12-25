@@ -290,11 +290,8 @@ impl Command {
     ///
     /// A bare name with a non-`.exe`/`.com` dot, such as `python3.11`, resolves to
     /// `python3.11.exe` — matching how `cmd.exe` and both PowerShell editions use PATHEXT
-    /// to resolve it, which `CreateProcessW` itself does not do. `.bat`/`.cmd` are
-    /// deliberately excluded from the exact-match allowlist: resolving to a script is a
-    /// separate, not-yet-implemented feature (planned as its own follow-up), not a
-    /// judgement that scripts are unsafe — this crate's existing, separate batch-path
-    /// rejection (CVE-2024-24576) is unaffected either way.
+    /// to resolve it, which `CreateProcessW` itself does not do. So does `setup.bat`: a bare name
+    /// never finds a script.
     ///
     /// On Windows, under the default [`on_lookup_error`](Self::on_lookup_error), a system or `PATH`
     /// directory whose candidate cannot be examined (access denied, an unreachable share) ends a bare
@@ -375,9 +372,10 @@ impl Command {
     /// them: a failure after resolution carries its OS error's kind, and another refused input (a
     /// `current_dir` or an argument with an embedded NUL) is `InvalidInput` too.
     ///
-    /// Every Windows spawn refuses a `.bat`/`.cmd` that only Win32's normalisation exposes, such as
-    /// `C:\t\setup.bat.` (trailing dot), `C:\t\setup.bat ` (one trailing space) and `C:\t\.bat`,
-    /// with [`Error::Unsupported`] (CVE-2024-24576).
+    /// On Windows a `.bat`/`.cmd` that was found is refused with [`Error::Unsupported`]
+    /// (CVE-2024-24576), as is one that only Win32's normalisation exposes, such as
+    /// `C:\t\setup.bat.` (trailing dot) and `C:\t\setup.bat ` (one trailing space). One that is
+    /// missing is [`std::io::ErrorKind::NotFound`].
     ///
     /// [`raw_executable`](Self::raw_executable) is the unresolved alternative; calling either
     /// replaces the other.
@@ -433,8 +431,8 @@ impl Command {
     /// other namespace (`\\?\GLOBALROOT`), or on a device (`\\.\`) directory, it is refused. As on
     /// [`executable`](Self::executable), other spawn failures can be `InvalidInput` too.
     ///
-    /// On Windows a `.bat`/`.cmd` is refused with [`Error::Unsupported`] (CVE-2024-24576), judged
-    /// on the name Win32 loads, so `setup.bat.` and `C:\t\.bat` are refused too.
+    /// On Windows a `.bat`/`.cmd` is refused with [`Error::Unsupported`] (CVE-2024-24576), whether or
+    /// not it exists, judged on the name Win32 loads, so `setup.bat.` and `C:\t\.bat` are refused too.
     ///
     /// # Elevation
     ///

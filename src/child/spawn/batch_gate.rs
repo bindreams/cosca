@@ -1,209 +1,46 @@
-//! The batch gate: refuse every program token Windows would resolve to a `.bat`/`.cmd`, because
-//! `CreateProcessW` runs those through cmd.exe, whose escaping this crate does not implement
-//! (CVE-2024-24576).
+//! The batch gate: refuse the file a spawn would load when `CreateProcessW` would run cmd.exe on it, as
+//! it does for a `.bat`/`.cmd`. This crate does not implement cmd.exe's escaping, so an argument could
+//! run a command (CVE-2024-24576).
 //!
 //! Only a Windows spawn asks it. The rule itself reads nothing of the host, so its tests run on every host.
 
+use std::path::Path;
+
 use crate::error::Error;
 
-#[path = "batch_gate/streams.rs"]
-mod streams;
-#[path = "batch_gate/walk.rs"]
-mod walk;
-
-use streams::is_batch_program;
-use walk::win32_effective_file_name;
-
-/// The prefix Win32 acts on: everything before the first interior NUL, where `CreateProcessW` and
-/// `PCWSTR` stop. Equal (and borrowed) when there is no NUL, which is how [`reject_batch_path`]
-/// detects one without a platform-specific byte view at its own call site.
+/// Refuse `file`, the `lpApplicationName` of a spawn, when it ends in `.bat` or `.cmd`.
 ///
-/// Host-independent on purpose — it computes the same prefix everywhere, which is what lets a
-/// macOS run exercise the Win32 rule.
-fn win32_prefix(prog: &std::path::Path) -> std::borrow::Cow<'_, std::path::Path> {
-    use std::borrow::Cow;
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let bytes = prog.as_os_str().as_bytes();
-        match bytes.iter().position(|&b| b == 0) {
-            Some(i) => Cow::Borrowed(std::path::Path::new(std::ffi::OsStr::from_bytes(&bytes[..i]))),
-            None => Cow::Borrowed(prog),
-        }
+/// Measured on Windows 11 (26100), with a script in each file and stream named: `CreateProcessW` starts
+/// cmd.exe on a path that, once Win32 has trimmed it, ends in either, in any case, plain or verbatim
+/// (`\\?\`). That includes a stream (`y.exe:payload.bat`). It fails, starting nothing, on every other
+/// name of a script: `x.bat:s`, `x.bat:`, `x.bat::$DATA`, `x.bat:y.exe`.
+pub(crate) fn reject_batch_path(file: &Path) -> Result<(), Error> {
+    if is_batch_name(&file.to_string_lossy()) {
+        return Err(batch_refusal(file));
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::{OsStrExt, OsStringExt};
-        let units: Vec<u16> = prog.as_os_str().encode_wide().collect();
-        match units.iter().position(|&u| u == 0) {
-            Some(i) => Cow::Owned(std::path::PathBuf::from(std::ffi::OsString::from_wide(&units[..i]))),
-            None => Cow::Borrowed(prog),
-        }
-    }
-    // Unreachable in any buildable configuration: `crate::wait`'s `compile_error!` rejects every
-    // target that is not Linux, macOS or Windows. No portable byte view to split on either.
-    #[cfg(not(any(unix, windows)))]
-    {
-        Cow::Borrowed(prog)
-    }
+    Ok(())
 }
 
-const BATCH: &str = "cmd.exe batch escaping is not implemented (CVE-2024-24576); \
-                     run it through cmd.exe yourself — .executable(\"cmd.exe\") plus a \
-                     .commandline() you have escaped for cmd.exe";
-const NO_FILE: &str = "the path names no file of its own, so which image loads is decided by \
-                       the current directory or PATH — and a .bat-named directory there makes \
-                       std::process substitute cmd.exe (CVE-2024-24576); name the executable";
-// A verbatim path resolves against nothing, so NO_FILE's reason does not apply to one.
-const VERBATIM_DOTDOT: &str = "a \\\\?\\ path is never normalised, so `..` is a literal file name \
-                               here — and no file may be called that; name the executable";
-
-/// Reject a program token carrying an interior NUL, or naming a `.bat`/`.cmd`: Win32 silently
-/// truncates at the NUL (`PCWSTR` has no length), and cmd.exe batch escaping is a distinct,
-/// unimplemented vector (CVE-2024-24576 / BatBadBut). Shared by the spawn on `CreateProcessW`
-/// (`windows_raw::reject_batch_program`) and the elevated `ShellExecuteEx` launch.
-///
-/// Both halves are facts about Win32, so no other host asks: a `.bat` is an ordinary executable there, and a
-/// NUL is refused by `crate::lookup` (`refuse_nul`), which reads every program name on Linux and macOS.
-///
-/// An interior NUL is refused FIRST, because `\0` is not a path separator
-/// and neither `Path::extension()` nor the component walk below stops at one — so the name tested
-/// is the INVERSE of what Win32 loads on each of the two NUL/batch shapes:
-///
-/// - `setup.bat` + NUL + `junk` → the effective name is `setup.bat\0junk`, yet Win32 loads the
-///   real batch file `setup.bat`.
-/// - `setup` + NUL + `.bat` → the effective name ends in `.bat`, yet Win32 loads `setup`, which is
-///   no batch file — so the batch refusal would blame CVE-2024-24576 for a program that does not
-///   carry that vector, and interpolate a raw U+0000 into a message bound for logs and terminals.
-///
-/// Refusing the NUL outright settles both shapes, so no caller has to order a NUL check of its own in
-/// front of this gate. For a `raw_executable()` program and for the elevated launch it is the only refusal
-/// in a release build.
-///
-/// A path that resolves to NO NAME of its own is refused too, not accepted. std does not test the
-/// string it was given: it runs the program through `GetFullPathNameW` (or the PATH search) and
-/// applies `has_bat_extension` to the RESULT. A RELATIVE path that pops past its own first
-/// component does not vanish — Win32 goes on popping into the ancestors of the current directory,
-/// so with a cwd of `C:\w.bat` (a directory, which Windows permits) `x\..` resolves to `C:\w.bat`
-/// and std substitutes `cmd.exe`. That is the hole this refusal closes.
-///
-/// A ROOTED path never reaches the cwd at all, so it is refused for having the same shape rather
-/// than for the same danger — and what it clamps at depends on the root. A drive-rooted or
-/// drive-relative path clamps at a root with no name of its own (`C:\`, `\`), which is not a
-/// loadable image, and nor does a device path, which clamps at `\\.\`. A UNC path clamps at
-/// `\\server\share`, which DOES leave a named final component, and that name is judged like any
-/// other — see [`win32_effective_file_name`].
-///
-/// A verbatim (`\\?\`) path is judged by a rule of its own — see [`verbatim_refusal`].
-pub(crate) fn reject_batch_path(prog: &std::path::Path) -> Result<(), Error> {
-    let loaded = win32_prefix(prog);
-    if loaded.as_os_str() != prog.as_os_str() {
-        // A literal: interpolating the token would put a raw U+0000 into a message bound for logs
-        // and terminals, which is half of what this gate is removing.
-        return Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "the program path contains an embedded NUL, which Win32 would silently truncate",
-        )));
-    }
-    // Past the early return `loaded` and `prog` are the same string, so the rest reads `prog`.
-    let text = prog.as_os_str().to_string_lossy();
-    // Only backslashes spell the verbatim prefix; `\\?\` and `//?/` are different paths to
-    // Win32, and only the first suppresses resolution. std's other verbatim prefix, `\??\`, is
-    // walked below; see `verbatim_refusal` for why that changes no verdict.
-    let refusal = if text.starts_with(r"\\?\") {
-        verbatim_refusal(&text)
-    } else {
-        // The name Win32 will actually OPEN, not the one `Path::file_name()` reports: on
-        // Windows those differ for any path ending in a `..` component, and the difference is
-        // a live bypass.
-        match win32_effective_file_name(prog) {
-            Some(name) if is_batch_program(&name) => Some(BATCH),
-            Some(_) => None,
-            None => Some(NO_FILE),
-        }
-    };
-    match refusal {
-        None => Ok(()),
-        Some(BATCH) => Err(Error::Unsupported {
-            op: format!("running {}", prog.display()),
-            platform: "windows",
-            detail: BATCH.into(),
-            source: None,
-        }),
-        // Refused on its shape before any search, so `InvalidInput`, as `crate::lookup` refuses a
-        // name that names no file.
-        Some(detail) => Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("{detail}: {prog:?}"),
-        ))),
-    }
+/// Whether `name` ends in `.bat` or `.cmd`, without the trailing dots and spaces Win32 trims from a plain
+/// path. It keeps them in a verbatim one, which is refused all the same: handed such a name in a command
+/// line alone, `CreateProcessW` starts cmd.exe on the `x.bat` beside it (measured).
+pub(crate) fn is_batch_name(name: &str) -> bool {
+    let name = name.trim_end_matches([' ', '.']).to_ascii_lowercase();
+    name.ends_with(".bat") || name.ends_with(".cmd")
 }
 
-/// Whether a VERBATIM (`\\?\`) program reaches a batch file. std asks a different question of one
-/// than it asks of any other path, and this is that question.
-///
-/// For an ordinary program std runs the string through `GetFullPathNameW` and tests the RESULT;
-/// for a verbatim one `is_batch_file` is a literal test of the last four UTF-16 units of the
-/// string. std does call `GetFullPathNameW` on a short `\\?\C:\…` program first (`to_user_path`,
-/// on the text after the prefix), but drops the prefix only when the result round-trips — and a
-/// string that round-trips reads the same under both tests. So `\\?\C:\x.bat.` keeps its prefix,
-/// ends in `bat.`, and cmd.exe is not substituted — while the plain `C:\x.bat.` loses its trailing
-/// dot on the way through `GetFullPathNameW` and reaches the batch file. The prefix does not merely
-/// spell the same file differently; it selects a different resolution.
-///
-/// std's `is_verbatim` also accepts `\??\`, which this gate does NOT route here: it walks `\??\…`
-/// as an ordinary rooted path. No verdict turns on that. A `\??\` string ending in `.bat`/`.cmd`
-/// has a final component ending in it, which the walk refuses; the walk's trimming only
-/// over-refuses (`\??\C:\x.bat.`, which std's literal test passes).
-///
-/// Measured on Windows runners, both architectures: `...`, `....`, `" "` and `"x "` are creatable,
-/// listable and openable through the prefix, and both `CreateProcessW` and `std::process` spawn
-/// them, while the plain spelling fails with access-denied. Refusing those refused a loadable
-/// executable, which is why this is not the component machinery below with the trimming disabled.
-///
-/// The other refusals are a final component that trims or splits to a batch name, below, and `..`,
-/// which no collapse turns into a path operation here: it is a literal file name, and no file may
-/// be called that (measured: `ERROR_INVALID_NAME`). Other unloadable spellings — a trailing
-/// separator, a final `.` — are left to fail with the OS's own error, which says more about why
-/// than a security refusal would.
-///
-/// # What trims or splits to a batch name is refused, conservatively
-///
-/// The final component is also judged by the plain rule, [`is_batch_program`], and so is the piece
-/// after its last `/`. That refuses `\\?\C:\x.bat.` and `\\?\C:\x.bat ` (one trailing space),
-/// which std's literal test passes: the stricter verdict wherever the two rules differ. It also
-/// refuses `\\?\C:\x.bat:s`, `\\?\C:\x.bat:` and `\\?\C:\x.bat::$DATA` as their plain
-/// spellings are. std hands `CreateProcessW` the same string for each stream pair — each
-/// round-trips through `GetFullPathNameW`, so `to_user_path` strips the prefix — and substitutes
-/// cmd.exe for neither. What is unmeasured is whether `CreateProcessW`, handed any of these names,
-/// launches cmd.exe on its own. ReactOS's `CreateProcessInternalW` says no (it tests the last four
-/// characters of the name), which would make all of these refusals over-refusals, but Windows' own
-/// kernelbase may read the extension differently.
-///
-/// The measurement that would license narrowing both: on a Windows runner, write `x.bat` whose
-/// default stream and an `s` stream both hold a batch script that leaves a marker file, then
-/// spawn all six spellings, plain and prefixed, through a direct `CreateProcessW` (which gets the
-/// prefix as written) and through `std::process`. The call failing with `ERROR_BAD_EXE_FORMAT`
-/// and no marker for every spelling licenses it; any marker means these refusals close a hole.
-fn verbatim_refusal(text: &str) -> Option<&'static str> {
-    let lower = text.to_ascii_lowercase();
-    if lower.ends_with(".bat") || lower.ends_with(".cmd") {
-        return Some(BATCH);
+/// The refusal of `program` as a batch file.
+pub(crate) fn batch_refusal(program: &Path) -> Error {
+    Error::Unsupported {
+        op: format!("running {}", program.display()),
+        platform: "windows",
+        detail: "cmd.exe batch escaping is not implemented (CVE-2024-24576); run it through cmd.exe yourself — \
+                 .executable(\"cmd.exe\") plus a .commandline() you have escaped for cmd.exe"
+            .into(),
+        source: None,
     }
-    // `/` is an ordinary filename character under the prefix, so only `\` separates. The piece
-    // after the last `/` is judged as well, as the stricter reading.
-    let last = text.rsplit('\\').next().expect("rsplit yields at least one piece");
-    let after_slash = last.rsplit('/').next().expect("rsplit yields at least one piece");
-    if is_batch_program(last) || is_batch_program(after_slash) {
-        return Some(BATCH);
-    }
-    (last == "..").then_some(VERBATIM_DOTDOT)
 }
 
 #[cfg(test)]
 #[path = "batch_gate_tests.rs"]
 mod batch_gate_tests;
-
-#[cfg(test)]
-#[path = "batch_gate/oracle_tests.rs"]
-mod oracle_tests;
