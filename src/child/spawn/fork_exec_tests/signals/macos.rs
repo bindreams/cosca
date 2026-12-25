@@ -2,11 +2,11 @@
 
 use std::ffi::{c_void, OsStr, OsString};
 use std::os::fd::{AsRawFd as _, IntoRawFd as _, RawFd};
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use super::super::platform::{accept_until, errno, LAST_SIGNAL};
-use super::super::test_support::{reset, start_with, started_with};
+use super::super::test_support::{reset, start_with};
 use super::super::SpawnError;
 use super::{block, change_mask, set_action, set_action_with, RAISE_FAILED};
 use crate::child::spawn::spawn_lock;
@@ -192,19 +192,62 @@ const STORM_SPAWNS: usize = 1000;
 /// How many runs of [`count_and_answer`] have begun, and how many have ended.
 static ENTERED: AtomicUsize = AtomicUsize::new(0);
 static LEFT: AtomicUsize = AtomicUsize::new(0);
-/// The write end [`count_and_answer`] answers the sender on.
+/// The write end [`answer`] writes to.
 static ANSWERS: AtomicI32 = AtomicI32::new(-1);
+/// Whether a run of [`count_and_answer`] left its answer to the next [`answer_then_fork`].
+static OWED: AtomicBool = AtomicBool::new(false);
 
-/// The storm's handler: it lets the sender send the next signal while it still runs.
+/// Lets the sender send the next signal.
+fn answer() {
+    // SAFETY: a one-byte `write` of a static.
+    unsafe { libc::write(ANSWERS.load(Ordering::Relaxed), b"a".as_ptr().cast(), 1) };
+}
+
+/// Whether the calling thread has used less than half of its stack.
+fn has_stack_left() -> bool {
+    let here = 0u8;
+    // SAFETY: plain calls about the calling thread. For a thread other than the main one, which never accepts the
+    // storm's signal, both only read what the thread's creation stored, so a handler may make them.
+    let (base, size) = unsafe {
+        let this = libc::pthread_self();
+        (
+            libc::pthread_get_stackaddr_np(this),
+            libc::pthread_get_stacksize_np(this),
+        )
+    };
+    // The stack grows down from its base.
+    base.addr() - (&raw const here).addr() < size / 2
+}
+
+/// The storm's handler: it lets the sender send the next signal while it still runs. That signal can interrupt it, and
+/// so on, so one deep in the stack leaves the answer to the next spawn.
 extern "C" fn count_and_answer(_: libc::c_int) {
     ENTERED.fetch_add(1, Ordering::SeqCst);
-    // SAFETY: a one-byte `write` of a static, and the errno of the thread this interrupts, put back.
-    unsafe {
-        let interrupted = errno();
-        libc::write(ANSWERS.load(Ordering::Relaxed), b"a".as_ptr().cast(), 1);
-        *libc::__error() = interrupted;
+    if has_stack_left() {
+        // SAFETY: the errno of the thread this interrupts, put back.
+        unsafe {
+            let interrupted = errno();
+            answer();
+            *libc::__error() = interrupted;
+        }
+    } else {
+        OWED.store(true, Ordering::SeqCst);
     }
     LEFT.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The fork, after the answer a handler has left, if one has. So every spawn meets the storm, while its calling thread
+/// blocks the signal.
+///
+/// # Safety
+///
+/// As [`ForkFn`](crate::os_process::fork::ForkFn)'s.
+unsafe fn answer_then_fork(kind: CloneKind) -> Result<Fork, i32> {
+    if OWED.swap(false, Ordering::SeqCst) {
+        answer();
+    }
+    // SAFETY: the caller's contract.
+    unsafe { fork_libc(kind) }
 }
 
 /// Spawns [`STORM_SPAWNS`] times on this thread, which accepts `SIGUSR1`, in a storm of it. No handler is running when
@@ -221,7 +264,8 @@ fn spawn_in_a_storm() {
     let (sender, sent) = start_sender();
     let spawning = std::panic::catch_unwind(|| {
         for spawn in 0..STORM_SPAWNS {
-            let spawned = started_with(reset(CloneKind::Plain), &tool(TRUE), &|_| Ok(()));
+            let spawned = start_with(reset(CloneKind::Plain), answer_then_fork, &tool(TRUE), &|_| Ok(()))
+                .unwrap_or_else(|e| panic!("spawn {spawn} failed: {e:?}"));
             // In this order: a handler that runs between the two reads adds to the second alone.
             let entered = ENTERED.load(Ordering::SeqCst);
             let left = LEFT.load(Ordering::SeqCst);
@@ -245,8 +289,8 @@ fn spawn_in_a_storm() {
     assert!(handled >= sent, "{sent} signals were sent and {handled} handled");
 }
 
-/// Starts a process that sends this one `SIGUSR1`, again each time [`count_and_answer`] has answered. Returns it with
-/// its count of the signals it has sent.
+/// Starts a process that sends this one `SIGUSR1`, again after each [`answer`]. Returns it with its count
+/// of the signals it has sent.
 fn start_sender() -> (NewChild, &'static AtomicUsize) {
     // SAFETY: a new mapping, shared with the child of the fork below and never unmapped. All zeros is a valid count.
     let sent: &'static AtomicUsize = unsafe {
