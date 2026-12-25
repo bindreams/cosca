@@ -219,13 +219,20 @@ In order:
      (`OsChild::kill_refusal`) and whether a wait may fail (`OsChild::wait_may_fail`). On Linux and
      macOS a kill may be refused for any reason (`KillRefusal::Any`) and a wait may fail; on Windows a
      handle with `PROCESS_TERMINATE` is never refused a kill, and a wait on a child's handle does not
-     fail. Which rights a handle has is read from the handle, whoever opened it (`handle_rights`). Together they make the `Expect` that `warn_teardown`, which logs the teardown's warn,
-     asserts. No spawn starts a background reaping thread.
+     fail. Which rights a handle has is read from the handle, whoever opened it (`handle_rights`).
+     Together they make the `Expect` that `assert_contract` asserts of each teardown. No spawn starts a
+     background reaping thread.
      `Settlement` is the one
      classification of what a wait or look answered (the fate, and a clause for every answer: a
      child left uncollected has only a warn, so no clause of one can be built at another level);
      the teardowns and
-     `Unreaped` all ask it. A teardown that cannot end a child, a
+     `Unreaped` all ask it. A teardown logs nothing above `debug`: it answers `Remains` (the fate, the
+     failures, a `detail` of what those two do not say, and the one-line `report`). A call that returns an error
+     puts the first three there; whoever drops the answer (a `Drop`, a call whose future was dropped, a
+     not-started error, which has no place for them) warns of the report. Two warns of a failed call remain
+     beside its error: the macOS fd marker's sweep warns of each process it could not read or signal,
+     and a cgroup leaf warns when it is left behind, or when a kill that its own drop made is refused.
+     A teardown that cannot end a child, a
      refused kill or a running elevation front, hands it back as `Unreaped`, in
      `Error::MayHaveStarted`: the Linux and macOS spawns do; the
      `Command::{status, output, read}` do through `Child::tear_down_or_hand_back` (awaited, for the

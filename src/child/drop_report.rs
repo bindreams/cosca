@@ -1,14 +1,17 @@
-//! The one warn of a drop or a failed-spawn cleanup.
+//! The one report of a drop or a failed-run cleanup.
 //!
 //! An event is the drop (or the cleanup) of one handle. Its steps only collect what they found:
 //! the root's state, the kill they skipped, a signal the OS refused.
-//! [`DropReport`] composes all of it into a single `warn`, or none when nothing is worth one.
+//! [`DropReport`] composes all of it into a single line, or none when nothing is worth one. It logs
+//! nothing: the line is a `warn` only where the teardown's result is dropped
+//! ([`Remains::warn_dropped`]), and a call that returns the failures says them in its error.
 
 use crate::child::owned::teardown::{Remains, TeardownOutcome};
 use crate::containment::DropView;
+use crate::error::Error;
 use crate::signal::RootState;
 
-/// What one drop or cleanup found, for its single `warn`.
+/// What one drop or cleanup found, for its single line.
 pub(crate) struct DropReport<'a> {
     /// The look at the root.
     pub(crate) view: &'a DropView,
@@ -30,8 +33,8 @@ impl<'a> DropReport<'a> {
         }
     }
 
-    /// Takes `torn`'s clause into the report, led by the report's caller: a clause the caller warns
-    /// becomes a part of the one warn, and any other is logged at its level, led by the same caller
+    /// Takes `torn`'s clause into the report: a clause worth a warn becomes a part of the line, and
+    /// any other is logged at its level, led by the report's caller
     /// ([`TeardownOutcome::take_warn`]). What is left of `torn` is returned.
     pub(crate) fn fold_clause(&mut self, torn: TeardownOutcome) -> Remains {
         let (warn, remains) = torn.take_warn(self.view.caller);
@@ -39,11 +42,38 @@ impl<'a> DropReport<'a> {
         remains
     }
 
-    /// Log the report: one `warn`, or nothing when there is nothing to report.
-    pub(crate) fn emit(self) {
+    /// The report's line, or `None` when there is nothing to report.
+    pub(crate) fn line(self) -> Option<String> {
         let parts = self.parts();
-        if !parts.is_empty() {
-            log::warn!("{}: {}", self.view.caller.label(), parts.join("; "));
+        (!parts.is_empty()).then(|| format!("{}: {}", self.view.caller.label(), parts.join("; ")))
+    }
+
+    /// What the look at the root says that neither the fate nor a skipped kill's error does, for an
+    /// error of the caller's: the words of a root this process does not pin, and the failure of a look
+    /// that could not say whether the root was reaped.
+    pub(crate) fn root_unsettled(&self) -> (Option<String>, Option<Error>) {
+        match &self.view.root {
+            RootState::Unpinned => (
+                Some(format!(
+                    "child {} is not pinned by this process ({}), and is neither signalled nor waited on",
+                    self.view.root_pid,
+                    crate::signal::UNPINNED_WHY
+                )),
+                None,
+            ),
+            // The skip's own error has it as its cause.
+            RootState::Unknown(_) if self.skipped.is_some() => (None, None),
+            RootState::Unknown(e) => (
+                None,
+                Some(Error::Unassessable {
+                    detail: format!(
+                        "the handle of child {} could not say whether it was reaped",
+                        self.view.root_pid
+                    ),
+                    source: Some(crate::error::shared_io_cause(e)),
+                }),
+            ),
+            RootState::Reaped | RootState::Unreaped => (None, None),
         }
     }
 

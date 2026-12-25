@@ -957,8 +957,9 @@ unsafe fn then_a_full_table(kind: CloneKind) -> Result<Fork, i32> {
 }
 
 /// A contained start whose table is full once the child has forked gets the gate's message without its
-/// descriptor, with the id: the child is torn down through its box, killed and reaped, with no warn about a
-/// child with no id. The table stays full through the teardown, which needs no descriptor beyond the box's:
+/// descriptor, with the id: the child is torn down through its box, killed and reaped, with nothing said of a
+/// child with no id. All the error says is that its process group was sent nothing: the marker's sweep reaches
+/// only the marker's holders. The table stays full through the teardown, which needs no descriptor beyond the box's:
 /// the marker's holders, the child among them, are waited for once it is reaped, so no kqueue is made for
 /// it. Runs re-exec'd: it lowers this process's descriptor limit.
 ///
@@ -994,6 +995,21 @@ fn a_start_whose_table_is_full_after_the_fork_is_torn_down_through_its_box() {
             panic!("a start whose gate message came without its descriptor started");
         }
     };
+    let SpawnFailure::MayHaveStarted {
+        detail: Some(detail), ..
+    } = &failure
+    else {
+        panic!("the group that is sent nothing is not said to be left: {failure:?}");
+    };
+    // One clause, which is the group's: a child with an id is not said to have none.
+    assert!(
+        detail.starts_with("members of the process group of pid ")
+            && detail.ends_with(
+                " may be left running: macOS has no exact kill of a process group, so the group is sent nothing"
+            )
+            && !detail.contains(';'),
+        "{detail}"
+    );
     assert_reaped_with_no_cleanup(failure);
     assert_eq!(
         crate::log_capture::warns_since(mark, "cannot be shown to be ours"),
@@ -1230,10 +1246,10 @@ fn a_contained_start_with_no_id_leaves_no_live_child() {
     drop_kept_sockets();
 }
 
-/// An uncontained start whose gate cannot be read gets no id, so its child is left as it is, with one warn
-/// that names it and says why it has no id and that nothing was sent to it by pid.
+/// An uncontained start whose gate cannot be read gets no id, so its child is left as it is, and the error
+/// names it and says why it has no id and that nothing was sent to it by pid. Nothing is warned of.
 ///
-/// Mutant: the warn drops the error.
+/// Mutants: the `detail` omits the pid; the start warns too.
 #[skuld::test]
 fn an_uncontained_start_with_no_id_is_left_and_says_so() {
     let Some(_done) = own_process(
@@ -1259,17 +1275,21 @@ fn an_uncontained_start_with_no_id_is_left_and_says_so() {
         }
     };
     let pid = child_pid();
-    let (cause, fate) = failure.expect_may_have_started_with();
+    let error = Error::from(failure);
+    let detail = crate::test_child::detail_of(&error);
+    let (cause, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
     assert_eq!(fate, ChildFate::Running { id: None }, "{cause:?}");
-    let warns = crate::log_capture::warns_since(mark, &format!("child {pid}"));
-    assert_eq!(warns.len(), 1, "{warns:?}");
+    let named = format!("child {pid} ");
+    assert_eq!(crate::log_capture::warns_since(mark, &named), Vec::<String>::new());
     for says in [
+        named.as_str(),
         "its unique id never reached this process",
-        "reading the child's gate or status channel",
         "nothing signalled or waited on by pid",
     ] {
-        assert!(warns[0].contains(says), "{says}: {}", warns[0]);
+        assert!(detail.contains(says), "{says}: {detail}");
     }
+    let cause = crate::error::said(&cause);
+    assert!(cause.contains("reading the child's gate or status channel"), "{cause}");
     kill_by_pid(pid);
     reap_by_pid(pid);
     drop_kept_sockets();
@@ -1301,7 +1321,10 @@ fn a_contained_front_with_no_id_is_left_and_named() {
     drop_kept_sockets();
     let detail = crate::test_child::detail_of(&error);
     assert!(
-        detail.contains(&format!("pid {pid} is what sudo left")) && detail.contains("left unreaped"),
+        detail.contains(&format!("child {pid} cannot be shown to be ours"))
+            && detail.contains("it is left unreaped")
+            && detail.ends_with("; the elevated program may be running")
+            && detail.matches("it is what sudo left").count() == 1,
         "{detail}"
     );
     let (cause, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);

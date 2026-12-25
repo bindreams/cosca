@@ -222,11 +222,51 @@ fn the_failure_of_a_spawn_whose_future_was_dropped_is_warned_of_once() {
     }
 }
 
-/// The warn for a failed spawn whose future was dropped is the whole error the caller would have got: the
-/// teardown's failure beside the cause. The attach's resume and the job's kill after it are made to fail, on
-/// the pool thread that runs the spawn.
+/// An uncollected child in an answer no call returns is let go, and the line says so; the same failure, returned,
+/// says that the child was handed back.
 ///
-/// Mutant: only the cause is reported.
+/// Mutants: either dropped answer says "handed back"; the returned error does not.
+#[skuld::test]
+fn an_uncollected_child_in_an_unread_answer_is_not_said_to_be_handed_back() {
+    use crate::child::drop_teardown::Torn;
+    use crate::child::owned::teardown::{HANDED_BACK, LET_GO};
+    use crate::child::owned::unreaped::{DropKind, Unreaped};
+    use crate::child::owned::OwnedChild;
+    use crate::child::spawn::failure::failed_after_steps;
+    use crate::error::{ChildFate, Error};
+    use crate::os_process::fake::{FakeProcess, ReapAnswer};
+    use crate::tokio::wait::HopValue as _;
+
+    let torn = || {
+        let child = FakeProcess::new([]).with_pid(4242).reaps([ReapAnswer::Running]);
+        let child = OwnedChild::new(Box::new(child), None);
+        Torn {
+            unreaped: Some(Unreaped::new(child, None, DropKind::LetGo)),
+            detail: Some("the detail".to_owned()),
+            report: Some("the report".to_owned()),
+            ..Torn::left(ChildFate::Killed)
+        }
+    };
+    let failure = || failed_after_steps(Error::Io(std::io::Error::other("the cause")), None, torn());
+
+    let (resume, _torn) = torn().into_failure();
+    assert_eq!(resume, Some(format!("the report{LET_GO}")));
+    let (spawn, _failure) = Err::<(), _>(failure()).into_failure();
+    let spawn = spawn.expect("a failure");
+    assert!(spawn.contains(&format!("the detail{LET_GO}")), "{spawn}");
+    assert!(!spawn.contains("handed back"), "{spawn}");
+    let returned = Error::from(failure());
+    assert_eq!(
+        crate::test_child::detail_of(&returned),
+        format!("the detail{HANDED_BACK}")
+    );
+}
+
+/// The one warn for a failed spawn whose future was dropped is the whole error the caller would have got: the
+/// teardown's failure beside the cause, and which child it was. The attach's resume and the job's kill after
+/// it are made to fail, on the pool thread that runs the spawn.
+///
+/// Mutants: only the cause is reported; the teardown warns of its own beside it.
 #[cfg(windows)]
 #[skuld::test]
 fn the_warn_of_a_dropped_spawn_names_its_teardowns_failure_beside_its_cause() {
@@ -254,11 +294,12 @@ fn the_warn_of_a_dropped_spawn_names_its_teardowns_failure_beside_its_cause() {
             cmd.spawn()
         });
 
-        let marker = "after its future was dropped";
-        let warned = crate::log_capture::records_since(mark, marker);
+        let warned = crate::log_capture::warns_on_any_thread_since(mark);
         assert_eq!(warned.len(), 1, "{when:?}: {warned:?}");
         for part in [
+            "after its future was dropped",
             "the program may have started",
+            "the job's close ends child ",
             "(os error 5)",
             "; cleanup: [(1) ",
             " by its job failed: ",
@@ -266,11 +307,6 @@ fn the_warn_of_a_dropped_spawn_names_its_teardowns_failure_beside_its_cause() {
         ] {
             assert!(warned[0].contains(part), "{when:?}: no {part:?} in {:?}", warned[0]);
         }
-        assert_eq!(
-            crate::log_capture::levels_since(mark, marker),
-            [log::Level::Warn],
-            "{when:?}"
-        );
     }
 }
 

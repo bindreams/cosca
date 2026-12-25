@@ -376,7 +376,7 @@ pub(crate) struct CgroupLeaf {
     /// reads it, and writes only if none was made. A disarmed `Drop` reads it to tell a tree the
     /// caller killed, whose leaf has not drained yet, from one left running, and a kill that failed
     /// from one never made. [`terminate`](Self::terminate) does not set it: a SIGTERM can be caught.
-    kill: std::sync::Arc<KillRecord>,
+    pub(super) kill: std::sync::Arc<KillRecord>,
     /// The elevation front this leaf's child is, by pid, whose place is recorded in `placed` before
     /// each `rmdir` (see [`watch_front`](Self::watch_front)).
     watched: Option<u32>,
@@ -1539,21 +1539,24 @@ impl CgroupLeaf {
 #[cfg(target_os = "linux")]
 impl Drop for CgroupLeaf {
     fn drop(&mut self) {
+        // A write already made was answered to its caller, which reported or returned it.
+        let kill_owed = self.kill.answer().is_some();
         let mut warn = self.warn();
-        // The teardown says a refused kill itself.
-        _ = self.tear_down(&mut warn, false);
+        // With no write made yet, the teardown says a refused kill itself.
+        _ = self.tear_down(&mut warn, kill_owed);
     }
 }
 
 #[cfg(target_os = "linux")]
 impl CgroupLeaf {
-    /// Tears the leaf of a failed spawn down as its [`Drop`] does, and answers with a refused
-    /// `cgroup.kill`, which is the caller's to report: the leaf says only that it was left behind. The
-    /// placement verdict is taken first.
-    pub(crate) fn tear_down_failed_spawn(mut self) -> Option<std::sync::Arc<crate::error::Error>> {
+    /// Tears the leaf down as its [`Drop`] does, and answers with the refusal of a `cgroup.kill` that
+    /// this made, which is the caller's to report: the leaf says only that it was left behind. The
+    /// refusal of an earlier one was answered to its caller. The placement verdict is taken first.
+    pub(crate) fn tear_down_answering(mut self) -> Option<std::sync::Arc<crate::error::Error>> {
         debug_assert!(!self.holds_verdict_to_take(), "the verdict is not taken yet");
+        let answered_before = self.kill.answer().is_some();
         let mut warn = self.warn();
-        self.tear_down(&mut warn, true)
+        self.tear_down(&mut warn, true).filter(|_| !answered_before)
     }
 
     /// What [`Drop`] does, with `warn` for each wait for the drain; `Drop` does nothing after it.
@@ -1732,10 +1735,10 @@ impl CgroupLeaf {
     /// names what holds it ([`report_left_behind`]), judged by the last `rmdir`'s error, or by `first` if
     /// this gives up before that `rmdir`.
     ///
-    /// `kill_owed` says the caller reports a failed `cgroup.kill` itself (the abandonment's one
-    /// warn, or a failed spawn's error or warn), so the report of the leaf left behind does not repeat why.
-    /// Without it, no returned error carries the refusal, so it is warned of even where the look finds
-    /// the leaf gone: a process moved out of the leaf before that may still run.
+    /// `kill_owed` says the failed `cgroup.kill` is reported elsewhere (the abandonment's one
+    /// warn, a failed spawn's error or warn, or whoever made the write), so the report of the leaf left
+    /// behind does not repeat why. Without it, no returned error carries the refusal, so it is warned of
+    /// even where the look finds the leaf gone: a process moved out of the leaf before that may still run.
     fn drain_and_remove(&mut self, first: &io::Error, context: &str, warn: &mut dyn TeardownWarn, kill_owed: bool) {
         if let Err(e) = self.kill_unless_written() {
             if kill_owed {
@@ -1744,9 +1747,7 @@ impl CgroupLeaf {
                     &self.dir,
                     first,
                     Arrival::Unknown,
-                    format_args!(
-                        "rmdir failed {context}; the kill through it failed, as reported with its failed spawn"
-                    ),
+                    format_args!("rmdir failed {context}; the kill through it failed, which is reported apart"),
                 );
             } else if warn_unless_gone(
                 &self.leaf_path,

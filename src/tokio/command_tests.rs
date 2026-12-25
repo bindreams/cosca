@@ -268,22 +268,19 @@ async fn handed_back_after_a_refused_kill() -> (crate::Unreaped, crate::identity
 }
 
 /// A teardown whose kill is refused hands the child back as an [`Unreaped`](crate::Unreaped), as the
-/// sync helpers do, and warns once in the words of a teardown, not of a drop.
+/// sync helpers do, and says so in the error alone: nothing is warned of.
 ///
-/// Mutants: the child is left, not handed back; the fate is not `Running`; the warn is prefixed
-/// `Child::drop`.
+/// Mutants: the child is left, not handed back; the fate is not `Running`; the teardown warns beside
+/// the error.
 #[skuld::test]
-async fn a_failure_after_the_spawn_whose_kill_is_refused_hands_the_child_back_and_warns() {
+async fn a_failure_after_the_spawn_whose_kill_is_refused_hands_the_child_back_without_a_warn() {
     let (unreaped, id, exit, mark) = handed_back_after_a_refused_kill().await;
 
     assert_eq!(unreaped.pid(), Some(id.pid()));
-    let warns = crate::log_capture::records_since(mark, "handed back to the caller");
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(
-        warns[0].starts_with("teardown after a failed run: ")
-            && warns[0].contains(&id.pid().to_string())
-            && !warns[0].contains("leaving it running"),
-        "{warns:?}"
+    assert_eq!(
+        crate::log_capture::warns_on_any_thread_since(mark),
+        Vec::<String>::new(),
+        "the error holds it all"
     );
     // The child exits once its stdin closes, and the caller settles what it was handed.
     drop(exit);

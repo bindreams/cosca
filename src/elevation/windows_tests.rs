@@ -1482,9 +1482,9 @@ fn an_hresult_cause_keeps_its_hex_unless_it_is_a_win32_code() {
 /// teardown's [`Torn`]. How the child is ended is tested by
 /// `a_uac_child_whose_pid_cannot_be_read_is_waited_for_and_a_refused_kill_hands_it_back`.
 ///
-/// Mutants: a reaped child worded as running, or a refused one as killed; a pid shown in the
-/// detail; a failure's text in the detail; the teardown's failure or the failed read missing from
-/// where it goes (the teardown's is the `cleanup`, the read the `source`).
+/// Mutants: the teardown's `detail` is dropped; the fate is not the teardown's; a failure's text in a detail; the
+/// teardown's failure or the failed read missing from where it goes (the teardown's is the `cleanup`, the read
+/// the `source`).
 #[skuld::test]
 fn an_untracked_childs_failure_follows_how_its_teardown_ended() {
     use super::untracked_failure;
@@ -1494,12 +1494,8 @@ fn an_untracked_childs_failure_follows_how_its_teardown_ended() {
     use windows::core::{Error as WinError, HRESULT};
 
     let win = |code| WinError::from_hresult(HRESULT::from_win32(code));
-    let torn = |fate, cleanup: Option<Failures>| Torn {
-        fate,
-        unreaped: None,
-        cleanup,
-    };
-    // The detail, the cause and the cleanup of a failure that says the program may have started.
+    // The cause's detail and source, the failure's own detail, the cleanup and the fate, of a failure that says
+    // the program may have started.
     let taken = |failure: SpawnFailure| match failure {
         SpawnFailure::MayHaveStarted {
             cause,
@@ -1508,11 +1504,13 @@ fn an_untracked_childs_failure_follows_how_its_teardown_ended() {
             cleanup,
             ..
         } => {
-            assert!(detail.is_none(), "the detail is in the error: {detail:?}");
-            let Error::Elevation { detail, source, .. } = *cause else {
+            let Error::Elevation {
+                detail: said, source, ..
+            } = *cause
+            else {
                 panic!("an untracked child is an elevation error")
             };
-            (detail, source, cleanup, fate)
+            (said, source, detail, cleanup, fate)
         }
         other => panic!("expected `may have started`, got {other:?}"),
     };
@@ -1522,42 +1520,32 @@ fn an_untracked_childs_failure_follows_how_its_teardown_ended() {
             crate::error::win32_io_error(win(5)),
         ))])
     };
+    let unread = "the elevated child launched but its pid could not be read (GetProcessId)";
 
-    let (detail, source, cleanup, fate) = taken(untracked_failure(win(6), torn(ChildFate::Reaped, None)));
-    assert_eq!(fate, ChildFate::Reaped);
-    assert!(cleanup.is_none(), "{cleanup:?}");
-    assert!(detail.contains("pid could not be read (GetProcessId)"), "{detail}");
-    assert!(
-        detail.ends_with("it was terminated or had exited, and its exit was collected"),
-        "{detail}"
-    );
-    assert_eq!(
-        crate::error::first_os_code(&*source.expect("the failed read is the cause")),
-        Some(6)
-    );
+    for ended in [ChildFate::Reaped, ChildFate::Killed] {
+        let (said, source, detail, cleanup, fate) = taken(untracked_failure(win(6), Torn::left(ended)));
+        assert_eq!(fate, ended);
+        assert_eq!(said, unread);
+        assert_eq!(
+            crate::error::first_os_code(&*source.expect("the failed read is the cause")),
+            Some(6)
+        );
+        assert_eq!(detail, None, "the fate says it");
+        assert!(cleanup.is_none(), "{cleanup:?}");
+    }
 
-    let (detail, _, cleanup, fate) = taken(untracked_failure(win(6), torn(ChildFate::Killed, None)));
-    assert_eq!(fate, ChildFate::Killed);
-    assert!(cleanup.is_none(), "{cleanup:?}");
-    assert!(
-        detail.ends_with("it was terminated or exited, and its exit could not be collected"),
-        "{detail}"
-    );
-
-    let (detail, source, cleanup, fate) = taken(untracked_failure(
+    let left = "the child could not be terminated";
+    let (said, source, detail, cleanup, fate) = taken(untracked_failure(
         win(6),
-        torn(ChildFate::Running { id: None }, refusal()),
+        Torn {
+            detail: Some(left.to_owned()),
+            cleanup: refusal(),
+            ..Torn::left(ChildFate::Running { id: None })
+        },
     ));
     assert_eq!(fate, ChildFate::Running { id: None });
-    assert!(!detail.contains("pid 0"), "{detail}");
-    assert!(
-        detail.ends_with("and could not be terminated; it may still be running"),
-        "{detail}"
-    );
-    assert!(
-        !detail.contains(&win(6).message()) && !detail.contains(&win(5).message()),
-        "a failure's text is in the detail: {detail}"
-    );
+    assert_eq!(said, unread);
+    assert_eq!(detail.as_deref(), Some(left), "the teardown's detail");
     assert_eq!(
         crate::error::first_os_code(&*source.expect("the failed read is the cause")),
         Some(6)

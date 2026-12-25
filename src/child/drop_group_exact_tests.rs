@@ -40,15 +40,7 @@ fn reap_root(child: &crate::Child, reap: Reap) {
 /// failed elevated spawn.
 fn tear_down(mut child: crate::Child, teardown: Teardown) -> Option<crate::error::Failures> {
     match teardown {
-        Teardown::Drop => {
-            let torn = child.tear_down(
-                crate::containment::dispatch::TeardownCaller::Drop,
-                crate::child::owned::teardown::Disposition::Leave,
-            );
-            // Already torn down: `Drop` must not do it again.
-            child.kill_on_drop = false;
-            torn.failures
-        }
+        Teardown::Drop => child.tear_down_dropped().failures,
         Teardown::FinishElevated => {
             let error = crate::error::Error::from(
                 crate::child::spawn::finish_elevated(

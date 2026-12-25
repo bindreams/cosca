@@ -97,8 +97,10 @@ fn look(fake: &FakeProcess, reach: Option<&dyn Reach>) -> FrontLook {
 /// How the look at a front went, as far as the tests tell it apart.
 #[derive(Debug, PartialEq, Eq)]
 enum Went {
-    /// The look, or the wait after it, ended; the fate says how, and `word_front` words it.
+    /// The look ended; the fate says how, and `NotKilled::word` words it.
     Ended,
+    /// The wait for a front that a kill reached ended, likewise.
+    Reached,
     LeftRunning,
     PlaceUnreadable,
     SubtreeUnreadable,
@@ -107,6 +109,7 @@ enum Went {
 fn went(torn: &FrontLook) -> Went {
     match &torn.look {
         LookOutcome::Ended(_) => Went::Ended,
+        LookOutcome::Reached(_) => Went::Reached,
         LookOutcome::LeftRunning => Went::LeftRunning,
         LookOutcome::PlaceUnreadable(_) => Went::PlaceUnreadable,
         LookOutcome::SubtreeUnreadable(_) => Went::SubtreeUnreadable,
@@ -164,7 +167,7 @@ fn a_running_front_the_kill_did_not_reach_is_left_running() {
 fn a_running_front_the_kill_reached_is_waited_for_and_reaped() {
     let fake = fake().reaps([ReapAnswer::Running, ReapAnswer::Running, ReapAnswer::Exited(exit())]);
     let torn = look(&fake, Some(&FakeReach::answering(Ok(true))));
-    assert_outcome(&torn, ChildFate::Reaped, Went::Ended);
+    assert_outcome(&torn, ChildFate::Reaped, Went::Reached);
     assert_eq!(fake.looks(), 3, "the look, the wait's look, the look the wait woke to");
     assert_eq!(crate::wait::block_probe::take(), [None], "one unbounded block");
 }
@@ -177,7 +180,7 @@ fn a_running_front_the_kill_reached_is_waited_for_and_reaped() {
 fn a_failed_wait_for_a_reached_front_is_unaccounted_for() {
     let fake = fake().reaps([ReapAnswer::Running, ReapAnswer::Err(io::ErrorKind::Other)]);
     let torn = look(&fake, Some(&FakeReach::answering(Ok(true))));
-    assert_outcome(&torn, ChildFate::Killed, Went::Ended);
+    assert_outcome(&torn, ChildFate::Killed, Went::Reached);
 }
 
 /// A front reaped by someone else between the look and the wait is `Killed` (the cgroup kill landed
@@ -188,7 +191,7 @@ fn a_failed_wait_for_a_reached_front_is_unaccounted_for() {
 fn a_front_reaped_elsewhere_between_the_look_and_the_wait_is_killed_and_silent() {
     let fake = fake().reaps([ReapAnswer::Running, ReapAnswer::Foreign(Foreign::Gone)]);
     let (torn, records) = look_logged(&fake, Some(id()), Ok(Some(&FakeReach::answering(Ok(true)))), None);
-    assert_outcome(&torn, ChildFate::Killed, Went::Ended);
+    assert_outcome(&torn, ChildFate::Killed, Went::Reached);
     assert!(
         records.iter().all(|(level, _)| *level >= log::Level::Debug),
         "{records:?}"
@@ -204,7 +207,7 @@ fn a_front_reaped_elsewhere_between_the_look_and_the_wait_is_killed_and_silent()
 fn a_dying_front_launchd_holds_is_killed_and_not_logged_by_the_policy() {
     let fake = fake().reaps([ReapAnswer::Running, ReapAnswer::Foreign(Foreign::Orphaned)]);
     let (torn, records) = look_logged(&fake, Some(id()), Ok(Some(&FakeReach::answering(Ok(true)))), None);
-    assert_outcome(&torn, ChildFate::Killed, Went::Ended);
+    assert_outcome(&torn, ChildFate::Killed, Went::Reached);
     assert!(
         records.iter().all(|(level, _)| *level < log::Level::Warn),
         "{records:?}"
@@ -270,9 +273,34 @@ fn a_front_that_has_exited_is_reaped_though_its_subtree_cannot_be_read() {
     assert_outcome(&torn, ChildFate::Reaped, Went::Ended);
 }
 
-/// What a drop says of each way it ends a front, word for word as the drop on `azhukova/dev` does:
-/// the front's pid, then the cause, with `why` in the running one's. The wording goes through the
-/// drop's own rendering, over what `tear_down` returned.
+/// A front of a cgroup that was not killed, whose leaf's subtree cannot be read either: the clause says that the
+/// kill failed, and not beside it that the kill may have ended the front.
+///
+/// Mutant: an unreadable subtree is worded as an unreadable place, which is read only after a kill that landed.
+#[skuld::test]
+fn a_front_of_an_unkilled_cgroup_is_not_said_to_be_maybe_ended_by_the_kill() {
+    use crate::child::owned::teardown::{Disposition, LookedAt, NotKilled};
+    use crate::elevation::front::{Front, CGROUP_NOT_KILLED};
+
+    let look = FrontLook {
+        fate: ChildFate::Running { id: Some(id()) },
+        look: LookOutcome::SubtreeUnreadable(Error::Io(io::Error::other("unread 5b1f"))),
+    };
+
+    let torn = NotKilled::in_words(CGROUP_NOT_KILLED).word(PID, LookedAt::Front(Front::Sudo), Disposition::Leave, look);
+
+    let said = torn.remains().detail.expect("a front left is said");
+    assert!(
+        said.starts_with("elevation front pid 4242 is left unreaped: its cgroup was not killed, ")
+            && said.ends_with(
+                "; its leaf's subtree cannot be read, so it is not known whether it was still in its cgroup"
+            ),
+        "{said}"
+    );
+}
+
+/// What a teardown says of each way it leaves a front, over what the look at it returned: the front's pid,
+/// what became of it, and, of one not known to have ended, why it was sent no kill, once.
 #[cfg(unix)]
 mod worded {
     use super::super::teardown::warn_of;
@@ -281,7 +309,13 @@ mod worded {
     use crate::child::lifecycle::Wording;
     use crate::child::owned::teardown::{Disposition, TeardownOutcome};
 
-    const WHY: &str = "the front is not in a cgroup this drop killed";
+    const WHY: &str = "its spawn failed";
+
+    /// Why the front was sent no kill, with [`WHY`], and what that leaves of its program.
+    const REASON: &str = "its spawn failed, and it was sent no kill of its own, as it is what sudo left this process \
+                          tracking: sudo itself, which runs as this user and outlives the elevated program it \
+                          launched, so a kill would orphan the program, or, with direct exec, the root program \
+                          itself, whose kill is refused; the elevated program may be running";
 
     /// The two things a caller can do with a front still running. An outcome that hands nothing
     /// back is worded the same under both.
@@ -296,9 +330,9 @@ mod worded {
     ) -> (TeardownOutcome, Vec<(log::Level, String)>) {
         let (torn, _) = look_logged(fake, Some(id()), reach, None);
         let mark = crate::log_capture::mark();
-        let worded = crate::child::owned::teardown::NotKilled::in_words(WHY.to_string()).word(
+        let worded = crate::child::owned::teardown::NotKilled::in_words(WHY).word(
             PID,
-            crate::child::owned::teardown::LookedAt::Front,
+            crate::child::owned::teardown::LookedAt::Front(crate::elevation::front::Front::Sudo),
             disposition,
             torn,
         );
@@ -308,15 +342,12 @@ mod worded {
         )
     }
 
-    fn cause() -> String {
-        crate::error::said(&Error::Io(io::Error::from(io::ErrorKind::Other)))
-    }
-
     /// The clause is a warn that says `wanted`, for the caller's one warn.
     #[track_caller]
     fn assert_left(disposition: Disposition, reach: Reaches<'_>, fake: &FakeProcess, wanted: &str) {
         let (worded, records) = worded_by_the_drop(disposition, fake, reach);
         assert_eq!(warn_of(&worded), Some(wanted), "{disposition:?}: {worded:?}");
+        assert_eq!(worded.remains().detail.as_deref(), Some(wanted), "{disposition:?}");
         assert_eq!(records, [], "the wording logs nothing: the caller does");
     }
 
@@ -404,32 +435,32 @@ mod worded {
             Disposition::Leave,
             Ok(None),
             &fake().reaps([ReapAnswer::Running]),
-            "elevation front pid 4242 is left running and unreaped: the front is not in a cgroup this drop killed, and a kill of the front would orphan the elevated program",
+            &format!("elevation front pid 4242 is left running and unreaped: {REASON}"),
         );
         assert_left(
             Disposition::Leave,
             Ok(Some(&FakeReach::answering(Ok(false)))),
             &fake().reaps([ReapAnswer::Running]),
-            "elevation front pid 4242 is left running and unreaped: the front is not in a cgroup this drop killed, and a kill of the front would orphan the elevated program",
+            &format!("elevation front pid 4242 is left running and unreaped: {REASON}"),
         );
     }
 
-    /// A caller that hands the front back says so, where the one that leaves it says it is left.
+    /// For a caller that hands the front back it is running, where for one that leaves it, it is left.
     ///
     /// Mutant: the wording ignores the disposition.
     #[skuld::test]
-    fn a_front_left_running_is_worded_as_handed_back_for_a_caller_that_hands_it_back() {
+    fn a_front_left_running_is_worded_as_running_for_a_caller_that_hands_it_back() {
         assert_left(
             Disposition::HandBack,
             Ok(None),
             &fake().reaps([ReapAnswer::Running]),
-            "elevation front pid 4242 is running and unreaped: the front is not in a cgroup this drop killed, and a kill of the front would orphan the elevated program; handed back to the caller in the error",
+            &format!("elevation front pid 4242 is running and unreaped: {REASON}"),
         );
         assert_left(
             Disposition::HandBack,
             Ok(Some(&FakeReach::answering(Ok(false)))),
             &fake().reaps([ReapAnswer::Running]),
-            "elevation front pid 4242 is running and unreaped: the front is not in a cgroup this drop killed, and a kill of the front would orphan the elevated program; handed back to the caller in the error",
+            &format!("elevation front pid 4242 is running and unreaped: {REASON}"),
         );
     }
 
@@ -440,36 +471,37 @@ mod worded {
             Disposition::Leave,
             Ok(Some(&FakeReach::answering(Err(io::ErrorKind::Other)))),
             &fake().reaps([ReapAnswer::Running]),
-            &format!("elevation front pid 4242 is left unreaped: where it is cannot be read ({}), so it is not known whether the cgroup kill ended it", cause()),
+            &format!(
+                "elevation front pid 4242 is left unreaped: {REASON}; where it is cannot be read, so it is not known whether the cgroup kill \
+                 ended it"
+            ),
         );
     }
 
     /// Mutant: `HandBack` words the front as left.
     #[skuld::test]
-    fn a_front_whose_place_cannot_be_read_is_worded_as_handed_back_for_a_caller_that_hands_it_back() {
+    fn a_front_whose_place_cannot_be_read_is_worded_as_running_for_a_caller_that_hands_it_back() {
         assert_left(
             Disposition::HandBack,
             Ok(Some(&FakeReach::answering(Err(io::ErrorKind::Other)))),
             &fake().reaps([ReapAnswer::Running]),
-            &format!("elevation front pid 4242 is running and unreaped: where it is cannot be read ({}), so it is not known whether the cgroup kill ended it; handed back to the caller in the error", cause()),
+            &format!(
+                "elevation front pid 4242 is running and unreaped: {REASON}; where it is cannot be read, so it is not known whether the cgroup kill \
+                 ended it"
+            ),
         );
     }
 
-    /// A refusal that hides where a front is reads in its own words, and the failure it leaves is
-    /// still the `Unsupported` it was, with its cause.
+    /// A refusal that hides where a front is reads in its own words, in the one line of a log, with what it hid
+    /// between them and its cause, and the failure it leaves is still the `Unsupported` it was.
     ///
-    /// Mutants: the refusal is worded as an I/O failure; the failure is rebuilt as `Error::Io`.
+    /// Mutants: the refusal is worded as an I/O failure; the failure is rebuilt as `Error::Io`; the log line has
+    /// no failure.
     #[skuld::test]
     fn a_front_whose_place_a_refusal_hides_is_worded_in_its_own_words_and_fails_as_unsupported() {
         for disposition in BOTH {
             let fake = fake().reaps([ReapAnswer::Running]);
             let (worded, _) = worded_by_the_drop(disposition, &fake, Ok(Some(&FakeReach::refusing())));
-            let said = crate::error::said(&refusal());
-            let warn = warn_of(&worded).expect("a warn");
-            assert!(
-                warn.contains(&format!("where it is cannot be read ({said})")),
-                "{disposition:?}: {warn}"
-            );
             let failures = worded.remains().failures.expect("the look's failure");
             let listed: Vec<_> = failures.iter().collect();
             let [kept] = listed[..] else {
@@ -479,6 +511,16 @@ mod worded {
                 panic!("{disposition:?}: {kept:?}");
             };
             assert!(source.is_some(), "{disposition:?}: the refusal's cause is kept");
+            let (line, _) = worded.take_warn(crate::containment::dispatch::TeardownCaller::Drop);
+            let line = line.expect("a warn");
+            assert!(
+                line.ends_with(
+                    " (reading where the front is is not supported on linux: cosca requires openat2 (Linux \u{2265} \
+                     5.6), refused here; where elevation front pid 4242 is cannot be read: an I/O operation failed: \
+                     other error)"
+                ),
+                "{disposition:?}: {line}"
+            );
         }
     }
 
@@ -489,40 +531,122 @@ mod worded {
             Disposition::Leave,
             Err(Error::Io(io::Error::from(io::ErrorKind::Other))),
             &fake().reaps([ReapAnswer::Running]),
-            &format!("elevation front pid 4242 is left unreaped: its leaf's subtree cannot be read ({}), so it is not known whether the cgroup kill ended it", cause()),
+            &format!(
+                "elevation front pid 4242 is left unreaped: {REASON}; its leaf's subtree cannot be read, so it is not known whether it was still \
+                 in its cgroup"
+            ),
         );
     }
 
     /// Mutant: `HandBack` words the front as left.
     #[skuld::test]
-    fn a_front_whose_subtree_cannot_be_read_is_worded_as_handed_back_for_a_caller_that_hands_it_back() {
+    fn a_front_whose_subtree_cannot_be_read_is_worded_as_running_for_a_caller_that_hands_it_back() {
         assert_left(
             Disposition::HandBack,
             Err(Error::Io(io::Error::from(io::ErrorKind::Other))),
             &fake().reaps([ReapAnswer::Running]),
-            &format!("elevation front pid 4242 is running and unreaped: its leaf's subtree cannot be read ({}), so it is not known whether the cgroup kill ended it; handed back to the caller in the error", cause()),
+            &format!(
+                "elevation front pid 4242 is running and unreaped: {REASON}; its leaf's subtree cannot be read, so it is not known whether it was still \
+                 in its cgroup"
+            ),
         );
     }
 
-    /// The suffix of an uncollected front: handed back by a caller that hands it back, left by one
-    /// that leaves it.
+    /// A front whose kill the rule refused, however the look at it left it: the one line of a log has the refusal and
+    /// the look's own error, and the `detail` of an error, whose `cleanup` has the two, has neither. The reason the
+    /// refusal gives is said by it alone.
     ///
-    /// Mutant: the wording ignores the disposition.
-    fn handed_back(disposition: Disposition) -> &'static str {
-        match disposition {
-            Disposition::Leave => crate::child::owned::owned_tests::teardown_lines::LEFT,
-            Disposition::HandBack => crate::child::owned::owned_tests::teardown_lines::HANDED_BACK,
+    /// Mutants: the line loses the refusal, or the failed read; the `detail` repeats either, or gives the refusal's
+    /// reason itself; `Leave` and `HandBack` are swapped; the clause does not say that the program may be running.
+    #[skuld::test]
+    fn a_refused_front_is_said_with_every_failure_in_a_log_and_with_none_in_a_detail() {
+        use crate::child::owned::teardown::{LookedAt, NotKilled};
+        use crate::elevation::front::Front;
+
+        fn running(look: LookOutcome) -> FrontLook {
+            FrontLook {
+                fate: ChildFate::Running { id: Some(id()) },
+                look,
+            }
+        }
+
+        let why = "it was sent no kill of its own; the elevated program may be running";
+        let unplaced =
+            format!("{why}; where it is cannot be read, so it is not known whether the cgroup kill ended it");
+        let unread =
+            format!("{why}; its leaf's subtree cannot be read, so it is not known whether it was still in its cgroup");
+        type Look = fn() -> FrontLook;
+        let rows: [(Look, String, String, Option<&str>); 4] = [
+            (
+                || running(LookOutcome::LeftRunning),
+                format!(" is running and unreaped: {why}"),
+                format!(" is left running and unreaped: {why}"),
+                None,
+            ),
+            (
+                || running(LookOutcome::PlaceUnreadable(Error::Io(io::Error::other("unread 5b1f")))),
+                format!(" is running and unreaped: {unplaced}"),
+                format!(" is left unreaped: {unplaced}"),
+                Some("unread 5b1f"),
+            ),
+            (
+                || {
+                    running(LookOutcome::SubtreeUnreadable(Error::Io(io::Error::other(
+                        "unread 5b1f",
+                    ))))
+                },
+                format!(" is running and unreaped: {unread}"),
+                format!(" is left unreaped: {unread}"),
+                Some("unread 5b1f"),
+            ),
+            (
+                || super::look(&fake().reaps([ReapAnswer::Err(io::ErrorKind::Other)]), None),
+                format!(": the wait failed; {why}"),
+                format!(": the wait failed; left unreaped; {why}"),
+                Some("other error"),
+            ),
+        ];
+        for (look, handed_back, left, unread) in rows {
+            for (disposition, is) in [(Disposition::HandBack, &handed_back), (Disposition::Leave, &left)] {
+                let torn = NotKilled::by(refusal()).word(PID, LookedAt::Front(Front::Sudo), disposition, look());
+
+                let wanted = format!("elevation front pid 4242{is}");
+                assert_eq!(torn.remains().detail.as_ref(), Some(&wanted));
+                let (line, _) = torn.take_warn(crate::containment::dispatch::TeardownCaller::Drop);
+                let line = line.expect("a child left is a warn");
+                let failures = line
+                    .strip_prefix(&wanted)
+                    .expect("the line is the clause, then the failures");
+                assert!(
+                    failures.starts_with(&format!(" ({}", crate::error::said(&refusal()))),
+                    "{line}"
+                );
+                assert!(unread.is_none_or(|unread| failures.contains(unread)), "{line}");
+            }
         }
     }
 
-    /// A look that failed, and a wait that failed after the kill, are the same failed wait.
+    /// The suffix of an uncollected front: left by a caller that leaves it, and nothing for one that hands it
+    /// back.
+    ///
+    /// Mutant: the wording ignores the disposition.
+    fn suffix_of(disposition: Disposition) -> &'static str {
+        match disposition {
+            Disposition::Leave => crate::child::owned::owned_tests::teardown_lines::LEFT,
+            Disposition::HandBack => "",
+        }
+    }
+
+    /// A look that failed, and a wait that failed after the kill, are the same failed wait. Only the first leaves it
+    /// open what became of the front, and so says why it was sent no kill, and that its program may be running.
+    ///
+    /// Mutants: a front whose fate is `Unknown` is not said to be one whose program may be running; a killed one is.
     #[skuld::test]
     fn a_front_whose_wait_failed_is_worded() {
-        let worded = |disposition: Disposition| {
+        let worded = |after: &str, disposition: Disposition| {
             format!(
-                "elevation front pid 4242: the wait failed: {}{}",
-                crate::child::owned::owned_tests::teardown_lines::wait_error(),
-                handed_back(disposition)
+                "elevation front pid 4242{after}: the wait failed{}",
+                suffix_of(disposition)
             )
         };
         for disposition in BOTH {
@@ -530,13 +654,13 @@ mod worded {
                 disposition,
                 Ok(None),
                 &fake().reaps([ReapAnswer::Err(io::ErrorKind::Other)]),
-                &worded(disposition),
+                &format!("{}; {REASON}", worded("", disposition)),
             );
             assert_left(
                 disposition,
                 Ok(Some(&FakeReach::answering(Ok(true)))),
                 &fake().reaps([ReapAnswer::Running, ReapAnswer::Err(io::ErrorKind::Other)]),
-                &worded(disposition),
+                &worded(" was killed through its cgroup", disposition),
             );
         }
     }
@@ -558,7 +682,7 @@ mod worded {
                 disposition,
                 Ok(Some(&FakeReach::answering(Ok(true)))),
                 &fake().reaps([ReapAnswer::Running, ReapAnswer::Running, ReapAnswer::Exited(exit())]),
-                "elevation front pid 4242: reaped it after the kill",
+                "elevation front pid 4242 was killed through its cgroup: reaped it after the kill",
             );
         }
     }
@@ -569,19 +693,19 @@ mod worded {
     /// Mutant: the wording is quiet about launchd, or says it at `debug`.
     #[skuld::test]
     fn a_front_launchd_holds_is_warned_of_in_the_wording() {
-        let note = "elevation front pid 4242: not ours to reap (launchd holds its zombie, because its tracer died)";
+        let note = "not ours to reap (launchd holds its zombie, because its tracer died)";
         for disposition in BOTH {
             assert_left(
                 disposition,
                 Ok(None),
                 &fake().reaps([ReapAnswer::Foreign(Foreign::Orphaned)]),
-                note,
+                &format!("elevation front pid 4242: {note}"),
             );
             assert_left(
                 disposition,
                 Ok(Some(&FakeReach::answering(Ok(true)))),
                 &fake().reaps([ReapAnswer::Running, ReapAnswer::Foreign(Foreign::Orphaned)]),
-                note,
+                &format!("elevation front pid 4242 was killed through its cgroup: {note}"),
             );
         }
     }
@@ -599,7 +723,7 @@ mod worded {
                 disposition,
                 Ok(Some(&FakeReach::answering(Ok(true)))),
                 &fake().reaps([ReapAnswer::Running, ReapAnswer::Foreign(Foreign::Gone)]),
-                "elevation front pid 4242: reaped by someone else",
+                "elevation front pid 4242 was killed through its cgroup: reaped by someone else",
             );
         }
     }
@@ -726,7 +850,7 @@ fn a_front_waited_for_past_its_threshold_warns_once() {
             Ok(Some(&FakeReach::answering(Ok(true)))),
             Some(due_now()),
         );
-        assert_outcome(&torn, ChildFate::Reaped, Went::Ended);
+        assert_outcome(&torn, ChildFate::Reaped, Went::Reached);
         assert_eq!(slow_warns(&records).len(), warned, "{records:?}");
     }
 }
@@ -752,4 +876,210 @@ fn a_look_teardown_counts_no_root_teardown() {
     let fake = fake().reaps([ReapAnswer::Exited(exit())]);
     let _ = look(&fake, None);
     assert_eq!(recorder.count(), 0);
+}
+
+/// A child that a kill sent elsewhere reached after its own was refused is said to be killed through its cgroup, and
+/// how its wait went. The refusal is no failure of a teardown that ended the child: it is said once, at `debug`.
+///
+/// Mutants: the refusal stays among the failures; the clause gives the refusal as the reason; the refusal is lost.
+#[skuld::test]
+fn a_child_its_cgroups_kill_reached_is_said_to_be_killed_and_not_refused() {
+    use crate::child::owned::teardown::{Disposition, LookedAt, NotKilled};
+    use crate::elevation::front::Front;
+
+    for (at, named) in [
+        (LookedAt::Front(Front::Sudo), "elevation front pid 4242"),
+        (LookedAt::Child, "child 4242"),
+    ] {
+        let killed = format!("{named} was killed through its cgroup");
+        let failed = format!("{killed}: the wait failed");
+        for (reap, said, detail, failures) in [
+            (
+                ReapAnswer::Exited(exit()),
+                format!("{killed}: reaped it after the kill"),
+                None,
+                0,
+            ),
+            (ReapAnswer::Err(io::ErrorKind::Other), failed.clone(), Some(failed), 1),
+        ] {
+            let fake = fake().reaps([ReapAnswer::Running, reap]);
+            let look = look(&fake, Some(&FakeReach::answering(Ok(true))));
+            let mark = crate::log_capture::mark();
+
+            let torn = NotKilled::by(refusal()).word(PID, at, Disposition::HandBack, look);
+
+            assert_eq!(torn.said().map(|said| said.text()), Some(said.as_str()));
+            let remains = torn.remains();
+            assert_eq!(remains.detail, detail, "{said}");
+            let listed: Vec<_> = remains.failures.iter().flat_map(|failures| failures.iter()).collect();
+            assert_eq!(listed.len(), failures, "{said}: only a failed wait: {listed:?}");
+            assert!(
+                !listed.iter().any(|e| matches!(&***e, Error::Unsupported { .. })),
+                "{said}: {listed:?}"
+            );
+            let superseded = crate::log_capture::records_since_on_current_thread(mark, "reading where the front is");
+            assert!(
+                matches!(superseded.as_slice(), [(log::Level::Debug, _)]),
+                "{said}: {superseded:?}"
+            );
+        }
+    }
+}
+
+/// A refused kill is a failure of a teardown that leaves its child running, or that cannot say what became of it. Of a
+/// child that is then found to have ended, whatever ended it, the refusal is said once, at `debug`.
+///
+/// Mutants: a look that finds the child ended keeps the refusal among the failures, or drops it unsaid; a look that
+/// failed, or that cannot place the child, loses it.
+#[skuld::test]
+fn a_refused_kill_is_a_failure_unless_the_child_is_known_to_have_ended() {
+    use crate::child::owned::teardown::{Disposition, LookedAt, NotKilled};
+    use crate::elevation::front::Front;
+
+    let unplaced = FakeReach::answering(Err(io::ErrorKind::Other));
+    let unread = || Error::Io(io::Error::from(io::ErrorKind::Other));
+    for at in [LookedAt::Front(Front::Sudo), LookedAt::Child] {
+        let looks: [(&str, ReapAnswer, Reaches<'_>, bool); 7] = [
+            ("reaped", ReapAnswer::Exited(exit()), Ok(None), false),
+            ("reaped elsewhere", ReapAnswer::Foreign(Foreign::Gone), Ok(None), false),
+            (
+                "held by launchd",
+                ReapAnswer::Foreign(Foreign::Orphaned),
+                Ok(None),
+                false,
+            ),
+            ("missed", ReapAnswer::Running, Ok(None), true),
+            ("failed look", ReapAnswer::Err(io::ErrorKind::Other), Ok(None), true),
+            ("place unread", ReapAnswer::Running, Ok(Some(&unplaced)), true),
+            ("subtree unread", ReapAnswer::Running, Err(unread()), true),
+        ];
+        for (row, reap, reach, fails) in looks {
+            let row = format!("{at:?}, {row}");
+            let (look, _) = look_logged(&fake().reaps([reap]), Some(id()), reach, None);
+            let mark = crate::log_capture::mark();
+
+            let torn = NotKilled::by(refusal()).word(PID, at, Disposition::HandBack, look);
+
+            let failures = torn.remains().failures;
+            let refusals = failures
+                .iter()
+                .flat_map(|failures| failures.iter())
+                .filter(|failure| matches!(&***failure, Error::Unsupported { .. }))
+                .count();
+            assert_eq!(refusals, usize::from(fails), "{row}: {failures:?}");
+            let said = crate::log_capture::records_since_on_current_thread(mark, "reading where the front is");
+            let levels: Vec<_> = said.iter().map(|(level, _)| *level).collect();
+            let wanted = if fails { vec![] } else { vec![log::Level::Debug] };
+            assert_eq!(levels, wanted, "{row}: {said:?}");
+            if !fails {
+                let text = torn.said().expect("an ended child is said").text();
+                assert!(!text.contains("reading where the front is"), "{row}: {text}");
+            }
+        }
+    }
+}
+
+/// The `detail` of a child whose refused kill left it running says so, also where its fate has its identity: the error
+/// that hands it back adds where it goes to that `detail`.
+///
+/// Mutant: a child with an identity has no `detail`.
+#[skuld::test]
+fn a_child_its_refused_kill_left_running_has_a_detail() {
+    use crate::child::owned::teardown::{Disposition, LookedAt, NotKilled, LEAVING_RUNNING};
+
+    for (disposition, goes) in [(Disposition::HandBack, ""), (Disposition::Leave, LEAVING_RUNNING)] {
+        let look = look(&fake().reaps([ReapAnswer::Running]), None);
+
+        let torn = NotKilled::by(refusal()).word(PID, LookedAt::Child, disposition, look);
+
+        assert_eq!(
+            torn.remains().detail,
+            Some(format!("child 4242 could not be terminated{goes}"))
+        );
+    }
+}
+
+/// A child given up while its thread is unwinding is named as what it is, with why it was not killed, in the words of
+/// a look that finds it running. A refusal is a failure of the teardown, as nothing shows that the child ended, unless
+/// its cgroup's kill reached it.
+///
+/// Mutants: what is known is left out; a front is named as a plain child; the refusal is lost, or stays among the
+/// failures of a killed child.
+#[cfg(all(feature = "tokio", unix))]
+#[skuld::test]
+fn a_child_given_up_says_why_it_was_not_killed() {
+    use crate::child::owned::teardown::{BeginOutcome, Disposition, Kill, Known, LookedAt, NotKilled, TeardownOutcome};
+    use crate::elevation::front::Front;
+
+    let given_up = "was given up unreaped: its teardown was dropped while the thread is panicking";
+    let front = LookedAt::Front(Front::Sudo);
+    let refused = NotKilled::by(refusal());
+    let missed = NotKilled::in_words("missed 7c2e");
+    let child = OwnedChild::new(Box::new(fake()), None);
+    let killed = child.begin_reap_after_tree_kill(None, "the child".to_owned(), Disposition::Leave, None);
+    let gone = OwnedChild::new(Box::new(fake().signals([Ok(crate::signal::Sent::Gone)])), None);
+    let kill = Kill {
+        disposition: Disposition::Leave,
+        need: crate::elevation::front::KillNeed::ThenRoot,
+    };
+    let begun = gone.begin_tear_down(None, kill, None);
+    let BeginOutcome::Wait(gone) = begun else {
+        panic!("a sent kill leaves the reap pending: {begun:?}");
+    };
+    let rows = [
+        (
+            front,
+            Known::Reaping(&killed),
+            format!(
+                "elevation front pid 4242 {given_up}; it was killed or had already exited, and is not yet collected"
+            ),
+            (ChildFate::Killed, 0),
+        ),
+        (
+            LookedAt::Child,
+            Known::Reaping(&gone),
+            format!("child 4242 {given_up}"),
+            (ChildFate::Unknown, 0),
+        ),
+        (
+            front,
+            Known::NotKilled(&refused),
+            format!(
+                "elevation front pid 4242 {given_up}; it was sent no kill of its own; the elevated program may be \
+                 running"
+            ),
+            (ChildFate::Unknown, 1),
+        ),
+        (
+            front,
+            Known::KilledThroughItsCgroup(&refused),
+            format!("elevation front pid 4242 {given_up}; it was killed through its cgroup, and is not yet collected"),
+            (ChildFate::Killed, 0),
+        ),
+        (
+            LookedAt::Child,
+            Known::NotKilled(&refused),
+            format!("child 4242 {given_up}; child 4242 could not be terminated"),
+            (ChildFate::Unknown, 1),
+        ),
+        (
+            LookedAt::Child,
+            Known::NotKilled(&missed),
+            format!("child 4242 {given_up}; the tree's kill is not known to have reached child 4242 (missed 7c2e)"),
+            (ChildFate::Unknown, 0),
+        ),
+    ];
+    for (at, known, wanted, (fate, failures)) in rows {
+        let torn = TeardownOutcome::given_up(Some(PID), at, known);
+
+        assert_eq!(torn.fate(), fate, "{wanted}");
+        let listed = torn.remains().failures;
+        assert_eq!(
+            listed.map_or(0, |failures| failures.iter().count()),
+            failures,
+            "{wanted}"
+        );
+        let said = torn.said().expect("a child given up is said");
+        assert_eq!((said.level(), said.text()), (log::Level::Warn, wanted.as_str()));
+    }
 }
