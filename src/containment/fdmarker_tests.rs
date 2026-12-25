@@ -2413,7 +2413,7 @@ fn a_drop_sends_a_root_its_holders_sweep_found_one_kill_delivered_or_refused() {
         assert_eq!(remains.fate != ChildFate::Reaped, refuses, "{:?}", remains.fate);
         // The real reads come back, and a root still running is ended by the drop.
         _ = fake.no_repeats();
-        child.kill_on_drop = refuses;
+        child.armed = refuses;
         drop(child);
         drop(stdin);
     }
