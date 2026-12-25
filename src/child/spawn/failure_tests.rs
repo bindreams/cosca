@@ -138,9 +138,9 @@ fn after_the_spawn_with_a_child_carries_it_with_a_running_fate() {
     let running = ChildFate::Running { id: Some(id) };
     for wrapper in [false, true] {
         let torn = Torn {
-            fate: running,
             unreaped: Some(*exited_unreaped(id)),
-            cleanup: None,
+            detail: Some("child left".into()),
+            ..Torn::left(running)
         };
         let error = super::after_the_spawn(io("wait"), torn, wrapper);
         assert_eq!(error.fate(), Some(running), "{error}");
@@ -167,7 +167,8 @@ fn a_failure_carries_its_unreaped_child_through_map_behind_front_and_from() {
         io("attach"),
         ChildFate::Running { id: Some(id) },
         Some(*exited_unreaped(id)),
-    );
+    )
+    .with_detail(Some("child left".into()));
     let error = Error::from(failure.map(|_| io("mapped")).behind_front());
     let Error::MayHaveStarted {
         unreaped: Some(child),
@@ -232,6 +233,21 @@ fn an_unreaped_child_whose_fate_names_another_process_asserts_in_debug() {
         unreaped: Some(exited_unreaped(id)),
         cleanup: None,
     }));
+}
+
+/// A handed-back child needs a `detail`, which says where it goes, or debug asserts.
+///
+/// Mutant: the error drops where the child goes when there is no `detail`.
+#[skuld::test]
+#[cfg_attr(debug_assertions, should_panic(expected = "no `detail` to say where it goes"))]
+fn an_unreaped_child_with_no_detail_asserts_in_debug() {
+    let id = crate::identity::ProcessId::current();
+    let running = ChildFate::Running { id: Some(id) };
+    drop(Error::from(SpawnFailure::started(
+        io("attach"),
+        running,
+        Some(*exited_unreaped(id)),
+    )));
 }
 
 #[skuld::test]
@@ -324,7 +340,7 @@ fn each_fate_has_its_own_message() {
 fn a_not_started_attach_with_a_clean_teardown_stays_not_started() {
     let torn = Torn::left(ChildFate::Reaped);
 
-    let failure = super::failed_attach(true, io("refused"), None, None, torn);
+    let failure = super::failed_attach(true, io("refused"), None, torn);
 
     assert!(
         matches!(
@@ -345,7 +361,7 @@ fn a_not_started_attach_with_a_clean_teardown_stays_not_started() {
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn an_attach_that_does_not_say_not_started_may_have_started() {
-    let failure = super::failed_attach(false, io("attach"), None, None, Torn::left(ChildFate::Reaped));
+    let failure = super::failed_attach(false, io("attach"), None, Torn::left(ChildFate::Reaped));
 
     assert!(matches!(failure, SpawnFailure::MayHaveStarted { .. }), "{failure:?}");
 }

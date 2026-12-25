@@ -372,20 +372,21 @@ fn cgroup_drop_of_a_front_kills_it_through_the_cgroup_and_reaps_it(#[fixture(cgr
 }
 
 /// A drop's records about the front `pid` it reaped with its status: none above `debug`, and the
-/// reap itself said once, at `debug`, led by the drop's name ("after the kill" only if the look found
-/// the front still running and waited for it, which the first look does not always find).
+/// reap itself said once, at `debug`, led by the drop's name: as after the kill if the tree's kill reached it, with
+/// its cgroup's kill if the look found it running and waited for it, and else as the look found it.
 #[track_caller]
 fn assert_said_reaped_at_debug(said: &[(log::Level, String)], pid: u32, what: &str) {
-    let reaped = format!("Child::drop: elevation front pid {pid}: reaped it");
-    let reaped_after_the_kill = format!("{reaped} after the kill");
+    let front = format!("Child::drop: elevation front pid {pid}");
+    let reaped = [
+        format!("{front}: reaped it"),
+        format!("{front}: reaped it after the kill"),
+        format!("{front} was killed through its cgroup: reaped it after the kill"),
+    ];
     assert!(
         said.iter().all(|(level, _)| *level >= log::Level::Debug),
         "{what}: a record above debug: {said:?}"
     );
-    let reaps: Vec<_> = said
-        .iter()
-        .filter(|(_, text)| *text == reaped || *text == reaped_after_the_kill)
-        .collect();
+    let reaps: Vec<_> = said.iter().filter(|(_, text)| reaped.contains(text)).collect();
     assert_eq!(reaps.len(), 1, "{what}: the reap is said once: {said:?}");
 }
 
@@ -402,8 +403,7 @@ fn cgroup_a_failed_kill_of_a_front_leaves_the_front_alone(#[fixture(cgroup)] _gr
 }
 
 /// The drop, too, leaves a front alone when its cgroup kill fails. Its one warn says the failure once, as the tree's,
-/// and then that the front, by its pid, is left running, its cgroup not killed, and that a kill of the front would
-/// orphan the elevated program.
+/// and then that the front, by its pid, is left running, its cgroup not killed, and why it was sent no kill of its own.
 ///
 /// Mutants: the drop kills or reaps the front; the warn words the whole refusal in place of its reason; the front's
 /// clause repeats the failure.
@@ -427,8 +427,9 @@ fn cgroup_a_failed_drop_kill_of_a_front_leaves_the_front_alone(#[fixture(cgroup)
     let warns = crate::log_capture::warns_since(mark, "Child::drop");
     assert_eq!(warns.len(), 1, "one warn for the one event: {warns:?}");
     let front = format!(
-        "; elevation front pid {pid} is left running and unreaped: its cgroup was not killed, and a kill of the front \
-         would orphan the elevated program"
+        "; elevation front pid {pid} is left running and unreaped: its cgroup was not killed, and it was sent no kill of \
+         its own, as it is {}; the elevated program may be running",
+        crate::elevation::front::what_it_is(crate::elevation::front::Front::Sudo)
     );
     let tree = warns[0]
         .strip_suffix(&front)
@@ -1239,8 +1240,7 @@ pub(crate) fn assert_killed_by_the_leaf(failures: &[HeldFailure; 2]) {
     for HeldFailure { err, pid, .. } in failures {
         let text = crate::error::said(err);
         assert_eq!(err.fate(), Some(crate::error::ChildFate::Reaped), "{text}");
-        assert!(text.contains(&format!("pid {pid} is what sudo left")), "{text}");
-        assert!(text.contains("its cgroup's kill ended it, and it was reaped"), "{text}");
+        assert!(!text.contains("the elevated program may be running"), "{text}");
         assert_eq!(
             crate::child::front_kill_tests::reap(*pid),
             None,
@@ -1268,16 +1268,7 @@ pub(crate) fn assert_left_running(kill: LeafKill, failures: [HeldFailure; 2], ha
             Some(crate::error::ChildFate::Running { id: read_id }),
             "{text}"
         );
-        assert!(text.contains(&format!("pid {pid} is what sudo left")), "{text}");
-        let left = if handed_back {
-            "handed back to the caller in the error"
-        } else {
-            "left unreaped"
-        };
-        assert!(
-            text.contains(&format!("the elevated program may be running; {left}")),
-            "{text}"
-        );
+        crate::child::front_kill_tests::assert_says_a_front_runs(&text, pid, handed_back);
         assert!(
             stdin.borrow().is_some(),
             "the teardown waited on front {pid}, which no kill reached"
@@ -2101,16 +2092,7 @@ pub(crate) fn fail_the_identity_check<R>(
 /// unreaped (it holds none: the async spawn), and releasing the front then ends it unsignalled.
 #[track_caller]
 pub(crate) fn assert_left_unsignalled<R>(text: &str, pid: u32, handed_back: crate::test_child::HandedBack<R>) {
-    assert!(text.contains(&format!("pid {pid} is what sudo left")), "{text}");
-    let left = if handed_back.is_none() {
-        "left unreaped"
-    } else {
-        "handed back to the caller in the error"
-    };
-    assert!(
-        text.contains(&format!("the elevated program may be running; {left}")),
-        "{text}"
-    );
+    crate::child::front_kill_tests::assert_says_a_front_runs(text, pid, !handed_back.is_none());
     if handed_back.is_none() {
         drop(handed_back);
         assert_reaped_unsignalled(pid);

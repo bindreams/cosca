@@ -1470,6 +1470,49 @@ fn peers_join_a_member_not_killed_and_a_several() {
     );
 }
 
+/// A failure beside an `Unassessable` of the same call is the answer, with the peers and then the `Unassessable`
+/// below it, when it can hold them; a leaf goes below the `Unassessable`, ahead of the peers.
+///
+/// Mutants: only an `Io` is taken for a leaf; the `Unassessable`, or a peer, is dropped.
+#[cfg(unix)]
+#[skuld::test]
+fn a_failure_beside_an_unassessable_holds_it_or_a_leaf_goes_below_it() {
+    let skipped = || Error::Unassessable {
+        detail: "skipped".into(),
+        source: None,
+    };
+    let members = |e: &Error| match e {
+        Error::Unassessable {
+            source: Some(source), ..
+        }
+        | Error::Containment {
+            source: Some(source), ..
+        } => {
+            let Error::Several(list) = &**source else {
+                panic!("two failures below it: {e:?}");
+            };
+            list.iter().map(|member| said(&**member)).collect::<Vec<_>>()
+        }
+        other => panic!("neither the failure nor the `Unassessable` is the answer: {other:?}"),
+    };
+    let held = Error::Containment {
+        detail: "failed".into(),
+        source: None,
+    };
+    let answer = held.beside_unassessable(skipped(), [coded(CODES[0])]);
+    assert!(matches!(answer, Error::Containment { .. }), "{answer:?}");
+    assert_eq!(members(&answer), [said(&*coded(CODES[0])), said(&skipped())]);
+    let leaves: [fn() -> Error; 2] = [
+        || Error::Io(std::io::Error::from_raw_os_error(CODES[1])),
+        || Error::NoConsole { detail: "c".into() },
+    ];
+    for leaf in leaves {
+        let answer = leaf().beside_unassessable(skipped(), [coded(CODES[0])]);
+        assert!(matches!(answer, Error::Unassessable { .. }), "{answer:?}");
+        assert_eq!(members(&answer), [said(&leaf()), said(&*coded(CODES[0]))]);
+    }
+}
+
 /// An `Error::Io`, `Quote` and `NoConsole` have no cause to hold peers: a site that can have peers
 /// returns a variant that has one, so giving them some is a contract breach, not a silent drop.
 ///

@@ -771,7 +771,7 @@ fn a_failure_no_one_reads_is_warned_of_once() {
 struct DroppedOn(std::sync::mpsc::Sender<std::thread::ThreadId>);
 
 impl super::HopValue for DroppedOn {
-    fn into_failure(self) -> (Option<crate::error::Error>, impl Send + 'static) {
+    fn into_failure(self) -> (Option<String>, impl Send + 'static) {
         (None, self)
     }
 }

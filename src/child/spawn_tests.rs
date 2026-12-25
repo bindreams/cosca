@@ -300,15 +300,80 @@ fn attach_failure_reaps_the_spawned_child() {
     teardown.assert_killed();
 }
 
+/// A child kept with no identity, whose attach then fails for a reason of its own: the error says why it had
+/// no identity, which its cause does not, and nothing is warned of.
+///
+/// Mutant: the failed read is only logged at `debug`.
+#[cfg(not(target_os = "macos"))]
+#[skuld::test]
+fn an_attach_that_fails_for_its_own_reason_says_why_its_child_had_no_identity() {
+    crate::log_capture::install();
+    let (mut cmd, teardown) = teardown_blocker();
+    fault::set_force_identity_unknown(true);
+    fault::set_force_attach_failure(true);
+    let mark = crate::log_capture::mark();
+    let err = cmd.spawn().err();
+    fault::set_force_attach_failure(false);
+    fault::set_force_identity_unknown(false);
+
+    let err = err.expect("the forced attach failure fails the spawn");
+    let detail = crate::test_child::detail_of(&err);
+    assert!(
+        detail.contains("the OS refused to report the spawned child's identity"),
+        "{detail}"
+    );
+    let (cause, fate) = expect_may_have_started_with(err);
+    assert!(
+        matches!(&cause, Error::Containment { detail, .. } if detail.contains("forced attach failure")),
+        "{cause:?}"
+    );
+    assert_eq!(fate, ChildFate::Reaped);
+    assert_eq!(crate::log_capture::warns_since(mark, ""), Vec::<String>::new());
+    teardown.assert_killed();
+}
+
+/// The same for a child whose identity was read, and could not be checked against its pidfd.
+///
+/// Mutant: the kept check is only logged at `debug`.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn an_attach_that_fails_for_its_own_reason_has_the_kept_identity_check() {
+    use std::sync::Arc;
+
+    use crate::identity::{FakeKernel, HostKernel};
+
+    crate::log_capture::install();
+    let (mut cmd, teardown) = teardown_blocker();
+    let kernel = Arc::new(FakeKernel::over(&HostKernel));
+    let _hook = fault::set_at(fault::SpawnPoint::BeforeIdentity, {
+        let kernel = Arc::clone(&kernel);
+        move || kernel.state_peek(fault::spawn_pid(), Err(FATAL_REFUSAL.0))
+    });
+    fault::set_force_attach_failure(true);
+    let mark = crate::log_capture::mark();
+    let outcome = super::spawn_with(&mut cmd, Arc::clone(&kernel)).map_err(Error::from);
+    fault::set_force_attach_failure(false);
+
+    assert_eq!(kernel.peeks_left(), 0, "the identity check's peek was the refused one");
+    let err = outcome.expect_err("the forced attach failure fails the spawn");
+    let detail = crate::test_child::detail_of(&err);
+    assert_eq!(detail.matches(FATAL_REFUSAL.1).count(), 1, "{detail}");
+    let (_, fate) = expect_may_have_started_with(err);
+    assert_eq!(fate, ChildFate::Reaped);
+    assert_eq!(crate::log_capture::warns_since(mark, ""), Vec::<String>::new());
+    teardown.assert_killed();
+}
+
 /// A failed spawn whose teardown kill is refused (as a setuid-root child refuses it) hands the child
 /// back in the error, running, at both arms after the spawn: the identity read (which read none)
-/// and the attach (which read one). The warn says the child is handed back.
+/// and the attach (which read one). Nothing is warned of: the error has the child, and the teardown's line
+/// is a `debug` one.
 ///
 /// The child is a setuid-root helper that is fully root once it has written its ready byte, which
 /// is read before the teardown.
 ///
 /// Mutants: a refused kill reports the child reaped, or leaves it running without handing it back;
-/// the warn says it is left.
+/// the line says it is left; it is a warn.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_child_whose_teardown_kill_is_refused_is_handed_back(#[fixture(setuid)] _group: &Group) {
@@ -383,8 +448,10 @@ fn assert_a_refused_teardown_kill_is_handed_back(
         );
         assert_eq!(handed_back.unreaped().pid(), Some(id.pid()));
         assert_eq!(handed_back.unreaped().id(), identified.then_some(id));
-        let warns = crate::log_capture::records_since_on_current_thread(mark, "handed back to the caller");
-        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert_eq!(
+            crate::log_capture::levels_since(mark, "could not be terminated"),
+            [log::Level::Debug]
+        );
         let status = handed_back.wait();
         assert!(status.success(), "the helper exits on EOF: {status:?}");
     }
@@ -1034,12 +1101,13 @@ fn a_failed_password_write_removes_the_leaf_once_the_tree_drains() {
     handed_back.wait();
 }
 
-/// A tree-teardown failure during a failed password write is logged at `warn` once, naming the leaf
-/// and the OS reason, like other teardown-mechanism failures (e.g. `warn_leaf_left_behind`). The root,
-/// which the failed kill did not end, is handed back.
+/// A tree-teardown failure during a failed password write is in the spawn's error, naming the leaf and the
+/// OS reason, and is not logged. The root, which the failed kill did not end, is handed back.
+///
+/// Mutants: the teardown warns of the failure too; the error's cleanup omits it.
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn a_failed_password_write_warns_when_the_tree_kill_fails() {
+fn a_failed_password_write_returns_the_tree_kills_failure() {
     crate::log_capture::install();
     let dir = tempfile::tempdir().expect("tempdir");
     let leaf_path = dir.path().join("cosca-password-kill-fail-leaf");
@@ -1057,6 +1125,7 @@ fn a_failed_password_write_warns_when_the_tree_kill_fails() {
     std::fs::create_dir(leaf_path.join("cgroup.kill")).expect("make cgroup.kill a directory");
     let mark = crate::log_capture::mark();
     let error = Error::from(super::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
+    let cleanup = crate::test_child::cleanup_of(&error);
     let (err, fate, handed_back) = crate::test_child::expect_handed_back(error, writer);
     assert!(matches!(fate, ChildFate::Running { .. }), "{fate:?}");
     assert!(
@@ -1070,26 +1139,21 @@ fn a_failed_password_write_warns_when_the_tree_kill_fails() {
         "got {err:?}"
     );
     let leaf = leaf_path.display().to_string();
-    let warns: Vec<_> = crate::log_capture::warns_since(mark, "finish_elevated:")
-        .into_iter()
-        .filter(|warn| warn.contains(&leaf))
-        .collect();
-    assert_eq!(
-        warns.len(),
-        1,
-        "a forced tree-kill failure must be logged at warn once: {warns:?}"
-    );
     let errno_text = std::io::Error::from_raw_os_error(libc::EISDIR).to_string();
+    let said = crate::error::said(&**cleanup.first());
     assert!(
-        warns[0].contains(&errno_text),
-        "the warning must name the OS reason the write failed, got {warns:?}"
+        said.contains(&leaf) && said.contains(&errno_text),
+        "the error names the leaf and the OS reason the write failed: {said}"
     );
+    for part in ["finish_elevated:", errno_text.as_str()] {
+        assert_eq!(crate::log_capture::warns_since(mark, part), Vec::<String>::new());
+    }
     handed_back.wait();
 }
 
 /// A root that was killed but whose reap failed is not reported as reaped: the failed wait is the
 /// cleanup's, beside the password write's failure, which stays the cause; the root is handed back,
-/// and the one warn names its pid.
+/// the `detail` names its pid and says so, and nothing is warned of.
 #[cfg(unix)]
 #[skuld::test]
 fn a_failed_password_write_reports_a_failed_root_reap() {
@@ -1108,6 +1172,7 @@ fn a_failed_password_write_reports_a_failed_root_reap() {
         matches!(&**cleanup.first(), Error::Io(e) if e.kind() == std::io::ErrorKind::Other),
         "the failed wait: {cleanup:?}"
     );
+    let detail = crate::test_child::detail_of(&error);
     let (err, fate, handed_back) = crate::test_child::expect_handed_back(error, writer);
     assert_eq!(fate, ChildFate::Killed, "killed, but not reaped");
 
@@ -1115,9 +1180,10 @@ fn a_failed_password_write_reports_a_failed_root_reap() {
     assert_eq!(crate::error::first_os_code(&err), Some(libc::EPIPE), "{err:?}");
     assert!(matches!(err, Error::Elevation { .. }), "got {err:?}");
     assert_eq!(
-        crate::log_capture::levels_since(mark, &format!("child {pid}: the wait failed")),
-        [log::Level::Warn]
+        detail,
+        format!("teardown of child {pid}: the wait failed; handed back to the caller in the error")
     );
+    assert_eq!(crate::log_capture::warns_since(mark, ""), Vec::<String>::new());
     handed_back.wait();
 }
 
@@ -1164,13 +1230,13 @@ fn a_failed_password_write_kills_and_reaps_a_delegated_root() {
     assert!(reaped, "the root must be killed and reaped, got {err:?}");
 }
 
-/// A tree kill that fails and a root whose handle cannot say whether it was reaped (`Unknown`) are
-/// one event: the cleanup warns once, naming both, and hands back the root the kill did not end.
+/// A tree kill that fails and a root whose handle cannot say whether it was reaped (`Unknown`) are both in
+/// the `cleanup` of the error, which hands back the root the kill did not end. Neither is warned of.
 ///
-/// Mutant: the tree's failure is logged on its own, beside the cleanup's warn.
+/// Mutants: either failure is dropped, or warned of beside the error.
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn a_failed_tree_kill_and_an_unknown_root_share_one_warn() {
+fn a_failed_tree_kill_and_an_unknown_root_are_both_in_the_cleanup() {
     crate::log_capture::install();
     let dir = tempfile::tempdir().expect("tempdir");
     let leaf_path = dir.path().join("cosca-unkillable-leaf");
@@ -1189,16 +1255,28 @@ fn a_failed_tree_kill_and_an_unknown_root_share_one_warn() {
     let error = Error::from(super::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
 
     unsure.assert_peeks_exhausted();
-    let (_, _, handed_back) = crate::test_child::expect_handed_back(error, writer);
-    let warns: Vec<_> = crate::log_capture::records_since_on_current_thread(mark, "")
-        .into_iter()
-        // (The leaf's own removal failure is another resource's event.)
-        .filter(|(level, text)| *level <= log::Level::Warn && !text.contains("was not removed"))
+    let cleanup: Vec<String> = crate::test_child::cleanup_of(&error)
+        .iter()
+        .map(|failure| crate::error::said(&**failure))
         .collect();
+    for said in [
+        "could not say whether it was reaped",
+        "forced peek failure 7a2e",
+        &leaf_path.display().to_string(),
+    ] {
+        assert!(
+            cleanup.iter().any(|failure| failure.contains(said)),
+            "{said:?}: {cleanup:?}"
+        );
+    }
+    let (_, _, handed_back) = crate::test_child::expect_handed_back(error, writer);
+    let warns = crate::log_capture::warns_since(mark, "");
+    let refusal = std::io::Error::from_raw_os_error(libc::EISDIR).to_string();
+    // The leaf left behind is another resource's event: its line does not repeat the error's refusal.
     assert_eq!(warns.len(), 1, "{warns:?}");
     assert!(
-        warns[0].1.contains(&leaf_path.display().to_string()) && warns[0].1.contains("RootState::Unknown"),
-        "the one warn names the tree's failure and the unknown root: {warns:?}"
+        warns[0].contains("was not removed") && !warns[0].contains(&refusal),
+        "{warns:?}"
     );
     handed_back.wait();
 }
@@ -1353,7 +1431,7 @@ fn a_skipped_tree_kill_over_a_reaped_root_is_in_the_cleanup(#[fixture(stray_sign
             assert!(handed_back.is_none(), "{fate:?}");
             (fate, cleanup)
         } else {
-            let (fate, cleanup, handed_back) = crate::test_child::tear_down_holding_failures(
+            let (fate, cleanup, _, handed_back) = crate::test_child::tear_down_holding_parts(
                 child,
                 (),
                 crate::child::owned::teardown::Disposition::HandBack,
@@ -1389,8 +1467,8 @@ fn skipped_kill_after(before: impl FnOnce(&crate::Child)) -> (Option<crate::erro
     let recorder = crate::containment::unix::fault::record_kill_group();
     let mark = crate::log_capture::mark();
 
-    let (fate, cleanup, handed_back) =
-        crate::test_child::tear_down_holding_failures(child, (), crate::child::owned::teardown::Disposition::HandBack);
+    let (fate, cleanup, _, handed_back) =
+        crate::test_child::tear_down_holding_parts(child, (), crate::child::owned::teardown::Disposition::HandBack);
 
     assert!(handed_back.is_none(), "{fate:?}");
     assert_eq!(recorder.killed(), Vec::<i32>::new(), "no killpg");
@@ -1918,16 +1996,14 @@ fn a_failed_identity_peek_keeps_the_child_without_an_identity() {
 }
 
 /// A tree walk cannot do without the identity, so the failed peek fails the spawn with the kept
-/// error and the child is torn down: killed and reaped. The failed check and that teardown are one
-/// event: the check is folded into the teardown's warn, never warned twice.
+/// error and the child is torn down: killed and reaped. The error has the failed check, which is logged once,
+/// at `debug`.
 ///
-/// Mutants: the failure arm tears down with a fresh diagnosis, which leaves the failed check to be
-/// logged apart from the teardown's warn (two warns); the check warns at the call as well as at the
-/// teardown (two warns); the child is not reaped; the error is built from the read's cause, and not
-/// from the failed peek.
+/// Mutants: the check is warned of too; the child is not reaped; the error is built from the read's cause,
+/// and not from the failed peek; its `detail` repeats the check.
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn a_failed_identity_peek_fails_a_tree_walk_spawn_and_warns_once_of_the_check() {
+fn a_failed_identity_peek_fails_a_tree_walk_spawn_whose_error_has_the_check() {
     use std::sync::Arc;
 
     use crate::identity::{FakeKernel, HostKernel};
@@ -1948,8 +2024,12 @@ fn a_failed_identity_peek_fails_a_tree_walk_spawn_and_warns_once_of_the_check() 
     let outcome = super::spawn_with(&mut cmd, Arc::clone(&kernel)).map_err(Error::from);
 
     assert_eq!(kernel.peeks_left(), 0, "the identity check's peek was the refused one");
-    let (err, fate) =
-        expect_may_have_started_with(outcome.expect_err("a tree walk without an identity fails the spawn"));
+    let err = outcome.expect_err("a tree walk without an identity fails the spawn");
+    assert!(
+        matches!(&err, Error::MayHaveStarted { detail: None, .. }),
+        "the check is the cause: {err:?}"
+    );
+    let (err, fate) = expect_may_have_started_with(err);
     assert!(
         matches!(
             &err,
@@ -1963,12 +2043,85 @@ fn a_failed_identity_peek_fails_a_tree_walk_spawn_and_warns_once_of_the_check() 
         ChildFate::Reaped,
         "the child is killed and reaped through its pidfd"
     );
-    let warns = crate::log_capture::warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(
-        warns[0].contains("could not be checked against its handle (") && warns[0].contains(FATAL_REFUSAL.1),
-        "the one warn names the failed check: {warns:?}"
+    assert_eq!(
+        crate::log_capture::warns_since(mark, ""),
+        Vec::<String>::new(),
+        "the error says it"
     );
+    assert_eq!(
+        crate::log_capture::levels_since(mark, "could not be checked against its handle ("),
+        [log::Level::Debug]
+    );
+}
+
+/// A held spawn of a tree walk whose identity check is refused, with `other_cause` failing the attach for a
+/// reason of its own before the walk asks for the identity: the spawn's error, and what it logged at `warn`.
+#[cfg(target_os = "linux")]
+fn held_tree_walk_with_a_refused_check(other_cause: bool) -> (Error, Vec<String>) {
+    use std::sync::Arc;
+
+    use crate::identity::{FakeKernel, HostKernel};
+
+    crate::log_capture::install();
+    let (stdin, _teardown) = fault::teardown_blocker_stdin();
+    let mut cmd = crate::test_child::command(Console::Hidden);
+    cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
+    cmd.stdin(stdin).expect("set stdin");
+    cmd.contain_with(crate::ContainMode::TreeWalk);
+    let kernel = Arc::new(FakeKernel::over(&HostKernel));
+    let _hook = fault::set_at(fault::SpawnPoint::BeforeIdentity, {
+        let kernel = Arc::clone(&kernel);
+        move || kernel.state_peek(fault::spawn_pid(), Err(FATAL_REFUSAL.0))
+    });
+    fault::set_force_attach_failure(other_cause);
+    let mark = crate::log_capture::mark();
+
+    let failure = super::spawn_held(&mut cmd, super::policy::SpawnPolicy::SYNC, Arc::clone(&kernel)).err();
+
+    fault::set_force_attach_failure(false);
+    assert_eq!(kernel.peeks_left(), 0, "the identity check's peek was the refused one");
+    let (cause, fate) = failure
+        .expect("the attach fails the spawn")
+        .expect_not_started_with_child();
+    assert_eq!(fate, ChildFate::Reaped, "the held child is killed and reaped");
+    (cause, crate::log_capture::warns_since(mark, ""))
+}
+
+/// A held child never ran, so its failed spawn's error is the bare cause. When that is the refused identity
+/// check, which the tree walk cannot do without, the error has it and nothing is warned of.
+///
+/// Mutant: the teardown's warn takes the check whatever the attach failed for.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_held_spawn_that_fails_for_its_refused_identity_check_does_not_warn_of_it() {
+    let (cause, warned) = held_tree_walk_with_a_refused_check(false);
+
+    assert!(
+        matches!(
+            &cause,
+            Error::Unassessable { source: Some(source), .. }
+                if crate::error::said(&**source).contains(FATAL_REFUSAL.1)
+        ),
+        "{cause:?}"
+    );
+    assert_eq!(warned, Vec::<String>::new(), "the error says it");
+}
+
+/// The same child, whose attach fails for another cause: that error has no place for the refused check, so the
+/// failed spawn's one warn says it.
+///
+/// Mutant: the check is left at `debug` whatever the attach failed for.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_held_spawn_that_fails_for_another_cause_warns_of_its_refused_identity_check() {
+    let (cause, warned) = held_tree_walk_with_a_refused_check(true);
+
+    assert!(
+        matches!(&cause, Error::Containment { detail, .. } if detail.contains("forced attach failure")),
+        "{cause:?}"
+    );
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert_eq!(warned[0].matches(FATAL_REFUSAL.1).count(), 1, "{warned:?}");
 }
 
 /// Every pipe a spawn makes is std's kind: the parent's end overlapped (no synchronous-I/O flag in

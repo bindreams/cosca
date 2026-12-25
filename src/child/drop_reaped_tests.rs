@@ -159,14 +159,19 @@ fn tearing_down_a_foreign_reaped_process_group_child_after_a_failed_run_does_not
     crate::test_child::reaped_elsewhere::reap_behind(child.pid());
 
     let mark = crate::log_capture::mark();
-    let (fate, handed_back) =
-        crate::test_child::tear_down_holding(child, (), crate::child::owned::teardown::Disposition::HandBack);
+    let torn = child.tear_down_or_hand_back(
+        crate::containment::dispatch::TeardownCaller::FailedRun,
+        crate::child::owned::teardown::Disposition::HandBack,
+    );
 
-    assert!(handed_back.is_none(), "the teardown handed the child back");
-    assert_eq!(fate, crate::error::ChildFate::Gone, "nothing of ours reaped it");
-    let warns = crate::log_capture::records_since_on_current_thread(mark, "the root is already reaped");
-    assert_eq!(warns.len(), 1, "exactly one warn, got {warns:?}");
-    let text = &warns[0].1;
+    assert!(torn.unreaped.is_none(), "the teardown handed the child back");
+    assert_eq!(torn.fate, crate::error::ChildFate::Gone, "nothing of ours reaped it");
+    assert_eq!(
+        crate::log_capture::warns_since(mark, ""),
+        Vec::<String>::new(),
+        "the caller has the report"
+    );
+    let text = torn.report.expect("the skip is reported");
     assert!(
         text.starts_with("teardown after a failed run: the root is already reaped"),
         "{text}"

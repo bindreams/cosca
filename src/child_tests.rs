@@ -68,9 +68,10 @@ fn child_whose_tree_kill_fails() -> (crate::Child, tempfile::TempDir) {
 /// The teardown a helper runs after its failed run (`output`, `status`) is a run's, not a drop's: a
 /// tree kill that fails in it is an error among its failures, which the helper's error carries as
 /// its `cleanup`, and the call returns normally. The tree's kill was the one kill: the root it
-/// missed is left running, warned of with its pid, and handed back.
+/// missed is left running and handed back, and nothing is warned of: the answer has it all.
 ///
-/// Mutants: the tree kill's failure is only logged; the root is killed after the failed tree kill.
+/// Mutants: the tree kill's failure is only logged, or logged too; the root is killed after the failed
+/// tree kill.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_failed_runs_teardown_returns_its_tree_kills_failure() {
@@ -80,11 +81,8 @@ fn a_failed_runs_teardown_returns_its_tree_kills_failure() {
     let pid = child.pid();
     let mark = crate::log_capture::mark();
 
-    let (fate, cleanup, handed_back) = crate::test_child::tear_down_holding_failures(
-        child,
-        stdin,
-        crate::child::owned::teardown::Disposition::HandBack,
-    );
+    let (fate, cleanup, _, handed_back) =
+        crate::test_child::tear_down_holding_parts(child, stdin, crate::child::owned::teardown::Disposition::HandBack);
 
     assert!(matches!(fate, crate::error::ChildFate::Running { .. }), "{fate:?}");
     assert_eq!(handed_back.unreaped().pid(), Some(pid));
@@ -95,12 +93,9 @@ fn a_failed_runs_teardown_returns_its_tree_kills_failure() {
             && crate::error::first_os_code(&**cleanup.first()) == Some(libc::EISDIR),
         "{cleanup:?}"
     );
-    let warns = crate::log_capture::warns_since(mark, "teardown after a failed run:");
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(
-        warns[0].contains(&format!("child {pid} is running and unreaped"))
-            && warns[0].contains("handed back to the caller"),
-        "{warns:?}"
+    assert_eq!(
+        crate::log_capture::warns_since(mark, "teardown after a failed run:"),
+        Vec::<String>::new()
     );
     let status = handed_back.wait();
     assert_eq!(

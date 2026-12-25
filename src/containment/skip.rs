@@ -143,14 +143,6 @@ impl Why {
             Why::MayNameAnother(refusal, _) => refusal.state(),
         }
     }
-
-    /// The one `warn` of a skipped call: `detail`, then the chain of the error behind this reason.
-    pub(crate) fn warn(&self, detail: &str) {
-        match self.cause() {
-            Some(cause) => log::warn!("{detail}: {}", crate::error::Report(&*cause)),
-            None => log::warn!("{detail}"),
-        }
-    }
 }
 
 /// What a mechanism's cooperative signal to its tree did, from one look at the root. A tree call that
@@ -425,31 +417,21 @@ mod call {
     /// What names the root exactly, in the words of a signal sent through it.
     pub(super) const ROOT_HANDLE: &str = if cfg!(target_os = "linux") { "pidfd" } else { "handle" };
 
-    /// What a skipped call sent, as the warn (each failure in full) and the error (only that it
-    /// failed) word it.
+    /// What a skipped call sent, as its error words it. A failure is only named here; its error is a peer or
+    /// cause of the answer.
     struct Went {
-        plain: String,
-        full: String,
+        said: String,
         /// Nothing at all was sent, so a member killed by identity is all that was.
         nothing: bool,
     }
 
     impl Went {
-        fn of(plain: String, full: String) -> Went {
-            Went {
-                plain,
-                full,
-                nothing: false,
-            }
-        }
-
         /// The words, with the members this settlement killed by identity (`held`), if it killed any.
-        fn said(&self, held: Option<&str>, in_full: bool) -> String {
-            let said = if in_full { &self.full } else { &self.plain };
+        fn said(self, held: Option<&str>) -> String {
             match held {
-                None => said.clone(),
+                None => self.said,
                 Some(held) if self.nothing => held.to_owned(),
-                Some(held) => format!("{said}; it also {held}"),
+                Some(held) => format!("{}; it also {held}", self.said),
             }
         }
     }
@@ -533,10 +515,10 @@ mod call {
             }
         }
 
-        /// The call's answer to a settled skip, whose settlement answered `answer`. One `warn` names what
-        /// was skipped and what was sent (a skip over an untrusted root, or of a kill of a killed tree, never warns:
-        /// its error says it). The error is the settlement's if it left members, else the root signal's, else
-        /// `Unassessable`; the call's other failures join it. `Ok` only for a moot skip ([`Skip::is_moot`]).
+        /// The call's answer to a settled skip, whose settlement answered `answer`. The error is the
+        /// settlement's if it left members, else the root signal's, else `Unassessable`; the call's other
+        /// failures join it. What was skipped and sent is in an `Unassessable`: the answer itself or one of its
+        /// peers. `Ok` only for a moot skip ([`Skip::is_moot`]).
         pub(crate) fn word(&self, answer: Result<(), Error>, skipped: SkippedKill) -> Result<(), Error> {
             let SkippedKill {
                 skip,
@@ -552,39 +534,30 @@ mod call {
             }
             if over_killed && matches!(self.signal, Sig::Kill) {
                 debug_assert!(answer.is_ok(), "a killed tree holds no member to leave");
-                return Err(self.unseen_exit(&skip, &went, root));
+                return Err(self.unseen_exit(&skip, went, root));
             }
             let held = (!killed_again.is_empty()).then(|| {
                 let pids: Vec<String> = killed_again.iter().map(|id| id.pid().to_string()).collect();
                 format!("killed the members it held by identity (pid {})", pids.join(", "))
             });
             let cause = skip.why.cause();
-            // The warn says each failure in full; the returned `Unassessable` says only that it
-            // failed, for the failure is a peer or a cause of the answer.
+            let went = went.said(held.as_deref());
             let detail = match &skip.why {
                 Why::Untrusted { why, cause: io } => {
                     if swept {
                         self.log_untrusted_sweep(&skip.action, why, io.as_deref());
                     }
-                    self.untrusted_detail(&skip.action, why, swept, &went.said(held.as_deref(), false))
+                    self.untrusted_detail(&skip.action, why, swept, &went)
                 }
-                Why::MayNameAnother(..) => {
-                    skip.why
-                        .warn(&self.skipped_detail(&skip, &went.said(held.as_deref(), true)));
-                    self.skipped_detail(&skip, &went.said(held.as_deref(), false))
-                }
+                Why::MayNameAnother(..) => self.skipped_detail(&skip, &went),
             };
+            // Nothing else says what was skipped.
+            let skipped = Error::Unassessable { detail, source: cause };
             // The other failures of the call join the one it returns.
             let answer = match (answer, root) {
-                // The skip's words go with the members left: nothing else says it was skipped.
-                (Err(left), root) => left.with_peers(
-                    root.map(Arc::new)
-                        .into_iter()
-                        .chain([Arc::new(Error::Unassessable { detail, source: cause })]),
-                ),
-                // An `Io` is a leaf with no slot: it goes below the call's `Unassessable`.
-                (Ok(()), Some(root)) if !swept => root.with_peers_or_unassessable(|| detail, cause, []),
-                (Ok(()), root) => Error::Unassessable { detail, source: cause }.with_peers(root.map(Arc::new)),
+                (Err(left), root) => left.with_peers(root.into_iter().chain([skipped]).map(Arc::new)),
+                (Ok(()), Some(root)) if !swept => root.beside_unassessable(skipped, []),
+                (Ok(()), root) => skipped.with_peers(root.map(Arc::new)),
             };
             Err(answer)
         }
@@ -592,7 +565,7 @@ mod call {
         /// The answer of a kill skipped over a tree this handle already killed. Such a tree is killed again only to find
         /// a member with no identity whose exit no call has seen
         /// ([`TreeKilled::claim`](crate::containment::TreeKilled::claim)), so that exit is what the skip leaves open.
-        fn unseen_exit(&self, skip: &Skip, went: &Went, root: Option<Error>) -> Error {
+        fn unseen_exit(&self, skip: &Skip, went: Went, root: Option<Error>) -> Error {
             let reason = Error::Unassessable {
                 detail: skip.why.said(),
                 source: skip.why.cause(),
@@ -607,7 +580,7 @@ mod call {
                     "{}(): an earlier call killed the tree, and that kill reached a member with no identity, whose \
                      exit was not seen and {unseen}; this call {}{}",
                     self.op,
-                    went.said(None, false),
+                    went.said(None),
                     self.earlier_said()
                 ),
                 source: Some(Arc::new(reason)),
@@ -655,16 +628,12 @@ mod call {
             }
         }
 
-        /// What a graceful sweep that reached no holder says: no marker holder was signalled, and `failure`, the
-        /// sweep's own, if it failed (in full, or only that it did).
-        fn no_holder_signalled(failure: Option<&Error>, in_full: bool) -> String {
+        /// What a graceful sweep that reached no holder says: no marker holder was signalled. The sweep's own
+        /// `failure` is only named.
+        fn no_holder_signalled(failure: Option<&Error>) -> &'static str {
             match failure {
-                None => "no marker holder was signalled".to_owned(),
-                Some(e) if in_full => format!(
-                    "no marker holder was signalled, and the sweep of the holders failed ({})",
-                    crate::error::Report(e)
-                ),
-                Some(_) => "no marker holder was signalled, and the sweep of the holders failed".to_owned(),
+                None => "no marker holder was signalled",
+                Some(_) => "no marker holder was signalled, and the sweep of the holders failed",
             }
         }
 
@@ -685,54 +654,40 @@ mod call {
             };
             // Every row says only what went to the root or the holders, so it stays true beside the
             // members the settlement killed by identity.
-            let same = |text: String| Went::of(text.clone(), text);
             let delivered = matches!(root, Some(Ok(Sent::Delivered)));
             let root = root.as_ref().map(|sent| match sent {
-                Ok(Sent::Delivered) => same(format!("{sent_root} through its {ROOT_HANDLE}, which names it exactly")),
+                Ok(Sent::Delivered) => format!("{sent_root} through its {ROOT_HANDLE}, which names it exactly"),
                 Ok(Sent::Gone | Sent::Exited) => {
-                    same(format!("sent nothing to the root: its {ROOT_HANDLE} shows it is gone"))
+                    format!("sent nothing to the root: its {ROOT_HANDLE} shows it is gone")
                 }
-                Err(e) => {
-                    let plain = format!("sent nothing to the root: {failed_root} through its {ROOT_HANDLE} failed");
-                    let full = format!("{plain} ({})", crate::error::Report(e));
-                    Went::of(plain, full)
-                }
+                Err(_) => format!("sent nothing to the root: {failed_root} through its {ROOT_HANDLE} failed"),
             });
             let Some(swept) = holders else {
-                return root.unwrap_or_else(|| Went {
-                    nothing: true,
-                    ..same("sent nothing".to_owned())
-                });
-            };
-            let said = |in_full: bool| {
-                let root = root.as_ref().map(|root| root.said(None, in_full));
-                // The pass reached no holder: nothing was delivered to one, whatever its check found.
-                if no_holder_reached {
-                    let none = Self::no_holder_signalled(swept.as_ref().err(), in_full);
-                    return match root {
-                        None => format!("sent nothing: {none}"),
-                        Some(root) if delivered => format!("{root}, and {none}"),
-                        Some(root) => format!("sent nothing: {none}, and {root}"),
-                    };
-                }
-                let holders = match swept {
-                    Ok(()) => "signalled the marker holders".to_owned(),
-                    Err(e) if in_full => format!(
-                        "signalled the marker holders, which failed ({})",
-                        crate::error::Report(e)
-                    ),
-                    Err(_) => "signalled the marker holders, which failed".to_owned(),
+                return Went {
+                    nothing: root.is_none(),
+                    said: root.unwrap_or_else(|| "sent nothing".to_owned()),
                 };
-                root.map_or(holders.clone(), |root| format!("{holders}, and {root}"))
             };
-            Went {
-                nothing: no_holder_reached && root.is_none(),
-                ..Went::of(said(false), said(true))
-            }
+            let nothing = no_holder_reached && root.is_none();
+            // The pass reached no holder: nothing was delivered to one, whatever its check found.
+            let said = if no_holder_reached {
+                let none = Self::no_holder_signalled(swept.as_ref().err());
+                match root {
+                    None => format!("sent nothing: {none}"),
+                    Some(root) if delivered => format!("{root}, and {none}"),
+                    Some(root) => format!("sent nothing: {none}, and {root}"),
+                }
+            } else {
+                let holders = match swept {
+                    Ok(()) => "signalled the marker holders",
+                    Err(_) => "signalled the marker holders, which failed",
+                };
+                root.map_or_else(|| holders.to_owned(), |root| format!("{holders}, and {root}"))
+            };
+            Went { said, nothing }
         }
 
-        /// The detail of a skip whose root's number cannot be trusted (macOS), `why`. It never warns,
-        /// so the error holds it.
+        /// The detail of a skip whose root's number cannot be trusted (macOS), `why`.
         fn untrusted_detail(&self, skipped: &str, why: &str, swept: bool, sent: &str) -> String {
             let (root_pid, op, earlier) = (self.pid, self.op, self.earlier_said());
             let because = if swept {
@@ -794,45 +749,35 @@ mod call {
 
         /// macOS: the end of a call that signalled an fd marker's holders alone ([`Skip::holders`] of
         /// `skip` is their signal), after the grace: `kill` is the kill of any holder left, the
-        /// mechanism's own with the same root. One `warn` names what was skipped. The kill's error, or
-        /// `Unassessable`, with the signal's failure and the refusal's reason below its variant.
+        /// mechanism's own with the same root. The kill's error, or `Unassessable`, with the signal's
+        /// failure below its variant. What was skipped is in an `Unassessable`, the error itself or one of its
+        /// peers, whose cause is the refusal's reason.
         pub(crate) fn holders_settled(&self, tree: &Tree, skip: Skip, kill: impl Into<KillReport>) -> Settled<Error> {
             let Settled {
                 answer: settled,
                 killed_again,
             } = tree.settle_for_kill_tree(kill, Keeping::Nothing);
             let name = self.signal;
-            // The warn says each failure in full; the returned `Unassessable` says only that it
-            // failed, for the failure is a peer of the answer.
+            // A failure is only named here: its error is the answer or a peer of it.
             let holders_failure = skip.holders.as_ref().and_then(|h| h.as_ref().err());
-            let sent = |with_errors: bool| {
-                let said = |failure: Option<&Error>| match failure {
-                    None => String::new(),
-                    Some(e) if with_errors => format!(", which failed ({})", crate::error::Report(e)),
-                    Some(_) => ", which failed".to_owned(),
-                };
-                let to = if skip.no_holder_reached {
-                    format!(
-                        "sent no {name}: {}",
-                        Self::no_holder_signalled(holders_failure, with_errors)
-                    )
-                } else {
-                    format!("sent the {name} only to the marker holders{}", said(holders_failure))
-                };
-                format!(
-                    "{to}, then killed any left after the grace{}",
-                    said(settled.as_ref().err())
-                )
+            let said = |failure: Option<&Error>| failure.map_or("", |_| ", which failed");
+            let to = if skip.no_holder_reached {
+                format!("sent no {name}: {}", Self::no_holder_signalled(holders_failure))
+            } else {
+                format!("sent the {name} only to the marker holders{}", said(holders_failure))
             };
-            let detail = self.skipped_detail(&skip, &sent(false));
-            skip.why.warn(&self.skipped_detail(&skip, &sent(true)));
-            // The signal's failure and the refusal's reason are peers of the kill's failure, as they
-            // are of any answer of a skip.
-            let cause = skip.why.cause();
+            let sent = format!(
+                "{to}, then killed any left after the grace{}",
+                said(settled.as_ref().err())
+            );
+            let skipped = Error::Unassessable {
+                detail: self.skipped_detail(&skip, &sent),
+                source: skip.why.cause(),
+            };
             let term_failed = skip.holders.and_then(Result::err).map(Arc::new);
             let error = match settled {
-                Err(e) => e.with_peers(term_failed.into_iter().chain(cause)),
-                Ok(()) => Error::Unassessable { detail, source: cause }.with_peers(term_failed),
+                Err(e) => e.with_peers(term_failed.into_iter().chain([Arc::new(skipped)])),
+                Ok(()) => skipped.with_peers(term_failed),
             };
             Settled {
                 answer: error,

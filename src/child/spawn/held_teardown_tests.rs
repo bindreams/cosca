@@ -4,7 +4,7 @@
 
 use std::io;
 
-use super::held_teardown::{tear_down_held, tear_down_unexecuted, warn_of_teardown_failures, HeldTeardown};
+use super::held_teardown::{tear_down_held, tear_down_unexecuted, HeldTeardown};
 use super::policy::SpawnPolicy;
 use super::Diagnosis;
 use crate::child::owned::owned_tests::teardown::{
@@ -14,6 +14,7 @@ use crate::child::owned::owned_tests::teardown_lines::{self, Found, Kill};
 use crate::child::owned::teardown::{Disposition, Expect, HandleTeardown, TeardownOutcome};
 use crate::child::owned::OwnedChild;
 use crate::containment::cgroup::{fault, PlacedAtRemoval, Subtree, Swept};
+use crate::containment::mechanism::FrontReach;
 use crate::elevation::front::Front;
 use crate::error::{ChildFate, Error};
 use crate::identity::{spawn_kernel, FakeKernel, HostKernel};
@@ -52,7 +53,8 @@ fn a_refused_kill_whose_look_failed_is_handed_back() {
             .reaps([ReapAnswer::Err(io::ErrorKind::Other)])
     });
 
-    let (_, fate, handed_back) = tear_down_held_holding(owned, None, None, &mut Diagnosis::default(), stdin);
+    let (_, fate, handed_back) =
+        tear_down_held_holding(owned, None, FrontReach::none(), &mut Diagnosis::default(), stdin);
 
     assert_eq!(fate, ChildFate::Unknown);
     handed_back.unreaped();
@@ -66,13 +68,14 @@ fn a_refused_kill_whose_look_failed_is_handed_back() {
 fn a_front_whose_look_failed_is_handed_back_and_the_error_says_so() {
     let (owned, stdin) = held_front(|f| f.reaps([ReapAnswer::Err(io::ErrorKind::Other)]));
 
-    let (detail, fate, handed_back) = tear_down_held_holding(owned, None, None, &mut Diagnosis::default(), stdin);
+    let (detail, fate, handed_back) =
+        tear_down_held_holding(owned, None, FrontReach::none(), &mut Diagnosis::default(), stdin);
 
     assert_eq!(fate, ChildFate::Unknown);
     handed_back.unreaped();
     let detail = detail.expect("the teardown says what it did with the front");
     assert!(
-        detail.contains("could not be waited on") && detail.contains("handed back to the caller"),
+        detail.contains("the wait failed") && detail.contains("handed back to the caller"),
         "{detail}"
     );
     handed_back.wait();
@@ -81,7 +84,7 @@ fn a_front_whose_look_failed_is_handed_back_and_the_error_says_so() {
 /// A front whose place cannot be read is handed back, and the error says where it is cannot be read.
 /// The place is read by `PIDFD_GET_INFO`, then by `/proc` where that did not place it: both fail.
 ///
-/// Mutants: `PlaceUnreadable` maps to `LeftUnreaped`, which words a front that is not placed;
+/// Mutants: `PlaceUnreadable` is worded as a front that no kill reached;
 /// the front reads as not a front, so the teardown kills and waits for it.
 #[skuld::test]
 fn a_front_whose_place_cannot_be_read_is_handed_back_and_the_error_says_so() {
@@ -96,7 +99,13 @@ fn a_front_whose_place_cannot_be_read_is_handed_back_and_the_error_says_so() {
 
     let (detail, fate, handed_back) = {
         let _unreadable = fault::fail_pidfd_info();
-        tear_down_held_holding(owned, None, Some(&subtree), &mut Diagnosis::default(), stdin)
+        tear_down_held_holding(
+            owned,
+            None,
+            FrontReach(Ok(Some(subtree))),
+            &mut Diagnosis::default(),
+            stdin,
+        )
     };
 
     assert_eq!(
@@ -117,9 +126,11 @@ fn a_front_whose_place_cannot_be_read_is_handed_back_and_the_error_says_so() {
 }
 
 /// A front its leaf's kill reached, whose reap then fails, is `Killed`, uncollected and still ours:
-/// handed back, and the error says it could not be waited on, not that it was reaped.
+/// handed back, and the error says it was killed through its cgroup and that its wait failed, not that it was
+/// reaped or that its program may be running.
 ///
 /// Mutants: a wait that failed after the kill reads as `Reaped`, or is not handed back;
+/// the error does not say what the leaf's kill did, or says that the program may be running;
 /// the front reads as not a front, so the teardown kills and waits for it.
 #[skuld::test]
 fn a_front_whose_reap_failed_after_the_leaf_kill_is_handed_back_and_the_error_says_so() {
@@ -128,7 +139,13 @@ fn a_front_whose_reap_failed_after_the_leaf_kill_is_handed_back_and_the_error_sa
 
     let (detail, fate, handed_back) = {
         let _placed = fault::force_pidfd_cgroup_id(7);
-        tear_down_held_holding(owned, None, Some(&subtree), &mut Diagnosis::default(), stdin)
+        tear_down_held_holding(
+            owned,
+            None,
+            FrontReach(Ok(Some(subtree))),
+            &mut Diagnosis::default(),
+            stdin,
+        )
     };
 
     assert_eq!(
@@ -140,7 +157,9 @@ fn a_front_whose_reap_failed_after_the_leaf_kill_is_handed_back_and_the_error_sa
     handed_back.unreaped();
     let detail = detail.expect("the teardown says what it did with the front");
     assert!(
-        detail.contains("could not be waited on") && detail.contains("handed back to the caller"),
+        detail.contains("was killed through its cgroup: the wait failed")
+            && !detail.contains("the elevated program may be running")
+            && detail.contains("handed back to the caller"),
         "{detail}"
     );
     handed_back.wait();
@@ -157,7 +176,8 @@ fn a_child_that_is_not_a_front_is_killed_and_reaped_and_nothing_is_handed_back()
     let pid = owned.pid().expect("the held child has a pid");
     let mark = crate::log_capture::mark();
 
-    let (detail, fate, handed_back) = tear_down_held_holding(owned, None, None, &mut Diagnosis::default(), stdin);
+    let (detail, fate, handed_back) =
+        tear_down_held_holding(owned, None, FrontReach::none(), &mut Diagnosis::default(), stdin);
 
     assert_eq!(fate, ChildFate::Reaped);
     assert!(handed_back.is_none(), "a reaped child is not handed back");
@@ -170,29 +190,53 @@ fn a_child_that_is_not_a_front_is_killed_and_reaped_and_nothing_is_handed_back()
     );
 }
 
-/// A front someone else reaped is noted as it is for a caller that leaves it, not as handed back, and
-/// nothing is handed back.
+/// A front someone else reaped has ended: nothing is handed back, and the error has nothing to add to its fate.
 ///
-/// Mutant: the note is always the hand-back's.
+/// Mutants: the error says that the program may be running; the front is handed back.
 #[skuld::test]
-fn a_front_reaped_elsewhere_is_noted_without_a_hand_back() {
+fn a_front_reaped_elsewhere_has_no_detail_and_no_hand_back() {
     let (owned, stdin) = held_front(|f| f.reaps([ReapAnswer::Foreign(Foreign::Gone)]));
 
-    let (detail, fate, handed_back) = tear_down_held_holding(owned, None, None, &mut Diagnosis::default(), stdin);
+    let (detail, fate, handed_back) =
+        tear_down_held_holding(owned, None, FrontReach::none(), &mut Diagnosis::default(), stdin);
 
     assert_eq!(fate, ChildFate::Gone);
     assert!(handed_back.is_none());
-    let detail = detail.expect("the teardown says what it did with the front");
-    assert!(
-        detail.contains("could not be waited on") && !detail.contains("handed back"),
-        "{detail}"
-    );
+    assert_eq!(detail, None);
+}
+
+/// What the look at a front found that its fate does not say is in the error: launchd holds its zombie, or the
+/// look itself failed.
+///
+/// Mutant: the `detail` does not say what the look found.
+#[skuld::test]
+fn a_fronts_error_has_what_its_look_found() {
+    for (look, found, uncollected) in [
+        (
+            ReapAnswer::Foreign(Foreign::Orphaned),
+            "launchd holds its zombie",
+            false,
+        ),
+        (ReapAnswer::Err(io::ErrorKind::Other), "the wait failed", true),
+    ] {
+        let (owned, stdin) = held_front(|f| f.reaps([look]));
+
+        let (detail, _, handed_back) =
+            tear_down_held_holding(owned, None, FrontReach::none(), &mut Diagnosis::default(), stdin);
+
+        assert_eq!(!handed_back.is_none(), uncollected, "{found}");
+        let detail = detail.expect("the teardown says what it did with the front");
+        assert!(detail.contains(found), "{found}: {detail}");
+        if uncollected {
+            handed_back.wait();
+        }
+    }
 }
 
 /// A front with no leaf subtree to say its kill reached it is left running, so it is handed back, and
-/// the error says so in the words of a front handed back.
+/// the error says so: it names the front once, and says once why it was sent no kill.
 ///
-/// Mutants: the note says the front is left unreaped;
+/// Mutants: the error says the front is left unreaped; it says the front's description, or the reason, twice;
 /// the front reads as not a front, so the teardown kills and waits for it.
 #[skuld::test]
 fn a_running_front_with_no_subtree_is_handed_back_and_the_error_says_so() {
@@ -200,7 +244,8 @@ fn a_running_front_with_no_subtree_is_handed_back_and_the_error_says_so() {
     let (owned, stdin) = held_front(|f| f.reaps([ReapAnswer::Running, ReapAnswer::Exited(record)]));
     let pid = owned.pid().expect("the held child has a pid");
 
-    let (detail, fate, handed_back) = tear_down_held_holding(owned, None, None, &mut Diagnosis::default(), stdin);
+    let (detail, fate, handed_back) =
+        tear_down_held_holding(owned, None, FrontReach::none(), &mut Diagnosis::default(), stdin);
 
     assert_eq!(
         crate::wait::block_probe::take(),
@@ -211,20 +256,59 @@ fn a_running_front_with_no_subtree_is_handed_back_and_the_error_says_so() {
     handed_back.unreaped();
     let detail = detail.expect("the teardown says what it did with the front");
     assert!(
-        detail.contains("the elevated program may be running; handed back to the caller in the error"),
+        detail.starts_with(&format!("elevation front pid {pid} is running and unreaped: "))
+            && detail.ends_with("; the elevated program may be running; handed back to the caller in the error"),
         "{detail}"
     );
+    for once in [&format!("pid {pid}"), "orphan", "it was sent no kill"] {
+        assert_eq!(detail.matches(once).count(), 1, "{once:?}: {detail}");
+    }
     // The scripted `Exited` ends the wait; the real blocker, released by it, is reaped here.
     handed_back.wait();
     crate::child::front_kill_tests::reap(pid);
 }
 
-/// The check that failed the spawn leads the teardown's one warn, for a child killed and for a front
-/// looked at.
+/// A front whose leaf's subtree could not be read is handed back: the error's `cleanup` has the failed read, and
+/// its `detail` that it is not known whether the leaf's kill ended the front.
 ///
-/// Mutant: the arm warns the teardown's text alone, and the diagnosis is logged apart.
+/// Mutants: the failed read is taken for a front in no leaf, and is only logged; the error says that the front was
+/// sent nothing.
 #[skuld::test]
-fn the_diagnosis_leads_the_one_warn_of_the_teardown() {
+fn a_front_whose_subtree_cannot_be_read_has_the_failed_read_in_the_cleanup() {
+    let (owned, stdin) = held_front(|f| f.reaps([ReapAnswer::Running, ReapAnswer::Running]));
+    let _blocker = ReapsBlocker::new(&owned, stdin);
+    let how = HeldTeardown {
+        id: None,
+        reach: FrontReach(Err(Error::Io(io::Error::other("unread subtree 3d70")))),
+        disposition: Disposition::HandBack,
+        policy: SpawnPolicy::LET_GO,
+    };
+
+    let torn = tear_down_held(owned, how, &mut Diagnosis::default());
+
+    let failures = torn.cleanup.expect("the failed read");
+    let failures: Vec<_> = failures.iter().map(|e| crate::error::said(&**e)).collect();
+    let [failure] = failures.as_slice() else {
+        panic!("{failures:?}");
+    };
+    assert!(failure.contains("unread subtree 3d70"), "{failure}");
+    let detail = torn.detail.expect("the teardown says what it did with the front");
+    assert!(
+        detail.contains("its leaf's subtree cannot be read, so it is not known whether it was still in its cgroup")
+            && !detail.contains("sent nothing")
+            && !detail.contains("unread subtree 3d70"),
+        "{detail}"
+    );
+    assert!(torn.unreaped.is_some(), "a front that runs is handed back");
+}
+
+/// The check that failed the spawn leads the error's `detail`, for a child killed and for a front looked
+/// at, and nothing is warned of.
+///
+/// Mutants: the `detail` is the teardown's text alone, and the diagnosis is logged apart; the teardown
+/// warns too.
+#[skuld::test]
+fn the_diagnosis_leads_the_detail_of_the_teardown() {
     crate::log_capture::install();
     for front in [None, Some(Front::Sudo)] {
         let script = |f: FakeProcess| {
@@ -240,21 +324,18 @@ fn the_diagnosis_leads_the_one_warn_of_the_teardown() {
         why.add("diagnosis 7c2e");
         let mark = crate::log_capture::mark();
 
-        let (_, _, handed_back) = tear_down_held_holding(owned, None, None, &mut why, stdin);
+        let (detail, _, handed_back) = tear_down_held_holding(owned, None, FrontReach::none(), &mut why, stdin);
         drop(why);
 
-        let warns = warns_since(mark, "");
-        assert_eq!(warns.len(), 1, "{front:?}: {warns:?}");
-        assert!(
-            warns[0].starts_with("teardown after a failed spawn: diagnosis 7c2e; "),
-            "{front:?}: {warns:?}"
-        );
+        assert_eq!(warns_since(mark, ""), Vec::<String>::new(), "{front:?}");
+        let detail = detail.expect("the diagnosis is owed to the error");
+        assert!(detail.starts_with("diagnosis 7c2e; "), "{front:?}: {detail}");
         handed_back.wait();
     }
 }
 
 /// A front that is already a zombie when the teardown looks, because it exited on its own, is reaped
-/// by the look: the error says it was reaped and nothing is handed back. The test waits for the
+/// by the look: the error has nothing to add to its fate and nothing is handed back. The test waits for the
 /// front's exit through its handle, so the zombie is there before the look.
 ///
 /// Mutant: a zombie front is left unreaped.
@@ -265,12 +346,12 @@ fn a_front_that_has_exited_is_reaped_without_waiting() {
     blocker.close_stdin();
     assert!(owned.exited_by(None).expect("watch the front"), "the front exited");
 
-    let (detail, fate, handed_back) = tear_down_held_holding(owned, None, None, &mut Diagnosis::default(), ());
+    let (detail, fate, handed_back) =
+        tear_down_held_holding(owned, None, FrontReach::none(), &mut Diagnosis::default(), ());
 
     assert_eq!(fate, ChildFate::Reaped);
     assert!(handed_back.is_none());
-    let detail = detail.expect("the teardown says what it did with the front");
-    assert!(detail.contains("and it was reaped"), "{detail}");
+    assert_eq!(detail, None);
     assert_eq!(blocker.finish(), None, "the teardown reaped the front");
 }
 
@@ -279,38 +360,42 @@ fn a_front_that_has_exited_is_reaped_without_waiting() {
 fn tear_down_leaving(owned: OwnedChild, why: &mut Diagnosis) -> (Option<String>, ChildFate, Option<crate::Unreaped>) {
     let how = HeldTeardown {
         id: None,
-        reach: None,
+        reach: FrontReach::none(),
         disposition: Disposition::Leave,
         policy: SpawnPolicy::SYNC,
     };
-    let (detail, torn) = tear_down_held(owned, how, why);
-    (detail, torn.fate, torn.unreaped)
+    let torn = tear_down_held(owned, how, why);
+    (torn.detail, torn.fate, torn.unreaped)
 }
 
-/// A child whose kill is refused, under a caller that leaves it, is left running and warned of, and
-/// nothing is handed back. The child is the caller's to reap, and the test does.
+/// A child whose kill is refused, under a caller that leaves it, is left running, the error's `detail` says
+/// so with its pid, which no identity in the fate has, and nothing is handed back or warned of. The child
+/// is the caller's to reap, and the test does.
 ///
-/// Mutants: the arm hands back what a `Leave` caller leaves; the warn says it is handed back; the child
-/// is reported reaped.
+/// Mutants: the arm hands back what a `Leave` caller leaves; the `detail` says it is handed back, or omits
+/// the pid; the child is reported reaped; the teardown warns too.
 #[skuld::test]
-fn a_refused_kill_under_leave_is_left_running_and_warned_and_nothing_is_handed_back() {
+fn a_refused_kill_under_leave_is_left_running_and_said_and_nothing_is_handed_back() {
     crate::log_capture::install();
     let (owned, stdin) = held_blocker(|f| {
         f.signals([Err(io::Error::from(io::ErrorKind::PermissionDenied))])
             .reaps([ReapAnswer::Running])
     });
+    let pid = owned.pid().expect("the held child has a pid");
     let blocker = ReapsBlocker::new(&owned, stdin);
     let mark = crate::log_capture::mark();
 
-    let (_, fate, unreaped) = tear_down_leaving(owned, &mut Diagnosis::default());
+    let (detail, fate, unreaped) = tear_down_leaving(owned, &mut Diagnosis::default());
 
     assert_eq!(fate, ChildFate::Running { id: None });
     assert!(unreaped.is_none(), "a caller that leaves it is handed nothing back");
-    let warns = warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert_eq!(warns_since(mark, ""), Vec::<String>::new());
+    let detail = detail.expect("nothing else names the child");
     assert!(
-        warns[0].contains("leaving it running") && !warns[0].contains("handed back"),
-        "{warns:?}"
+        detail.starts_with(&format!("child {pid} could not be terminated"))
+            && detail.contains("leaving it running")
+            && !detail.contains("handed back"),
+        "{detail}"
     );
     blocker.finish().expect("the left child is still unreaped");
 }
@@ -339,20 +424,17 @@ fn a_running_front_under_leave_is_noted_as_left_unreaped_and_nothing_is_handed_b
     assert!(unreaped.is_none());
     let detail = detail.expect("the teardown says what it did with the front");
     assert!(
-        detail.contains("the elevated program may be running; left unreaped") && !detail.contains("handed back"),
+        detail.contains("is left running and unreaped: ")
+            && detail.ends_with("; the elevated program may be running")
+            && !detail.contains("handed back"),
         "{detail}"
     );
-    let warns = warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(
-        warns[0].contains("is left running and unreaped") && !warns[0].contains("handed back"),
-        "{warns:?}"
-    );
+    assert_eq!(warns_since(mark, ""), Vec::<String>::new());
     blocker.finish().expect("the left front is still unreaped");
 }
 
 /// A front whose pid is not known (tokio's spawn failed before it returned one) is named so, in the
-/// error and in the warn. The front is a fake with no real child and no pid, whose one look finds it
+/// error, and nothing is warned of. The front is a fake with no real child and no pid, whose one look finds it
 /// running.
 ///
 /// Mutants: the front is named `pid 0`; a running front with no reach is waited for.
@@ -374,13 +456,11 @@ fn a_front_with_no_pid_is_named_as_such() {
 
     assert!(unreaped.is_none());
     let detail = detail.expect("the teardown says what it did with the front");
-    assert!(detail.contains("the spawned child is what sudo left"), "{detail}");
-    let warns = warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
     assert!(
-        warns[0].starts_with("teardown after a failed spawn: the elevation front (pid unknown)"),
-        "{warns:?}"
+        detail.starts_with(&format!("{} is left", crate::elevation::front::front_named(None))),
+        "{detail}"
     );
+    assert_eq!(warns_since(mark, ""), Vec::<String>::new());
 }
 
 /// The teardown of the table's row `kill` and `found` over a pidfd, as a caller that leaves the child,
@@ -406,10 +486,10 @@ fn after_a_failed_wait(wait_may_fail: bool) -> HandleTeardown {
     torn
 }
 
-/// A failed wait on a handle whose wait may not fail is a breach of the contract, asserted where the
-/// warn is logged, whoever the caller is.
+/// A failed wait on a handle whose wait may not fail is a breach of the contract, asserted by
+/// `assert_contract`, whoever the caller is.
 ///
-/// Mutant: `warn_teardown` asserts nothing.
+/// Mutant: `assert_contract` asserts nothing.
 #[cfg(debug_assertions)]
 #[skuld::test]
 #[should_panic(expected = "a wait on a child's own handle failed")]
@@ -582,26 +662,36 @@ fn a_teardown_with_no_clause_says_an_owed_diagnosis_alone_and_nothing_otherwise(
     assert_eq!(line, None);
 }
 
-/// A teardown with no clause over a child kept without an identity, with nothing else owed, says no
-/// line: the carried check is already the spawn's error, and is logged once, at `debug`, by the drop.
+/// The teardown of a child kept without an identity, whose spawn's error is the carried check, does not say that
+/// check: not with no clause, not with a clause that stands at `debug`, and not in the warn of a refused kill. The
+/// check is logged once, at `debug`, by the drop.
 ///
-/// Mutant: `take_owed` takes the carried check too.
+/// Mutants: `take_owed` takes the carried check too; a carried check makes a clean teardown's clause a warn; the
+/// warn of a refused kill leads with it.
 #[skuld::test]
-fn a_teardown_with_no_clause_leaves_a_kept_check_at_debug() {
+fn a_teardown_leaves_a_kept_check_at_debug() {
     crate::log_capture::install();
-    let mark = crate::log_capture::mark();
-    let mut why = Diagnosis::of_failed_check("check 4e2a, kept".to_owned(), io::Error::other("forced"));
-    let _ = super::kept_without_identity(1, Default::default(), &mut why);
+    let rows = [
+        ("no clause", TeardownOutcome::collected(ChildFate::Reaped), false),
+        ("clean", teardown_of(Kill::Delivered, Found::Exited).0.outcome, false),
+        ("refused", teardown_of(Kill::Refused, Found::Running).0.outcome, true),
+    ];
+    for (row, torn, warns) in rows {
+        let mark = crate::log_capture::mark();
+        let mut why = Diagnosis::of_failed_check("check 4e2a, kept".to_owned(), io::Error::other("forced"));
+        let _ = super::kept_without_identity(1, Default::default(), &mut why);
 
-    let (line, _) = TeardownOutcome::collected(ChildFate::Reaped).failed_spawn_line(&mut why);
-    drop(why);
+        let (line, _) = torn.failed_spawn_line(&mut why);
+        drop(why);
 
-    assert_eq!(line, None);
-    assert_eq!(
-        crate::log_capture::levels_since(mark, "check 4e2a, kept"),
-        [log::Level::Debug],
-        "the carried check is logged once, at debug"
-    );
+        assert_eq!(line.is_some(), warns, "{row}: {line:?}");
+        assert!(!line.unwrap_or_default().contains("check 4e2a"), "{row}");
+        assert_eq!(
+            crate::log_capture::levels_since(mark, "check 4e2a, kept"),
+            [log::Level::Debug],
+            "{row}: the carried check is logged once, at debug"
+        );
+    }
 }
 
 // The spawn's policy -----
@@ -609,17 +699,17 @@ fn a_teardown_with_no_clause_leaves_a_kept_check_at_debug() {
 /// `tear_down_held` over a front, handing back one it cannot end, under `policy`.
 fn tear_down_front_under(
     owned: OwnedChild,
-    subtree: Option<&Subtree>,
+    reach: FrontReach,
     policy: SpawnPolicy,
 ) -> (Option<String>, ChildFate, Option<crate::Unreaped>) {
     let how = HeldTeardown {
         id: None,
-        reach: subtree.map(|subtree| subtree as &dyn crate::child::owned::teardown::Reach),
+        reach,
         disposition: Disposition::HandBack,
         policy,
     };
-    let (detail, torn) = tear_down_held(owned, how, &mut Diagnosis::default());
-    (detail, torn.fate, torn.unreaped)
+    let torn = tear_down_held(owned, how, &mut Diagnosis::default());
+    (torn.detail, torn.fate, torn.unreaped)
 }
 
 /// The wait for a front its leaf's kill reached warns past the threshold the spawn's policy gave
@@ -647,7 +737,7 @@ fn the_wait_for_a_front_its_leafs_kill_reached_warns_past_its_policys_threshold(
 
     let warns = slow_warns_during(|| {
         let _placed = fault::force_pidfd_cgroup_id(7);
-        handed_back = Some(tear_down_front_under(owned, Some(&subtree), SpawnPolicy::WARNS_AT_ONCE).2);
+        handed_back = Some(tear_down_front_under(owned, FrontReach(Ok(Some(subtree))), SpawnPolicy::WARNS_AT_ONCE).2);
     });
 
     assert!(
@@ -674,7 +764,7 @@ fn the_unreaped_a_failed_spawn_hands_back_for_a_front_does_what_its_policy_says_
     let record = ExitRecord::Status(std::process::ExitStatus::default());
     let (owned, stdin) = held_front(|f| f.reaps([ReapAnswer::Running, ReapAnswer::Exited(record)]));
     let _blocker = ReapsBlocker::new(&owned, stdin);
-    let (_, _, handed_back) = tear_down_front_under(owned, None, SpawnPolicy::LET_GO);
+    let (_, _, handed_back) = tear_down_front_under(owned, FrontReach::none(), SpawnPolicy::LET_GO);
     assert_eq!(
         crate::wait::block_probe::take(),
         [],
@@ -691,45 +781,4 @@ fn the_unreaped_a_failed_spawn_hands_back_for_a_front_does_what_its_policy_says_
         warns[0].contains("dropped without wait or leak") && !warns[0].contains("waited for it"),
         "{warns:?}"
     );
-}
-
-/// The remains of a failed spawn's teardown with two failures, stated.
-fn remains_with_two_failures() -> crate::child::owned::teardown::Remains {
-    crate::child::owned::teardown::Remains {
-        fate: ChildFate::Killed,
-        uncollected: false,
-        refused: None,
-        failures: crate::error::Failures::collect([
-            Error::io_cause(std::io::Error::other("refused kill 51f3")),
-            Error::io_cause(std::io::Error::other("failed wait 51f3")),
-        ]),
-    }
-}
-
-/// What failed in a failed spawn's teardown of the child it held has no `cleanup` to go to in a
-/// `not started` answer, so each failure the teardown's own warn did not say is logged at warn
-/// through `Report`.
-///
-/// Mutant: the teardown's failures are dropped.
-#[skuld::test]
-fn a_failed_spawns_teardown_failures_its_own_warn_did_not_say_are_each_warned_of() {
-    crate::log_capture::install();
-    let mark = crate::log_capture::mark();
-    warn_of_teardown_failures(&remains_with_two_failures(), false);
-    let warns = warns_since(mark, "teardown of its child failed");
-    assert_eq!(warns.len(), 2, "{warns:?}");
-    assert!(warns[0].contains("refused kill 51f3"), "{warns:?}");
-    assert!(warns[1].contains("failed wait 51f3"), "{warns:?}");
-}
-
-/// The teardown's own warn (a clause at warn, or the spawn's diagnosis folded into it) holds its
-/// failures, and the failed spawn's event has that one warn: nothing is logged a second time.
-///
-/// Mutant: the failures are logged again beside the teardown's warn.
-#[skuld::test]
-fn a_failed_spawns_teardown_failures_its_own_warn_said_are_not_warned_of_again() {
-    crate::log_capture::install();
-    let mark = crate::log_capture::mark();
-    warn_of_teardown_failures(&remains_with_two_failures(), true);
-    assert_eq!(warns_since(mark, "teardown of its child failed"), Vec::<String>::new());
 }

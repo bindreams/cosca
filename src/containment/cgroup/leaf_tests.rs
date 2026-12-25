@@ -1986,13 +1986,14 @@ fn a_disarmed_leaf_whose_tree_was_killed_removes_itself_only_after_it_drains() {
 }
 
 /// An armed `Drop` after a `cgroup.kill` that failed does not write it again: the failure is final,
-/// the leaf is left behind and the failed kill is warned once. The fault fails only the first
+/// and the leaf is left behind, with a warn that does not repeat the refusal, which the write's caller has. The
+/// fault fails only the first
 /// write, so a second would be recorded as a kill, and the drop would then wait for the leaf's drain.
 /// A fake leaf nothing drains holds that wait open, so the drop ends it itself, at the moment it is
 /// about to block, and the test sees that it did: the drop's own thread is both the waiter and the
 /// one that ends the wait, so the order between them is the call order.
 ///
-/// Mutant: the armed `Drop` writes `cgroup.kill` again after a failed write.
+/// Mutants: the armed `Drop` writes `cgroup.kill` again after a failed write; it says the refusal again.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn an_armed_drop_after_a_failed_kill_does_not_write_it_again() {
@@ -2031,10 +2032,14 @@ fn an_armed_drop_after_a_failed_kill_does_not_write_it_again() {
     assert_eq!(steps, ["rmdir populated 1"], "no second write, and no wait for a drain");
     assert_eq!(fake.kill_written(), b"", "nothing wrote cgroup.kill");
     assert!(fake.leaf.exists(), "the leaf is left behind");
-    let warns = crate::log_capture::records_since(mark, "cgroup.kill failed");
-    assert_eq!(warns.len(), 1, "the failed kill is warned once: {warns:?}");
+    // Its caller has the refusal: the drop says only that the leaf is left.
+    let warns = crate::log_capture::warns_since(mark, "");
+    assert_eq!(warns.len(), 1, "the leaf left behind is warned of once: {warns:?}");
     let refusal = std::io::Error::from_raw_os_error(libc::EIO).to_string();
-    assert!(warns[0].contains(&refusal), "it says the OS error: {warns:?}");
+    assert!(
+        warns[0].contains("the kill through it failed") && !warns[0].contains(&refusal),
+        "{warns:?}"
+    );
 }
 
 /// An armed `Drop` after a `cgroup.kill` that landed (`kill_tree()`) waits for that kill's drain and
@@ -3351,9 +3356,10 @@ fn a_refused_kill_of_a_leaf_then_found_gone_is_warned_of() {
 
 /// Where the caller reports a refused kill itself, a leaf the look then finds gone adds no warning to
 /// that report: an abandoned spawn's one warning stays one, and a failed spawn's error carries the
-/// refusal with none.
+/// refusal with none, as does the error of the call that made the write before the drop.
 ///
-/// Mutant: the refused kill is warned of where the caller reports it too.
+/// Mutants: the refused kill is warned of where the caller reports it too; the drop says again a refusal
+/// that was answered to its caller.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_refused_kill_the_caller_reports_is_not_warned_of_again_for_a_leaf_then_found_gone() {
@@ -3372,16 +3378,23 @@ fn a_refused_kill_the_caller_reports_is_not_warned_of_again_for_a_leaf_then_foun
     let failed_spawn = records_of_a_fake_leaf_removed_at("cosca-gone-owed-failed-spawn", true, 1, |fake| {
         let leaf = entered_leaf_at(fake.leaf.clone());
         let _refused = fault::fail_next_kill_write();
-        assert!(
-            leaf.tear_down_failed_spawn().is_some(),
-            "the refusal goes to the caller"
-        );
+        assert!(leaf.tear_down_answering().is_some(), "the refusal goes to the caller");
     });
-    let owed = failed_spawn
-        .iter()
-        .filter(|record| record.contains("the kill through it failed, as reported with its failed spawn"))
-        .count();
-    assert_eq!(owed, 1, "{failed_spawn:?}");
+    let answered = records_of_a_fake_leaf_removed_at("cosca-gone-owed-answered", true, 1, |fake| {
+        let leaf = entered_leaf_at(fake.leaf.clone());
+        {
+            let _refused = fault::fail_next_kill_write();
+            leaf.hard_kill().expect_err("the refusal goes to the caller");
+        }
+        drop(leaf);
+    });
+    for records in [failed_spawn, answered] {
+        let owed = records
+            .iter()
+            .filter(|record| record.contains("the kill through it failed, which is reported apart"))
+            .count();
+        assert_eq!(owed, 1, "{records:?}");
+    }
 }
 
 /// A child that ended before it reported its placement may have entered the leaf: a report calls what is

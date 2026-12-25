@@ -19,11 +19,11 @@ fn refuse_the_kill(child: &mut Child) -> FakeProcess {
         .script_over(|f| f.signals([Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))]))
 }
 
-/// A child whose kill is refused and which still runs comes back as an `Unreaped` that names it,
-/// and the one warn says so, in the words of a teardown after a failed run, not of a drop.
+/// A child whose kill is refused and which still runs comes back as an `Unreaped` that names it, with
+/// the refusal among the teardown's failures. The caller returns them, so nothing is warned of.
 ///
-/// Mutants: the child is dropped instead; the fate or the identity is wrong; the warn says the
-/// child is left running, or is prefixed with a private name or as a drop's.
+/// Mutants: the child is dropped instead; the fate or the identity is wrong; the teardown warns of
+/// what it returns.
 #[skuld::test]
 fn a_refused_kill_hands_the_child_back_and_says_so() {
     crate::log_capture::install();
@@ -32,20 +32,19 @@ fn a_refused_kill_hands_the_child_back_and_says_so() {
     refuse_the_kill(&mut child);
     let mark = crate::log_capture::mark();
 
-    let (fate, handed_back) = tear_down_holding(child, stdin, Disposition::HandBack);
+    let (fate, failures, _, handed_back) =
+        crate::test_child::tear_down_holding_parts(child, stdin, Disposition::HandBack);
 
     assert_eq!(fate, ChildFate::Running { id: Some(id) });
     assert_eq!(handed_back.unreaped().pid(), Some(id.pid()));
     assert_eq!(handed_back.unreaped().id(), Some(id));
-    let warns = warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
+    let failures = failures.expect("the refusal is the teardown's failure");
+    assert_eq!(failures.iter().len(), 1, "{failures:?}");
     assert!(
-        warns[0].starts_with("teardown after a failed run: ")
-            && warns[0].contains(&id.pid().to_string())
-            && warns[0].contains("handed back to the caller")
-            && !warns[0].contains("leaving it running"),
-        "{warns:?}"
+        matches!(&**failures.first(), crate::error::Error::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied),
+        "{failures:?}"
     );
+    assert_eq!(warns_since(mark, ""), Vec::<String>::new());
     handed_back.wait();
 }
 
@@ -114,9 +113,31 @@ fn the_let_go_drop_after_a_landed_kill_and_a_failed_wait_says_the_child_had_not_
     );
 }
 
-/// A caller that leaves a child whose kill is refused gets it left, warned, and no `Unreaped`.
+/// A drop has no error to say it in: the same refusal is its one warn, whatever thread logs it.
 ///
-/// Mutant: the teardown hands the child back whatever the caller said.
+/// Mutants: the drop discards its teardown's answer; the teardown warns beside the drop.
+#[skuld::test]
+fn a_drop_whose_kill_is_refused_warns_once() {
+    crate::log_capture::install();
+    let (mut child, _stdin) = held_uncontained_blocker(true);
+    refuse_the_kill(&mut child);
+    let pid = child.pid();
+    let mark = crate::log_capture::mark();
+
+    drop(child);
+
+    let warned = crate::log_capture::warns_on_any_thread_since(mark);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(
+        warned[0].starts_with(&format!("Child::drop: child {pid} could not be terminated")),
+        "{warned:?}"
+    );
+}
+
+/// A caller that leaves a child whose kill is refused gets it left, named by the fate, and no
+/// `Unreaped`. Nothing is warned of: the caller's error says it.
+///
+/// Mutants: the teardown hands the child back whatever the caller said; it warns.
 #[cfg(unix)]
 #[skuld::test]
 fn a_refused_kill_is_left_when_the_caller_leaves_it() {
@@ -131,12 +152,7 @@ fn a_refused_kill_is_left_when_the_caller_leaves_it() {
 
     assert_eq!(fate, ChildFate::Running { id: Some(id) });
     assert!(handed_back.is_none(), "the teardown handed the child back");
-    let warns = warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(
-        warns[0].starts_with("teardown after a failed run: ") && warns[0].contains("leaving it running"),
-        "{warns:?}"
-    );
+    assert_eq!(warns_since(mark, ""), Vec::<String>::new());
 }
 
 /// A child that opted out of `kill_on_drop` is not torn down and not handed back: its `Unreaped`
@@ -420,33 +436,31 @@ fn a_running_front() -> (Child, crate::PipeWriter) {
     )
 }
 
-/// Asserts a running front was handed back unkilled, with one warn saying so.
+/// Asserts a running front was handed back unkilled, with no warn: the `detail` of the error says so.
 #[cfg(unix)]
 #[track_caller]
 fn assert_front_handed_back(
     id: crate::identity::ProcessId,
     mark: usize,
     fate: ChildFate,
+    detail: Option<String>,
     handed_back: crate::test_child::HandedBack<crate::PipeWriter>,
 ) {
+    let detail = detail.expect("the error says what became of the front");
+    assert!(
+        detail.starts_with(&format!("elevation front pid {} is running and unreaped: ", id.pid())),
+        "{detail}"
+    );
     assert_eq!(fate, ChildFate::Running { id: Some(id) });
     assert_eq!(handed_back.unreaped().pid(), Some(id.pid()));
     assert_eq!(handed_back.unreaped().id(), Some(id));
     assert_eq!(id.is_alive(), Liveness::Alive, "a front is sent nothing");
-    let warns = warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(
-        warns[0].starts_with(&format!(
-            "teardown after a failed run: elevation front pid {} is running and unreaped",
-            id.pid()
-        )) && warns[0].contains("handed back to the caller in the error")
-            && !warns[0].contains("left running"),
-        "{warns:?}"
-    );
+    assert_eq!(warns_since(mark, ""), Vec::<String>::new());
     assert!(handed_back.wait().success(), "a front is sent nothing");
 }
 
-/// Mutants: a front is left whatever the caller says; a front is killed; the warn says it is left.
+/// Mutants: a front is left whatever the caller says; a front is killed; the teardown warns; the error does not
+/// say what became of the front, or says that it is left.
 #[cfg(unix)]
 #[skuld::test]
 fn a_running_elevation_front_is_handed_back() {
@@ -454,9 +468,10 @@ fn a_running_elevation_front_is_handed_back() {
     let id = child.id().expect(crate::test_child::IDENTITY_READ);
     let mark = crate::log_capture::mark();
 
-    let (fate, handed_back) = tear_down_holding(child, stdin, Disposition::HandBack);
+    let (fate, _, detail, handed_back) =
+        crate::test_child::tear_down_holding_parts(child, stdin, Disposition::HandBack);
 
-    assert_front_handed_back(id, mark, fate, handed_back);
+    assert_front_handed_back(id, mark, fate, detail, handed_back);
 }
 
 /// A front outside a cgroup is sent no kill, and the refusal that says so is a failure of the
@@ -468,7 +483,7 @@ fn a_running_elevation_front_is_handed_back() {
 fn an_elevation_front_sent_no_kill_has_the_refusal_among_its_failures() {
     let (child, stdin) = a_running_front();
 
-    let (_, failures, handed_back) = crate::test_child::tear_down_holding_failures(child, stdin, Disposition::HandBack);
+    let (_, failures, _, handed_back) = crate::test_child::tear_down_holding_parts(child, stdin, Disposition::HandBack);
 
     let failures = failures.expect("the refusal is the teardown's failure");
     assert_eq!(failures.iter().len(), 1, "{failures:?}");
@@ -486,9 +501,10 @@ fn an_elevation_front_sent_no_kill_has_the_refusal_among_its_failures() {
     handed_back.wait();
 }
 
-/// A caller that leaves a front gets it left, warned, and no `Unreaped`.
+/// A caller that leaves a front gets it left, with no warn, and no `Unreaped`: the `detail` says that it is left.
 ///
-/// Mutant: a front is handed back whatever the caller says.
+/// Mutants: a front is handed back whatever the caller says; the teardown warns; the `detail` ignores the
+/// disposition.
 #[cfg(unix)]
 #[skuld::test]
 fn an_elevation_front_is_left_when_the_caller_leaves_it() {
@@ -497,16 +513,17 @@ fn an_elevation_front_is_left_when_the_caller_leaves_it() {
     let exit = ExitGuard::new(Some(stdin), id);
     let mark = crate::log_capture::mark();
 
-    let (fate, handed_back) = tear_down_holding(child, exit, Disposition::Leave);
+    let (fate, _, detail, handed_back) = crate::test_child::tear_down_holding_parts(child, exit, Disposition::Leave);
 
     assert_eq!(fate, ChildFate::Running { id: Some(id) });
-    assert!(handed_back.is_none(), "the teardown handed the child back");
-    let warns = warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(
-        warns[0].starts_with("teardown after a failed run: ") && warns[0].contains("is left running and unreaped"),
-        "{warns:?}"
+    let left = format!(
+        "elevation front pid {} is left running and unreaped: it was sent no kill of its own; the elevated program may be \
+         running",
+        id.pid()
     );
+    assert_eq!(detail, Some(left));
+    assert!(handed_back.is_none(), "the teardown handed the child back");
+    assert_eq!(warns_since(mark, ""), Vec::<String>::new());
 }
 
 /// A front whose look fails is uncollected and still ours: it is handed back though its fate is
@@ -650,10 +667,11 @@ mod in_a_cgroup {
         move_out_of_its_leaf(id.pid());
         let mark = crate::log_capture::mark();
 
-        let (fate, handed_back) = tear_down_holding(child, stdin, Disposition::HandBack);
+        let (fate, _, detail, handed_back) =
+            crate::test_child::tear_down_holding_parts(child, stdin, Disposition::HandBack);
 
         assert!(!Path::new(&leaf).exists(), "the leaf {leaf} was removed by the call");
-        assert_front_handed_back(id, mark, fate, handed_back);
+        assert_front_handed_back(id, mark, fate, detail, handed_back);
     }
 
     /// A front that leaves its leaf during the leaf's kill (the rule read the front in its cgroup, and the kill
@@ -670,10 +688,11 @@ mod in_a_cgroup {
         let _moving = crate::containment::cgroup::fault::set_before_kill_write(move || move_out_of_its_leaf(pid));
         let mark = crate::log_capture::mark();
 
-        let (fate, handed_back) = tear_down_holding(child, stdin, Disposition::HandBack);
+        let (fate, _, detail, handed_back) =
+            crate::test_child::tear_down_holding_parts(child, stdin, Disposition::HandBack);
 
         assert!(!Path::new(&leaf).exists(), "the leaf {leaf} was removed by the call");
-        assert_front_handed_back(id, mark, fate, handed_back);
+        assert_front_handed_back(id, mark, fate, detail, handed_back);
     }
 
     /// A front the leaf's kill did not reach is refused its kill, and the refusal is a failure of the
@@ -686,8 +705,8 @@ mod in_a_cgroup {
         let pid = child.pid();
         let _moving = crate::containment::cgroup::fault::set_before_kill_write(move || move_out_of_its_leaf(pid));
 
-        let (_, failures, handed_back) =
-            crate::test_child::tear_down_holding_failures(child, stdin, Disposition::HandBack);
+        let (_, failures, _, handed_back) =
+            crate::test_child::tear_down_holding_parts(child, stdin, Disposition::HandBack);
 
         let failures = failures.expect("the refusal is the teardown's failure");
         assert_eq!(failures.iter().len(), 1, "{failures:?}");
@@ -729,16 +748,7 @@ mod in_a_cgroup {
 
         assert_eq!(fate, ChildFate::Running { id: Some(id) });
         assert_eq!(handed_back.unreaped().id(), Some(id));
-        let warns = warns_since(mark, "");
-        assert_eq!(warns.len(), 1, "{warns:?}");
-        assert!(
-            warns[0].starts_with(&format!(
-                "teardown after a failed run: elevation front pid {} is running and unreaped",
-                id.pid()
-            )) && warns[0].contains("cannot be read")
-                && warns[0].contains("handed back to the caller in the error"),
-            "{warns:?}"
-        );
+        assert_eq!(warns_since(mark, ""), Vec::<String>::new());
         handed_back.wait();
     }
 
@@ -753,12 +763,12 @@ mod in_a_cgroup {
         move_out_of_its_leaf(id.pid());
         let mark = crate::log_capture::mark();
 
-        let (fate, handed_back) = {
+        let (fate, _, detail, handed_back) = {
             let _unreadable = crate::containment::cgroup::fault::fail_subtree(libc::EIO);
-            tear_down_holding(child, stdin, Disposition::HandBack)
+            crate::test_child::tear_down_holding_parts(child, stdin, Disposition::HandBack)
         };
 
-        assert_front_handed_back(id, mark, fate, handed_back);
+        assert_front_handed_back(id, mark, fate, detail, handed_back);
     }
 
     /// A root whose own kill is refused, and which the leaf's `cgroup.kill` ends, is waited for and
