@@ -4,10 +4,9 @@
 //! `chdir` and exec read it, and their error is the launch's. Either way the child of the fork-exec core only
 //! execs the path.
 //!
-//! [`Invocation`] is the command as its caller wrote it. [`Exec`] is what the child execs, made from it, and the
-//! only thing a [`Program`] is made from. Every launch takes one. [`Program`] is what the exec of the core's child is given, built in the parent so
-//! that the child allocates nothing;
-//! `Program::exec` is the exec, in `program/{linux,macos}.rs`. Neither retries an `ENOEXEC` through `/bin/sh`.
+//! An [`Invocation`] (the command as written) makes an [`Exec`], which makes a [`Program`]: what the core's
+//! child execs, built in the parent so that the child allocates nothing. `Program::exec` is the exec, in
+//! `program/{linux,macos}.rs`. Neither retries an `ENOEXEC` through `/bin/sh`.
 
 use std::borrow::Cow;
 use std::ffi::{CString, OsStr, OsString};

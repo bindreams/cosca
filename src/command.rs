@@ -225,10 +225,10 @@ impl Command {
     /// `std::env::current_exe()?.with_file_name("helper.exe")` to reach the app directory
     /// explicitly.
     ///
-    /// Every Windows spawn is looked up by these rules, whether `executable`, `argv[0]` or a
-    /// [`commandline`](Self::commandline)'s first token names the program. Two are not:
-    /// [`raw_executable`](Self::raw_executable), whose file is completed and never searched for, and a
-    /// spawn [`elevate`](Self::elevate) launches through UAC.
+    /// Windows spawns look the program up by these rules, whether `executable`, `argv[0]` or a
+    /// [`commandline`](Self::commandline)'s first token names it, except for a
+    /// [`raw_executable`](Self::raw_executable) program (completed, never searched for) and a spawn
+    /// [`elevate`](Self::elevate) launches through UAC.
     ///
     /// A relative or empty `PATH` element is skipped, as is, with a `warn` in the log, one whose spelling
     /// holds no program: see [`lookup`](crate::lookup).
@@ -456,9 +456,9 @@ impl Command {
     ///
     /// It governs the search of a bare name's `PATH` (on Windows also the system directories) that
     /// cosca makes, in the spawn and in [elevation](Self::elevate)'s detection of its front (`sudo`,
-    /// `doas`, `pkexec`). A name with a separator is no search, and ignores it. The search for
-    /// the elevated program is not cosca's, and ignores it too: the front (`sudo`, `doas`, `pkexec`,
-    /// `osascript`, and on Windows the consent launch) looks that program up itself.
+    /// `doas`, `pkexec`). A name with a separator is no search, and ignores it. The front
+    /// (`sudo`, `doas`, `pkexec`, `osascript`, or the Windows consent launch) looks the elevated program
+    /// up itself, and ignores it too.
     pub fn on_lookup_error(&mut self, policy: ErrorPolicy) -> &mut Command {
         self.lookup_policy = policy;
         self

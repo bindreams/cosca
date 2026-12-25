@@ -1968,7 +1968,6 @@ pub(crate) mod fault {
     }
 }
 
-// The `.bat`/`.cmd` refusal every Windows spawn runs, an elevated one too, before it starts anything.
 #[cfg(any(test, windows))]
 #[path = "spawn/batch_gate.rs"]
 mod batch_gate;
@@ -2023,7 +2022,6 @@ pub(crate) mod policy;
 #[path = "spawn/held_teardown.rs"]
 pub(crate) mod held_teardown;
 
-// The Windows spawn, on `CreateProcessW`.
 #[cfg(windows)]
 #[path = "spawn/windows_raw.rs"]
 pub(crate) mod windows_raw;

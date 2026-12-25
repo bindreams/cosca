@@ -90,7 +90,6 @@ use crate::stdio::{Fd, ResolvedStdio};
 /// Everything up to `CreateProcessW` fails before the program could start; everything after may
 /// come after it started. The child carries `cmd`'s elevation report, which an already-elevated
 /// continuation has.
-/// `spawn_env` is the spawn's one reading ([`spawn_env`]), made before the elevated route splits off.
 pub(crate) fn spawn_raw(
     cmd: &mut Command,
     spawn_env: &SpawnEnv,
@@ -113,9 +112,7 @@ pub(crate) fn spawn_raw(
     let long_paths = long_paths_enabled();
     let app_name = to_wide_nul(api_string(&target.file, long_paths).not_started()?.as_os_str());
 
-    // Containment: the pre-spawn decision. An uncontained spawn keeps
-    // the defaults (`contain_flags` 0, a `mode: None`/`is_root: false` `Prepared`); a Strongest root
-    // spawns CREATE_SUSPENDED and is job-assigned + resumed in `attach_or_fault`.
+    // A Strongest root is spawned CREATE_SUSPENDED, then job-assigned and resumed in `attach_or_fault`.
     let req = cmd.contain_request();
     let plan = crate::command::flags::windows_spawn(&req, *cmd.flags_request(), spawn_env.is_root()).not_started()?;
 
@@ -147,7 +144,6 @@ pub(crate) fn spawn_raw(
     // dup made for this spawn, its 0/1/2 entries being the hStd* handles) or, when that is
     // empty, the filler. No duplicate reaches the list.
     let all_handles: Vec<HANDLE> = startup.handles(&table).to_vec();
-    // The complete word, composed above, the two structural bits included. Nothing ORs into it here.
     let flags = plan.creation_flags;
     // This process's console is read once, before the create.
     let console = crate::containment::windows::ConsoleFacts::at_spawn(flags);
