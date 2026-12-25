@@ -1113,14 +1113,37 @@ fn a_later_pass_of_a_kill_sends_the_group_nothing_and_a_new_member_one_kill() {
 }
 
 /// A later pass whose root's check fails does not list the group, whose number may name another. Where the pass before it
-/// met a new member, which may have forked since, that is an error, once; else the group was seen to its end.
+/// met a new member, in a listing after the kill's first, that member may have forked since: that is an error, once.
+/// The members of the first listing were sent the group's `SIGKILL` before it, so after that one there is no error.
 ///
-/// Mutants: that pass lists the group; it is no error, or always one; every member of the record is new to each listing.
+/// Mutants: that pass lists the group; it is no error, or always one; every member of the record is new to each listing;
+/// the first listing counts as any other; every listing is a first one; the first pass counts as the first listing,
+/// though it made none.
 #[skuld::test]
 fn a_later_pass_whose_roots_check_fails_is_an_error_only_after_a_new_member() {
     use crate::test_child::{await_member_ready, member_command, StdChild};
+    use Step::{Join, List, Unchecked};
 
-    for joins in [false, true] {
+    enum Step {
+        /// A new process joins the group.
+        Join,
+        /// A pass whose root's check passes.
+        List,
+        /// A first pass whose root's check fails: an error, and nothing is sent or listed.
+        Unchecked,
+    }
+    // What comes before the pass whose check fails, and whether that pass is an error.
+    let rows: [(&str, &[Step], bool); 4] = [
+        ("nobody joins", &[List, List], false),
+        ("a member of the first listing", &[Join, List], false),
+        (
+            "a member of the second pass, the first to list",
+            &[Unchecked, Join, List],
+            false,
+        ),
+        ("a member of a later listing", &[List, Join, List], true),
+    ];
+    for (row, steps, fails) in rows {
         let mut leader = StdChild::spawn(&mut member_command(0));
         await_member_ready(&mut leader);
         let pgid = leader.id() as i32;
@@ -1131,56 +1154,61 @@ fn a_later_pass_whose_roots_check_fails_is_an_error_only_after_a_new_member() {
             let answer = kill_group(&HostKernel, pgid, Some(root), &mut killed);
             (answer, killed.newly_listed().collect::<Vec<_>>())
         };
-        let (first, _) = pass(&unreaped);
-        first.expect("the first pass");
-        // Unreaped, the leader keeps its group's number.
-        await_zombie(leader.id());
         let join = || {
             let mut member = StdChild::spawn(&mut member_command(pgid));
             await_member_ready(&mut member);
             member
         };
-        let mut joined = joins.then(join);
-        let expected: Vec<_> = joined
-            .iter()
-            .map(|member| {
-                (
-                    crate::identity::ProcessId::of(member.id())
-                        .found()
-                        .expect("it resolves"),
-                    true,
-                )
-            })
-            .collect();
-        let (second, listed) = pass(&unreaped);
-        second.expect("the second pass");
-        assert_eq!(listed, expected, "joins: {joins}");
+        let mut members = Vec::new();
+        let mut joined = Vec::new();
+        for step in steps {
+            match step {
+                Join => {
+                    let member = join();
+                    let id = crate::identity::ProcessId::of(member.id()).found();
+                    joined.push((id.expect("it resolves"), true));
+                    members.push(member);
+                }
+                List => {
+                    let (answer, listed) = pass(&unreaped);
+                    answer.expect(row);
+                    assert_eq!(listed, std::mem::take(&mut joined), "{row}");
+                    // Unreaped, the leader keeps its group's number.
+                    await_zombie(leader.id());
+                }
+                Unchecked => {
+                    let (answer, listed) = pass(&reaped);
+                    answer.expect_err(row);
+                    assert_eq!(listed, [], "{row}");
+                }
+            }
+        }
         // Joins after the last listing: a pass that lists the group in spite of its check would kill it.
         let mut late = join();
 
         let (unchecked, listed) = pass(&reaped);
 
-        assert_eq!(listed, [], "joins: {joins}");
-        match unchecked {
-            Ok(()) => assert!(!joins, "a member that joined may have forked"),
-            Err(error) => {
-                assert!(joins, "{error:?}");
-                assert!(matches!(error, crate::error::Error::Unassessable { .. }), "{error:?}");
-                let said = error.to_string();
-                assert!(
-                    said.contains("was reaped elsewhere") && said.contains("not listed again"),
-                    "{said}"
-                );
-            }
+        assert_eq!(listed, [], "{row}");
+        assert_eq!(unchecked.is_err(), fails, "{row}: {unchecked:?}");
+        if let Err(error) = unchecked {
+            assert!(
+                matches!(error, crate::error::Error::Unassessable { .. }),
+                "{row}: {error:?}"
+            );
+            let said = error.to_string();
+            assert!(
+                said.contains("was reaped elsewhere") && said.contains("not listed again"),
+                "{row}: {said}"
+            );
         }
         let (again, _) = pass(&reaped);
         again.expect("the failed check is said once");
         assert_eq!(
             late.wait().expect("reap the last one").code(),
             Some(1),
-            "it was sent nothing"
+            "{row}: it was sent nothing"
         );
-        if let Some(member) = &mut joined {
+        for mut member in members {
             member.wait().expect("reap the member");
         }
     }

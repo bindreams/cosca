@@ -1227,8 +1227,9 @@ impl Marker {
     /// whose number it is: an unreaped root keeps its pid, and macOS gives no new process a pid that is in use or
     /// names a group. The check and the send or listing after it are two syscalls, the window that
     /// `src/containment/unix.rs` documents for every send to a group. When the check fails on a later pass, the
-    /// group is not listed again, which is an error where its last listing met a new member. No pass shows that
-    /// nobody is left: a killed member may still be inside a `fork`.
+    /// group is not listed again, which is an error where its last listing met a new member and was not the kill's
+    /// first ([`kill_group`](crate::containment::unix::kill_group) says why). No pass shows that nobody is left: a
+    /// killed member may still be inside a `fork`.
     fn sweep_pass(&self, signal: Sig, state: &mut SweepState<'_>, scope: Scope<'_>) -> usize {
         let SweepState {
             seen,
