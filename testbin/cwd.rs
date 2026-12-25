@@ -7,16 +7,17 @@
 //!
 //! - `long <base> <unaware-child>`: whether long paths are enabled for this process
 //!   (`RtlAreLongPathsEnabled`, the manifest and the `LongPathsEnabled` policy together), then
-//!   whether it can enter a directory over 300 characters. If it can, one spawn per route and
-//!   child: cosca's raw backend (the cwd as `lpCurrentDirectory`), `std` with no `current_dir` (a
-//!   NULL `lpCurrentDirectory`, main's route) and `std` with the long `current_dir`. The children
+//!   the name a child sees that cosca started by a path in a directory over 300 characters, then
+//!   whether this process can enter that directory. If it can, one spawn per route and
+//!   child: cosca and `std` with no `current_dir` (each a NULL `lpCurrentDirectory`), and `std` with
+//!   the long `current_dir`. The children
 //!   are this binary (long-path aware) and `<unaware-child>` (`cosca_testbin_image`, which is not).
 //! - `verbatim <base> <image-child>`: enters `\\?\<d>`, then reports what Win32 and cosca make of
 //!   `tool.exe.`, `sub.` and `sub.\tool.exe` against that cwd, and of a rooted name and a `..` run
 //!   past its root. It then enters `\\.\<d>` and `//./<d>` and reports the rooted name on each.
 //! - `drive-dir`, `digit-drive` and `verbatim-unc`: see [`completion`].
 //! - `report-cwd`: prints `cwd=` and this process's cwd; the long-path-aware child.
-//! - `subst-cwd`, `verbatim-null` and `report-cwd-final`: see [`null_cwd`].
+//! - `gone-cwd` and `verbatim-null`: see [`null_cwd`].
 //! - `long-image`: see [`long_image`]; this binary is its long-path-aware half.
 //! - `with-env-block` and `full-path`: see `env_block` and `full_path`; the child is this binary, so
 //!   `full-path` measures a long-path-aware process.
@@ -38,8 +39,7 @@ fn main() {
         Some("digit-drive") => completion::digit_drive(&args[2], &args[3]),
         Some("verbatim-unc") => completion::verbatim_unc(&args[2], &args[3]),
         Some("report-cwd") => outln!("cwd={}", std::env::current_dir().unwrap().display()),
-        Some("report-cwd-final") => null_cwd::report_cwd_final(),
-        Some("subst-cwd") => null_cwd::subst_cwd(&args[2], &args[3]),
+        Some("gone-cwd") => null_cwd::gone_cwd(&args[2], &args[3]),
         Some("verbatim-null") => null_cwd::verbatim_null(&args[2], &args[3]),
         Some("long-image") => long_image::run(&args[2], &args[3]),
         Some("with-env-block") => env_block::with_block(&args[2..]),
@@ -179,16 +179,24 @@ mod probe {
             long.push("cosca-long-cwd-component-0123456789");
         }
         std::fs::create_dir_all(verbatim_of(&long)).expect("create the long directory");
+        let render = Render(vec![
+            (long.to_str().unwrap().to_owned(), "<long>"),
+            (d.to_str().unwrap().to_owned(), "<d>"),
+        ]);
+        let image = long.join("image.exe");
+        std::fs::copy(unaware, &image).expect("copy the image child");
+        let mut long_image = cosca::Command::new();
+        long_image.executable(&image).commandline("x");
+        outln!(
+            "cosca_long_image={}",
+            spawned(cosca_output(&mut long_image), "module=", &render)
+        );
         let plain = set_cwd(long.as_os_str());
         outln!("set_plain={}", outcome(&plain));
         if plain.is_err() {
             outln!("set_verbatim={}", outcome(&set_cwd(&verbatim_of(&long))));
             return;
         }
-        let render = Render(vec![
-            (long.to_str().unwrap().to_owned(), "<long>"),
-            (d.to_str().unwrap().to_owned(), "<d>"),
-        ]);
         let aware = std::env::current_exe().unwrap();
         for (label, child, args) in [
             ("aware", aware.as_path(), &["report-cwd"][..]),
@@ -256,8 +264,7 @@ mod probe {
         crate::completion::device_cwd("slash_dot", &format!("//./{slashed}"), image, &render);
     }
 
-    /// `CreateProcessW` given `tool.exe.` as a relative `lpApplicationName`, as main's raw backend
-    /// passed a relative `raw_executable()`: the file Win32 itself loads.
+    /// The file Win32 itself loads for `tool.exe.` given as a relative `lpApplicationName`.
     fn win32_tool(d: &Path, render: &Render) -> String {
         use std::os::windows::ffi::OsStrExt;
         use windows::core::{PCWSTR, PWSTR};

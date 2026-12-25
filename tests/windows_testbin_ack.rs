@@ -104,19 +104,14 @@ fn breakaway_raw_args(addr: &str) -> Vec<String> {
     ["report-breakaway", addr, "permit", "raw"].map(String::from).to_vec()
 }
 #[cfg(windows)]
-fn breakaway_argv_args(addr: &str) -> Vec<String> {
-    ["report-breakaway", addr, "permit", "argv"].map(String::from).to_vec()
-}
-#[cfg(windows)]
-fn breakaway_exec_args(addr: &str) -> Vec<String> {
-    ["report-breakaway", addr, "permit", "exec"].map(String::from).to_vec()
+fn breakaway_cosca_args(addr: &str) -> Vec<String> {
+    ["report-breakaway", addr, "permit", "cosca"].map(String::from).to_vec()
 }
 
 #[cfg(windows)]
 mode_tests! {
     report_breakaway_raw: Case { args: breakaway_raw_args };
-    report_breakaway_argv: Case { args: breakaway_argv_args };
-    report_breakaway_exec: Case { args: breakaway_exec_args };
+    report_breakaway_cosca: Case { args: breakaway_cosca_args };
 }
 
 #[path = "../src/test_harness.rs"]

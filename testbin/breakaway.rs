@@ -201,14 +201,10 @@ fn spawn_child(vehicle: &str, request: bool, listener: &TcpListener, addr: &str)
                 Err(e) => (raw_outcome(&e), None, None),
             }
         }
-        "argv" | "exec" => {
+        "cosca" => {
             let mut cmd = cosca::Command::new();
             cmd.env(crate::ack::ACK_ENV, "1");
-            if vehicle == "exec" {
-                cmd.executable(&exe).args(["cosca_testbin", "control-block", addr, "C"]);
-            } else {
-                cmd.args([exe.to_string_lossy().as_ref(), "control-block", addr, "C"]);
-            }
+            cmd.args([exe.to_string_lossy().as_ref(), "control-block", addr, "C"]);
             if request {
                 cmd.breakaway_from_job();
             }

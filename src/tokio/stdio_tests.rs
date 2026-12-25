@@ -1,4 +1,4 @@
-//! A real console program on a child pipe `make_pipe` made, the parent end taken by tokio.
+//! A real console program on a child pipe `child_pipe` made, the parent end taken by tokio.
 #![cfg(windows)]
 
 use tokio::io::AsyncReadExt;
@@ -9,7 +9,7 @@ use crate::stdio::Direction;
 // A child writes on its end; the parent's end, registered with the reactor, reads to EOF.
 #[skuld::test]
 async fn an_adopted_read_end_reads_a_real_childs_output() {
-    let (child_end, parent) = crate::child::spawn::make_pipe(Direction::Out).expect("pipe");
+    let (child_end, parent) = crate::pipe::child_pipe(Direction::Out).expect("pipe");
     let ParentEnd::Reader(reader) = parent else {
         panic!("an Out pipe keeps the read end")
     };
@@ -32,7 +32,7 @@ async fn an_adopted_read_end_reads_a_real_childs_output() {
 #[skuld::test]
 async fn an_adopted_write_end_feeds_a_real_childs_input() {
     use tokio::io::AsyncWriteExt;
-    let (child_end, parent) = crate::child::spawn::make_pipe(Direction::In).expect("pipe");
+    let (child_end, parent) = crate::pipe::child_pipe(Direction::In).expect("pipe");
     let ParentEnd::Writer(writer) = parent else {
         panic!("an In pipe keeps the write end")
     };

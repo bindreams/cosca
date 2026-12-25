@@ -213,8 +213,8 @@ pub(crate) fn reject_unsupported_config(cmd: &Command) -> Result<(), Error> {
 /// **Reached only when a consent prompt is actually used.** `runas` returns
 /// `Transition::RunAsIs => RunasOutcome::AlreadyElevated` before it builds the
 /// `SHELLEXECUTEINFOW`, and `spawn_elevated`'s `AlreadyElevated` arm falls through to
-/// `spawn_unelevated` — so an already-elevated caller's `.elevate().no_window()` is carried by
-/// `CREATE_NO_WINDOW` on the ordinary backends and never touches this function.
+/// `spawn_raw` — so an already-elevated caller's `.elevate().no_window()` is carried by
+/// `CREATE_NO_WINDOW` on the ordinary spawn and never touches this function.
 ///
 /// The two lowerings differ observably for a graphical child: the show-command is the shell's
 /// initial show state for the whole launched application, where the creation flag concerns the
@@ -303,7 +303,7 @@ pub(crate) fn shell_execute_failure(code: windows::core::HRESULT, inst_app: isiz
 /// rejected: a truncated `lpDirectory` would run the elevated child somewhere other than
 /// `current_dir()` asked for.
 ///
-/// The raw `CreateProcessW` backend refuses the same NUL, so this closes the interior-NUL
+/// The `CreateProcessW` spawn refuses the same NUL, so this closes the interior-NUL
 /// divergence between the elevated and unelevated paths. `ShellExecuteEx` RESOLVING a program
 /// `CreateProcessW` would refuse — completing an extension-less token, or dispatching `.lnk`,
 /// `.vbs`, `.msc`, … through an association — is closed by the gates in `plan_runas`, not here.
@@ -312,9 +312,9 @@ pub(crate) fn shell_execute_failure(code: windows::core::HRESULT, inst_app: isiz
 /// NUL is refused by the batch gate (`reject_batch_path`) and `lpParameters`'s per argv element, in
 /// [`elevated_params`].
 ///
-/// The predicate and its message come from the raw `CreateProcessW` backend rather than being
+/// The predicate and its message come from the `CreateProcessW` spawn rather than being
 /// restated here. Two copies of one sentence is exactly how the wording drifted apart before —
-/// "elevated program path" against "program path" — over a defect neither backend describes
+/// "elevated program path" against "program path" — over a defect neither route describes
 /// differently.
 fn wide_nul(what: &str, s: &OsStr) -> Result<Vec<u16>, Error> {
     ensure_no_nul_wide(what, s)?;
@@ -468,15 +468,15 @@ pub(crate) fn plan_runas(cmd: &Command, env: &SpawnEnv, host: &Host) -> Result<R
     // already elevated — the exact "depends which path ran" divergence these checks exist to
     // remove.
 
-    // Judged in the raw backend's order (program, working directory, arguments), so a request wrong
-    // in several fields names the same one on either backend.
+    // Judged in the ordinary spawn's order (program, working directory, arguments), so a request wrong
+    // in several fields names the same one on either route.
     //
     // The batch gate judges the program, its NUL included. It refuses a `.bat`/`.cmd` spelled in
     // argv[0]. `ShellExecuteEx`'s `runas` resolves the `batfile` association, which routes through
     // `cmd.exe` and substitutes `lpParameters` into `%*` UNESCAPED — and `join_wide` quotes only for
     // whitespace, never for cmd metacharacters, so `args(["setup.bat", "a&calc"])` is command
-    // injection into an ELEVATED cmd.exe. That is CVE-2024-24576, which the raw and std backends
-    // both refuse outright.
+    // injection into an ELEVATED cmd.exe. That is CVE-2024-24576, which the ordinary spawn
+    // refuses outright too.
     let program_path = std::path::Path::new(program);
     crate::child::spawn::reject_batch_path(program_path)?;
     // Both gates are needed. The batch gate judges the name Win32 resolves the token to;
@@ -689,7 +689,7 @@ fn spawn_already_elevated(
         cmd.get_current_dir().map(ToOwned::to_owned),
         crate::elevation::already_elevated_report(ElevatedStdio::Passthrough),
     );
-    crate::child::spawn::spawn_unelevated(&mut derived, policy, kernel, env)
+    crate::child::spawn::windows_raw::spawn_raw(&mut derived, env, policy, kernel)
 }
 
 #[cfg(test)]

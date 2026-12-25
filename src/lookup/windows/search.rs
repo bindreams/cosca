@@ -11,7 +11,7 @@ use super::name::{
 };
 use super::{drive_relative, full_path_name, is_fully_qualified, is_verbatim, std_path};
 use crate::error::Error;
-use crate::lookup::{first_file, invalid_input, is_file, unexamined_context, ErrorPolicy, NameKind};
+use crate::lookup::{entry_kind, first_file, invalid_input, unexamined_context, EntryKind, ErrorPolicy, NameKind};
 
 /// Everything the search reads. Taken as parameters so the rules are testable without touching the
 /// ambient environment.
@@ -31,7 +31,7 @@ pub(super) struct ResolveInput<'a> {
     /// first failed probe whatever this says.
     pub policy: &'a ErrorPolicy,
     /// How Win32 completes a located name that is verbatim (`\\?\`) only because the cwd base is:
-    /// `GetFullPathNameW`, which the raw backend passes. Win32 normalises a name it completes
+    /// `GetFullPathNameW`, on a real host. Win32 normalises a name it completes
     /// against a verbatim cwd (`sub.\tool.exe` on `\\?\C:\d` is `\\?\C:\d\sub\tool.exe`), and
     /// the candidate is probed and returned as that. [`check_base`] completes the name so too, on a
     /// verbatim or device (`\\.\`) cwd, to refuse one that names no file. Nothing else reaches it: a name
@@ -46,13 +46,21 @@ pub(super) struct ResolveInput<'a> {
     pub child_drive_dir: &'a dyn Fn(&OsStr) -> Option<OsString>,
 }
 
+/// Whether `name` is completed from `cwd`, the directory the child runs in: a relative or rooted name, or a
+/// drive-relative one on the drive of `cwd`. Not a bare name, whose search never looks there, nor a name on
+/// another drive.
+pub(super) fn is_read_in(name: &Name, cwd: &Path) -> bool {
+    name.kind() == NameKind::Relative
+        && (!name.path().is_drive_relative() || drive_relative::on_drive_of(name.path(), cwd))
+}
+
 /// The checks of the base, made after the name's refusals and before [`search`]: first the refusals
 /// that depend on the base and read no disk, `InvalidInput`; then, for a name read against the base
-/// (`Relative`), the OS's error for a base that is missing or not a directory, naming the base: the
+/// ([`is_read_in`]), the OS's error for a base that is missing or not a directory, naming the base: the
 /// child could not run there, so a name under it is no miss.
 pub(super) fn check_base(input: &ResolveInput<'_>) -> Result<(), Error> {
     let name = input.program;
-    if name.kind() != NameKind::Relative {
+    if !is_read_in(name, input.cwd) {
         return Ok(());
     }
     let base = input.cwd;
@@ -108,6 +116,7 @@ pub(super) fn rooted_on_device(name: &windows::OsStr, e: RootedOnDevice) -> Erro
 
 /// The file `input.program` names.
 ///
+/// A located name's match is the first candidate that is a file, else the first that is anything else.
 /// `None` for a miss: the name was searched, and nothing matched. The caller has checked the base
 /// ([`check_base`]) first: this reads no base.
 pub(super) fn search(input: ResolveInput<'_>) -> Result<Option<PathBuf>, Error> {
@@ -119,6 +128,7 @@ pub(super) fn search(input: ResolveInput<'_>) -> Result<Option<PathBuf>, Error> 
     if input.program.kind() == NameKind::Bare {
         return search_dirs(&input);
     }
+    let mut other = None;
     for (joined, made_verbatim) in located_candidates(&input)? {
         // Only the cwd base is a directory the caller did not spell verbatim: Win32 normalises a name
         // it completes against one.
@@ -127,9 +137,10 @@ pub(super) fn search(input: ResolveInput<'_>) -> Result<Option<PathBuf>, Error> 
         } else {
             Ok(joined.clone())
         }
-        .and_then(|path| Ok(is_file(&path, false)?.then_some(path)));
+        .and_then(|path| Ok(entry_kind(&path)?.map(|kind| (kind, path))));
         match probed {
-            Ok(Some(path)) => return Ok(Some(path)),
+            Ok(Some((EntryKind::File, path))) => return Ok(Some(path)),
+            Ok(Some((EntryKind::Other, path))) => other = other.or(Some(path)),
             Ok(None) => {}
             // The policy is a bare name's: a located name ends at its first failed probe, so `name.exe`
             // is not tried in place of a `name` that may exist.
@@ -141,7 +152,7 @@ pub(super) fn search(input: ResolveInput<'_>) -> Result<Option<PathBuf>, Error> 
             }
         }
     }
-    Ok(None)
+    Ok(other)
 }
 
 /// A bare name's search: the system directories, then `PATH`.

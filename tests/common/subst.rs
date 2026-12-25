@@ -14,7 +14,6 @@ use windows::Win32::Storage::FileSystem::{
     DEFINE_DOS_DEVICE_FLAGS,
 };
 
-const ERROR_FILE_NOT_FOUND: i32 = 2;
 const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
 
 /// The mapping lives until [`Subst::remove`] or drop. Drop only prints a failed removal, since it
@@ -29,7 +28,7 @@ pub struct Subst {
 /// Why a letter could not be mapped.
 #[derive(Debug)]
 pub enum MapError {
-    /// The letter's definitions were not just ours over the expected ones. Ours is removed again.
+    /// The letter's definitions were not ours alone. Ours is removed again.
     Held(String),
     /// Ours could not be defined, checked or removed.
     Failed(String),
@@ -65,17 +64,6 @@ impl Subst {
     /// so it succeeds for a letter someone else holds. Two processes racing for one letter both
     /// fail.
     pub fn new(drive: &str, target: &Path) -> Result<Self, MapError> {
-        Self::define(drive, target, &[])
-    }
-
-    /// Maps `under`'s letter to `target` on top of `under`, which shadows it until this one is
-    /// removed. Fails, leaving no mapping of ours, unless the letter's definitions are exactly this
-    /// one over `under`'s.
-    pub fn over(under: &Subst, target: &Path) -> Result<Self, MapError> {
-        Self::define(&under.drive, target, &[under.listed()])
-    }
-
-    fn define(drive: &str, target: &Path, below: &[String]) -> Result<Self, MapError> {
         let name: Vec<u16> = OsStr::new(drive).encode_wide().chain([0]).collect();
         let target: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: both strings are NUL-terminated and outlive the call.
@@ -96,12 +84,10 @@ impl Subst {
             Err(code) => MapError::Failed(format!("could not query {drive}: QueryDosDeviceW err={code}")),
             Ok(all) => {
                 let ours = mapping.listed();
-                let expected = || std::iter::once(&ours).chain(below);
-                if all.len() == below.len() + 1 && all.iter().zip(expected()).all(|(a, e)| a.eq_ignore_ascii_case(e)) {
+                if matches!(all.as_slice(), [one] if one.eq_ignore_ascii_case(&ours)) {
                     return Ok(mapping);
                 }
-                let expected: Vec<&String> = expected().collect();
-                MapError::Held(format!("{drive}'s definitions are {all:?}, expected {expected:?}"))
+                MapError::Held(format!("{drive}'s definitions are {all:?}, expected {ours:?}"))
             }
         };
         match mapping.remove() {
@@ -152,7 +138,7 @@ impl Drop for Subst {
 }
 
 /// Every definition of `drive` (`X:`), newest first, each as `\??\<path>`, or the OS error code:
-/// `ERROR_FILE_NOT_FOUND` when it has none.
+/// `ERROR_FILE_NOT_FOUND` (2) when it has none.
 fn definitions(drive: &str) -> Result<Vec<String>, i32> {
     let name: Vec<u16> = OsStr::new(drive).encode_wide().chain([0]).collect();
     let mut buf = vec![0u16; 1024];
@@ -170,13 +156,5 @@ fn definitions(drive: &str) -> Result<Vec<String>, i32> {
             Some(ERROR_INSUFFICIENT_BUFFER) => buf.resize(buf.len() * 2, 0),
             other => return Err(other.unwrap_or(-1)),
         }
-    }
-}
-
-/// Panics unless `drive` has no definition at all.
-pub fn assert_undefined(drive: &str) {
-    match definitions(drive) {
-        Err(ERROR_FILE_NOT_FOUND) => {}
-        other => panic!("{drive} should have no definition left: {other:?}"),
     }
 }

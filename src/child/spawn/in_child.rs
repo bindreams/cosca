@@ -322,7 +322,6 @@ pub(super) fn start_uncontained(
         &mut steps,
         &crate::containment::ContainRequest::default(),
         false,
-        &crate::command::flags::FlagsRequest::default(),
         &[],
         false,
         None,

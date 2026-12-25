@@ -68,7 +68,7 @@ const STD: [(&str, STD_HANDLE); 3] = [
     ("stderr", STD_ERROR_HANDLE),
 ];
 
-/// `std`: `std::process::Command`. `argv`: cosca's std route. The rest are cosca's raw backend:
+/// `std`: `std::process::Command`. The rest are cosca's: `argv` (the program is argv's first),
 /// `exe` (`executable()`), `fd3` (fd 3 is the null device), `exe_merge` (stderr merged into
 /// stdout), `listed` (fd 3 is the stray file: a handle that is listed, so it must be inherited) and
 /// `merge3` (fd 3 is merged from stdout, so it is null when stdout is) and `merge_live` (every std

@@ -16,43 +16,15 @@ use std::io::{Read, Write};
 
 use windows::Win32::System::JobObjects::{JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK};
 
-/// A windowless command running `mode extra...` of this binary, through the backend `backend` names.
-fn mode_command(backend: &str, mode: &str, extra: &[&str]) -> cosca::Command {
-    let exe = std::env::current_exe().expect("own path");
-    let exe = exe.to_str().expect("UTF-8 path").to_owned();
-    let mut cmd = cosca::Command::new();
-    match backend {
-        "argv" => {
-            cmd.args([exe.as_str(), mode]);
-        }
-        "executable" => {
-            cmd.executable(exe.as_str()).args(["cosca_testbin", mode]);
-        }
-        other => panic!("unknown backend {other}"),
-    }
-    cmd.args(extra);
-    cmd.env(crate::ack::ACK_ENV, "1");
-    cmd.stdout(cosca::Stdio::null()).expect("null stdout");
-    cmd.stderr(cosca::Stdio::null()).expect("null stderr");
-    cmd.no_window();
-    cmd
-}
+use crate::mode_command::mode_command;
 
 /// [`mode_command`] for the async builder.
 #[cfg(feature = "tokio")]
-fn mode_command_async(backend: &str, mode: &str, extra: &[&str]) -> cosca::tokio::Command {
+fn mode_command_async(mode: &str, extra: &[&str]) -> cosca::tokio::Command {
     let exe = std::env::current_exe().expect("own path");
     let exe = exe.to_str().expect("UTF-8 path").to_owned();
     let mut cmd = cosca::tokio::Command::new();
-    match backend {
-        "argv" => {
-            cmd.args([exe.as_str(), mode]);
-        }
-        "executable" => {
-            cmd.executable(exe.as_str()).args(["cosca_testbin", mode]);
-        }
-        other => panic!("unknown backend {other}"),
-    }
+    cmd.args([exe.as_str(), mode]);
     cmd.args(extra);
     cmd.env(crate::ack::ACK_ENV, "1");
     cmd.stdout(cosca::Stdio::null()).expect("null stdout");
@@ -81,15 +53,15 @@ fn helper_runtime() -> tokio::runtime::Runtime {
         .expect("build the helper's runtime")
 }
 
-/// A windowless command for the `control-block` blocker, through the backend `backend` names.
-fn blocker_command(backend: &str, addr: &str) -> cosca::Command {
-    mode_command(backend, "control-block", &[addr, "G"])
+/// A windowless command for the `control-block` blocker.
+fn blocker_command(addr: &str) -> cosca::Command {
+    mode_command("control-block", &[addr, "G"])
 }
 
-pub fn spawn_frozen_report(addr: &str, backend: &str) -> ! {
+pub fn spawn_frozen_report(addr: &str) -> ! {
     let mut sock = crate::ack::connect_control(addr).expect("connect to the test");
     // Never connected to: this child is never resumed, so its own address is a dead end.
-    let mut cmd = blocker_command(backend, "127.0.0.1:9");
+    let mut cmd = blocker_command("127.0.0.1:9");
     cmd.contain();
     let frozen = cmd.spawn_suspended().expect("spawn the frozen grandchild");
     let child_pid = frozen.pid();
@@ -107,11 +79,11 @@ pub fn spawn_frozen_report(addr: &str, backend: &str) -> ! {
 
 /// [`spawn_frozen_report`] through the async API, on a runtime of its own.
 #[cfg(feature = "tokio")]
-pub fn spawn_frozen_report_async(addr: &str, backend: &str) -> ! {
+pub fn spawn_frozen_report_async(addr: &str) -> ! {
     let mut sock = crate::ack::connect_control(addr).expect("connect to the test");
     let rt = helper_runtime();
     let frozen = rt.block_on(async {
-        let mut cmd = mode_command_async(backend, "control-block", &["127.0.0.1:9", "G"]);
+        let mut cmd = mode_command_async("control-block", &["127.0.0.1:9", "G"]);
         cmd.contain();
         cmd.spawn_suspended().await.expect("spawn the async frozen grandchild")
     });
@@ -218,17 +190,17 @@ fn enter_ambient(ambient: &str) -> String {
 /// go, and hold until the test closes the socket.
 ///
 /// `ambient` is as in [`enter_ambient`].
-pub fn spawn_measured_child(addr: &str, backend: &str, shape: &str, how: &str, ambient: &str) -> ! {
+pub fn spawn_measured_child(addr: &str, shape: &str, how: &str, ambient: &str) -> ! {
     let ambient_job = enter_ambient(ambient);
     let mut sock = crate::ack::connect_control(addr).expect("connect to the test");
     let (use_async, frozen) = parse_how(how);
     if use_async {
         #[cfg(feature = "tokio")]
-        spawn_measured_child_async(addr, backend, shape, frozen, &ambient_job, sock);
+        spawn_measured_child_async(addr, shape, frozen, &ambient_job, sock);
         #[cfg(not(feature = "tokio"))]
         panic!("the async modes need the tokio feature");
     }
-    let mut cmd = mode_command(backend, "spawn-report-pid", &[addr]);
+    let mut cmd = mode_command("spawn-report-pid", &[addr]);
     cmd.stdin(cosca::Stdio::pipe()).expect("stdin pipe");
     apply_shape(&mut cmd, shape);
     let mut child = if frozen {
@@ -263,7 +235,6 @@ pub fn spawn_measured_child(addr: &str, backend: &str, shape: &str, how: &str, a
 #[cfg(feature = "tokio")]
 fn spawn_measured_child_async(
     addr: &str,
-    backend: &str,
     shape: &str,
     frozen: bool,
     ambient_job: &str,
@@ -272,7 +243,7 @@ fn spawn_measured_child_async(
     use tokio::io::AsyncWriteExt as _;
     let rt = helper_runtime();
     rt.block_on(async {
-        let mut cmd = mode_command_async(backend, "spawn-report-pid", &[addr]);
+        let mut cmd = mode_command_async("spawn-report-pid", &[addr]);
         cmd.stdin(cosca::Stdio::pipe()).expect("stdin pipe");
         apply_shape_async(&mut cmd, shape);
         let mut child = if frozen {
@@ -308,16 +279,16 @@ fn spawn_measured_child_async(
 /// Spawn the `spawn-breakaway-report` child as the test names (the child reports, on its own
 /// socket, whether its `CREATE_BREAKAWAY_FROM_JOB` grandchild was allowed), then hold until it exits,
 /// which it does once the test closes that socket.
-pub fn spawn_breakaway_child(addr: &str, backend: &str, shape: &str, how: &str, ambient: &str) -> ! {
+pub fn spawn_breakaway_child(addr: &str, shape: &str, how: &str, ambient: &str) -> ! {
     let _ = enter_ambient(ambient);
     let (use_async, frozen) = parse_how(how);
     if use_async {
         #[cfg(feature = "tokio")]
-        spawn_breakaway_child_async(addr, backend, shape, frozen);
+        spawn_breakaway_child_async(addr, shape, frozen);
         #[cfg(not(feature = "tokio"))]
         panic!("the async modes need the tokio feature");
     }
-    let mut cmd = mode_command(backend, "spawn-breakaway-report", &[addr]);
+    let mut cmd = mode_command("spawn-breakaway-report", &[addr]);
     apply_shape(&mut cmd, shape);
     let child = if frozen {
         cmd.spawn_suspended()
@@ -333,10 +304,10 @@ pub fn spawn_breakaway_child(addr: &str, backend: &str, shape: &str, how: &str, 
 
 /// [`spawn_breakaway_child`] through the async API.
 #[cfg(feature = "tokio")]
-fn spawn_breakaway_child_async(addr: &str, backend: &str, shape: &str, frozen: bool) -> ! {
+fn spawn_breakaway_child_async(addr: &str, shape: &str, frozen: bool) -> ! {
     let rt = helper_runtime();
     rt.block_on(async {
-        let mut cmd = mode_command_async(backend, "spawn-breakaway-report", &[addr]);
+        let mut cmd = mode_command_async("spawn-breakaway-report", &[addr]);
         apply_shape_async(&mut cmd, shape);
         let mut child = if frozen {
             cmd.spawn_suspended()

@@ -207,7 +207,7 @@ In order:
      `Prepared::tree_to_kill` chooses that tree: the marker's holders if there is a marker, else a walk
      from the child's unique id for a tree walk's root. A front has no marker and is sent nothing.
      On Windows `held_teardown::tear_down_failed_spawn`
-     ends every failure of the std and raw spawns after their identity read; a refused kill comes back
+     ends every failure of the `CreateProcessW` spawn after its identity read; a refused kill comes back
      in the spawn's failure as an `Unreaped`, and so does a UAC child whose pid cannot be read (ended by the same
      teardown and waited for: a `Child` has a pid). An identity read the OS refuses fails a spawn,
      a UAC launch's included, only if its containment needs the identity; otherwise the child is kept
@@ -331,8 +331,9 @@ In order:
    command's `Command::on_lookup_error`), and the child gets the file found. A name with a `/` goes to the
    child as written, and nothing looks it up: the child's `chdir` and exec give the error. A
    spawn checks what its caller wrote once, at its entry and before anything is opened or searched
-   (`child::spawn::ensure_deliverable`): the environment calls and, on Unix, a NUL in every field, named as the
-   caller named it. `find` checks the entries of the `Env` it is handed, the public environment type, which also says what a read, a set and a removal of a
+   (`child::spawn::ensure_env_deliverable`): the environment calls and, on Unix (`ensure_deliverable`), a NUL in every field, named as the
+   caller named it. On Unix one reading of the command (`Invocation::of`) says which word is the program and which
+   position an argument has, for that check and for the launch. `find` checks the entries of the `Env` it is handed, the public environment type, which also says what a read, a set and a removal of a
    duplicated name do. Elevation's detection
    of its front (`sudo`, `doas`, `pkexec`) on this process's `PATH` calls `lookup::find` too: a miss
    is an absent front, and an entry that
@@ -341,12 +342,13 @@ In order:
    core's child execs only the one path it is given, with no `/bin/sh` retry of `ENOEXEC` (a file
    removed after the search fails with `ENOENT`). A Windows
    spawn reads this process's environment once, before its routes split, and completes
-   `current_dir` in the child's (`windows_raw::SpawnEnv`); every route, std, raw and elevated, runs
-   the child there. On every platform the child's environment is that reading, an `Env`, with the
-   command's calls and the nesting marker applied by `child::spawn::child_env`. The std route is handed
-   the whole of it for a contained child. An uncontained one is the exception: it is handed the calls and
-   the `=X:` its directory was completed from, and std merges them into its own reading
-   (`SpawnEnv::apply_to_std`). The raw backend finds its program by `lookup::windows::find_in`, handed
-   the child's environment, and completes a `raw_executable()` program by `lookup::windows::exact_in`,
-   both against that directory.
+   `current_dir` in the child's (`windows_raw::SpawnEnv`); both routes, `CreateProcessW` and the
+   elevated launch, run the child there. On every platform the child's environment is that reading,
+   an `Env`, with the command's calls and the nesting marker applied by `child::spawn::child_env`.
+   Every Windows child that is not launched through UAC is started by one `CreateProcessW` call
+   (`windows_raw::spawn_raw`), whichever setter names its program. That spawn finds its program by
+   `lookup::windows::find_in`, handed the child's environment, and completes a `raw_executable()`
+   program by `lookup::windows::exact_in`, both against that directory. It hands Win32 the program by
+   `lookup::windows::api_string`, and the directory too when `current_dir` is set or the program was
+   read against it; otherwise the child inherits this process's.
    A drive's `=X:` and the directory a relative program is read against are the child's in both.

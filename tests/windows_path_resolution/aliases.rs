@@ -25,12 +25,11 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, SetThreadToken};
 
-use crate::common::windows_reparse::{app_exec_link_data, set_reparse, IO_REPARSE_TAG_APPEXECLINK};
+use crate::common::windows_reparse::{app_exec_link_data, junction, set_reparse, IO_REPARSE_TAG_APPEXECLINK};
 use crate::measure::canonical;
 use crate::provenance::survey_platform;
 use crate::test_groups::{path_probes, Group};
 
-const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 const IO_REPARSE_TAG_LX_SYMLINK: u32 = 0xA000_001D;
 
 #[skuld::test]
@@ -294,25 +293,6 @@ fn launch(path: &Path, args: &[&OsStr]) -> String {
         Ok(code) => format!("ok,exit={code}"),
         Err(e) => format!("ok,exit=unknown({e})"),
     }
-}
-
-/// A junction (mount point) at `link`, a new directory, to `target`, set by `FSCTL_SET_REPARSE_POINT`
-/// so that a file target is allowed.
-fn junction(link: &Path, target: &Path) -> Result<(), String> {
-    io(std::fs::create_dir(link))?;
-    let mut substitute = OsStr::new(r"\??\").to_os_string();
-    substitute.push(target);
-    let sub: Vec<u16> = substitute.encode_wide().collect();
-    let print: Vec<u16> = target.as_os_str().encode_wide().collect();
-    let (sub_bytes, print_bytes) = (sub.len() as u16 * 2, print.len() as u16 * 2);
-    let mut data = Vec::new();
-    for field in [0, sub_bytes, sub_bytes + 2, print_bytes] {
-        data.extend_from_slice(&field.to_le_bytes());
-    }
-    for unit in sub.iter().chain(&[0]).chain(&print).chain(&[0]) {
-        data.extend_from_slice(&unit.to_le_bytes());
-    }
-    set_reparse(link, IO_REPARSE_TAG_MOUNT_POINT, &data)
 }
 
 /// Runs `f` on a thread of its own, impersonating this process's token with every privilege

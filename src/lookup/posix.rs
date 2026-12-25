@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 
 use cosca_path::{posix, PurePath};
 
-use super::{first_file, is_file, posix_name, ErrorPolicy, NameKind, Target};
+use super::{entry_kind, first_file, posix_name, ErrorPolicy, NameKind, Target};
 use crate::error::Error;
 use crate::lookup::env::Env;
 
@@ -79,7 +79,7 @@ pub(super) fn find(
 /// A name with a `/` is no search: whatever is at `path` is the match, and a failed probe is the OS's own
 /// error, bare.
 fn located(path: PathBuf) -> Result<Option<PathBuf>, Error> {
-    Ok(is_file(&path, true).map_err(Error::Io)?.then_some(path))
+    Ok(entry_kind(&path).map_err(Error::Io)?.map(|_| path))
 }
 
 /// The bare name `program` in the entries of `path_var`, split on `:` alone: a `"` is a filename byte. An

@@ -3,9 +3,7 @@
 //! component-level oracle is in `batch_gate/oracle_tests.rs`.
 
 #[cfg(windows)]
-use crate::child::spawn::build_std_command;
-#[cfg(windows)]
-use crate::command::Command;
+use crate::child::spawn::windows_raw::reject_batch_program;
 use crate::error::Error;
 use crate::test_child::{expect_io, Console};
 
@@ -497,16 +495,13 @@ fn the_refusal_advises_a_route_that_is_not_itself_refused() {
     {
         let mut looped = crate::test_child::command(Console::Hidden);
         looped.commandline("x.bat --flag");
-        build_std_command(&looped, &crate::child::spawn::windows_raw::spawn_env(&looped).unwrap())
-            .expect_err("commandline() alone is still gated");
+        reject_batch_program(&looped).expect_err("commandline() alone is still gated");
 
         let mut advised = crate::test_child::command(Console::Hidden);
         advised
             .executable("cmd.exe")
             .commandline(r#"cmd.exe /c "x.bat" --flag"#);
-        assert!(crate::child::spawn::routes_to_raw_backend(&advised));
-        crate::child::spawn::windows_raw::reject_batch_program(&advised)
-            .expect("the advised route must not be refused");
+        reject_batch_program(&advised).expect("the advised route must not be refused");
     }
 }
 
@@ -576,7 +571,7 @@ fn an_interior_nul_is_refused_as_a_nul() {
 
 /// Off Windows `.bat` is an ordinary suffix, and no spawn asks the gate.
 ///
-/// Mutant: `invocation` asks it on every host.
+/// Mutant: `Invocation::find` asks it on every host.
 #[cfg(unix)]
 #[skuld::test]
 fn a_posix_host_runs_its_own_executable_named_bat() {
@@ -604,42 +599,6 @@ fn a_posix_host_runs_its_own_executable_named_bat() {
         Some(7),
         "the host ran the script, so its own exit code must come back"
     );
-}
-
-/// The std backend is the DEFAULT Windows path: `args([..])` with no `executable()` and no
-/// fd >= 3 is false for `routes_to_raw_backend`, so it reaches the gate through
-/// [`crate::child::spawn::invocation`] (which `build_std_command` asks), before any other NUL check.
-///
-/// The KIND is asserted: this token's extension is the one the batch rule could plausibly claim, so an
-/// `.expect_err` alone would be satisfied by the very misattribution the gate exists to prevent.
-#[cfg(windows)]
-#[skuld::test]
-fn the_std_backend_judges_the_program_token_the_caller_named() {
-    let mut c = crate::test_child::command(Console::Hidden);
-    c.args([with_interior_nul(r"C:\tools\setup.bat", "junk")]);
-    let what = "a NUL in the program token";
-    let refused = crate::child::spawn::invocation(&c).map(drop).expect_err(what);
-    let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, what).to_string();
-    assert!(
-        !msg.contains('\0'),
-        "the refusal must not carry a raw NUL into logs: {msg:?}"
-    );
-}
-
-/// The mirror shape on the same default path: `C:\tools\setup` + NUL + `.bat` must come back as
-/// the NUL, never as the batch vector — what Win32 would load is `C:\tools\setup`, which carries
-/// no batch vector at all.
-///
-/// Asserted as an `Io(InvalidInput)` and not merely as "not `Unsupported`": an `Ok` satisfies the
-/// negative form, which cannot tell "refused for the right reason" from "not refused at all".
-#[cfg(windows)]
-#[skuld::test]
-fn the_std_backend_does_not_blame_the_batch_vector_for_a_truncated_prefix() {
-    let mut c = crate::test_child::command(Console::Hidden);
-    c.args([with_interior_nul(r"C:\tools\setup", ".bat")]);
-    let what = "a NUL before a batch extension";
-    let refused = crate::child::spawn::invocation(&c).map(drop).expect_err(what);
-    expect_io(&refused, std::io::ErrorKind::InvalidInput, what);
 }
 
 /// The alphabet that can spell the hazard: `x.bat`, `x.cmd`, both separators, the stream
@@ -771,53 +730,6 @@ fn a_normalised_batch_path_is_refused_by_suffix_on_every_stream_piece() {
                 super::reject_batch_path(std::path::Path::new(&probe)).is_ok(),
                 "{probe}"
             );
-        }
-    }
-}
-
-/// Argv and command-line commands on the default std route (no `executable()`, no fd >= 3).
-#[cfg(windows)]
-fn std_routed(args: &[&str], lines: &[&str]) -> Vec<(String, Command)> {
-    let mut out = Vec::new();
-    for &n in args {
-        let mut c = crate::test_child::command(Console::Hidden);
-        c.args([n]);
-        out.push((format!("args([{n:?}])"), c));
-    }
-    for &l in lines {
-        let mut c = crate::test_child::command(Console::Hidden);
-        c.commandline(l);
-        out.push((format!("commandline({l:?})"), c));
-    }
-    for (via, c) in &out {
-        assert!(
-            !crate::child::spawn::routes_to_raw_backend(c),
-            "{via} must take the std route"
-        );
-    }
-    out
-}
-
-/// std runs a batch file through cmd.exe once `GetFullPathNameW` has trimmed the name, and a
-/// `commandline()` tail reaches it unescaped, so these must be refused as they are on the raw route.
-#[cfg(windows)]
-#[skuld::test]
-fn the_std_route_refuses_a_batch_only_normalisation_exposes() {
-    // Trailing dot; one trailing space; a file named `.bat`.
-    for (via, c) in std_routed(&["x.bat.", "x.bat ", ".bat"], &["x.bat. a&b"]) {
-        match build_std_command(&c, &crate::child::spawn::windows_raw::spawn_env(&c).unwrap()) {
-            Err(Error::Unsupported { .. }) => {}
-            other => panic!("{via}: expected Unsupported, got {:?}", other.map(|_| "a command")),
-        }
-    }
-}
-
-#[cfg(windows)]
-#[skuld::test]
-fn the_std_route_accepts_an_exe_named_like_a_batch() {
-    for (via, c) in std_routed(&["x.bat.exe", "tool.exe"], &["x.bat.exe a&b"]) {
-        if let Err(e) = build_std_command(&c, &crate::child::spawn::windows_raw::spawn_env(&c).unwrap()) {
-            panic!("{via}: {e:?}");
         }
     }
 }

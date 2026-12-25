@@ -1,8 +1,8 @@
 //! The Windows program lookup: [`search`] with the base completed against
 //! this process's current directory and the child's environment, and the system directories queried
 //! as `CreateProcessW` would. [`find`] is [`find_with`] over the real host; tests pass a stated one. A
-//! Windows spawn completes `current_dir` by [`complete_base`] before its routes split; the raw
-//! `CreateProcessW` backend then calls [`find_in`] for a searched program, and completes a
+//! Windows spawn completes `current_dir` by [`complete_base`] before its routes split; one that is
+//! not launched through UAC then calls [`find_in`] for a searched program, and completes a
 //! `raw_executable()` program by [`exact_in`], which searches nothing, both against that directory
 //! and the child's environment.
 //!
@@ -33,9 +33,9 @@ mod name;
 mod search;
 
 use drive_relative::DriveBase;
-use name::{name_kind, names_root, parse, refuse_nameless};
+use name::{name_kind, names_root, parse, refuse_nameless, refused};
 pub(crate) use name::{reject_unloadable_image, Name};
-use search::{check_base, rooted_on_device, search, ResolveInput};
+use search::{check_base, is_read_in, rooted_on_device, search, ResolveInput};
 
 // The lookup =====
 
@@ -95,22 +95,29 @@ pub(crate) fn find_with(
     policy: &ErrorPolicy,
     host: Host<'_>,
 ) -> Result<Option<Target>, Error> {
+    let name = Name::new(program)?;
     let drive_dirs = DriveDirs::with_probe(env, host.is_dir);
-    find_in(
-        program,
-        || complete_base(base, host.process_cwd, &drive_dirs).map(|done| done.path),
-        env,
-        &drive_dirs,
-        policy,
-        host.system_dirs,
-    )
+    let dir = complete_base(base, host.process_cwd, &drive_dirs)?.path;
+    let found = find_in(&name, &dir, env, &drive_dirs, policy, host.system_dirs)?;
+    Ok(found.map(|found| Target {
+        file: found.file,
+        dir: Some(dir),
+        kind: name.kind(),
+    }))
 }
 
-/// The file `program` resolves to for a child that runs in the directory `dir` gives, fully
-/// qualified, with the environment `env`, under `policy`, and that directory. `None`: searched,
-/// nothing found. A name [`Name::new`] refuses is its error before `dir` is called. Then
-/// [`check_base`]: a refusal that depends on the base before the base is probed, and the base's
-/// error, naming it, before any candidate is.
+/// The file a program names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Found {
+    pub(crate) file: PathBuf,
+    /// Whether `file` was completed from the directory the child runs in.
+    pub(crate) from_dir: bool,
+}
+
+/// The file `name` resolves to for a child that runs in `dir`, fully qualified, with the environment
+/// `env`, under `policy`. `None`: searched, nothing found. [`check_base`] comes first: a refusal that
+/// depends on the base before the base is probed, and the base's error, naming it, before any
+/// candidate is.
 ///
 /// The child's `PATH` and `=X:` entries are read from `env`, as the child reads them; `drive_dirs`
 /// is over `env`.
@@ -118,18 +125,16 @@ pub(crate) fn find_with(
 /// A bare name is never looked for in the base, since that would load a planted `helper.exe` from
 /// the directory the child runs in (`.\helper` reaches it explicitly).
 pub(crate) fn find_in(
-    program: &OsStr,
-    dir: impl FnOnce() -> Result<PathBuf, Error>,
+    name: &Name,
+    dir: &Path,
     env: &Env,
     drive_dirs: &DriveDirs<'_>,
     policy: &ErrorPolicy,
     system_dirs: &dyn Fn() -> Result<Vec<PathBuf>, Error>,
-) -> Result<Option<Target>, Error> {
-    let name = Name::new(program)?;
-    let dir = dir()?;
+) -> Result<Option<Found>, Error> {
     let input = ResolveInput {
-        program: &name,
-        cwd: &dir,
+        program: name,
+        cwd: dir,
         system_dirs,
         path_var: env.get("PATH"),
         policy,
@@ -138,29 +143,24 @@ pub(crate) fn find_in(
     };
     check_base(&input)?;
     let found = search(input)?;
-    Ok(found.map(|file| Target {
+    Ok(found.map(|file| Found {
         file,
-        dir: Some(dir),
-        kind: name.kind(),
+        from_dir: is_read_in(name, dir),
     }))
 }
 
-/// A `raw_executable()` program, completed by [`absolutise_exact_on`] and never searched, and the
-/// directory it runs in, which `dir` gives, fully qualified. The program is completed against that
-/// directory, the child's own, and a drive-relative one on another drive by `drive_dirs`.
-///
-/// The program as written is judged before `dir` is read. `dir` may be called twice (to complete the
-/// program, then for [`Target::dir`]), so it must return the same value each time.
+/// A `raw_executable()` program, completed by [`absolutise_exact_on`] and never searched: against the
+/// directory the child runs in, which `dir` gives, fully qualified, and a drive-relative one on another
+/// drive by `drive_dirs`.
 pub(crate) fn exact_in(
     program: &Path,
-    dir: impl Fn() -> Result<PathBuf, Error>,
+    dir: impl FnOnce() -> Result<PathBuf, Error>,
     drive_dirs: &DriveDirs<'_>,
-) -> Result<Target, Error> {
-    let file = absolutise_exact_on(program, &dir, |drive| Ok(drive_dirs.get(drive)))?.path;
-    Ok(Target {
-        file,
-        dir: Some(dir()?),
-        kind: name_kind(&parse(program.as_os_str())?),
+) -> Result<Found, Error> {
+    let done = absolutise_exact_on(program, dir, |drive| Ok(drive_dirs.get(drive)))?;
+    Ok(Found {
+        from_dir: done.origin == Origin::ProcessCwd,
+        file: done.path,
     })
 }
 
@@ -171,9 +171,9 @@ pub(crate) fn exact_in(
 ///   `current_dir(r"\\server")` is refused.
 /// - With none, it is this process's cwd.
 ///
-/// `process_cwd` is called at most once. Leaving `lpCurrentDirectory` null instead would have
-/// `CreateProcessW` read the cwd again, so a `set_current_dir` in between could load one
-/// directory's file and run the child in another.
+/// `process_cwd` is called at most once. A spawn hands this directory on when it completed the program from
+/// it: with NULL, `CreateProcessW` would read the cwd again, and a `set_current_dir` in between could load
+/// one directory's file and run the child in another.
 pub(crate) fn complete_base(
     base: Option<&Path>,
     process_cwd: impl FnOnce() -> Result<PathBuf, Error>,
@@ -252,7 +252,7 @@ fn reject_not_fully_qualified(what: &str, path: &Path) -> Result<(), Error> {
 /// set. `GetSystemWindowsDirectoryW`, not `GetWindowsDirectoryW`: under Terminal Services
 /// compatibility the latter can return a per-user directory.
 ///
-/// This function is [`Host::system_dirs`] on a real host: [`find`] and the raw backend pass it,
+/// This function is [`Host::system_dirs`] on a real host: [`find`] and the spawn pass it,
 /// unevaluated, and [`find_in`] hands it on as [`ResolveInput::system_dirs`], so
 /// [`search`] only calls it for a bare name. A located name never reaches this call, so a failed Win32
 /// query cannot break resolving one.
@@ -353,8 +353,8 @@ fn grow_wide_buffer(f: impl Fn(Option<&mut [u16]>) -> u32) -> Result<PathBuf, st
         );
         // `.max(buf.len() + 1)` is load-bearing in RELEASE, where the assert is compiled out: a
         // bare `resize(len, 0)` with `len == buf.len()` is a NO-OP, so `f` would be re-called with
-        // an identical buffer and this loop would spin forever — a hang on every raw-backend
-        // spawn, not a wrong answer. Growing by at least one guarantees progress on every
+        // an identical buffer and this loop would spin forever — a hang on every spawn,
+        // not a wrong answer. Growing by at least one guarantees progress on every
         // iteration, which is what makes the loop terminate without an arbitrary iteration cap.
         buf.resize(len.max(buf.len() + 1), 0);
     }
@@ -634,7 +634,8 @@ impl<'a> DriveDirs<'a> {
     }
 }
 
-/// The longest `=X:` value Win32 uses, in UTF-16 units: `MAX_PATH` less its NUL.
+/// The longest plain path Win32 takes without long paths, and the longest `=X:` value it uses, in UTF-16
+/// units: `MAX_PATH` less its NUL.
 const MAX_PATH_UNITS: usize = 259;
 
 /// The name of the variable holding `drive`'s own current directory: `=Q:` for `Q:`.
@@ -705,6 +706,37 @@ fn full_path_name(path: &Path) -> Result<PathBuf, Error> {
     // already identifies the call for its caller — unlike the system-directory queries, which take
     // no caller-supplied argument that could otherwise distinguish one from the other.
     .map_err(Error::Io)
+}
+
+/// The string a Win32 call is handed for `path`, fully qualified. It names the same file or directory, plain
+/// wherever a plain string can: a child started by a `\\?\` name, or in a `\\?\` directory, sees that name,
+/// and many programs cannot use it (`cmd` runs in the Windows directory instead). `long_paths`: this process
+/// may use plain paths past `MAX_PATH`.
+///
+/// - A `\\?\` drive or share path loses its prefix, unless Win32 would read the rest as another name
+///   (`x.`, `nul.exe`) or it is too long. Any other `\\?\` path is kept.
+/// - A plain path that is too long is normalised, and gets the prefix if it still is.
+pub(crate) fn api_string(path: &Path, long_paths: bool) -> Result<PathBuf, Error> {
+    let fits = |path: &Path| long_paths || path.as_os_str().encode_wide().count() <= MAX_PATH_UNITS;
+    if is_verbatim(path) {
+        let plain = grammar::PathBuf::from_std_path(path)
+            .ok()
+            .filter(|p| matches!(p.anchor(), Anchor::Drive { .. } | Anchor::Unc { .. }) && p.is_fully_qualified())
+            .and_then(|p| p.to_win32_string().ok())
+            .map(|p| std_path(&p));
+        return Ok(plain.filter(|p| fits(p)).unwrap_or_else(|| path.to_path_buf()));
+    }
+    if fits(path) {
+        return Ok(path.to_path_buf());
+    }
+    let full = full_path_name(path)?;
+    if fits(&full) {
+        return Ok(full);
+    }
+    let verbatim = parse(full.as_os_str())?
+        .to_verbatim()
+        .map_err(|e| refused(format!("{path:?} is too long, and has no verbatim form"), e))?;
+    Ok(std_path(&verbatim))
 }
 
 /// The checks on a `raw_executable()` token as written, before it is completed. The token holds no

@@ -1,5 +1,5 @@
 //! Which handles this process holds that a child would inherit, and one `Command` configuration per
-//! kind of child end the raw backend makes.
+//! kind of child end a spawn makes.
 
 use std::collections::BTreeSet;
 
@@ -20,7 +20,7 @@ pub fn snapshot() -> BTreeSet<usize> {
     found
 }
 
-/// One entry per kind of child end the raw backend makes: the kind's name and the `(slot,
+/// One entry per kind of child end a spawn makes: the kind's name and the `(slot,
 /// target)` pairs that configure it. A slot not listed inherits this process's handle.
 pub fn child_end_kinds() -> Vec<(&'static str, Vec<(i32, cosca::Stdio)>)> {
     use cosca::{Fd, Stdio};

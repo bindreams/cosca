@@ -5,8 +5,7 @@
 //! frozen, and a resumed child that must behave like an ordinary one.
 //!
 //! Every child is windowless (`no_window`), so no test opens a console on a developer's desktop.
-//! Each spawn runs on both backends: argv (std) and `executable()` (raw `CreateProcessW`). With the
-//! `tokio` feature, the async API gets the same two legs where a helper process matters.
+//! With the `tokio` feature, the async API gets the same legs where a helper process matters.
 //!
 //! The two frozen-child tests (`death_watch_contained_frozen_child_*` and
 //! `death_watch_async_contained_frozen_child_*`) wait on the frozen child's process handle with no
@@ -45,21 +44,10 @@ use windows::Win32::System::Threading::{
 const JOB_OBJECT_QUERY: u32 = 0x0004;
 
 #[cfg(windows)]
-const BACKENDS: [&str; 2] = ["argv", "executable"];
-
-#[cfg(windows)]
-/// A windowless testbin command running `mode <addr> extra...` through `backend`.
-fn testbin_command(backend: &str, mode: &str, addr: &str, extra: &[&str]) -> cosca::Command {
+/// A windowless testbin command running `mode <addr> extra...`.
+fn testbin_command(mode: &str, addr: &str, extra: &[&str]) -> cosca::Command {
     let mut cmd = common::command(common::Console::Hidden);
-    match backend {
-        "argv" => {
-            cmd.args([testbin(), mode, addr]);
-        }
-        "executable" => {
-            cmd.executable(testbin()).args(["cosca_testbin", mode, addr]);
-        }
-        other => panic!("unknown backend {other}"),
-    }
+    cmd.args([testbin(), mode, addr]);
     cmd.args(extra);
     cmd.env(ACK_ENV, "1");
     silence(&mut cmd);
@@ -68,17 +56,9 @@ fn testbin_command(backend: &str, mode: &str, addr: &str, extra: &[&str]) -> cos
 
 #[cfg(all(windows, feature = "tokio"))]
 /// [`testbin_command`] for the async builder.
-fn testbin_command_async(backend: &str, mode: &str, addr: &str, extra: &[&str]) -> cosca::tokio::Command {
+fn testbin_command_async(mode: &str, addr: &str, extra: &[&str]) -> cosca::tokio::Command {
     let mut cmd = common::tokio_command(common::Console::Hidden);
-    match backend {
-        "argv" => {
-            cmd.args([testbin(), mode, addr]);
-        }
-        "executable" => {
-            cmd.executable(testbin()).args(["cosca_testbin", mode, addr]);
-        }
-        other => panic!("unknown backend {other}"),
-    }
+    cmd.args([testbin(), mode, addr]);
     cmd.args(extra);
     cmd.env(ACK_ENV, "1");
     silence_async(&mut cmd);
@@ -130,18 +110,18 @@ impl Drop for Watch {
 /// A helper parent (`mode`: the sync or the async API) holds a contained frozen child, then is
 /// killed (the helper alone, through its `Child`). The helper is not contained, so nothing but the
 /// frozen child's own containment job, closed with the helper's handle table, can end the child.
-fn contained_frozen_child_dies_with_its_parent(mode: &str, backend: &str) {
+fn contained_frozen_child_dies_with_its_parent(mode: &str) {
     let (listener, addr) = bind_report();
-    let mut cmd = testbin_command(backend, mode, &addr, &[backend]);
+    let mut cmd = testbin_command(mode, &addr, &[]);
     let mut helper = cmd.spawn().expect("spawn the helper parent");
     let mut sock: TcpStream = accept_or_die(&listener, &mut helper);
     let report = read_report_line(&sock);
 
-    assert_eq!(report_field(&report, "containment"), "JobObject", "{backend}: {report}");
-    assert_eq!(report_field(&report, "job"), "1", "{backend}: {report}");
+    assert_eq!(report_field(&report, "containment"), "JobObject", "{report}");
+    assert_eq!(report_field(&report, "job"), "1", "{report}");
     // The frozen child never runs, so only the job's kill on close can end it. Without the flag the
     // wait below would never return: fail on the flag instead.
-    assert_eq!(report_field(&report, "kill_on_close"), "1", "{backend}: {report}");
+    assert_eq!(report_field(&report, "kill_on_close"), "1", "{report}");
     let pid: u32 = report_field(&report, "pid").parse().expect("the frozen child's pid");
     // The helper holds the frozen child until the go byte, so this pid cannot be anyone else's.
     let watch = Watch::open(pid);
@@ -159,68 +139,60 @@ fn contained_frozen_child_dies_with_its_parent(mode: &str, backend: &str) {
 #[cfg(windows)]
 #[skuld::test]
 fn death_watch_contained_frozen_child_dies_with_its_parent() {
-    for backend in BACKENDS {
-        contained_frozen_child_dies_with_its_parent("spawn-frozen-report", backend);
-    }
+    contained_frozen_child_dies_with_its_parent("spawn-frozen-report");
 }
 
 #[cfg(all(windows, feature = "tokio"))]
 #[skuld::test]
 fn death_watch_async_contained_frozen_child_dies_with_its_parent() {
-    for backend in BACKENDS {
-        contained_frozen_child_dies_with_its_parent("spawn-frozen-report-async", backend);
-    }
+    contained_frozen_child_dies_with_its_parent("spawn-frozen-report-async");
 }
 
 #[cfg(windows)]
 /// A resumed child runs.
 #[skuld::test]
 fn a_resumed_child_runs() {
-    for backend in BACKENDS {
-        let (listener, addr) = bind_report();
-        let mut cmd = testbin_command(backend, "control-echo-pid", &addr, &["C"]);
+    let (listener, addr) = bind_report();
+    let mut cmd = testbin_command("control-echo-pid", &addr, &["C"]);
 
-        let frozen = cmd.spawn_suspended().expect("spawn suspended");
-        let mut child = frozen.resume().expect("resume");
+    let frozen = cmd.spawn_suspended().expect("spawn suspended");
+    let mut child = frozen.resume().expect("resume");
 
-        let mut sock = accept_or_die(&listener, &mut child);
-        let (tag, pid) = common::read_tag_and_pid(&mut sock);
-        assert_eq!((tag, pid), (b'C', child.pid()), "{backend}");
-        common::assert_echoes(&mut sock, "the resumed child");
-        child.kill().expect("kill");
-        // Released after the kill: a kill that sent nothing exits 0.
-        drop(sock);
-        common::assert_killed("the resumed child", child.wait().expect("reap"));
-    }
+    let mut sock = accept_or_die(&listener, &mut child);
+    let (tag, pid) = common::read_tag_and_pid(&mut sock);
+    assert_eq!((tag, pid), (b'C', child.pid()));
+    common::assert_echoes(&mut sock, "the resumed child");
+    child.kill().expect("kill");
+    // Released after the kill: a kill that sent nothing exits 0.
+    drop(sock);
+    common::assert_killed("the resumed child", child.wait().expect("reap"));
 }
 
 #[cfg(all(windows, feature = "tokio"))]
 #[skuld::test]
 async fn an_async_resumed_child_runs() {
-    for backend in BACKENDS {
-        let (listener, addr) = bind_async_listener();
-        let mut cmd = testbin_command_async(backend, "control-echo-pid", &addr, &["C"]);
+    let (listener, addr) = bind_async_listener();
+    let mut cmd = testbin_command_async("control-echo-pid", &addr, &["C"]);
 
-        let frozen = cmd.spawn_suspended().await.expect("spawn suspended");
-        let mut child = frozen.resume().await.expect("resume");
+    let frozen = cmd.spawn_suspended().await.expect("spawn suspended");
+    let mut child = frozen.resume().await.expect("resume");
 
-        let mut sock = accept_or_die_async(&listener, &mut child).await;
-        let (tag, pid) = common::read_tag_and_pid(&mut sock);
-        assert_eq!((tag, pid), (b'C', child.pid()), "{backend}");
-        common::assert_echoes(&mut sock, "the resumed child");
-        child.kill().expect("kill");
-        drop(sock);
-        common::assert_killed("the resumed child", child.wait().await.expect("reap"));
-    }
+    let mut sock = accept_or_die_async(&listener, &mut child).await;
+    let (tag, pid) = common::read_tag_and_pid(&mut sock);
+    assert_eq!((tag, pid), (b'C', child.pid()));
+    common::assert_echoes(&mut sock, "the resumed child");
+    child.kill().expect("kill");
+    drop(sock);
+    common::assert_killed("the resumed child", child.wait().await.expect("reap"));
 }
 
 #[cfg(windows)]
 /// What `CREATE_BREAKAWAY_FROM_JOB` gets from a child (frozen and resumed, or `ordinary`) of `shape`
 /// that sits in the ambient job `ambient` names, inside a helper that `helper_contained` puts in a
 /// job the test holds.
-fn breakaway_verdict(backend: &str, shape: &str, how: &str, helper_contained: bool, ambient: &str) -> String {
+fn breakaway_verdict(shape: &str, how: &str, helper_contained: bool, ambient: &str) -> String {
     let (listener, addr) = bind_report();
-    let mut cmd = testbin_command(backend, "spawn-breakaway-child", &addr, &[backend, shape, how, ambient]);
+    let mut cmd = testbin_command("spawn-breakaway-child", &addr, &[shape, how, ambient]);
     if helper_contained {
         cmd.contain();
     }
@@ -251,19 +223,17 @@ fn assert_breakaway_matches_an_ordinary_spawn(
     ambient: &str,
     expected: &str,
 ) {
-    for backend in BACKENDS {
-        let ordinary = breakaway_verdict(backend, shape, ordinary_how, helper_contained, ambient);
-        let frozen = breakaway_verdict(backend, shape, frozen_how, helper_contained, ambient);
+    let ordinary = breakaway_verdict(shape, ordinary_how, helper_contained, ambient);
+    let frozen = breakaway_verdict(shape, frozen_how, helper_contained, ambient);
 
-        assert!(
-            ordinary.starts_with(expected),
-            "{backend}/{shape}/{ambient}: precondition: the {ordinary_how} spawn's verdict is {ordinary:?}, not {expected:?}"
-        );
-        assert_eq!(
-            frozen, ordinary,
-            "{backend}/{shape}/{ambient}: the {frozen_how} child must get the verdict an {ordinary_how} child gets"
-        );
-    }
+    assert!(
+        ordinary.starts_with(expected),
+        "{shape}/{ambient}: precondition: the {ordinary_how} spawn's verdict is {ordinary:?}, not {expected:?}"
+    );
+    assert_eq!(
+        frozen, ordinary,
+        "{shape}/{ambient}: the {frozen_how} child must get the verdict an {ordinary_how} child gets"
+    );
 }
 
 #[cfg(windows)]
@@ -313,9 +283,9 @@ fn an_async_resumed_child_can_break_away_from_an_ambient_job_that_permits_it() {
 /// The detach flow a supervisor uses: resume, then `detach()`, then every handle on the child is
 /// gone. The child must still be alive, which its echo proves. A job that kept its kill would end
 /// it here.
-fn resumed_then_detached_child_is_alive(backend: &str, shape: &str) {
+fn resumed_then_detached_child_is_alive(shape: &str) {
     let (listener, addr) = bind_report();
-    let mut cmd = testbin_command(backend, "control-echo-pid", &addr, &["C"]);
+    let mut cmd = testbin_command("control-echo-pid", &addr, &["C"]);
     match shape {
         "uncontained" => {}
         "contained" => {
@@ -333,31 +303,29 @@ fn resumed_then_detached_child_is_alive(backend: &str, shape: &str) {
         .expect("resume");
     let mut sock = accept_or_die(&listener, &mut child);
     let (tag, pid) = common::read_tag_and_pid(&mut sock);
-    assert_eq!((tag, pid), (b'C', child.pid()), "{backend}/{shape}");
+    assert_eq!((tag, pid), (b'C', child.pid()), "{shape}");
     // While the `Child` pins the pid: the handle that ends the child once the test is done.
     let cleanup = Watch::open_terminable(pid);
 
     child.detach().expect("detach");
 
-    common::assert_echoes(&mut sock, &format!("the detached {backend}/{shape} child"));
+    common::assert_echoes(&mut sock, &format!("the detached {shape} child"));
     cleanup.terminate_and_wait();
 }
 
 #[cfg(windows)]
 #[skuld::test]
 fn resumed_then_detached_child_outlives_its_handles() {
-    for backend in BACKENDS {
-        for shape in ["uncontained", "contained", "treewalk"] {
-            resumed_then_detached_child_is_alive(backend, shape);
-        }
+    for shape in ["uncontained", "contained", "treewalk"] {
+        resumed_then_detached_child_is_alive(shape);
     }
 }
 
 #[cfg(all(windows, feature = "tokio"))]
 /// [`resumed_then_detached_child_is_alive`] through the async API.
-async fn async_resumed_then_detached_child_is_alive(backend: &str, shape: &str) {
+async fn async_resumed_then_detached_child_is_alive(shape: &str) {
     let (listener, addr) = bind_async_listener();
-    let mut cmd = testbin_command_async(backend, "control-echo-pid", &addr, &["C"]);
+    let mut cmd = testbin_command_async("control-echo-pid", &addr, &["C"]);
     match shape {
         "uncontained" => {}
         "contained" => {
@@ -377,24 +345,22 @@ async fn async_resumed_then_detached_child_is_alive(backend: &str, shape: &str) 
         .expect("resume");
     let mut sock = accept_or_die_async(&listener, &mut child).await;
     let (tag, pid) = common::read_tag_and_pid(&mut sock);
-    assert_eq!((tag, pid), (b'C', child.pid()), "{backend}/{shape}");
+    assert_eq!((tag, pid), (b'C', child.pid()), "{shape}");
     // While the `Child` pins the pid: the handle that ends the child once the test is done.
     let cleanup = Watch::open_terminable(pid);
 
     child.detach().expect("detach");
     drop(child);
 
-    common::assert_echoes(&mut sock, &format!("the detached async {backend}/{shape} child"));
+    common::assert_echoes(&mut sock, &format!("the detached async {shape} child"));
     cleanup.terminate_and_wait();
 }
 
 #[cfg(all(windows, feature = "tokio"))]
 #[skuld::test]
 async fn an_async_resumed_then_detached_child_outlives_its_handles() {
-    for backend in BACKENDS {
-        for shape in ["uncontained", "contained", "treewalk"] {
-            async_resumed_then_detached_child_is_alive(backend, shape).await;
-        }
+    for shape in ["uncontained", "contained", "treewalk"] {
+        async_resumed_then_detached_child_is_alive(shape).await;
     }
 }
 
@@ -460,9 +426,9 @@ impl Measured {
 /// Run the helper that spawns a child of `shape` (frozen and resumed, or `ordinary`), which spawns
 /// a plain grandchild once the child is running. `helper_contained` puts the helper in a job the
 /// test holds. `ambient` is `j0` (the helper makes a job of its own first) or `inherited`.
-fn measure(backend: &str, shape: &str, how: &str, helper_contained: bool, ambient: &str) -> Measured {
+fn measure(shape: &str, how: &str, helper_contained: bool, ambient: &str) -> Measured {
     let (listener, addr) = bind_report();
-    let mut cmd = testbin_command(backend, "spawn-measured-child", &addr, &[backend, shape, how, ambient]);
+    let mut cmd = testbin_command("spawn-measured-child", &addr, &[shape, how, ambient]);
     if helper_contained {
         cmd.contain();
     }
@@ -491,25 +457,23 @@ fn assert_grandchild_stays_in_the_enclosing_job(
     ambient: &str,
     containment: &str,
 ) {
-    for backend in BACKENDS {
-        for how in [hows.0, hows.1] {
-            let measured = measure(backend, shape, how, helper_contained, ambient);
+    for how in [hows.0, hows.1] {
+        let measured = measure(shape, how, helper_contained, ambient);
 
-            let case = format!("{backend}/{shape}/{how}");
-            assert_eq!(measured.containment(), containment, "{case}: the child's shape");
-            if helper_contained {
-                assert!(
-                    measured.helper.test_job_handle_contains(measured.grandchild_pid()),
-                    "{case}: the grandchild must be in the helper's containment job, which the test holds"
-                );
-            } else {
-                assert!(
-                    measured.grandchild_is_in_named_job(measured.ambient_job()),
-                    "{case}: the grandchild must be in the helper's ambient job"
-                );
-            }
-            measured.finish();
+        let case = format!("{shape}/{how}");
+        assert_eq!(measured.containment(), containment, "{case}: the child's shape");
+        if helper_contained {
+            assert!(
+                measured.helper.test_job_handle_contains(measured.grandchild_pid()),
+                "{case}: the grandchild must be in the helper's containment job, which the test holds"
+            );
+        } else {
+            assert!(
+                measured.grandchild_is_in_named_job(measured.ambient_job()),
+                "{case}: the grandchild must be in the helper's ambient job"
+            );
         }
+        measured.finish();
     }
 }
 

@@ -1,5 +1,4 @@
-//! M5, std's column: what `main` loads for an argv-only command, at least one row per class of
-//! case. The unified backend is to assert its own column against these.
+//! M5: what std and cosca load for an argv-only command, at least one row per class of case.
 
 use std::process::Command;
 
@@ -10,9 +9,8 @@ use crate::test_groups::{path_probes, Group};
 
 /// The probe runs as a copy of `cosca_testbin` in `<t>\app`, so std's application directory is
 /// one this test owns, with `<t>` as its cwd and `<t>\p` first on its `PATH`. Each row reports
-/// `std=` (`std::process::Command`), `cosca=` (an argv-only `cosca::Command`, std's route on
-/// `main`) and `raw_fd3=` (the same with fd 3 mapped, the raw backend). Class 8 runs in a second
-/// probe whose environment block holds `Path` and then `PATH`.
+/// `std=` (`std::process::Command`) and `cosca=` (an argv-only `cosca::Command`). Class 8 runs in a
+/// second probe whose environment block holds `Path` and then `PATH`.
 #[skuld::test]
 fn m5_what_std_loads(#[fixture(path_probes)] _group: &Group) {
     survey_platform();

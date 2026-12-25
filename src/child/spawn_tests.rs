@@ -1,7 +1,6 @@
 //! Unit tests for the sync spawn path: error-path teardown (driven by the shared `fault` seam,
-//! defined in `super` and also used by `src/tokio/spawn_tests.rs`), the elevation branch, and the
-//! Windows backend router, and that a refused spawn refuses before it touches our handle
-//! inheritance. In the library (not `tests/`) because the seam is `pub(crate)`/`#[cfg(test)]` and
+//! defined in `super` and also used by `src/tokio/spawn_tests.rs`), the elevation branch,
+//! and that a refused spawn refuses before it touches our handle inheritance. In the library (not `tests/`) because the seam is `pub(crate)`/`#[cfg(test)]` and
 //! only reachable from within the crate. The batch gate's tests are in `spawn/batch_gate_tests.rs`.
 //!
 //! Teardown rows live beside `OwnedChild::tear_down` (`owned_tests`), not here.
@@ -500,21 +499,21 @@ fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
     #[cfg(target_os = "macos")]
     let kernel = Arc::new(FakeKernel::over(&HostKernel).on_peek(STATED, Ok(None)));
 
-    // On Windows both backends: std's and the raw `CreateProcessW`'s, which an `executable()` routes to.
+    // On Windows with an `executable()` and without.
     #[cfg(unix)]
-    let backends = [false];
+    let by_executable = [false];
     #[cfg(windows)]
-    let backends = [false, true];
+    let by_executable = [false, true];
     #[cfg(windows)]
     let mut held = Vec::new();
-    for raw in backends {
+    for executable in by_executable {
         let mut c = crate::test_child::command(Console::Hidden);
         #[cfg(unix)]
         c.args(["true"]);
         #[cfg(windows)]
         c.args(["cmd", "/C", "exit 0"]);
         #[cfg(windows)]
-        if raw {
+        if executable {
             c.executable("cmd");
         }
         {
@@ -539,7 +538,7 @@ fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
                     .expect_err("the stated row refuses")
                     .code(),
                 stated,
-                "the child's box asks the spawn's kernel (raw backend: {raw})"
+                "the child's box asks the spawn's kernel (executable(): {executable})"
             );
             // The identity check of the spawn, which no row can state: its pid is the child's.
             #[cfg(target_os = "linux")]
@@ -555,8 +554,11 @@ fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
             #[cfg(windows)]
             assert_eq!(
                 child.id().map(|id| (id.pid(), id.key())),
-                Some((child.pid(), crate::identity::Key::from_raw(if raw { 2 } else { 1 }))),
-                "the identity is the stated row's, read through the spawn's kernel (raw backend: {raw})"
+                Some((
+                    child.pid(),
+                    crate::identity::Key::from_raw(if executable { 2 } else { 1 })
+                )),
+                "the identity is the stated row's, read through the spawn's kernel (executable(): {executable})"
             );
             #[cfg(windows)]
             {
@@ -566,7 +568,7 @@ fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
                 assert_eq!(
                     kernel.creation_token_handles(),
                     held,
-                    "the identity is read from the handle the box holds, once (raw backend: {raw})"
+                    "the identity is read from the handle the box holds, once (executable(): {executable})"
                 );
             }
             assert!(child.wait().expect("wait").success());
@@ -574,12 +576,12 @@ fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
         assert_eq!(
             Arc::strong_count(&kernel),
             1,
-            "no box or leaf of the spawn outlives its child (raw backend: {raw})"
+            "no box or leaf of the spawn outlives its child (executable(): {executable})"
         );
     }
     // Every row answered: a spawn that read through a host kernel leaves its `creation_token` row.
     #[cfg(windows)]
-    assert!(kernel.all_rows_taken(), "each backend's spawn consumed its stated rows");
+    assert!(kernel.all_rows_taken(), "each spawn consumed its stated rows");
 }
 
 /// A tree-walk spawn's tree walks through the kernel the spawn was started with: its `kill_tree` asks
@@ -609,7 +611,7 @@ fn a_tree_walk_spawns_tree_walks_through_the_kernel_the_spawn_was_started_with()
     child.wait().expect("reap the root");
 }
 
-/// A Windows raw spawn hands the kernel it was started with to its tree walk: the walk's kill of an
+/// A Windows spawn hands the kernel it was started with to its tree walk: the walk's kill of an
 /// exited root that a delivered kill recorded as ended settles the root through a `creation_token` read
 /// of its handle. A host kernel would answer it with the handle's real token and leave the row. The
 /// handle's kill is a stated `terminate` that ends nothing; the root exits once its stdin closes.
@@ -626,7 +628,6 @@ fn a_windows_raw_tree_walk_spawn_walks_through_the_kernel_the_spawn_was_started_
     let (stdin, writer) = crate::test_child::held_writer_stdin();
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
-    // The raw backend: `CreateProcessW`, not std's spawn.
     cmd.executable(crate::test_child::BLOCKER_ARGV[0]);
     cmd.stdin(stdin).expect("set stdin");
     cmd.contain_with(crate::ContainMode::TreeWalk);
@@ -655,29 +656,7 @@ fn a_windows_raw_tree_walk_spawn_walks_through_the_kernel_the_spawn_was_started_
     );
 }
 
-#[skuld::test]
-fn spawn_unelevated_runs_a_plain_child() {
-    let mut c = crate::test_child::command(Console::Hidden);
-    #[cfg(unix)]
-    c.args(["true"]);
-    #[cfg(windows)]
-    c.args(["cmd", "/C", "exit 0"]);
-    #[cfg(windows)]
-    let env = super::windows_raw::spawn_env(&c).unwrap();
-    let child = super::spawn_unelevated(
-        &mut c,
-        SpawnPolicy::SYNC,
-        crate::identity::spawn_kernel(crate::identity::HostKernel),
-        #[cfg(unix)]
-        crate::Env::from_process().expect("read the environment"),
-        #[cfg(windows)]
-        &env,
-    )
-    .expect("spawn");
-    assert!(child.wait().expect("wait").success());
-}
-
-// A NON-elevated command must reach spawn_unelevated unchanged: the elevation branch
+// A NON-elevated command must reach the ordinary spawn unchanged: the elevation branch
 // is gated on `get_elevate()`, so a plain command never routes through it.
 #[skuld::test]
 fn non_elevated_spawn_skips_the_elevation_branch() {
@@ -706,8 +685,7 @@ fn elevated_pipe_is_rejected_deterministically_regardless_of_privilege() {
 }
 
 /// `spawn()` refuses an elevated `executable()` or `raw_executable()` itself, on the gate in
-/// `elevation_argv`, before any launch. The raw backend's routing (`routes_to_raw_backend`) relies
-/// on that: it asserts no elevated request reaches it. The argv[0] is extensionless, so with the
+/// `elevation_argv`, before any launch. The argv[0] is extensionless, so with the
 /// gate gone a later check refuses it as `InvalidInput`: still no launch, and the test fails on the
 /// error kind instead of raising a consent prompt.
 ///
@@ -731,67 +709,6 @@ fn an_elevated_executable_or_raw_executable_is_refused_by_spawn() {
             other => panic!("{setter}: expected Unsupported, got {:?}", other.map(|_| "a child")),
         }
     }
-}
-
-// ===== Windows backend routing =====
-
-/// The rule both Windows routers read, in both directions and for all four shapes.
-///
-/// `tests/windows_creation_flags.rs` names a backend in every test name; its `executable()` legs
-/// carry their own behavioural proof (the child's `argv[0]`), but its argv legs have none — an
-/// argv-only command would report the same `argv[0]` whichever backend spawned it. Their
-/// std-path claim rests on this rule, which is now one function rather than two copies.
-///
-/// The **high-descriptor-only** shape is the branch with no coverage anywhere today: every
-/// shipped Windows high-descriptor test also sets an explicit `executable()`, which
-/// short-circuits the rule before the fd term is ever evaluated.
-#[cfg(windows)]
-#[skuld::test]
-fn routes_to_raw_backend_answers_for_executables_and_high_descriptors() {
-    use crate::stdio::Stdio;
-
-    let mut argv_only = crate::test_child::command(Console::Hidden);
-    argv_only.args(["cmd", "/C", "exit 0"]);
-    assert!(
-        !super::routes_to_raw_backend(&argv_only),
-        "an argv-only command stays on the std path"
-    );
-
-    let mut exe_only = crate::test_child::command(Console::Hidden);
-    exe_only.executable("cmd").args(["cmd", "/C", "exit 0"]);
-    assert!(super::routes_to_raw_backend(&exe_only), "an executable() routes to raw");
-
-    // BOTH setters must route here. The rule asks only whether `get_executable()` is set, whatever
-    // the variant, so this holds today — the case exists to stop it being "tightened" to
-    // `Search` only. That would send `raw_executable()` down the std path, where std resolves a
-    // bare name itself, breaking the no-resolution contract at the one backend that honours it.
-    let mut raw_exe_only = crate::test_child::command(Console::Hidden);
-    raw_exe_only.raw_executable("cmd").args(["cmd", "/C", "exit 0"]);
-    assert!(
-        super::routes_to_raw_backend(&raw_exe_only),
-        "a raw_executable() routes to raw too"
-    );
-
-    let mut high_fd_only = crate::test_child::command(Console::Hidden);
-    high_fd_only.args(["cmd", "/C", "exit 0"]);
-    high_fd_only.fd(3, Stdio::pipe_out()).unwrap();
-    assert!(
-        super::routes_to_raw_backend(&high_fd_only),
-        "a descriptor >= 3 routes to raw even with no executable(): std cannot carry it, and the \
-         std path's fd >= 3 collection is unix-only, so it would be dropped in silence"
-    );
-
-    let mut both = crate::test_child::command(Console::Hidden);
-    both.executable("cmd").args(["cmd", "/C", "exit 0"]);
-    both.fd(3, Stdio::pipe_out()).unwrap();
-    assert!(super::routes_to_raw_backend(&both));
-
-    let mut close_fds_only = crate::test_child::command(Console::Hidden);
-    close_fds_only.args(["cmd", "/C", "exit 0"]).close_fds();
-    assert!(
-        super::routes_to_raw_backend(&close_fds_only),
-        "close_fds() routes to raw: std's CreateProcessW passes every inheritable handle"
-    );
 }
 
 /// A spawn whose identity check fails takes the leaf's placement verdict before it kills the child:
@@ -838,131 +755,6 @@ fn cgroup_sync_identity_failure_settles_the_leaf_verdict_before_the_kill(#[fixtu
         capture.entries()
     );
     teardown.assert_killed();
-}
-
-// ===== A refused spawn leaves our handle inheritance alone =====
-
-/// A refused spawn must not have mutated this process first. `clear_std_handle_inheritance` is a
-/// real, process-global, un-undone `SetHandleInformation` on our own std handles, so running it
-/// before the refusal would leave a disposition-less side effect behind.
-///
-/// The two legs differ by one bit and are one `#[skuld::test]` so their order is guaranteed; each
-/// test runs on its own thread, so the thread-local seam starts clean. The positive leg is what
-/// stops the negative one passing on a seam that was never wired.
-///
-/// The real handle flags are deliberately NOT measured instead: the mutation is process-global
-/// and permanent, so any earlier contained spawn in this binary would already have made that
-/// observation meaningless.
-#[cfg(windows)]
-#[skuld::test]
-fn a_refused_raw_spawn_does_not_clear_our_handle_inheritance() {
-    use crate::containment::windows::observe;
-
-    let mut refused = crate::test_child::command(Console::Hidden);
-    refused
-        .executable("cmd")
-        .args(["cmd", "/C", "exit 0"])
-        .contain()
-        .creation_flags(windows::Win32::System::Threading::CREATE_SUSPENDED.0);
-    observe::take_inheritance_cleared();
-    let err = expect_not_started(refused.spawn().expect_err("a reserved bit must be refused"));
-    assert!(matches!(err, Error::Unsupported { .. }), "got {err:?}");
-    assert!(
-        !observe::take_inheritance_cleared(),
-        "the refusal ran after the mutation it was supposed to precede"
-    );
-
-    // A refused stdio and a refused descriptor table: both are checked before the mutation too.
-    for (slot, target, what) in [
-        (3, crate::Stdio::inherit(), "inherit on fd 3 has no parent stream"),
-        (100_000, crate::Stdio::null(), "the descriptor table is too large"),
-    ] {
-        let mut refused = crate::test_child::command(Console::Hidden);
-        refused.executable("cmd").args(["cmd", "/C", "exit 0"]).contain();
-        refused.fd(slot, target).expect("configure the slot");
-        let err = expect_not_started(refused.spawn().expect_err(what));
-        assert!(matches!(err, Error::Unsupported { .. }), "{what}: got {err:?}");
-        assert!(
-            !observe::take_inheritance_cleared(),
-            "{what}: the refusal ran after the mutation it was supposed to precede"
-        );
-    }
-
-    let mut allowed = crate::test_child::command(Console::Hidden);
-    allowed.executable("cmd").args(["cmd", "/C", "exit 0"]).contain();
-    let child = allowed
-        .spawn()
-        .expect("the same command without the reserved bit spawns");
-    assert!(
-        observe::take_inheritance_cleared(),
-        "the seam must record a real call, else the negative leg above proves nothing"
-    );
-    child.wait().expect("reap");
-}
-
-/// An environment key with an embedded NUL is refused before the process-global handle mutation
-/// too. The seam's wiring is proven by the positive leg of the test above.
-#[cfg(windows)]
-#[skuld::test]
-fn a_raw_spawn_refusing_an_env_nul_does_not_clear_our_handle_inheritance() {
-    use crate::containment::windows::observe;
-
-    let mut refused = crate::test_child::command(Console::Hidden);
-    refused
-        .executable("cmd")
-        .args(["cmd", "/C", "exit 0"])
-        .contain()
-        .env("A\0B", "x");
-    observe::take_inheritance_cleared();
-    let err = expect_not_started(refused.spawn().expect_err("an embedded NUL must be refused"));
-    assert!(
-        matches!(err, Error::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput),
-        "got {err:?}"
-    );
-    assert!(
-        !observe::take_inheritance_cleared(),
-        "the refusal ran after the mutation it was supposed to precede"
-    );
-}
-
-/// The std-path counterpart of the test above. The std backend reaches the same process-global
-/// mutation through `containment::prepare`, which composes and validates the creation-flag word
-/// at its top — a separate ordering the raw backends' tests cannot see.
-///
-/// Argv-only and no `executable()`, asserted through `routes_to_raw_backend` so a future routing
-/// change cannot quietly turn this into a third raw-backend test.
-#[cfg(windows)]
-#[skuld::test]
-fn a_refused_std_spawn_does_not_clear_our_handle_inheritance() {
-    use crate::containment::windows::observe;
-
-    let mut refused = crate::test_child::command(Console::Hidden);
-    refused
-        .args(["cmd", "/C", "exit 0"])
-        .contain()
-        .creation_flags(windows::Win32::System::Threading::CREATE_SUSPENDED.0);
-    assert!(
-        !crate::child::spawn::routes_to_raw_backend(&refused),
-        "this leg is only a std-path proof while the command stays off the raw backend"
-    );
-    observe::take_inheritance_cleared();
-    let err = expect_not_started(refused.spawn().expect_err("a reserved bit must be refused"));
-    assert!(matches!(err, Error::Unsupported { .. }), "got {err:?}");
-    assert!(
-        !observe::take_inheritance_cleared(),
-        "the refusal ran after the mutation it was supposed to precede"
-    );
-
-    let mut allowed = crate::test_child::command(Console::Hidden);
-    allowed.args(["cmd", "/C", "exit 0"]).contain();
-    let child = allowed
-        .spawn()
-        .expect("the same command without the reserved bit spawns");
-    assert!(
-        observe::take_inheritance_cleared(),
-        "the seam must record a real call, else the negative leg above proves nothing"
-    );
-    child.wait().expect("reap");
 }
 
 // kill_on_drop(false) commits only with the spawn -----
@@ -1593,8 +1385,8 @@ fn spawn_pid_is_cleared_once_the_hook_has_run() {
 /// A bare program name no `PATH` holds.
 const MISSING_PROGRAM: &str = "cosca-no-such-program-142";
 
-/// A program that is nowhere fails the spawn before it could start: on Unix the search in the parent
-/// finds no file, and on Windows std's spawn fails.
+/// A program that is nowhere fails the spawn before it could start: the search in the parent finds no
+/// file.
 ///
 /// Mutant: that failure answers that the program may have started.
 #[skuld::test]
@@ -2153,7 +1945,7 @@ fn a_held_spawn_that_fails_for_another_cause_warns_of_its_refused_identity_check
 /// Every pipe a spawn makes is std's kind: the parent's end overlapped (no synchronous-I/O flag in
 /// the file object's mode), the child's synchronous. A `CreatePipe` end, the pipe this spawn made
 /// before, has the flag on both. The rows are the pipe in both directions, then the parent ends of
-/// real spawns: the std slots, a merge target, and fd >= 3 (the raw backend).
+/// real spawns: the std slots, a merge target, and fd >= 3.
 ///
 /// Mutant: the spawn makes its pipe with `std::io::pipe`.
 #[cfg(windows)]
@@ -2487,35 +2279,69 @@ fn only_a_console_device_handle_is_a_console_end() {
     }
 }
 
-/// A POSIX child's argv starts with the name `executable()` keeps, else with the program, and the
-/// arguments follow as given.
+/// The program is what `executable()` names, else word 0, and the child's argv is the caller's words, from
+/// `args` and from a `commandline()` alike.
 ///
-/// Mutant: `Invocation::argv` always starts with the program.
+/// Mutants: beside `executable()`, word 0 is dropped from the argv or taken as the program.
 #[cfg(unix)]
 #[skuld::test]
-fn a_posix_argv_starts_with_the_name_executable_keeps_else_the_program() {
+fn a_posix_argv_is_the_callers_words_whichever_names_the_program() {
     use std::ffi::OsStr;
 
-    let mut plain = Command::new();
-    plain.args(["name", "a", "b c"]);
-    let mut named = Command::new();
-    named.args(["name", "a", "b c"]).executable("/bin/sh");
-    for (cmd, program) in [(&plain, "name"), (&named, "/bin/sh")] {
-        let invocation = super::invocation(cmd).expect("an invocation");
+    let words = || {
+        let mut cmd = Command::new();
+        cmd.args(["./name", "a", "b c"]);
+        cmd
+    };
+    let line = || {
+        let mut cmd = Command::new();
+        cmd.commandline("./name a 'b c'");
+        cmd
+    };
+    for (what, make) in [("args", &words as &dyn Fn() -> Command), ("commandline", &line)] {
+        let plain = make();
+        let mut named = make();
+        named.executable("/bin/sh");
+        for (cmd, program) in [(&plain, "./name"), (&named, "/bin/sh")] {
+            let exec = super::Invocation::of(cmd)
+                .find(&crate::Env::new(), &crate::lookup::ErrorPolicy::STOP)
+                .expect("a located name is not looked up");
 
-        assert_eq!(invocation.program, OsStr::new(program));
-        assert_eq!(
-            invocation.argv(),
-            [OsStr::new("name"), OsStr::new("a"), OsStr::new("b c")]
-        );
+            assert_eq!(exec.program, OsStr::new(program), "{what}");
+            assert_eq!(exec.argv, ["./name", "a", "b c"].map(OsStr::new), "{what}");
+        }
     }
 }
 
-/// A pair no child can be given is the spawn's `InvalidInput`, before any child exists, on the
-/// routes whose program search reads no pair: `raw_executable` on Unix, and both Windows backends
-/// (the raw one searches the block it built, the std one leaves the search to std).
+/// A command that names no program says why. `executable()` names one for an empty argv only.
 ///
-/// Mutant: the spawn does not check its command's pairs before its backends split.
+/// Mutants: one answer for every input; `executable()` stands in for a missing or an empty line.
+#[cfg(unix)]
+#[skuld::test]
+fn a_posix_command_with_no_program_says_why() {
+    type Set = fn(&mut Command);
+    let rows: [(Set, &str); 5] = [
+        (|_| {}, "no program specified"),
+        (|c| _ = c.executable("/bin/true"), "no program specified"),
+        (|c| _ = c.args(Vec::<&str>::new()), "empty argv"),
+        (|c| _ = c.commandline(" "), "empty command line"),
+        (|c| _ = c.executable("/bin/true").commandline(" "), "empty command line"),
+    ];
+    for (row, (set, words)) in rows.into_iter().enumerate() {
+        let mut cmd = crate::test_child::command(Console::Hidden);
+        set(&mut cmd);
+        match cmd.spawn().map(drop) {
+            Err(crate::error::Error::Io(e)) => assert_eq!(e.to_string(), words, "row {row}"),
+            other => panic!("row {row}: {other:?}"),
+        }
+    }
+}
+
+/// A pair no child can be given is the spawn's `InvalidInput`, before any child exists, where no
+/// program search reads the pair: `raw_executable`, and on Windows any program, which is searched in the
+/// block the spawn built.
+///
+/// Mutant: the spawn does not check its command's pairs.
 #[skuld::test]
 fn a_spawn_refuses_a_pair_no_child_can_be_given() {
     let routes = || -> Vec<(&str, Command)> {
@@ -2527,13 +2353,11 @@ fn a_spawn_refuses_a_pair_no_child_can_be_given() {
         }
         #[cfg(windows)]
         {
-            let mut raw = crate::test_child::command(Console::Hidden);
-            raw.executable("cmd").args(["cmd", "/C", "exit 0"]);
-            assert!(super::routes_to_raw_backend(&raw));
-            let mut std = crate::test_child::command(Console::Hidden);
-            std.args(["cmd", "/C", "exit 0"]);
-            assert!(!super::routes_to_raw_backend(&std));
-            vec![("raw backend", raw), ("std backend", std)]
+            let mut executable = crate::test_child::command(Console::Hidden);
+            executable.executable("cmd").args(["cmd", "/C", "exit 0"]);
+            let mut argv = crate::test_child::command(Console::Hidden);
+            argv.args(["cmd", "/C", "exit 0"]);
+            vec![("executable()", executable), ("argv", argv)]
         }
     };
     for (key, value) in [("PATH=/x", "y"), ("", "y")] {

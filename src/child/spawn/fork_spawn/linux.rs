@@ -28,7 +28,7 @@
 //! The child's steps are [`InChild`]'s (stdio, directory, process group, then cosca's own). Neither side
 //! waits for the other: no step may wait on the parent.
 //!
-//! A searched bare name is found before the clone ([`Invocation::find`](crate::child::spawn::Invocation::find)),
+//! A searched bare name is found before the clone ([`Invocation::find`](crate::child::spawn::program::Invocation::find)),
 //! by cosca's own search over the child's environment ([`lookup::find`](crate::lookup::find)); one that is
 //! not found is an error with no child made. The child only `execve`s the path. The [`Program`] is made
 //! only from the [`Exec`](crate::child::spawn::program::Exec) that `Invocation::find` made.

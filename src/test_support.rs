@@ -136,10 +136,10 @@ pub(crate) fn settled(status: &mut crate::child::spawn::fork_exec::Status) -> cr
 /// `env`'s `PATH`.
 #[cfg(unix)]
 pub(crate) fn program(cmd: &crate::Command, env: &crate::Env) -> crate::child::spawn::program::Program {
-    use crate::child::spawn::{invocation, program::Program};
+    use crate::child::spawn::program::{Invocation, Program};
 
-    let exec = invocation(cmd)
-        .and_then(|invocation| invocation.find(env, cmd.get_on_lookup_error()))
+    let exec = Invocation::of(cmd)
+        .find(env, cmd.get_on_lookup_error())
         .expect("the program is found");
     Program::of(&exec, env)
 }

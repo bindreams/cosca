@@ -2427,7 +2427,7 @@ fn a_different_failure_code_stays_io_whatever_the_probe_says() {
 // caller's: it passes through whatever the word says.
 mod console_facts_tests {
     use crate::command::flags::flags_tests::{contained, uncontained, word};
-    use crate::command::flags::{FlagsRequest, SpawnBackend};
+    use crate::command::flags::FlagsRequest;
     use crate::containment::windows::ConsoleFacts;
     use windows::Win32::System::Threading::{CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, DETACHED_PROCESS};
 
@@ -2437,12 +2437,12 @@ mod console_facts_tests {
             process_group: Some(true),
             ..Default::default()
         };
-        word(&uncontained(), group, false, SpawnBackend::Std)
+        word(&uncontained(), group, false)
     }
 
     /// The word of a contained root: the group bit and the suspend.
     fn root_flags() -> u32 {
-        word(&contained(), FlagsRequest::default(), true, SpawnBackend::Std)
+        word(&contained(), FlagsRequest::default(), true)
     }
 
     fn facts(word: u32) -> (bool, bool) {

@@ -58,8 +58,6 @@ async fn contained_child_ignoring_the_signal(contain: impl FnOnce(&mut crate::to
     #[cfg(windows)]
     {
         cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
-        // `executable` routes the spawn to the raw `CreateProcessW` backend, whose untaken piped stdin this covers.
-        cmd.executable(crate::test_child::BLOCKER_ARGV[0]);
         cmd.stdout(crate::Stdio::null()).expect("null stdout");
     }
     contain(&mut cmd);
