@@ -464,7 +464,7 @@ fn pid1_uid() -> u32 {
 
 /// A member whose `pidfd_open` is refused or fails (`EMFILE`) is unassessable and nothing is sent to
 /// it, by its pid or any route: without a pidfd nothing proves that its pid still names the listed
-/// member, and the identity is told through a pidfd on every kernel. The warn names the failure.
+/// member, and the identity is told through a pidfd on every kernel. The log names the failure.
 ///
 /// Mutants: the stated errno is ignored; a failed open falls back to `kill(2)` by number (the
 /// member then dies, and its resend is in the log).
@@ -504,7 +504,7 @@ fn a_member_whose_pidfd_cannot_be_opened_is_unassessable_and_nothing_is_sent() {
         assert!(capture.group_steps().is_empty(), "{errno}: nothing was sent by number");
         let lines = crate::log_capture::records_since_on_current_thread(mark, "could not be opened by identity");
         assert_eq!(lines.len(), 1, "{errno}: {lines:?}");
-        assert_eq!(lines[0].0, log::Level::Warn);
+        assert_eq!(lines[0].0, log::Level::Debug, "the kill's error has it");
         assert!(lines[0].1.contains(text), "{errno}: {lines:?}");
     }
 }
@@ -925,7 +925,7 @@ fn a_member_whose_pid_is_taken_during_the_second_looks_stat_read_is_no_survivor(
 }
 
 /// A pass lists the group through the kernel it is given, and a member's identity is made by
-/// opening its pidfd: where that kernel fails the open, the member is unassessed, and nothing
+/// opening its pidfd: where that kernel fails the open, the kill's record has the member as not assessed, and nothing
 /// is sent. Mutant: "`converge` hands `HostKernel` to the listing": the open succeeds and the kill
 /// goes through the pidfd.
 #[cfg(target_os = "linux")]
@@ -939,22 +939,15 @@ fn converge_sigkill_lists_through_its_kernel_and_sends_nothing_when_a_pidfd_cann
 
     let kernel = FakeKernel::over(&HostKernel).on_pidfd_open(pid, Err(rustix::io::Errno::MFILE));
     let capture = Capture::start();
-    let state = super::converge(
-        &kernel,
-        pid as i32,
-        Signal::SIGKILL,
-        TO_THE_GROUP,
-        Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
-        &mut crate::containment::unix::KillReach::default(),
-    );
+    let (state, killed) = sigkill_pass(&kernel, pid);
     let sent = (capture.group_steps(), capture.entries());
     drop(capture);
 
+    assert!(matches!(state, Ok(GroupState::Cleared)), "the record has it: {state:?}");
     assert!(
-        matches!(&state, Ok(GroupState::Unassessed { members }) if members.len() == 1
-            && members[0].0 == pid
-            && first_os_code(&members[0].1) == Some(libc::EMFILE)),
-        "got {state:?}"
+        matches!(killed.outcomes.as_slice(), [(name, Some(super::MemberOutcome::NotAssessed(why)))]
+            if name.pid() == pid && first_os_code(why) == Some(libc::EMFILE)),
+        "got {killed:?}"
     );
     assert!(sent.0.is_empty() && sent.1.is_empty(), "nothing was sent: {sent:?}");
 }
@@ -964,7 +957,7 @@ fn converge_sigkill_lists_through_its_kernel_and_sends_nothing_when_a_pidfd_cann
 /// survivor: the group is `Cleared`, and the member is one the kill's wait goes on to wait for.
 /// `P_LEXIT` is never cleared, so every flavor-13 read of the member, the listing's too, shows the exit.
 ///
-/// Mutant: the `EPERM` is surfaced raw, so the member is a confirmed survivor and the group `Refused`.
+/// Mutant: the `EPERM` is surfaced raw, so the member is a confirmed survivor.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn converge_clears_a_member_whose_exit_began_when_the_resend_was_refused() {
@@ -990,7 +983,7 @@ fn converge_clears_a_member_whose_exit_began_when_the_resend_was_refused() {
     assert_eq!(killed.members().iter().map(|id| id.pid()).collect::<Vec<_>>(), [pid]);
 }
 
-/// The same refusal from a member whose exit has not begun is a live refuser: the group is `Refused`,
+/// The same refusal from a member whose exit has not begun is a live refuser: the kill's record has the refusal,
 /// after a read of the member's record that found the exit not begun.
 ///
 /// Mutants: any `EPERM` from the resend is read as an exit; the `EPERM` is surfaced without the read.
@@ -1015,11 +1008,11 @@ fn converge_refuses_a_member_whose_resend_was_refused_with_no_exit_begun() {
     );
     drop(refused);
 
+    assert!(matches!(state, Ok(GroupState::Cleared)), "the record has it: {state:?}");
     assert!(
-        matches!(&state, Ok(GroupState::Refused { refused, .. }) if refused.len() == 1 && refused[0].0 == pid),
-        "got {state:?}"
+        matches!(killed.outcomes.as_slice(), [(name, Some(super::MemberOutcome::Refused(_)))] if name.pid() == pid),
+        "got {killed:?}"
     );
-    assert!(killed.members().is_empty(), "nothing was delivered: {killed:?}");
     // The listing's read, the read after the refused resend, and the survivor's recheck: its group read and its
     // liveness read.
     assert_eq!(
@@ -1029,7 +1022,7 @@ fn converge_refuses_a_member_whose_resend_was_refused_with_no_exit_begun() {
     );
 }
 
-/// A member that is a live non-leader thread is `Unknown`, with a warn naming that cause, and is
+/// A member that is a live non-leader thread is `Unknown`, with a debug record naming that cause, and is
 /// never signalled by its number (a `kill` on a tid signals its whole thread group).
 #[cfg(target_os = "linux")]
 #[skuld::test]
@@ -1067,7 +1060,7 @@ fn a_live_non_leader_thread_member_is_unknown_and_never_falls_back_to_kill() {
     );
     assert_eq!(
         crate::log_capture::levels_since(mark, &format!("pid {tid} is a live thread, not a thread-group leader")),
-        vec![log::Level::Warn]
+        vec![log::Level::Debug]
     );
     _ = stop_tx.send(());
     worker.join().unwrap();
@@ -1178,7 +1171,7 @@ fn a_probes_answer_is_the_members_outcome() {
 }
 
 /// Passes of one kill over one member: it is sent one `SIGKILL` in the whole kill, whatever the first send answered,
-/// each later pass answers what the kill knows of it, and an exit seen later ends it. The wait is for a member whose
+/// the kill's record keeps it over each later pass, and an exit seen later ends it. The wait is for a member whose
 /// kill was delivered, once.
 ///
 /// Mutants: a later pass sends to a member that refused, to one whose send failed, or to one that was reached; a refusal
@@ -1187,62 +1180,57 @@ fn a_probes_answer_is_the_members_outcome() {
 fn a_member_is_sent_one_kill_in_all_the_passes_of_a_kill() {
     use super::MemberOutcome;
 
-    let state_said = |state: &Result<GroupState, _>| match state {
-        Ok(GroupState::Refused { .. }) => "refused",
-        Ok(GroupState::Unassessed { .. }) => "unassessed",
-        Ok(GroupState::Cleared) => "cleared",
-        _ => "another answer",
+    let entry = |killed: &crate::containment::unix::KillReach| match killed.outcomes.as_slice() {
+        [(_, Some(MemberOutcome::Refused(_)))] => "refused",
+        [(_, Some(MemberOutcome::NotAssessed(_)))] => "not assessed",
+        [(_, Some(MemberOutcome::Delivered))] => "delivered",
+        [(_, Some(MemberOutcome::Ended))] => "ended",
+        _ => "another record",
     };
-    for (answer, said) in [
-        (Some(libc::EPERM), "refused"),
-        (Some(libc::EIO), "unassessed"),
-        (None, "cleared"),
+    for (answer, found, after_exit) in [
+        (Some(libc::EPERM), "refused", "ended"),
+        (Some(libc::EIO), "not assessed", "ended"),
+        (None, "delivered", "delivered"),
     ] {
         let mut child = StdChild::spawn(&mut member_command(0));
         await_member_ready(&mut child);
         let pid = child.id();
         let id = ProcessId::of(pid).found().expect("the live member resolves");
         let mut killed = crate::containment::unix::KillReach::default();
-        let pass = |answer: Option<i32>, killed: &mut _| {
+        let mut pass = |answer: Option<i32>| {
             let _answering = answer.map(crate::signal::seams::fail_kills_with);
-            super::converge(
+            let state = super::converge(
                 &HostKernel,
                 pid as i32,
                 Signal::SIGKILL,
                 TO_THE_GROUP,
                 Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
-                killed,
-            )
+                &mut killed,
+            );
+            assert!(matches!(state, Ok(GroupState::Cleared)), "the record has it: {state:?}");
+            entry(&killed)
         };
         let sends = crate::send_log::Capture::start();
 
-        let first = pass(answer, &mut killed);
+        assert_eq!(pass(answer), found);
         // Its send would now be taken.
-        let second = pass(None, &mut killed);
-        assert_eq!([state_said(&first), state_said(&second)], [said; 2]);
+        assert_eq!(pass(None), found, "a later pass");
         child.kill().expect("end the member");
         await_zombie(pid);
-        let after_exit = pass(None, &mut killed);
+        assert_eq!(pass(None), after_exit, "after its exit");
 
-        assert_eq!(state_said(&after_exit), "cleared", "{answer:?}");
         assert_eq!(sends.killed_pids(), [pid], "{answer:?}");
         let waited: &[_] = if answer.is_none() { &[id.into()] } else { &[] };
         assert_eq!(killed.members(), waited, "{answer:?}");
-        assert!(
-            matches!(
-                (answer, killed.outcomes.as_slice()),
-                (None, [(_, Some(MemberOutcome::Delivered))]) | (Some(_), [(_, Some(MemberOutcome::Ended))])
-            ),
-            "{answer:?}: {killed:?}"
-        );
     }
 }
 
-/// A member whose send was not made, since the root's check failed right before it, is unassessed with that cause, and
-/// a later pass of the same kill whose check holds sends it its one kill.
+/// A member whose send was not made, since the root's check failed right before it, is recorded as not tried, and
+/// a later pass of the same kill whose check holds sends it its one kill. The kill's error has the cause, so its log is
+/// no warn.
 ///
 /// Mutants: a failed check is recorded as a send that was tried (the later pass sends nothing); it is recorded as a kill
-/// delivered.
+/// delivered; the failed check is warned of.
 #[skuld::test]
 fn a_member_not_tried_is_sent_its_kill_by_a_later_pass() {
     use super::MemberOutcome;
@@ -1256,8 +1244,14 @@ fn a_member_not_tried_is_sent_its_kill_by_a_later_pass() {
     let reaped = StatedRoot::with_state(pid, || RootState::Reaped);
     let mut killed = crate::containment::unix::KillReach::default();
     let sends = crate::send_log::Capture::start();
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
 
     let not_made = super::resend_sigkill(&HostKernel, id, Some(&reaped));
+    assert_eq!(
+        crate::log_capture::levels_since(mark, &format!("so pid {pid} is not resent SIGKILL")),
+        [log::Level::Debug]
+    );
     assert!(matches!(not_made, Some(MemberOutcome::NotTried(_))), "{not_made:?}");
     killed.send_to(id.into(), || false, || not_made);
     assert_eq!(sends.entries(), []);

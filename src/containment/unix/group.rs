@@ -229,23 +229,32 @@ pub(super) fn send_once(
     send: impl FnOnce() -> Option<MemberOutcome>,
 ) -> Option<MemberOutcome> {
     use MemberOutcome::{Delivered, Ended, NotAssessed, NotTried, Refused};
-    let found = match entry {
-        None | Some(NotTried(_)) => send()?,
-        Some(settled @ (Delivered | Ended)) => return Some(settled.clone()),
-        Some(failed @ (Refused(_) | NotAssessed(_))) => {
-            if !exited() {
-                return Some(failed.clone());
-            }
-            Ended
-        }
-    };
-    if let Some(Refused(cause) | NotAssessed(cause) | NotTried(cause)) = entry.replace(found.clone()) {
+    match entry {
+        None | Some(NotTried(_)) => replace(entry, pid, send()?),
+        Some(Delivered | Ended) => {}
+        Some(Refused(_) | NotAssessed(_)) => settle_exit(entry, pid, exited),
+    }
+    entry.clone()
+}
+
+/// Makes `entry`, of the process `pid`, [`Ended`](MemberOutcome::Ended) if it is a failure and `exited` says that the
+/// process has exited. Any other entry is not looked at.
+pub(super) fn settle_exit(entry: &mut Option<MemberOutcome>, pid: RawPid, exited: impl FnOnce() -> bool) {
+    use MemberOutcome::{Ended, NotAssessed, NotTried, Refused};
+    if matches!(entry, Some(Refused(_) | NotAssessed(_) | NotTried(_))) && exited() {
+        replace(entry, pid, Ended);
+    }
+}
+
+/// Puts `found` in `entry`, of the process `pid`. A failure it replaces is in no error, so it is logged.
+fn replace(entry: &mut Option<MemberOutcome>, pid: RawPid, found: MemberOutcome) {
+    use MemberOutcome::{NotAssessed, NotTried, Refused};
+    if let Some(Refused(cause) | NotAssessed(cause) | NotTried(cause)) = entry.replace(found) {
         log::debug!(
             "containment::unix::group: what the kill found of pid {pid} replaces an earlier failure: {report}",
             report = crate::error::Report(&*cause)
         );
     }
-    Some(found)
 }
 
 /// One pass over the group `pgid`, after its send of `signal`.
@@ -482,7 +491,10 @@ fn root_check_before_send(
             Err(None)
         }
         Err(why) => {
-            log::warn!(
+            // A `SIGKILL`'s failure is in the kill's error.
+            let level = signal.map_or(log::Level::Warn, |_| log::Level::Debug);
+            log::log!(
+                level,
                 "containment::unix::group: {why}, so pid {pid} is not {send}; it is unassessable",
                 why = crate::error::Report(&why)
             );
@@ -530,7 +542,7 @@ fn resend_sigkill(kernel: &dyn Kernel, id: ProcessId, root: Option<&dyn Root>) -
         Ok(None) => Some(MemberOutcome::Ended),
         Ok(Some(os)) => resend_through(&*os, id.pid(), root),
         Err(e @ Error::NotThreadGroupLeader { .. }) => {
-            log::warn!(
+            log::debug!(
                 "containment::unix::group: pid {} is a live thread, not a thread-group leader, so it \
                  is not signalled: {report}",
                 id.pid(),
@@ -541,7 +553,7 @@ fn resend_sigkill(kernel: &dyn Kernel, id: ProcessId, root: Option<&dyn Root>) -
         // `Error::Unassessable`, or a variant added later: a statement about the PID itself, which
         // no kill(2) fallback resolves. Conservative, not a guess.
         Err(e) => {
-            log::warn!(
+            log::debug!(
                 "containment::unix::group: pid {} could not be opened by identity: {report}",
                 id.pid(),
                 report = crate::error::Report(&e)
@@ -714,7 +726,9 @@ fn reconfirm_refusal(
 /// A [`numbered`](Listing::numbered) member is reached after the others, by its number ([`os::reach_numbered`]).
 ///
 /// A `SIGKILL` pass sends by the kill's record `killed` ([`KillReach`](super::KillReach)): a listed member that an
-/// earlier pass settled is sent nothing, and the verdict has what that pass found of it.
+/// earlier pass settled is sent nothing. What the pass finds of a listed member goes to that record, whose kill makes one
+/// error of all its passes ([`KillReach::tree_kill`](super::KillReach::tree_kill)). So its verdict has only what has no
+/// entry there: a numbered member not reached, and a pid whose read failed.
 ///
 /// **The root** is judged by its own handle. For a `SIGKILL` it is passed
 /// over here: [`settle_root`] reads its group and resends to it. The window above covers it too: a root that moves
@@ -765,21 +779,14 @@ pub(crate) fn converge(
     }
     let pass = pass(listing_pgid);
     for member in listed {
-        outcomes.push((member.id.pid(), reach(&pass, member, killed)));
-    }
-    outcomes.extend(os::reach_numbered(&pass, numbered, killed));
-    let mut refused = Vec::new();
-    let mut unassessable: Vec<_> = unreadable.into_iter().map(|(pid, why)| (pid, Arc::new(why))).collect();
-    for (pid, outcome) in outcomes {
-        match outcome {
-            None | Some(MemberOutcome::Delivered | MemberOutcome::Ended) => {}
-            Some(MemberOutcome::Refused(cause)) => refused.push((pid, cause)),
-            Some(MemberOutcome::NotAssessed(cause) | MemberOutcome::NotTried(cause)) => {
-                unassessable.push((pid, cause));
-            }
+        let found = reach(&pass, member, killed);
+        if signal != Signal::SIGKILL {
+            outcomes.push((member.id.pid(), found));
         }
     }
-    let state = decide(refused, unassessable);
+    outcomes.extend(os::reach_numbered(&pass, numbered, killed));
+    let unreadable = unreadable.into_iter().map(|(pid, why)| (pid, Arc::new(why))).collect();
+    let state = verdict(outcomes, unreadable);
     if let (true, GroupState::Cleared, Some(root)) = (none_listed, &state, root) {
         if delivery.reach != super::Reach::Group {
             return Ok(os::unlisted_refuser(kernel, pgid, root).unwrap_or(state));
@@ -812,6 +819,25 @@ fn never_resent() -> MemberOutcome {
     })
 }
 
+/// The verdict over `outcomes`, what was found of each process, and `unassessable`, others that could not be assessed
+/// ([`decide`]).
+pub(super) fn verdict(
+    outcomes: impl IntoIterator<Item = (RawPid, Option<MemberOutcome>)>,
+    mut unassessable: Vec<(RawPid, Arc<Error>)>,
+) -> GroupState {
+    let mut refused = Vec::new();
+    for (pid, outcome) in outcomes {
+        match outcome {
+            None | Some(MemberOutcome::Delivered | MemberOutcome::Ended) => {}
+            Some(MemberOutcome::Refused(cause)) => refused.push((pid, cause)),
+            Some(MemberOutcome::NotAssessed(cause) | MemberOutcome::NotTried(cause)) => {
+                unassessable.push((pid, cause));
+            }
+        }
+    }
+    decide(refused, unassessable)
+}
+
 /// Turn an accumulated pass into one verdict. Pure — a unit test drives all three shapes
 /// without a real listing. A known refusal always wins over unresolved members elsewhere in
 /// the same group (`Refused` is strictly more informative than a bare `Unlistable`), but the
@@ -830,7 +856,8 @@ fn decide(refused: Vec<(RawPid, Arc<Error>)>, unassessable: Vec<(RawPid, Arc<Err
 
 /// The friendly wrapper `unix.rs` calls: list `pgid`, converge on delivering `signal`, settle the
 /// root of a `SIGKILL` into `killed` ([`settle_root`]), and turn a listing failure into
-/// the same `Unlistable` shape a per-member `Unknown` produces. The verdict says nothing of that root.
+/// the same `Unlistable` shape a per-member `Unknown` produces. The verdict of a `SIGKILL` says nothing of the root, nor
+/// of any other process that `killed` has an entry for.
 ///
 /// `pgid <= 0` is a `debug_assert!`, not a runtime guard, here: it documents this module's own
 /// contract (never called with an unaddressable group id) rather than pretending to be a

@@ -73,8 +73,11 @@ fn pass_after(
         &mut killed,
     );
     assert!(killed.members().is_empty(), "the root is no member: {killed:?}");
-    let ran = answer_of(state, pgid, Signal::SIGKILL, Reach::Group).map_err(Unkilled::from);
-    let (report, wait) = killed.tree_kill(TreeKillOutcome::Ran(ran), kernel).split();
+    let tree = format!("process group {pgid}");
+    let ran = answer_of(state, &tree, Signal::SIGKILL, Reach::Group).map_err(Unkilled::from);
+    let (report, wait) = killed
+        .tree_kill(TreeKillOutcome::Ran(ran), &tree, Some(root), kernel)
+        .split();
     let TreeKillOutcome::Ran(answer) = report.outcome else {
         panic!("the kill ran: {report:?}");
     };

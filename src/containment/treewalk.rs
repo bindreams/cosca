@@ -320,8 +320,8 @@ impl KillOutcome {
     }
 }
 
-/// Warn that `signal` did not go out to `id`, which may be running, for the cause `why`: for the fd marker's sweep,
-/// whose error does not name it.
+/// Warn that the cooperative `signal` did not go out to `id`, which may be running, for the cause `why`: for the fd
+/// marker's sweep, whose error does not name it.
 #[cfg(target_os = "macos")]
 pub(crate) fn warn_not_sent(id: ProcessId, signal: Sig, why: &Error) {
     log::warn!(

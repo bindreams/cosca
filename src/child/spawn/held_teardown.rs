@@ -171,9 +171,7 @@ pub(crate) fn tear_down_after_failed_windows_attach(
         let disposition = Disposition::HandBack;
         let outcome = match job_end {
             JobEnd::NoJob => return tear_down_failed_spawn(child, id, disposition, policy, why),
-            JobEnd::Killed => child
-                .begin_reap_after_tree_kill(id, child.teardown_subject(), disposition, policy.teardown_warn_after)
-                .settle(&child),
+            JobEnd::Killed => return reap_after_tree_kill(child, id, disposition, policy, why),
             JobEnd::Closed => TeardownOutcome::ended_by_job_close(child.pid()),
         };
         let torn = HandleTeardown::new(outcome, Expect::of(&child));
@@ -197,6 +195,23 @@ pub(crate) fn tear_down_failed_spawn(
         need: KillNeed::ThenRoot,
     };
     let outcome = child.tear_down(id, kill, policy.teardown_warn_after);
+    let torn = HandleTeardown::new(outcome, Expect::of(&child));
+    returned_torn(child, id, torn, disposition, policy.unreaped_drop, why)
+}
+
+/// Reaps `child`, which a failed spawn holds and the kill of its tree reached: it is sent nothing more. The rest is as
+/// for [`tear_down_failed_spawn`].
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn reap_after_tree_kill(
+    child: OwnedChild,
+    id: Option<ProcessId>,
+    disposition: Disposition,
+    policy: SpawnPolicy,
+    why: &mut Diagnosis,
+) -> Torn {
+    let outcome = child
+        .begin_reap_after_tree_kill(id, child.teardown_subject(), disposition, policy.teardown_warn_after)
+        .settle(&child);
     let torn = HandleTeardown::new(outcome, Expect::of(&child));
     returned_torn(child, id, torn, disposition, policy.unreaped_drop, why)
 }

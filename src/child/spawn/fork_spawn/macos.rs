@@ -29,7 +29,7 @@ use crate::child::owned::teardown::Disposition;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::failure::failed_after_steps;
 use crate::child::spawn::fork_exec::{CloneOptions, Handlers, MoveFailure, Progress, Reporter, SpawnError, Spawned};
-use crate::child::spawn::held_teardown::{tear_down_held, HeldTeardown};
+use crate::child::spawn::held_teardown::{reap_after_tree_kill, tear_down_held, HeldTeardown};
 use crate::child::spawn::in_child::{InChild, Step};
 use crate::child::spawn::moved_channel::{
     await_move, gate_pair, send_part, ArmedEdge, ExecWait, Execed, GateReader, MoveFailed, MoveOutcome,
@@ -339,7 +339,8 @@ pub(in crate::child::spawn) fn keep_or_tear_down(
 
 /// The failed spawn, for `cause`, of the child `pid`, in `owned`, whose unique id is `unique` and whose program
 /// may have started: its tree, if it has one that can be named ([`Prepared::tree_to_kill`]), is killed, the
-/// child is ended through its box, and then the killed are waited for ([`sweep_tree`]). What failed of the
+/// child is ended through its box, or only reaped if that kill reached it, and then the killed are waited for
+/// ([`sweep_tree`]). What failed of the
 /// sweep is in the failure's `cleanup`, before what failed of the child's teardown. `why` leads its `detail`.
 ///
 /// A walk from a root that is gone kills nothing, as its descendants were reparented: that is its failure.
@@ -362,22 +363,26 @@ fn swept_and_torn_down(
         note_group_left_running(prepared.group_is_containment().then_some(pid), why);
         prepared.tree_to_kill(pid, unique)
     };
-    let end = || {
+    let end = |reached| {
+        let disposition = Disposition::HandBack;
+        if reached {
+            return reap_after_tree_kill(owned, None, disposition, policy, why);
+        }
         let how = HeldTeardown {
             id: None,
             reach: FrontReach::none(),
-            disposition: Disposition::HandBack,
+            disposition,
             policy,
         };
         tear_down_held(owned, how, why)
     };
     let Some(tree) = tree else {
-        return failed_after_steps(cause, None, end());
+        return failed_after_steps(cause, None, end(false));
     };
     let TreeSweep {
         answer,
         waited,
-        among: _,
+        reached: _,
         between: torn_down,
     } = sweep_tree(&tree, pid, policy, end);
     let swept = [answer.err(), waited.err()].into_iter().flatten().map(Arc::new);
