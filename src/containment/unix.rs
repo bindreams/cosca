@@ -180,6 +180,8 @@ pub(crate) fn set_session(steps: &mut crate::child::spawn::in_child::InChild) {
 /// A process that the kill did not reach, for whatever cause, ran on until it exited, and may have forked. So a failure
 /// that has an entry becomes [`MemberOutcome::Ended`] only where the tree is listed again after the exit was seen: in the
 /// passes of a marker's sweep ([`settle_exits`](Self::settle_exits)). A plain group is listed once, and its entries stand.
+/// A member found dead when its own `SIGKILL` was due leaves no failure: what it forked since the listing is the limit
+/// that [`kill_group`] states.
 #[derive(Debug, Default)]
 pub(crate) struct KillReach {
     /// What the group's own `SIGKILL` reached. `None`: it was not made.
