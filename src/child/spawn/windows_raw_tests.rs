@@ -452,9 +452,10 @@ fn spawn_refusal(what: &str, cmd: &mut Command) -> Error {
 }
 
 /// Every spelling `CreateProcessW` starts cmd.exe on (measured) is refused, however the caller names
-/// the program.
+/// the program. One that ends in a `.` or `..` component is refused as a name of no file, before the gate.
 ///
-/// Mutants: the gate lets one of the spellings through; `raw_executable()` is not gated.
+/// Mutants: the gate lets one of the spellings through; `raw_executable()` is not gated;
+/// `refuse_nameless` lets a final `.` through.
 #[skuld::test]
 fn every_name_that_starts_cmd_is_refused_on_every_route() {
     let dir = batch_dir();
@@ -466,6 +467,17 @@ fn every_name_that_starts_cmd_is_refused_on_every_route() {
                 let what = format!("{via} {token:?}");
                 let refused = spawn_refusal(&what, &mut c);
                 assert!(matches!(refused, Error::Unsupported { .. }), "{what}: {refused:?}");
+            }
+        }
+    }
+    // Win32 completes these to `x.bat`, and their last component does not say so.
+    for name in [r"x.bat\.", r"x.bat\y\.."] {
+        for prefix in ["", r"\\.\"] {
+            let token = OsString::from(format!(r"{prefix}{dir}\{name}"));
+            for (via, mut c) in commands_with_token(&token) {
+                let what = format!("{via} {token:?}");
+                let refused = spawn_refusal(&what, &mut c);
+                expect_io(&refused, std::io::ErrorKind::InvalidInput, &what);
             }
         }
     }

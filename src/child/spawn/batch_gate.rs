@@ -14,7 +14,15 @@ use crate::error::Error;
 /// cmd.exe on a path that, once Win32 has trimmed it, ends in either, in any case, plain or verbatim
 /// (`\\?\`). That includes a stream (`y.exe:payload.bat`). It fails, starting nothing, on every other
 /// name of a script: `x.bat:s`, `x.bat:`, `x.bat::$DATA`, `x.bat:y.exe`.
+///
+/// `file` must not end in a `.` or `..` component: `x.bat\.` and `x.bat\y\..` start cmd.exe too (measured),
+/// and their ending does not say so. The lookup and the completion of a `raw_executable()` path refuse
+/// such a name before this gate.
 pub(crate) fn reject_batch_path(file: &Path) -> Result<(), Error> {
+    debug_assert!(
+        !matches!(file.to_string_lossy().rsplit(['\\', '/']).next(), Some("." | "..")),
+        "{file:?} ends in a `.` or `..` component, which the batch gate cannot judge"
+    );
     if is_batch_name(&file.to_string_lossy()) {
         return Err(batch_refusal(file));
     }
