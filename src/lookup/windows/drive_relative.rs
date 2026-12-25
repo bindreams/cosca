@@ -48,7 +48,7 @@ pub(super) fn drive_base<'a, 'n>(
     debug_assert!(name.is_drive_relative(), "{name:?} is not drive-relative");
     let (drive, rest) = name.split_drive().expect("a drive-relative path has a drive");
     let drive = &drive.to_os_string();
-    if drive_of(cwd).is_some_and(|d| same_name(&d, drive)) {
+    if on_drive_of(name, cwd) {
         return Ok((DriveBase::Cwd(cwd), rest));
     }
     let base = match drive_dir(drive)? {
@@ -66,6 +66,12 @@ pub(super) fn drive_base<'a, 'n>(
         }
     };
     Ok((DriveBase::Drive(PathBuf::from(base)), rest))
+}
+
+/// Whether `name`, a drive-relative path, is on the drive of `cwd`, and so completed onto `cwd`.
+pub(super) fn on_drive_of(name: &windows::Path, cwd: &Path) -> bool {
+    let drive = name.split_drive().map(|(drive, _)| drive.to_os_string());
+    drive.is_some_and(|drive| drive_of(cwd).is_some_and(|d| same_name(&d, &drive)))
 }
 
 /// The drive (`C:`) the directory `dir` is on. A verbatim one is on none: Win32 completes `C:x` in drive

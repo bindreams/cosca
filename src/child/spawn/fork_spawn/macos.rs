@@ -24,10 +24,12 @@ use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::sync::Arc;
 
-use super::{clone_child, died_before_exec, failed, may_have_started, not_started, tear_down_started, KIND_STEP};
-use crate::child::owned::teardown::Reach;
+use super::{clone_child, died_before_exec, failed, not_started, KIND_STEP};
+use crate::child::owned::teardown::Disposition;
 use crate::child::owned::OwnedChild;
+use crate::child::spawn::failure::failed_after_steps;
 use crate::child::spawn::fork_exec::{CloneOptions, Handlers, MoveFailure, Progress, Reporter, SpawnError, Spawned};
+use crate::child::spawn::held_teardown::{tear_down_held, HeldTeardown};
 use crate::child::spawn::in_child::{InChild, Step};
 use crate::child::spawn::moved_channel::{
     await_move, gate_pair, send_part, ArmedEdge, ExecWait, Execed, GateReader, MoveFailed, MoveOutcome,
@@ -36,8 +38,9 @@ use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
 use crate::child::spawn::{
     identity_check_error, kept_without_identity, leave_child_without_id, note_group_left_running, sweep_tree,
-    Diagnosis, IdentityCheckError, SpawnFailure, SpawnLockGuard, TreeSweep, Unidentified,
+    Diagnosis, NotStartedCause, SpawnFailure, SpawnLockGuard, TreeSweep, Unidentified,
 };
+use crate::containment::mechanism::FrontReach;
 use crate::containment::Prepared;
 use crate::elevation::front::TrackedKind;
 use crate::elevation::ElevationReport;
@@ -266,7 +269,17 @@ pub(in crate::child::spawn) fn start_via(
                 let owned = adopt(armed, unique, elevation);
                 return Err(not_started(owned, cause, policy));
             }
-            return Err(leave_child_without_id(pid, cause, Unidentified::NeverStarted, policy));
+            // So the cause loses no mark of a failed exec as it becomes an `Error`.
+            debug_assert!(
+                !matches!(cause, NotStartedCause::Exec(_)),
+                "a child that never sent its id did not reach its exec: the send is its first step"
+            );
+            return Err(leave_child_without_id(
+                pid,
+                cause.into(),
+                Unidentified::NeverStarted,
+                policy,
+            ));
         }
         (MoveOutcome::Failed(why), unique) => (
             why.error(),
@@ -297,7 +310,7 @@ fn adopt(armed: ArmedChild<SpawnKernel>, unique: u64, elevation: Option<Elevatio
 /// unless its containment needs the identity. That child, and one another party reaped, is torn down
 /// ([`swept_and_torn_down`]).
 ///
-/// `unique` is the id the child reported. `reach` is `None` and `held` is false: macOS has
+/// `unique` is the id the child reported. `reach` is empty and `held` is false: macOS has
 /// no cgroup leaf, and no start that holds its child.
 #[allow(
     clippy::too_many_arguments,
@@ -309,27 +322,25 @@ pub(in crate::child::spawn) fn keep_or_tear_down(
     unique: u64,
     prepared: Prepared,
     check: (Resolved<ProcessId>, UnknownCause),
-    reach: Option<&dyn Reach>,
+    reach: FrontReach,
     held: bool,
     policy: SpawnPolicy,
     why: &mut Diagnosis,
-) -> Result<(OwnedChild, Prepared, Error), SpawnFailure> {
-    debug_assert!(reach.is_none() && !held, "a macOS child has no leaf and is not held");
+) -> Result<(OwnedChild, Prepared, FrontReach, Error), SpawnFailure> {
+    debug_assert!(!held, "a macOS child is not held");
     let (outcome, cause) = check;
     if matches!(outcome, Resolved::Unknown) && !prepared.tree_name().needs_identity() {
-        return Ok((owned, prepared, kept_without_identity(pid, cause, why)));
+        return Ok((owned, prepared, reach, kept_without_identity(pid, cause, why)));
     }
     // Reaped by another party, or refused an identity the containment needs.
-    let (IdentityCheckError::OfCheck(error) | IdentityCheckError::OfRead(error)) =
-        identity_check_error(outcome, cause, why);
+    let error = identity_check_error(outcome, cause, why);
     Err(swept_and_torn_down(owned, pid, unique, error, prepared, policy, why))
 }
 
 /// The failed spawn, for `cause`, of the child `pid`, in `owned`, whose unique id is `unique` and whose program
 /// may have started: its tree, if it has one that can be named ([`Prepared::tree_to_kill`]), is killed, the
 /// child is ended through its box, and then the killed are waited for ([`sweep_tree`]). What failed of the
-/// sweep is in the failure's `cleanup`, before what failed of the child's teardown. `why` leads the teardown's
-/// one warn.
+/// sweep is in the failure's `cleanup`, before what failed of the child's teardown. `why` leads its `detail`.
 ///
 /// A walk from a root that is gone kills nothing, as its descendants were reparented: that is its failure.
 ///
@@ -348,12 +359,20 @@ fn swept_and_torn_down(
         debug_assert!(prepared.marker.is_none(), "an elevation front has no marker");
         None
     } else {
-        note_group_left_running(&prepared, pid, why);
+        note_group_left_running(prepared.group_is_containment().then_some(pid), why);
         prepared.tree_to_kill(pid, unique)
     };
-    let end = || tear_down_started(owned, policy, why);
+    let end = || {
+        let how = HeldTeardown {
+            id: None,
+            reach: FrontReach::none(),
+            disposition: Disposition::HandBack,
+            policy,
+        };
+        tear_down_held(owned, how, why)
+    };
     let Some(tree) = tree else {
-        return may_have_started(cause, None, end());
+        return failed_after_steps(cause, None, end());
     };
     let TreeSweep {
         answer,
@@ -362,16 +381,16 @@ fn swept_and_torn_down(
         between: torn_down,
     } = sweep_tree(&tree, pid, policy, end);
     let swept = [answer.err(), waited.err()].into_iter().flatten().map(Arc::new);
-    may_have_started(cause, Failures::collect(swept), torn_down)
+    failed_after_steps(cause, Failures::collect(swept), torn_down)
 }
 
-/// The error of the child `pid`, which ended before its move, from what its channel says (`progress`). A
-/// channel that cannot be read may hold why it ended, so the read's failure is the error.
-pub(super) fn ended(pid: u32, progress: io::Result<Progress>) -> Error {
+/// Why the program of the child `pid`, which ended before its move, did not start, from what its channel says
+/// (`progress`). A channel that cannot be read may hold why it ended, so the read's failure is the cause.
+pub(super) fn ended(pid: u32, progress: io::Result<Progress>) -> NotStartedCause {
     match progress {
         Ok(Progress::Failed(failure)) => failed(pid, failure, NoContext),
         Ok(_) => died_before_exec(pid),
-        Err(e) => MoveFailed::Unknown(e).error(),
+        Err(e) => NotStartedCause::Other(MoveFailed::Unknown(e).error()),
     }
 }
 

@@ -525,7 +525,7 @@ pub(super) fn empty_env() -> Env {
     Env::new()
 }
 
-/// The raw backend's directory is completed by the same rule, so a digit-drive process cwd keeps
+/// A spawn's directory is completed by the same rule, so a digit-drive process cwd keeps
 /// its drive for a rooted or relative `current_dir`, and another drive takes its own directory.
 #[skuld::test]
 fn the_base_is_completed_as_win32_completes_current_dir() {
@@ -689,7 +689,7 @@ fn a_verbatim_directory_is_kept_or_refused_never_rewritten() {
     }
 }
 
-/// The raw backend takes a verbatim `raw_executable()` token as written, as `CreateProcessW` loads
+/// A spawn takes a verbatim `raw_executable()` token as written, as `CreateProcessW` loads
 /// it: `\\?\C:\t\tool.exe.` names that file, not its sibling `tool.exe`, and `...` is a file name
 /// there.
 #[skuld::test]
@@ -748,7 +748,8 @@ fn a_relative_name_on_a_verbatim_process_cwd_is_normalised() {
 /// of 260 units.
 ///
 /// Mutants: a volume GUID or share-less path loses its prefix; the prefix is cut without asking whether
-/// Win32 reads the rest as the same name; `long_paths` is ignored; a long path gets the prefix as written.
+/// Win32 reads the rest as the same name; `long_paths` is ignored; a long path gets the prefix as written; a
+/// `\\.\` prefix is cut; a long `\\.\` name is kept.
 #[skuld::test]
 fn api_string_is_plain_wherever_a_plain_string_names_the_same_file() {
     for (path, unaware, aware) in [
@@ -765,6 +766,14 @@ fn api_string_is_plain_wherever_a_plain_string_names_the_same_file() {
         (r"C:\<T>\..\d\x.exe", r"C:\d\x.exe", r"C:\<T>\..\d\x.exe"),
         (r"\\s\h\<T>\x.exe", r"\\?\UNC\s\h\<T>\x.exe", r"\\s\h\<T>\x.exe"),
         (r"\\?\C:\<T>\x.exe", r"\\?\C:\<T>\x.exe", r"C:\<T>\x.exe"),
+        // A `\\.\` name and its `\\?\` spelling open one file (measured).
+        (r"\\.\C:\d\x.exe", r"\\.\C:\d\x.exe", r"\\.\C:\d\x.exe"),
+        (r"\\.\C:\<T>\x.exe", r"\\?\C:\<T>\x.exe", r"\\.\C:\<T>\x.exe"),
+        (
+            r"\\.\UNC\s\h\<T>\x.exe",
+            r"\\?\UNC\s\h\<T>\x.exe",
+            r"\\.\UNC\s\h\<T>\x.exe",
+        ),
     ] {
         let spell = |s: &str| PathBuf::from(s.replace("<T>", &"t".repeat(260)));
         for (long_paths, want) in [(false, unaware), (true, aware)] {

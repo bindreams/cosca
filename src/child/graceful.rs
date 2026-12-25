@@ -14,21 +14,6 @@ use crate::stop::{RootRecord, StopError, StopTarget, TreeRecord};
 /// failed before it sent.
 pub(crate) const STOP_ACTION: &str = "the stop action";
 
-/// The `crate::wait::fault` grace-watch seam, consumed HERE rather than inside a specific
-/// backend so it applies to the watches of `graceful_shutdown` and of `graceful_shutdown_tree`'s main path —
-/// root-only ([`OwnedChild::exited_by`](super::owned::OwnedChild::exited_by)) or whole-tree
-/// ([`DrainEdge::wait`](crate::containment::drain_edge::DrainEdge::wait)). The holders-only and root-through-pidfd
-/// paths do not take it: their grace waits are their own. Outside test builds the seam module does
-/// not exist at all, so this compiles to a constant `None`.
-#[cfg(test)]
-pub(crate) fn take_forced_watch_error() -> Option<Error> {
-    crate::wait::fault::take_force_watch_error().then(crate::wait::fault::forced_watch_error)
-}
-#[cfg(not(test))]
-pub(crate) fn take_forced_watch_error() -> Option<Error> {
-    None
-}
-
 /// The failure a test forced on the sweep of `graceful_shutdown_tree` (see
 /// [`fault::set_force_kill_tree_error`]), taken once; the sweep is not sent when it is `Some`. Outside test
 /// builds it is a constant `None`.
@@ -412,7 +397,7 @@ impl Child {
     ///   with none left has nothing to shut down. Either way, once the tree is down the call
     ///   returns [`Error::Unassessable`](crate::error::Error::Unassessable) saying so, with no
     ///   `warn`: the root's exit status went to the other reaper.
-    /// - Otherwise nothing goes out by the root's number, and the call ends with one `warn` and
+    /// - Otherwise nothing goes out by the root's number, and the call ends with
     ///   [`Error::Unassessable`](crate::error::Error::Unassessable), with no sweep. A macOS fd
     ///   marker's holders, named by the pipe they hold, still get the `SIGTERM`, the grace, and a
     ///   kill of any left, whose error is returned if it fails; any other mechanism ends at once,
@@ -742,11 +727,11 @@ impl PidfdShutdown {
     /// The call's error, after `exited`, the grace wait's outcome (`None`: not waited): a root
     /// that did not exit within it, or whose wait failed, is killed by `kill`, which applies the
     /// rule for a front ([`OwnedChild::kill_root`](crate::child::owned::OwnedChild::kill_root)).
-    /// One `warn` names what was skipped and what was sent. The error is an `Unassessable`
-    /// with the refusal's cause, and below it the failed signal's `Io` (a leaf: it takes no peers), the
-    /// failed grace wait and the failed kill; a failed signal that is no `Io` keeps its variant, with the
-    /// wait, the kill and the refusal's cause as peers. The call's own failure comes first, then the
-    /// wait's.
+    ///
+    /// The error is the call's failure (the signal's, else the kill's) with the failed wait and then an
+    /// `Unassessable` as peers. With no failure, or an `Io` one (a leaf: it takes no peers), it is that
+    /// `Unassessable`, with the `Io` and then the failed wait below. The `Unassessable` says what was skipped
+    /// and sent; its cause is the refusal's.
     pub(crate) fn finish(
         self,
         call: &SkipCall<'_>,
@@ -766,23 +751,12 @@ impl PidfdShutdown {
         };
         let name = call.signal;
         let termed = format!("sent the {name} to the root through its pidfd, which names it exactly");
-        // The warn says each failure in full; the returned `Unassessable` says only that it failed,
-        // for the failure is a peer or a cause of the answer.
-        let sent = |with_errors: bool| match (&self.term, &kill) {
-            (Err(e), _) if with_errors => format!(
-                "sent nothing: the {name} to the root through its pidfd failed ({})",
-                crate::error::Report(e)
-            ),
+        // A failure is only named here: its error is the answer or a peer of it.
+        let sent = match (&self.term, &kill) {
             (Err(_), _) => format!("sent nothing: the {name} to the root through its pidfd failed"),
             (Ok(Sent::Delivered), None) => format!("{termed}, and it exited within the grace; sent nothing else"),
             (Ok(Sent::Delivered), Some(Ok(Sent::Delivered))) => {
                 format!("{termed}, then killed the root through its pidfd after the grace, and sent nothing else")
-            }
-            (Ok(Sent::Delivered), Some(Err(e))) if with_errors => {
-                format!(
-                    "{termed}, then the kill of the root through its pidfd failed ({})",
-                    crate::error::Report(e)
-                )
             }
             (Ok(Sent::Delivered), Some(Err(_))) => {
                 format!("{termed}, then the kill of the root through its pidfd failed")
@@ -792,22 +766,18 @@ impl PidfdShutdown {
             }
             (Ok(Sent::Gone | Sent::Exited), _) => "sent nothing: the root's pidfd shows it is gone".to_owned(),
         };
-        let detail = call.skipped_detail(skip, &sent(false));
-        skip.why.warn(&call.skipped_detail(skip, &sent(true)));
-        // The refusal's reason, and a kill that failed after a SIGTERM that did, are peers of the error
-        // the call returns; the warn above says each in a line.
-        let cause = skip.why.cause();
-        // An `Io` is a leaf with no slot for peers: it goes below the call's `Unassessable`.
-        match (self.term, kill) {
-            (Err(term), kill) => term.with_peers_or_unassessable(
-                || detail,
-                cause,
-                watch
-                    .into_iter()
-                    .chain(kill.and_then(Result::err).map(std::sync::Arc::new)),
-            ),
-            (_, Some(Err(kill))) => kill.with_peers_or_unassessable(|| detail, cause, watch),
-            _ => Error::Unassessable { detail, source: cause }.with_peers(watch),
+        // Nothing else says what was skipped.
+        let skipped = Error::Unassessable {
+            detail: call.skipped_detail(skip, &sent),
+            source: skip.why.cause(),
+        };
+        debug_assert!(
+            self.term.is_ok() || kill.is_none(),
+            "a signal that failed waits no grace, so nothing is killed after it"
+        );
+        match self.term.err().or(kill.and_then(Result::err)) {
+            Some(failed) => failed.beside_unassessable(skipped, watch),
+            None => skipped.with_peers(watch),
         }
     }
 }

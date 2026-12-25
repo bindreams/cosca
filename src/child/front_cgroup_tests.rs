@@ -166,12 +166,12 @@ type Once = Box<dyn FnOnce()>;
 
 /// Releases `held` at the first of: a successful `cgroup.kill` write returning on this thread, the
 /// drain wait about to block, or the child wait after a kill taken as delivered
-/// (`set_between_kill_and_wait`). A kill that sent nothing then makes the fixture end by itself, so
+/// (`HookPoint::BetweenKillAndWait`). A kill that sent nothing then makes the fixture end by itself, so
 /// the test fails by assertion. The children [`observe`](Self::observe)d are then waited for
 /// unreaped and their ends recorded for [`assert_killed`](Self::assert_killed). A delivered
 /// `SIGKILL` is already pending, so it beats the release.
 ///
-/// The wait seam is one-shot, so a test that needs it for anything else gives that to
+/// `BetweenKillAndWait` takes one hook, so a test that needs it for anything else gives that to
 /// [`release_by_cgroup_kill_and_at_wait`] instead of arming it beside this.
 ///
 /// A child that the teardown reaps cannot have its status read afterwards, so it must be observed.
@@ -229,7 +229,7 @@ pub(crate) fn release_by_cgroup_kill_and_at_wait(
         let fire = Rc::clone(&fire);
         move || fire(false)
     });
-    let before_wait = crate::child::spawn::fault::set_between_kill_and_wait({
+    let before_wait = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::BetweenKillAndWait, {
         let fire = Rc::clone(&fire);
         move || {
             at_wait();
@@ -372,20 +372,21 @@ fn cgroup_drop_of_a_front_kills_it_through_the_cgroup_and_reaps_it(#[fixture(cgr
 }
 
 /// A drop's records about the front `pid` it reaped with its status: none above `debug`, and the
-/// reap itself said once, at `debug`, led by the drop's name ("after the kill" only if the look found
-/// the front still running and waited for it, which the first look does not always find).
+/// reap itself said once, at `debug`, led by the drop's name: as after the kill if the tree's kill reached it, with
+/// its cgroup's kill if the look found it running and waited for it, and else as the look found it.
 #[track_caller]
 fn assert_said_reaped_at_debug(said: &[(log::Level, String)], pid: u32, what: &str) {
-    let reaped = format!("Child::drop: elevation front pid {pid}: reaped it");
-    let reaped_after_the_kill = format!("{reaped} after the kill");
+    let front = format!("Child::drop: elevation front pid {pid}");
+    let reaped = [
+        format!("{front}: reaped it"),
+        format!("{front}: reaped it after the kill"),
+        format!("{front} was killed through its cgroup: reaped it after the kill"),
+    ];
     assert!(
         said.iter().all(|(level, _)| *level >= log::Level::Debug),
         "{what}: a record above debug: {said:?}"
     );
-    let reaps: Vec<_> = said
-        .iter()
-        .filter(|(_, text)| *text == reaped || *text == reaped_after_the_kill)
-        .collect();
+    let reaps: Vec<_> = said.iter().filter(|(_, text)| reaped.contains(text)).collect();
     assert_eq!(reaps.len(), 1, "{what}: the reap is said once: {said:?}");
 }
 
@@ -402,8 +403,7 @@ fn cgroup_a_failed_kill_of_a_front_leaves_the_front_alone(#[fixture(cgroup)] _gr
 }
 
 /// The drop, too, leaves a front alone when its cgroup kill fails. Its one warn says the failure once, as the tree's,
-/// and then that the front, by its pid, is left running, its cgroup not killed, and that a kill of the front would
-/// orphan the elevated program.
+/// and then that the front, by its pid, is left running, its cgroup not killed, and why it was sent no kill of its own.
 ///
 /// Mutants: the drop kills or reaps the front; the warn words the whole refusal in place of its reason; the front's
 /// clause repeats the failure.
@@ -427,8 +427,9 @@ fn cgroup_a_failed_drop_kill_of_a_front_leaves_the_front_alone(#[fixture(cgroup)
     let warns = crate::log_capture::warns_since(mark, "Child::drop");
     assert_eq!(warns.len(), 1, "one warn for the one event: {warns:?}");
     let front = format!(
-        "; elevation front pid {pid} is left running and unreaped: its cgroup was not killed, and a kill of the front \
-         would orphan the elevated program"
+        "; elevation front pid {pid} is left running and unreaped: its cgroup was not killed, and it was sent no kill of \
+         its own, as it is {}; the elevated program may be running",
+        crate::elevation::front::what_it_is(crate::elevation::front::Front::Sudo)
     );
     let tree = warns[0]
         .strip_suffix(&front)
@@ -879,7 +880,7 @@ fn cgroup_a_failed_password_write_terminates_a_front_that_refuses_signals(#[fixt
     let reaps = crate::child::spawn::fault::record_teardown_reaps();
     // Closed at the teardown's wait: a front nothing killed then exits 0, and the status below fails.
     let stdin = std::rc::Rc::new(std::cell::Cell::new(Some(stdin)));
-    let _released = crate::child::spawn::fault::set_between_kill_and_wait({
+    let _released = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::BetweenKillAndWait, {
         let stdin = std::rc::Rc::clone(&stdin);
         move || drop(stdin.take())
     });
@@ -1023,7 +1024,7 @@ fn cgroup_drop_of_a_front_moved_out_during_its_kill_leaves_it_unreaped(#[fixture
     let pid = child.pid();
     let stdin = std::rc::Rc::new(std::cell::Cell::new(Some(stdin)));
     let _moving = crate::containment::cgroup::fault::set_before_kill_write(move || move_out_of_its_leaf(pid));
-    let _released = crate::child::spawn::fault::set_between_kill_and_wait({
+    let _released = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::BetweenKillAndWait, {
         let stdin = std::rc::Rc::clone(&stdin);
         move || drop(stdin.take())
     });
@@ -1057,13 +1058,10 @@ fn cgroup_kill_tree_of_a_front_in_its_cgroup_is_accepted(#[fixture(cgroup)] _gro
 }
 
 /// A failed password write's teardown kills a front in its cgroup through the cgroup and reaps it,
-/// for the same reason, and the front reads running at every read as above. The handle opts out of
-/// the drop, whose own teardown would kill again.
+/// for the same reason, and the front reads running at every read as above.
 #[skuld::test]
 fn cgroup_a_failed_password_write_kills_a_front_through_its_cgroup(#[fixture(cgroup)] _group: &Group) {
-    let mut cmd = in_cgroup(cat());
-    cmd.kill_on_drop(false);
-    let (mut child, stdin) = spawn_as(cmd, SUDO);
+    let (mut child, stdin) = spawn_as(in_cgroup(cat()), SUDO);
     read_running_at_every_read(&mut child);
     let release = release_after_cgroup_kill(stdin);
     release.observe(child.pid());
@@ -1108,7 +1106,7 @@ pub(crate) enum LeafKill {
 
 /// A failed front spawn: its error, the front's pid, and the front's stdin, which the test holds
 /// so that only a kill ends the front. A teardown's wait on the front releases it first (see
-/// `set_between_kill_and_wait`), so a wait on a front no kill reached ends it with status 0 instead
+/// `HookPoint::BetweenKillAndWait`), so a wait on a front no kill reached ends it with status 0 instead
 /// of hanging.
 pub(crate) struct HeldFailure {
     pub(crate) err: crate::error::Error,
@@ -1138,8 +1136,8 @@ pub(crate) fn failed_held_front_spawns(kill: LeafKill) -> [HeldFailure; 2] {
             .expect("stdin");
         cmd.set_elevation_report(sudo_report());
         // Releases the front: a teardown's wait on a front no kill reached ends it with status 0,
-        // instead of hanging. The seam is one-shot, so each case gives this to the one guard that
-        // arms it.
+        // instead of hanging. `BetweenKillAndWait` takes one hook, so each case gives this to the one
+        // guard that arms it.
         let release_front = || {
             let stdin = Rc::clone(&stdin);
             move || drop(stdin.borrow_mut().take())
@@ -1153,7 +1151,8 @@ pub(crate) fn failed_held_front_spawns(kill: LeafKill) -> [HeldFailure; 2] {
             LeafKill::Lands | LeafKill::LandsNestedHidden | LeafKill::LandsReadThroughProc
         );
         let released_by_the_leaf = lands.then(|| Rc::new(release_by_cgroup_kill(release_front())));
-        let _released = (kill == LeafKill::MissesMovedFront).then(|| fault::set_between_kill_and_wait(release_front()));
+        let _released = (kill == LeafKill::MissesMovedFront)
+            .then(|| crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::BetweenKillAndWait, release_front()));
         // The spawn has returned from std, so the front has run its placement: it is in its leaf.
         // Both failures come after this point.
         // A namesake front leaves the leaf empty, and an empty leaf is removed without a kill: a
@@ -1239,8 +1238,7 @@ pub(crate) fn assert_killed_by_the_leaf(failures: &[HeldFailure; 2]) {
     for HeldFailure { err, pid, .. } in failures {
         let text = crate::error::said(err);
         assert_eq!(err.fate(), Some(crate::error::ChildFate::Reaped), "{text}");
-        assert!(text.contains(&format!("pid {pid} is what sudo left")), "{text}");
-        assert!(text.contains("its cgroup's kill ended it, and it was reaped"), "{text}");
+        assert!(!text.contains("the elevated program may be running"), "{text}");
         assert_eq!(
             crate::child::front_kill_tests::reap(*pid),
             None,
@@ -1268,16 +1266,7 @@ pub(crate) fn assert_left_running(kill: LeafKill, failures: [HeldFailure; 2], ha
             Some(crate::error::ChildFate::Running { id: read_id }),
             "{text}"
         );
-        assert!(text.contains(&format!("pid {pid} is what sudo left")), "{text}");
-        let left = if handed_back {
-            "handed back to the caller in the error"
-        } else {
-            "left unreaped"
-        };
-        assert!(
-            text.contains(&format!("the elevated program may be running; {left}")),
-            "{text}"
-        );
+        crate::child::front_kill_tests::assert_says_a_front_runs(&text, pid, handed_back);
         assert!(
             stdin.borrow().is_some(),
             "the teardown waited on front {pid}, which no kill reached"
@@ -2001,6 +1990,52 @@ fn cgroup_a_front_whose_leaf_gives_no_id_is_refused_before_its_fork(#[fixture(cg
     assert_refused_unforked_naming(result, forked, "name_to_handle_at");
 }
 
+/// On a host that cannot place a task, a refused front's error is the one report of it: nothing is logged above
+/// `debug`, whatever the mode. A child that is no front goes on in its process group, and under `BestEffort`
+/// says so in one warn; under `Strongest` a process group is no degrade.
+///
+/// Mutants: the degrade is logged before the front is refused; the child that goes on says nothing; `Strongest`
+/// warns.
+#[skuld::test]
+fn cgroup_a_host_that_places_no_task_is_reported_once(#[fixture(cgroup)] _group: &Group) {
+    crate::log_capture::install();
+    for (mode, front, warns) in [
+        (ContainMode::BestEffort, true, 0),
+        (ContainMode::Strongest, true, 0),
+        (ContainMode::BestEffort, false, 1),
+        (ContainMode::Strongest, false, 0),
+    ] {
+        let row = format!("{mode:?}, front {front}");
+        let _no_id = crate::containment::cgroup::fault::fail_cgroup_id(libc::ENOSYS);
+        let mut cmd = cat();
+        cmd.contain_with(mode);
+        cmd.stdin(Stdio::null()).expect("stdin");
+        let mark = crate::log_capture::mark();
+        if front {
+            let (result, forked) = spawn_front_noting_fork(cmd, |cmd| cmd.spawn().map(drop));
+            assert_refused_unforked_naming(result, forked, "name_to_handle_at");
+        } else {
+            let child = cmd.spawn().expect("a child that is no front goes on");
+            assert_eq!(child.containment(), Containment::ProcessGroup, "{row}");
+            assert!(child.wait().expect("wait").success(), "{row}");
+        }
+        // An empty marker is in every record.
+        let levels = crate::log_capture::levels_since(mark, "");
+        let above_debug = levels.iter().filter(|level| **level < log::Level::Debug).count();
+        assert_eq!(
+            above_debug,
+            warns,
+            "{row}: {:?}",
+            crate::log_capture::records_since(mark, "")
+        );
+        assert_eq!(
+            crate::log_capture::levels_since(mark, "degrading to a process group"),
+            vec![log::Level::Warn; warns],
+            "{row}"
+        );
+    }
+}
+
 /// A host where neither `PIDFD_GET_INFO` (absent) nor `/proc` (an outer pid namespace's) places a task
 /// refuses an elevated, cgroup-contained spawn before anything is forked. The leaf's own check finds
 /// it first, where a spawn that is not elevated gets a process group.
@@ -2101,16 +2136,7 @@ pub(crate) fn fail_the_identity_check<R>(
 /// unreaped (it holds none: the async spawn), and releasing the front then ends it unsignalled.
 #[track_caller]
 pub(crate) fn assert_left_unsignalled<R>(text: &str, pid: u32, handed_back: crate::test_child::HandedBack<R>) {
-    assert!(text.contains(&format!("pid {pid} is what sudo left")), "{text}");
-    let left = if handed_back.is_none() {
-        "left unreaped"
-    } else {
-        "handed back to the caller in the error"
-    };
-    assert!(
-        text.contains(&format!("the elevated program may be running; {left}")),
-        "{text}"
-    );
+    crate::child::front_kill_tests::assert_says_a_front_runs(text, pid, !handed_back.is_none());
     if handed_back.is_none() {
         drop(handed_back);
         assert_reaped_unsignalled(pid);

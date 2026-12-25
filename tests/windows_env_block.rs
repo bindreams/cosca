@@ -11,16 +11,27 @@ use std::os::windows::ffi::OsStringExt;
 mod common;
 
 #[cfg(windows)]
-/// The environment every intermediate process starts with, and so the one its child inherits.
+/// The environment every intermediate process starts with, and so the one its child inherits, beside
+/// `SystemRoot` and `PROCESSOR_ARCHITECTURE`.
 const INHERITED: [(&str, &str); 4] = [("Path", "inh"), ("SS", "inh"), ("Foo", "inh"), ("zz", "inh")];
+
+#[cfg(windows)]
+/// This process's `PROCESSOR_ARCHITECTURE` entry. A test that compares a block states it, since Windows on
+/// Arm adds it to a block that lacks it.
+fn processor_architecture() -> String {
+    format!(
+        "PROCESSOR_ARCHITECTURE={}",
+        std::env::var("PROCESSOR_ARCHITECTURE").expect("PROCESSOR_ARCHITECTURE")
+    )
+}
 
 #[cfg(windows)]
 /// The block a cosca child receives after `ops`.
 ///
 /// The inherited environment is controlled without touching this process's own: an intermediate
-/// `cosca_testbin` is started with exactly [`INHERITED`] plus `SystemRoot` (set on the
-/// intermediate's `Command`, so nothing here mutates this process's environment and no test can
-/// race on it). The intermediate never changes its environment; it then spawns `dump-env-block` with
+/// `cosca_testbin` is started with exactly [`INHERITED`] plus `SystemRoot` and
+/// `PROCESSOR_ARCHITECTURE`, sorted by std (set on the intermediate's `Command`, so nothing here
+/// mutates this process's environment and no test can race on it). The intermediate never changes its environment; it then spawns `dump-env-block` with
 /// `ops`.
 fn child_block(ops: &[String]) -> Vec<OsString> {
     let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
@@ -28,6 +39,10 @@ fn child_block(ops: &[String]) -> Vec<OsString> {
     cmd.env_clear()
         .envs(INHERITED)
         .env("SystemRoot", system_root)
+        .env(
+            "PROCESSOR_ARCHITECTURE",
+            processor_architecture().split_once('=').unwrap().1,
+        )
         .arg("spawn-dump-env-block")
         .args(ops);
     let out = common::output_locked(&mut cmd).expect("spawn intermediate");
@@ -57,56 +72,53 @@ fn parse_block(stdout: &[u8]) -> Vec<OsString> {
 
 #[cfg(windows)]
 /// Uncontained and contained alike: a contained child's environment is the caller's ops over the
-/// inherited one, plus the root marker, so a removed or cleared variable stays out of it.
+/// inherited one, plus the root marker, so a removed or cleared variable stays out of it. The block is
+/// compared whole.
+///
+/// Mutants: `env_clear` keeps an inherited variable; a new name goes last; an entry is given twice.
 #[skuld::test]
 fn a_child_gets_the_inherited_environment_with_the_calls_applied() {
-    let system_root = std::env::var("SystemRoot").expect("SystemRoot");
-    let set_root = format!("set:SystemRoot={system_root}");
-    // Each case: the ops, entries the child's block must contain, and inherited entries it must not.
-    let cases: [(Vec<&str>, Vec<&str>, Vec<&str>); 6] = [
-        (vec!["set:PATH=x"], vec!["Path=x"], vec!["Path=inh"]),
-        (vec!["remove:PATH", "set:Path=x"], vec!["Path=x"], vec!["Path=inh"]),
-        (vec!["set:ß=x"], vec!["SS=inh", "ß=x"], vec![]),
+    let root = format!("SystemRoot={}", std::env::var("SystemRoot").expect("SystemRoot"));
+    let set_root = format!("set:{root}");
+    let arch = processor_architecture();
+    let set_arch = format!("set:{arch}");
+    let (root, arch) = (root.as_str(), arch.as_str());
+    // The intermediate's environment has no marker, so a contained child is a root and gets it.
+    let marker = "__COSCA_GROUP_ROOT=1";
+    let path_set = vec!["Foo=inh", "Path=x", arch, "SS=inh", root, "zz=inh", marker];
+    // Each case: the ops, and the block of a contained child. An uncontained one's has no marker.
+    let cases: [(Vec<&str>, Vec<&str>); 6] = [
+        (vec!["set:PATH=x"], path_set.clone()),
+        (vec!["remove:PATH", "set:Path=x"], path_set),
+        (
+            vec!["set:ß=x"],
+            vec!["Foo=inh", "Path=inh", arch, "SS=inh", root, "zz=inh", marker, "ß=x"],
+        ),
         (
             vec!["set:foo=1", "set:FOO=2", "set:New=1", "set:NEW=2"],
-            vec!["Foo=2", "New=2"],
-            vec!["Foo=inh"],
+            vec!["Foo=2", "New=2", "Path=inh", arch, "SS=inh", root, "zz=inh", marker],
         ),
         (
             vec!["remove:ss", "set:ﬁ=1", "set:FI=2"],
-            vec!["FI=2", "ﬁ=1"],
-            vec!["SS=inh"],
+            vec!["FI=2", "Foo=inh", "Path=inh", arch, root, "zz=inh", marker, "ﬁ=1"],
         ),
         (
             vec![
-                "clear", &set_root, "set:a=1", "remove:A", "set:A=2", "set:ß=x", "set:SS=y",
+                "clear", &set_root, &set_arch, "set:a=1", "remove:A", "set:A=2", "set:ß=x", "set:SS=y",
             ],
-            vec!["A=2", "SS=y", "ß=x"],
-            vec!["Path=inh", "SS=inh", "Foo=inh", "zz=inh"],
+            vec!["A=2", arch, "SS=y", root, marker, "ß=x"],
         ),
     ];
     for contain in [false, true] {
-        for (ops, present, absent) in &cases {
+        for (ops, want) in &cases {
             let mut ops: Vec<String> = ops.iter().copied().map(String::from).collect();
-            let mut present = present.clone();
+            let mut want = want.clone();
             if contain {
                 ops.push("contain".into());
-                // The intermediate's environment has no marker, so the child is a root and gets it.
-                present.push("__COSCA_GROUP_ROOT=1");
+            } else {
+                want.retain(|entry| *entry != marker);
             }
-            let block = child_block(&ops);
-            for entry in present {
-                assert!(
-                    block.iter().any(|e| e == entry),
-                    "{ops:?}: the block lacks {entry:?}: {block:?}"
-                );
-            }
-            for entry in absent {
-                assert!(
-                    !block.iter().any(|e| e == entry),
-                    "{ops:?}: the block has {entry:?}: {block:?}"
-                );
-            }
+            assert_eq!(child_block(&ops), as_the_os_delivers(&want), "{ops:?}");
         }
     }
 }
@@ -125,8 +137,9 @@ fn with_no_ops_a_child_gets_the_parent_block_verbatim() {
 }
 
 #[cfg(windows)]
-/// `entries` as a child receives them from the OS. On ARM64 Windows the OS prepends
-/// `PROCESSOR_ARCHITECTURE=ARM64` to a child's block that lacks it; on x64 it adds nothing.
+/// `entries` as a child receives them from the OS. On ARM64 Windows the OS adds
+/// `PROCESSOR_ARCHITECTURE=ARM64` to a child's block that lacks it, before the first entry that sorts after
+/// it: at the front of every block compared here without one. On x64 it adds nothing.
 fn as_the_os_delivers(entries: &[&str]) -> Vec<OsString> {
     let mut want: Vec<OsString> = entries.iter().map(OsString::from).collect();
     let has_arch = entries
@@ -162,11 +175,7 @@ fn block_of_a_child_of(entries: &[&str], ops: &str) -> Vec<OsString> {
 #[skuld::test]
 fn a_change_touches_only_the_name_it_gives() {
     let system_root = format!("SystemRoot={}", std::env::var("SystemRoot").expect("SystemRoot"));
-    // Held, or Windows on Arm would add it in front of the entries.
-    let arch = format!(
-        "PROCESSOR_ARCHITECTURE={}",
-        std::env::var("PROCESSOR_ARCHITECTURE").expect("PROCESSOR_ARCHITECTURE")
-    );
+    let arch = processor_architecture();
     let (root, arch) = (system_root.as_str(), arch.as_str());
     let marker = "__COSCA_GROUP_ROOT=1";
     let entries = [root, arch, "Path=a", "zz=1", "PATH=b", marker, "ß=1"];

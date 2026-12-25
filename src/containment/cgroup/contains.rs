@@ -1,6 +1,8 @@
 //! The cgroup leaf as a mechanism: `cgroup.kill` names the tree in the kernel.
 
 use std::os::fd::BorrowedFd;
+#[cfg(feature = "tokio")]
+use std::sync::Arc;
 
 use super::{CgroupLeaf, PlacedIn};
 use crate::child::owned::teardown::Reach;
@@ -31,12 +33,19 @@ impl CgroupLeaf {
     /// landed kill bounds, so that the drop finds it drained. A drain that cannot be watched is left
     /// to the drop. The leaf stays where it is, so a future dropped mid-await leaves the whole of the
     /// teardown to the drop. `child` is the child's pid, which names it in the debug lines.
+    ///
+    /// Returns the refusal of the leaf's `cgroup.kill` if this step wrote it, for the caller to report: the
+    /// leaf's drop does not repeat it. A refused kill bounds no drain, so nothing is awaited after it.
     #[cfg(feature = "tokio")]
-    pub(crate) async fn step_and_await_drain(&self, child: u32) {
+    pub(crate) async fn step_and_await_drain(&self, child: u32) -> Option<Arc<crate::error::Error>> {
+        // An earlier write's refusal was answered to its caller.
+        let answered = self.kill.answer().is_some();
+        let mut refused = None;
         // The leaf's drop finishes from here and reports what remains. A leaf that is occupied is the
-        // expected failure; one already gone is proof of a drain. Any other failure (EACCES, EIO) is
-        // the environment's, so it is logged, never asserted.
-        if let Err(super::RemovalFailure { rmdir: e, .. }) = self.remove_else_kill() {
+        // expected failure; one already gone is proof of a drain. Any other failure (EACCES, EIO) is the
+        // environment's, so it is logged, never asserted.
+        if let Err(super::RemovalFailure { rmdir: e, refused_kill }) = self.remove_else_kill() {
+            refused = refused_kill.filter(|_| !answered);
             let occupied = matches!(e.raw_os_error(), Some(libc::EBUSY | libc::ENOTEMPTY));
             if !occupied && !super::removed_after_drain(&e) {
                 log::debug!(
@@ -46,7 +55,7 @@ impl CgroupLeaf {
             }
         }
         if !self.kill_landed() {
-            return;
+            return refused;
         }
         if let Err(e) = DrainEdge::Cgroup(self).wait_async(None).await {
             log::debug!(
@@ -54,6 +63,7 @@ impl CgroupLeaf {
                 report = crate::error::Report(&e)
             );
         }
+        None
     }
 }
 

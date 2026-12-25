@@ -1,12 +1,12 @@
 //! Linux: a spawn that fails because its root was reaped by another party before its identity was
 //! read, for a root that left a member in the process group that is its containment: a session, or
 //! the group a cgroup leaf that did not take the root falls back to. On 6.9+ the cleanup kills the
-//! group through the root's pidfd while it has a member, whoever reaped the root; below 6.9 it kills
-//! the root alone and warns once that members of its group may be left running.
+//! group through the root's pidfd while it has a member, whoever reaped the root; below 6.9 it sends the
+//! group nothing, and the spawn's error says that its members may be left running.
 
 use crate::child::spawn::failure::expect_may_have_started_with;
 use crate::child::spawn::fault;
-use crate::error::ChildFate;
+use crate::error::{ChildFate, Error};
 use crate::send_log::{assert_group_signalled_first_through_the_pidfd, Capture, GroupStep};
 use crate::test_child::member::{await_started, Member, RELEASE_FD};
 use crate::test_child::reaped_elsewhere::reap_behind;
@@ -51,9 +51,9 @@ impl Armed {
     }
 }
 
-/// The record the cleanup owes when it cannot kill the group of `pid`: one `warn` that names it.
+/// What the `detail` of a failed spawn's error says when nothing killed the process group of its root `pid`.
 pub(crate) fn left_running_note(pid: u32) -> String {
-    format!("its members may be left running: killing the process group of pid {pid}")
+    format!("members of the process group of pid {pid} may be left running: nothing killed the group")
 }
 
 /// What a failed spawn did, as the tests below read it.
@@ -61,10 +61,22 @@ pub(crate) struct Failed {
     pub(crate) fate: ChildFate,
     pub(crate) steps: Vec<GroupStep>,
     pub(crate) member: Member,
-    /// The levels of the records that say members of the root's group may be left running.
-    pub(crate) left_running: Vec<log::Level>,
+    /// The pid of the root the spawn forked.
+    pub(crate) pid: u32,
+    /// The `detail` of the spawn's error.
+    pub(crate) detail: Option<String>,
+    /// What the spawn warned of.
+    pub(crate) warns: Vec<String>,
     /// The `cleanup` of the spawn's error: what failed in its teardown.
     pub(crate) cleanup: Option<crate::error::Failures>,
+}
+
+impl Failed {
+    #[track_caller]
+    fn assert_says_members_may_be_left_running(&self) {
+        let detail = self.detail.as_deref().unwrap_or_default();
+        assert!(detail.contains(&left_running_note(self.pid)), "{detail:?}");
+    }
 }
 
 /// The root's containment, whose process group the root leads.
@@ -119,10 +131,7 @@ impl Drop for PlacementForced {
 
 /// Spawns the root in `container` by `spawn`, which is reaped elsewhere before the identity read: the
 /// spawn's fate, the group steps it recorded and the root's member.
-fn failed_spawn(
-    container: Container,
-    spawn: fn(&mut crate::Command) -> Result<crate::Child, crate::error::Error>,
-) -> Failed {
+fn failed_spawn(container: Container, spawn: fn(&mut crate::Command) -> Result<crate::Child, Error>) -> Failed {
     crate::log_capture::install();
     let (stdio, started, member) = Member::pipes();
     // Released between the cleanup's kill and wait: a missed kill fails `assert_killed`, not the wait.
@@ -148,37 +157,48 @@ fn failed_spawn(
         Ok(child) => panic!("the spawn must fail at its identity read: {:?}", child.id()),
         Err(e) => e,
     };
+    let warns = crate::log_capture::warns_since(mark, "");
     let cleanup = error.failures().cloned();
+    let Error::MayHaveStarted { detail, .. } = &error else {
+        panic!("expected MayHaveStarted, got {error:?}");
+    };
+    let detail = detail.clone();
     let (_err, fate) = expect_may_have_started_with(error);
-    let left_running = crate::log_capture::levels_since(mark, &left_running_note(pid));
     Failed {
         fate,
         steps,
         member,
-        left_running,
+        pid,
+        detail,
+        warns,
         cleanup,
     }
 }
 
-/// 6.9+: the cleanup kills the root's group through its pidfd. Mutant: "the cleanup says members
-/// may be left running although it killed the group".
+/// 6.9+: the cleanup kills the root's group through its pidfd. Mutant: "the error says members
+/// may be left running although the cleanup killed the group".
 fn kills_the_group(container: Container) {
     let failed = failed_spawn(container, crate::Command::spawn);
     assert_group_signalled_first_through_the_pidfd(&failed.steps, libc::SIGKILL);
     failed.member.assert_killed();
     assert!(
-        failed.left_running.is_empty(),
+        !failed
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("left running")),
         "the group was killed, so nothing is left running: {:?}",
-        failed.left_running
+        failed.detail
     );
+    assert_eq!(failed.warns, Vec::<String>::new());
     assert_eq!(failed.fate, ChildFate::Gone, "the root was reaped before any kill");
     assert!(failed.cleanup.is_none(), "nothing failed: {:?}", failed.cleanup);
 }
 
 /// Below 6.9 (a kernel without `PIDFD_SIGNAL_PROCESS_GROUP`) nothing is sent to the group, through
-/// the pidfd or by its number, and its member lives on, which the cleanup says in one `warn` naming
-/// the root. Mutants: "a kernel without the flag is sent the kill through the pidfd anyway"; "it
-/// falls back to the group's number"; "the unkilled group is only a `debug`".
+/// the pidfd or by its number, and its member lives on, which the spawn's error says in its `detail`,
+/// naming the root; why is in its `cleanup`. Nothing is warned of. Mutants: "a kernel without the flag is
+/// sent the kill through the pidfd anyway"; "it falls back to the group's number"; "the error does not say
+/// that members may be left running"; "the unkilled group is warned of too".
 fn below_6_9_sends_nothing_to_the_group(container: Container) {
     let refused = crate::containment::unix::fault::refuse_group_sends();
     let groups = crate::containment::unix::fault::record_kill_group();
@@ -186,12 +206,9 @@ fn below_6_9_sends_nothing_to_the_group(container: Container) {
     drop(refused);
     assert_eq!(groups.killed(), Vec::<i32>::new(), "no kill of the group by its number");
     assert_eq!(failed.steps, [], "nothing was sent to the group");
+    failed.assert_says_members_may_be_left_running();
     failed.member.assert_survived();
-    assert_eq!(
-        failed.left_running,
-        [log::Level::Warn],
-        "one warn says members of the root's group may be left running"
-    );
+    assert_eq!(failed.warns, Vec::<String>::new(), "the error says it");
     // The group nothing killed is a failure of the teardown: the error's `cleanup` holds it.
     let cleanup = failed.cleanup.expect("the unkilled group is the teardown's failure");
     assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
@@ -215,10 +232,11 @@ fn a_spawn_whose_root_was_reaped_before_its_identity_read_below_6_9_sends_nothin
 }
 
 /// A cleanup kill of the group through the root's pidfd that is refused (`EACCES`, as a seccomp
-/// profile or an LSM would) is that kill's answer: its member lives on, and the teardown's failure
-/// carries the refusing errno.
+/// profile or an LSM would) is that kill's answer: its member lives on, which the spawn's error says, and the
+/// teardown's failure carries the refusing errno.
 ///
-/// Mutant: the refusal reads as a kernel without the flag (the failure carries no errno).
+/// Mutants: the refusal reads as a kernel without the flag (the failure carries no errno); the error does not
+/// say that members may be left running.
 #[skuld::test]
 fn a_spawn_whose_root_was_reaped_before_its_identity_read_whose_group_kill_is_refused_fails_with_the_errno() {
     std::thread::scope(|scope| {
@@ -231,7 +249,9 @@ fn a_spawn_whose_root_was_reaped_before_its_identity_read_whose_group_kill_is_re
                     [GroupStep::Group(crate::send_log::Route::Pidfd, libc::SIGKILL)],
                     "the group's kill was sent, and refused"
                 );
+                failed.assert_says_members_may_be_left_running();
                 failed.member.assert_survived();
+                assert_eq!(failed.warns, Vec::<String>::new(), "the error says it");
                 let cleanup = failed.cleanup.expect("the unkilled group is the teardown's failure");
                 assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
                 assert_eq!(

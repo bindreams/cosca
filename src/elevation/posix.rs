@@ -13,10 +13,15 @@ use super::pkexec::{Pkexec, PkexecVersion};
 use super::plan::{launches_pkexec, BackendSet, FrontState, Host, Os, PosixFront, RequestFacts, Transition};
 use super::shim::protocol::ShimArgs;
 use super::{Auth, Backend, ElevatedStdio, ElevatedVia, ElevationReport, Launch, Privilege};
+use crate::child::owned::teardown::with_failures;
+use crate::child::spawn::policy::SpawnPolicy;
+use crate::child::spawn::{spawn_uncommitted, SpawnFailure};
 use crate::command::{Arguments, Command, EnvOp};
-use crate::error::{ElevationErrorKind, Error};
+use crate::containment::dispatch::TeardownCaller;
+use crate::error::{ElevationErrorKind, Error, Failures};
+use crate::identity::HostKernel;
 use crate::lookup::{entry_kind, EntryKind, ErrorPolicy};
-use crate::stdio::{Fd, ResolvedStdio};
+use crate::stdio::{Fd, ResolvedStdio, Stdio};
 use crate::Secret;
 
 /// A valid environment variable name: `[A-Za-z_][A-Za-z0-9_]*`, ASCII only. A name
@@ -268,17 +273,14 @@ fn kern_argmax() -> Option<usize> {
     Some(value as usize)
 }
 
-/// [`Pkexec::version`]: `run` `pkexec --version` on the `pinned` file, with `path` (its
-/// canonical path) as `argv[0]`.
-pub(crate) fn probe_pkexec(
-    path: &Path,
-    pinned: &File,
-    run: impl FnOnce(std::process::Command) -> PkexecVersion,
-) -> PkexecVersion {
-    use std::os::unix::process::CommandExt;
-    let mut probe = std::process::Command::new(pinned_exec_path(pinned));
-    probe.arg0(path).arg("--version");
-    run(probe)
+/// `pkexec --version` on the `pinned` file, with `path` (its canonical path) as `argv[0]`: the command
+/// a [`PkexecVersion`] is read from.
+pub(crate) fn version_probe(path: &Path, pinned: &File) -> Command {
+    let mut probe = Command::new();
+    probe
+        .raw_executable(pinned_exec_path(pinned))
+        .args([path.as_os_str(), OsStr::new("--version")]);
+    probe
 }
 
 /// `/proc/self/fd/N` for `pinned`: exec'd, it runs the pinned file itself, setuid honoured
@@ -313,31 +315,89 @@ fn pin(real: &Path) -> std::io::Result<File> {
     Ok(File::from(crate::above_stdio::above_stdio(file.into())?))
 }
 
-/// Run `probe` with an empty environment and read its stdout as [`super::pkexec::parse`] does.
-pub(crate) fn run_version_probe(mut probe: std::process::Command) -> PkexecVersion {
+/// The error of the failed exec of the elevation backend at `backend_path`; `cause`, the exec's, is its source.
+///
+/// The backend is to blame ([`BackendUnavailable`](ElevationErrorKind::BackendUnavailable)) unless the errno names
+/// something else: `E2BIG` the length of the arguments and environment
+/// ([`CommandTooLong`](ElevationErrorKind::CommandTooLong)); `ENOMEM`, `EAGAIN`, `EMFILE` and `ENFILE` a shortage of
+/// the host, which is the same [`Error::Io`] when the clone meets it.
+pub(crate) fn exec_failed(cause: std::io::Error, backend_path: &Path) -> Error {
+    let backend = backend_path.display();
+    let (kind, detail) = match cause.raw_os_error() {
+        Some(libc::ENOMEM | libc::EAGAIN | libc::EMFILE | libc::ENFILE) => return Error::Io(cause),
+        Some(libc::E2BIG) => (
+            ElevationErrorKind::CommandTooLong,
+            format!(
+                "the arguments and environment for elevation backend {backend} are over this host's limit for an exec"
+            ),
+        ),
+        _ => (
+            ElevationErrorKind::BackendUnavailable,
+            format!("elevation backend {backend} could not be executed"),
+        ),
+    };
+    Error::Elevation {
+        kind,
+        detail,
+        source: Some(Error::io_cause(cause)),
+    }
+}
+
+/// Run `probe`, which execs the pkexec at `path`, with an empty environment and read its stdout as
+/// [`super::pkexec::parse`] does. The error is [`probe_failed`]'s, or that of reading its output or its exit.
+/// `policy` is that of the elevated spawn that asks: it rules the teardown of the probe's child too.
+pub(crate) fn run_version_probe(mut probe: Command, path: &Path, policy: SpawnPolicy) -> Result<PkexecVersion, Error> {
     probe
         .env_clear()
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    #[allow(clippy::disallowed_methods, reason = "spawn_lock is held by `_guard` in this block")]
-    let spawned = {
-        // Every fork in this process holds it; see `crate::child::spawn::spawn_lock`.
-        let _guard = crate::child::spawn::spawn_lock();
-        probe.spawn()
-    };
-    let child = match spawned {
-        Ok(child) => child,
-        Err(e) => return PkexecVersion::SpawnFailed(std::sync::Arc::new(e)),
-    };
-    match child.wait_with_output() {
-        Err(e) => PkexecVersion::RunFailed(std::sync::Arc::new(e)),
-        Ok(out) if !out.status.success() => PkexecVersion::Failed {
-            status: out.status.to_string(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        },
-        Ok(out) => super::pkexec::parse(&out.stdout),
+        .stdin(Stdio::null())?
+        .stdout(Stdio::pipe())?
+        .stderr(Stdio::pipe())?;
+    // Not committed, so it stays armed: dropped, it is torn down.
+    let mut child = spawn_uncommitted(&mut probe, policy, HostKernel).map_err(|failure| probe_failed(failure, path))?;
+    let out = child.communicate(None)?;
+    if out.status.success() {
+        return Ok(super::pkexec::parse(&out.stdout));
+    }
+    Ok(PkexecVersion::Failed {
+        status: out.status.to_string(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
+/// The error of a request whose version probe of the pkexec at `path` failed to spawn: a failed exec is
+/// [`exec_failed`]'s, as the launch's is, and any other failure its cause. Never an
+/// [`Error::MayHaveStarted`], which would say that of the caller's program. A child the failed spawn hands back is
+/// dropped here, which waits for it or gives it up as the spawn's policy says. What the error has no place for (what
+/// failed in the teardown of the probe's child) is one warn, the drop's where there is one.
+fn probe_failed(failure: SpawnFailure, path: &Path) -> Error {
+    match failure.map_exec(|e| exec_failed(e, path)) {
+        SpawnFailure::NotStarted(cause) => cause,
+        SpawnFailure::NotStartedWithChild { cause, .. } => cause.into(),
+        SpawnFailure::MayHaveStarted {
+            cause,
+            fate: _,
+            wrapper_elevated,
+            detail,
+            unreaped,
+            cleanup,
+        } => {
+            debug_assert!(
+                !wrapper_elevated,
+                "the version probe is spawned as itself, with no front"
+            );
+            debug_assert!(
+                detail.is_some() || cleanup.is_none(),
+                "a teardown that failed says what became of its child: {cleanup:?}"
+            );
+            let torn = detail.map(|detail| with_failures(&detail, cleanup.iter().flat_map(Failures::iter)));
+            match (unreaped, torn) {
+                (Some(child), torn) => child.drop_after(torn),
+                (None, Some(torn)) => log::warn!("{}: {torn}", TeardownCaller::FailedSpawn.label()),
+                (None, None) => {}
+            }
+            *cause
+        }
     }
 }
 
@@ -398,14 +458,13 @@ pub(crate) fn detect_with(
     elevated: bool,
     request: &RequestFacts,
     canonicalize: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
-    run: impl FnOnce(std::process::Command) -> PkexecVersion,
 ) -> Host {
     let (sudo, doas) = (
         find_front(path_var, "sudo", policy),
         find_front(path_var, "doas", policy),
     );
     let pkexec = if launches_pkexec(os, request, elevated) {
-        find_pkexec(path_var, policy, canonicalize, run)
+        find_pkexec(path_var, policy, canonicalize)
     } else {
         FrontState::Absent
     };
@@ -442,13 +501,12 @@ pub(crate) fn detect_with(
     }
 }
 
-/// pkexec on `path_var` under `policy`, resolved to its real file, pinned ([`pin`]) and probed. A
-/// file that cannot be resolved or pinned is a front that could not be examined.
+/// pkexec on `path_var` under `policy`, resolved to its real file and pinned ([`pin`]). A file that
+/// cannot be resolved or pinned is a front that could not be examined.
 fn find_pkexec(
     path_var: Option<&OsStr>,
     policy: &ErrorPolicy,
     canonicalize: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
-    run: impl FnOnce(std::process::Command) -> PkexecVersion,
 ) -> FrontState<Pkexec> {
     let found = match find_front(path_var, "pkexec", policy) {
         FrontState::Found(found) => found,
@@ -465,14 +523,10 @@ fn find_pkexec(
         }
     };
     match pin(&real) {
-        Ok(pinned) => {
-            let version = probe_pkexec(&real, &pinned, run);
-            FrontState::Found(Pkexec {
-                real,
-                pin: std::sync::Arc::new(pinned),
-                version,
-            })
-        }
+        Ok(pinned) => FrontState::Found(Pkexec {
+            real,
+            pin: std::sync::Arc::new(pinned),
+        }),
         Err(e) => unexamined_io(
             format!("pkexec at {} could not be opened as its real file", real.display()),
             e,
@@ -633,7 +687,7 @@ impl PendingPassword {
 
 /// Outcome of a POSIX rewrite. `derived` is the command to spawn (the backend wrapper, or
 /// — when already elevated — the sanitized original). `password_write` is delivered after spawn.
-/// `backend_path` is the resolved `argv[0]` the spawn arm passes to `remap_derived_spawn_error`
+/// `backend_path` is the resolved `argv[0]`, which the error of a failed exec names
 /// (`None` when no backend wraps the child, i.e. already elevated).
 pub(crate) struct PosixRewrite {
     pub derived: Command,
@@ -743,11 +797,18 @@ fn posix_structural_launch(cmd: &Command, backend: Backend, auth: &Auth) -> Resu
 
 /// [`rewrite_with`] on this host: its OS and privilege, and the backends on `path_var`, the `PATH` of
 /// the spawn's one reading of this process's environment, under `cmd`'s lookup policy.
-pub(crate) fn rewrite(cmd: &mut Command, path_var: Option<&OsStr>) -> Result<PosixRewrite, Error> {
+pub(crate) fn rewrite(
+    cmd: &mut Command,
+    path_var: Option<&OsStr>,
+    spawn_policy: SpawnPolicy,
+) -> Result<PosixRewrite, Error> {
     let policy = cmd.get_on_lookup_error().clone();
-    rewrite_with(cmd, host_os(), |request| {
-        Host::detect(request, path_var, &policy, is_elevated())
-    })
+    rewrite_with(
+        cmd,
+        host_os(),
+        |request| Host::detect(request, path_var, &policy, is_elevated()),
+        |probe, path| run_version_probe(probe, path, spawn_policy),
+    )
 }
 
 /// Structural config gates — privilege-independent, so run before the already-elevated
@@ -765,14 +826,16 @@ fn structural_launch(cmd: &Command, os: Os) -> Result<Launch, Error> {
 }
 
 /// Gate, detect, plan, and build a DERIVED command. A request refused for its shape on `os` is
-/// refused before `detect` runs, so it never runs pkexec's version probe. `detect` answers the
-/// host for the sanitized request. Host state comes only from `detect`. The caller's `Command`
+/// refused before `detect` runs. `detect` answers the host for the sanitized request, and host state
+/// comes only from it. `ask_version` runs the [`version_probe`] it is given, of the pkexec at the path;
+/// only a plan that launches that pkexec calls it. The caller's `Command`
 /// `arguments`/`env_ops` are left untouched (non-destructive): the caller's fd 0-2 stdio is MOVED into
 /// the derived command (`ResolvedStdio::File` is not `Clone`).
 pub(crate) fn rewrite_with(
     cmd: &mut Command,
     os: Os,
     detect: impl FnOnce(&RequestFacts) -> Host,
+    ask_version: impl FnOnce(Command, &Path) -> Result<PkexecVersion, Error>,
 ) -> Result<PosixRewrite, Error> {
     let launch = structural_launch(cmd, os)?;
     let env = sanitized_env(cmd)?;
@@ -790,8 +853,6 @@ pub(crate) fn rewrite_with(
             Ok(PosixRewrite {
                 derived,
                 password_write: None,
-                // The derived program IS osascript, so an exec failure remaps to
-                // BackendUnavailable exactly as it does for the POSIX backends.
                 backend_path: Some(osascript),
             })
         }
@@ -820,11 +881,11 @@ pub(crate) fn rewrite_with(
         }
         Transition::ElevatePosix { front, auth } => {
             let backend = front.backend();
-            // The launch execs the file detection pinned and probed, not whatever the path names now.
+            // The probe and the launch exec the file detection pinned, not whatever the path names now.
             let (path, pinned) = match front {
                 PosixFront::Sudo(path) | PosixFront::Doas(path) => (path, None),
-                PosixFront::Pkexec(Pkexec { real, pin, version }) => {
-                    if let Some(refusal) = version.refusal(&real) {
+                PosixFront::Pkexec(Pkexec { real, pin }) => {
+                    if let Some(refusal) = ask_version(version_probe(&real, &pin), &real)?.refusal() {
                         return Err(refusal);
                     }
                     (real, Some(pin))
@@ -879,12 +940,9 @@ pub(crate) fn rewrite_with(
             if let Some(reader) = password_reader {
                 derived.fds_mut().insert(Fd::STDIN, ResolvedStdio::File(reader));
             }
-            // An exec failure is judged on the file exec'd: the pinned one, while `derived` holds it.
-            let mut backend_path = path;
             if let Some(pin) = pinned {
                 // argv[0] stays the canonical path; `hold` keeps the descriptor open until the spawn.
-                backend_path = pinned_exec_path(&pin);
-                derived.set_executable_spec(Some(crate::command::ExecutableSpec::Exact(backend_path.clone())));
+                derived.raw_executable(pinned_exec_path(&pin));
                 derived.hold(pin);
             }
             // Only THIS arm's derived command is a real wrapper spawn (`sudo`/`doas`/`pkexec`
@@ -895,7 +953,7 @@ pub(crate) fn rewrite_with(
             Ok(PosixRewrite {
                 derived,
                 password_write,
-                backend_path: Some(backend_path),
+                backend_path: Some(path),
             })
         }
     }

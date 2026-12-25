@@ -80,26 +80,24 @@ use crate::containment::{child_marker_op, MarkerOp};
 use crate::error::{win32_io_error, Error};
 use crate::lookup::env::{debug_assert_no_nul_wide, ensure_no_nul_wide, read_block, to_wide_nul, Env};
 use crate::lookup::windows::{
-    api_string, complete_base, exact_in, find_in, windows_system_dirs, Completed, DriveDirs, DriveProbes,
+    api_string, complete_base, exact_in, find_in, windows_system_dirs, Completed, DriveDirs, DriveProbes, Found, Name,
 };
-use crate::lookup::{NameKind, Target};
 use crate::os_process::windows::WindowsProcess;
 use crate::stdio::{Fd, ResolvedStdio};
 
-/// Spawn `cmd` via raw `CreateProcessW`. Handles descriptors 0/1/2 plus arbitrary fd >= 3 (wired
+/// Spawn `cmd` via `CreateProcessW`. Handles descriptors 0/1/2 plus arbitrary fd >= 3 (wired
 /// through the MSVCRT `lpReserved2` table), contained (Job Object / TreeWalk) or uncontained.
 ///
 /// Everything up to `CreateProcessW` fails before the program could start; everything after may
-/// come after it started. The child carries `elevation`, the report of an already-elevated continuation.
-/// `spawn_env` is the spawn's one reading ([`spawn_env`]), made before the elevated route splits off.
+/// come after it started. The child carries `cmd`'s elevation report, which an already-elevated
+/// continuation has.
 pub(crate) fn spawn_raw(
     cmd: &mut Command,
     spawn_env: &SpawnEnv,
-    kill_on_drop: bool,
     policy: SpawnPolicy,
-    elevation: Option<crate::elevation::ElevationReport>,
     kernel: crate::identity::SpawnKernel,
 ) -> Result<Child, SpawnFailure> {
+    let elevation = cmd.elevation_report().cloned();
     // Taken, not borrowed, so the caller's file closes in this process once the child has its copy.
     let fds = std::mem::take(cmd.fds_mut());
     let cmd = &*cmd;
@@ -115,9 +113,7 @@ pub(crate) fn spawn_raw(
     let long_paths = long_paths_enabled();
     let app_name = to_wide_nul(api_string(&target.file, long_paths).not_started()?.as_os_str());
 
-    // Containment: the pre-spawn decision. An uncontained spawn keeps
-    // the defaults (`contain_flags` 0, a `mode: None`/`is_root: false` `Prepared`); a Strongest root
-    // spawns CREATE_SUSPENDED and is job-assigned + resumed in `attach_or_fault`.
+    // A Strongest root is spawned CREATE_SUSPENDED, then job-assigned and resumed in `attach_or_fault`.
     let req = cmd.contain_request();
     let plan = crate::command::flags::windows_spawn(&req, *cmd.flags_request(), spawn_env.is_root()).not_started()?;
 
@@ -149,7 +145,6 @@ pub(crate) fn spawn_raw(
     // dup made for this spawn, its 0/1/2 entries being the hStd* handles) or, when that is
     // empty, the filler. No duplicate reaches the list.
     let all_handles: Vec<HANDLE> = startup.handles(&table).to_vec();
-    // The complete word, composed above, the two structural bits included. Nothing ORs into it here.
     let flags = plan.creation_flags;
     // This process's console is read once, before the create.
     let console = crate::containment::windows::ConsoleFacts::at_spawn(flags);
@@ -212,7 +207,6 @@ pub(crate) fn spawn_raw(
         owned,
         id_read,
         parent_ends,
-        kill_on_drop,
         attachment,
         policy,
         cmd.stop_action(),
@@ -414,10 +408,10 @@ fn spawn_step(
         .map_err(|e| crate::command::flags::classify_spawn_syscall_error(e, request))
 }
 
-/// Which file the spawn will load and where the child runs: [`Target::file`] is
-/// `lpApplicationName`. [`Target::dir`] is `lpCurrentDirectory`: `current_dir`, or this process's
+/// Which file the spawn will load and where the child runs: [`SpawnTarget::file`] is
+/// `lpApplicationName`. [`SpawnTarget::dir`] is `lpCurrentDirectory`: `current_dir`, or this process's
 /// directory when the program was completed from it, so both come from one reading. `None` (NULL)
-/// otherwise.
+/// otherwise, a drive-relative name on another drive included.
 ///
 /// A command with no program (neither setter, and no `argv[0]` or command-line first token) is
 /// refused here, so `lpApplicationName` is never NULL. A NULL makes `CreateProcessW` search for
@@ -438,25 +432,26 @@ fn spawn_step(
 /// No arm is batch-checked here: [`reject_batch_program`] has judged the token by the name Win32
 /// normalises it to; the lookup only adds a directory (and may append `.exe`), and Win32 normalises
 /// a verbatim result as it did the name, so it never turns an accepted name into a `.bat`/`.cmd`.
-pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<Target, Error> {
-    let dir = || env.run_dir().map(Path::to_path_buf);
-    let drive_dirs = env.drive_dirs();
-    let mut target = match cmd.get_executable() {
-        Some(ExecutableSpec::Search(p)) => search(p, cmd, env, &drive_dirs, dir),
-        Some(ExecutableSpec::Exact(p)) => exact_in(p, dir, &drive_dirs),
-        None => search(
-            &program_token(cmd).ok_or_else(|| no_program(cmd))?,
-            cmd,
-            env,
-            &drive_dirs,
-            dir,
-        ),
+pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<SpawnTarget, Error> {
+    let found = match cmd.get_executable() {
+        Some(ExecutableSpec::Search(p)) => search(p, cmd, env),
+        Some(ExecutableSpec::Exact(p)) => exact_in(p, || env.run_dir().map(Path::to_path_buf), &env.drive_dirs()),
+        None => search(&program_token(cmd).ok_or_else(|| no_program(cmd))?, cmd, env),
     }?;
-    // No directory to hand over: the child inherits this process's, also when its name no longer opens.
-    if !env.named && target.kind != NameKind::Relative {
-        target.dir = None;
-    }
-    Ok(target)
+    // Asked whatever names the program: a refused `current_dir` fails the spawn.
+    let dir = env.run_dir()?;
+    Ok(SpawnTarget {
+        file: found.file,
+        dir: (env.named || found.from_dir).then(|| dir.to_path_buf()),
+    })
+}
+
+/// What `CreateProcessW` is asked to start, and where.
+#[derive(Debug)]
+pub(crate) struct SpawnTarget {
+    pub(crate) file: PathBuf,
+    /// `None`: the child inherits this process's directory, also when its name no longer opens.
+    pub(crate) dir: Option<PathBuf>,
 }
 
 /// The refusal of a command with no `executable()` and no [`program_token`], naming which input
@@ -469,20 +464,16 @@ fn no_program(cmd: &Command) -> Error {
     }))
 }
 
-/// [`find_in`] of a `Search` program of `cmd`, in the child's environment, run in the directory
-/// `dir` gives: a miss is the spawn's `NotFound`.
-fn search(
-    program: &Path,
-    cmd: &Command,
-    env: &SpawnEnv,
-    drive_dirs: &DriveDirs<'_>,
-    dir: impl FnOnce() -> Result<PathBuf, Error>,
-) -> Result<Target, Error> {
+/// [`find_in`] of a `Search` program of `cmd`, in the child's environment, from the directory the
+/// child runs in: a miss is the spawn's `NotFound`.
+fn search(program: &Path, cmd: &Command, env: &SpawnEnv) -> Result<Found, Error> {
+    // Judged before the directory is asked for.
+    let name = Name::new(program.as_os_str())?;
     find_in(
-        program.as_os_str(),
-        dir,
+        &name,
+        env.run_dir()?,
         &env.child,
-        drive_dirs,
+        &env.drive_dirs(),
         cmd.get_on_lookup_error(),
         &windows_system_dirs,
     )?
@@ -494,7 +485,7 @@ fn search(
     })
 }
 
-/// The `STARTUPINFOEXW` for a raw spawn, with what it points at.
+/// The `STARTUPINFOEXW` for a spawn, with what it points at.
 ///
 /// Keep it, and the `FdTable` it was built from, alive until after `CreateProcessW`; drop it under
 /// the spawn lock, with the child ends.

@@ -172,6 +172,17 @@ impl From<Error> for OpenFailure {
 }
 
 impl OpenFailure {
+    /// This failure, an error in its final form, with `peer`, another failure of the same open, beside it
+    /// ([`Error::with_peers`]).
+    #[cfg(target_os = "linux")]
+    fn with_peer(self, peer: std::sync::Arc<Error>) -> OpenFailure {
+        match self {
+            OpenFailure::Call(call) => unreachable!("{call:?} opened no pidfd, so nothing beside it can fail"),
+            OpenFailure::HolderHidden(error) => OpenFailure::HolderHidden(error.with_peers([peer])),
+            OpenFailure::Finished(error) => OpenFailure::Finished(error.with_peers([peer])),
+        }
+    }
+
     /// The error [`Process::open`](crate::Process::open) documents: a failed call is
     /// `open_error`, the rest as they are.
     pub(crate) fn into_open_error(self) -> Error {

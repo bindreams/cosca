@@ -434,7 +434,7 @@ fn descendants_and_children_the_kernel_cannot_read_are_dropped() {
 
 /// A kill re-verifies through the kernel: a pid it cannot read is not signalled and counts as
 /// not attempted; one it shows with another start time is already gone. The member's own pidfd
-/// passes the proof's fdinfo check, so the `stat` is what the row is about. Mutants:
+/// reads as running, so the `stat` is what the row is about. Mutants:
 /// "`kill_by_identity` re-verifies through `HostKernel`": the member is signalled; "the re-verify
 /// ignores the start time": `Terminated` for the new owner.
 #[skuld::test]
@@ -499,9 +499,8 @@ fn kill_by_identity_spares_a_pidfs_pid_the_kernel_cannot_open_or_shows_as_anothe
 
 /// The root's `stat` is read four times: by the snapshot, by the anchor, by the proof of the id that
 /// ends the check that the walk's root has not begun to exit, and by the kill's re-verify, which finds
-/// another start time. Nothing is
-/// signalled. The root's own pidfd passes the
-/// proof's fdinfo check, so the `stat` is what the row is about. Mutants: "the walk's kill
+/// another start time. Nothing is signalled. The root's own pidfd reads as running, so the
+/// `stat` is what the row is about. Mutants: "the walk's kill
 /// re-verifies through `HostKernel`"; "the kill ignores a start time that differs".
 ///
 /// Only walks that open their root by identity re-verify it at kill time; a held handle names its
@@ -572,7 +571,7 @@ pub(super) fn release_with_a_signalled_root(who: &str, mut child: StdChild, sign
 
 /// The descendant's `stat` is read by the snapshot, then by the walk's resolve of it, then by the
 /// kill's re-verify, which the kernel refuses or shows as another start time. Only the root is
-/// signalled. Each member's own pidfd passes the proof's fdinfo check, so the `stat` is what the
+/// signalled. Each member's own pidfd reads as running, so the `stat` is what the
 /// row is about. Mutants: "`descendants` resolves through `HostKernel`" (the re-verify becomes the
 /// second read, which the row lets through), "the descendant loop's kill re-verifies through
 /// `HostKernel`", "the kill ignores a start time that differs", each in `hard_kill` and in

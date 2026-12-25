@@ -183,31 +183,26 @@ pub(crate) enum Unjoined {
 
 /// The value of a [`Hop`], as a future dropped before it read the value leaves it.
 pub(crate) trait HopValue: Send + 'static {
-    /// The failure to warn of when nothing reads this value (`None` if there is none), and the rest of the
-    /// value. Neither is dropped here: the drop of a child in either can wait.
-    fn into_failure(self) -> (Option<Error>, impl Send + 'static);
+    /// The text of the failure to warn of when nothing reads this value (`None` if there is none), and the
+    /// value, which is not dropped here: the drop of a child in it can wait.
+    fn into_failure(self) -> (Option<String>, impl Send + 'static);
 }
 
 impl<T: Send + 'static> HopValue for Result<T, Error> {
-    fn into_failure(self) -> (Option<Error>, impl Send + 'static) {
-        match self {
-            Ok(value) => (None, Some(value)),
-            Err(failure) => (Some(failure), None),
-        }
+    fn into_failure(self) -> (Option<String>, impl Send + 'static) {
+        let failure = self.as_ref().err().map(|e| crate::error::Report(e).to_string());
+        (failure, self)
     }
 }
 
-/// Warns of the failure that `value`, made by the work called `what`, is, for a value that nothing will read.
-/// Gives back all of it, the failure too, for the caller to drop.
+/// Warns of the failure in `value`, which the work called `what` made and nothing will read. Gives
+/// `value` back for the caller to drop.
 fn warn_unread<T: HopValue>(what: &str, value: T) -> impl Send + 'static {
-    let (failure, rest) = value.into_failure();
-    if let Some(failure) = &failure {
-        log::warn!(
-            "{what} failed after its future was dropped, so no call returns the error: {report}",
-            report = crate::error::Report(failure)
-        );
+    let (failure, value) = value.into_failure();
+    if let Some(failure) = failure {
+        log::warn!("{what} failed after its future was dropped, so no call returns the error: {failure}");
     }
-    (rest, failure)
+    value
 }
 
 /// The place a runtime is looked for, and the one hop onto the blocking pool made from it. A caller

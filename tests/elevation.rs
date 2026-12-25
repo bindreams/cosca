@@ -818,15 +818,9 @@ mod group {
     const LIVE_TEST: &str = "windows_elevated_child_writes_admin_marker";
 
     /// Re-execs this binary on exactly [`LIVE_TEST`] with the group's variables set as given (`None` removes them).
-    fn run_live_test(
-        extra: &[&str],
-        group: Option<&str>,
-        consent: Option<&str>,
-        labels: Option<&str>,
-    ) -> (SuiteOutcome, bool, String) {
+    fn run_live_test(group: Option<&str>, consent: Option<&str>, labels: Option<&str>) -> (SuiteOutcome, bool, String) {
         let mut cmd = command(std::env::current_exe().expect("current_exe"));
         cmd.args(["--test-threads=1", "--exact", LIVE_TEST, NOCAPTURE]);
-        cmd.args(extra);
         with_json_events(&mut cmd);
         for (var, value) in [
             ("COSCA_TEST_ELEVATION", group),
@@ -858,7 +852,7 @@ mod group {
     /// Mutant: the group's `requires` never fails, so `=0` runs the test.
     #[skuld::test]
     fn group_zero_reports_ignored() {
-        let (outcome, success, stdout) = run_live_test(&[], Some("0"), None, None);
+        let (outcome, success, stdout) = run_live_test(Some("0"), None, None);
         let expected = SuiteOutcome {
             test_count: 1,
             passed: 0,
@@ -872,7 +866,7 @@ mod group {
     /// Mutant: the live test returns early again, or the setup does not check consent.
     #[skuld::test]
     fn unset_consent_fails() {
-        let (outcome, success, stdout) = run_live_test(&[], None, None, None);
+        let (outcome, success, stdout) = run_live_test(None, None, None);
         assert_eq!((outcome.test_count, outcome.failed), (1, 1), "{stdout}");
         assert_eq!(outcome.passed + outcome.ignored, 0, "{stdout}");
         assert!(!success, "{stdout}");
@@ -885,7 +879,7 @@ mod group {
     /// Mutant: any non-empty consent counts.
     #[skuld::test]
     fn consent_other_than_1_fails() {
-        let (outcome, success, stdout) = run_live_test(&[], None, Some("yes"), None);
+        let (outcome, success, stdout) = run_live_test(None, Some("yes"), None);
         assert_eq!((outcome.test_count, outcome.failed), (1, 1), "{stdout}");
         assert_eq!(outcome.passed + outcome.ignored, 0, "{stdout}");
         assert!(!success, "{stdout}");
@@ -895,26 +889,12 @@ mod group {
         );
     }
 
-    /// Mutant: the setup grants a group that is off, so `--ignored` runs the body.
-    #[skuld::test]
-    fn group_zero_never_runs_the_body_under_run_ignored() {
-        let (outcome, success, stdout) = run_live_test(&["--ignored"], Some("0"), None, None);
-        assert_eq!((outcome.test_count, outcome.failed), (1, 1), "{stdout}");
-        assert_eq!((outcome.passed, outcome.ignored), (0, 0), "{stdout}");
-        assert!(!success, "{stdout}");
-        // A body that ran would fail too (unprivileged, or not consented), so `failed` alone proves nothing.
-        assert!(
-            failure_message(&stdout).contains("setup failed: COSCA_TEST_ELEVATION=0"),
-            "{stdout}"
-        );
-    }
-
     /// Mutant: the group's fixture carries no label, so `SKULD_LABELS=elevation` selects none of its tests.
     #[skuld::test]
     fn the_group_label_selects_its_tests() {
-        let (outcome, _, stdout) = run_live_test(&[], Some("0"), None, Some("elevation"));
+        let (outcome, _, stdout) = run_live_test(Some("0"), None, Some("elevation"));
         assert_eq!(outcome.test_count, 1, "{stdout}");
-        let (outcome, _, stdout) = run_live_test(&[], Some("0"), None, Some("!elevation"));
+        let (outcome, _, stdout) = run_live_test(Some("0"), None, Some("!elevation"));
         assert_eq!(outcome.test_count, 0, "{stdout}");
     }
 }

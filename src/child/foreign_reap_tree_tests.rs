@@ -4,11 +4,11 @@
 
 use crate::containment::unix::fault::{record_kill_group, record_term_group};
 use crate::log_capture::warns_since;
+use crate::test_child::reaped_elsewhere::{
+    assert_says_the_group_was_skipped, foreign_reaped_group_root, session_cat, REAPED_ELSEWHERE,
+};
 #[cfg(target_os = "linux")]
-use crate::test_child::reaped_elsewhere::assert_one_untrusted_number_warn;
-#[cfg(target_os = "linux")]
-use crate::test_child::reaped_elsewhere::ROOT_KILLED_BY_PIDFD;
-use crate::test_child::reaped_elsewhere::{assert_one_reaped_elsewhere_warn, foreign_reaped_group_root, session_cat};
+use crate::test_child::reaped_elsewhere::{ROOT_KILLED_BY_PIDFD, UNTRUSTED_NUMBER};
 use crate::test_groups::{stray_signal, Group};
 
 /// Mutants: `killpg` sent; the decision taken on the number alone (it shows no recycle).
@@ -29,7 +29,7 @@ fn kill_tree_after_a_foreign_reap_sends_no_killpg(#[fixture(stray_signal)] _stra
         Vec::<i32>::new(),
         "no killpg by a reaped root's number"
     );
-    assert_one_reaped_elsewhere_warn(mark, pgid);
+    assert_says_the_group_was_skipped(&err, mark, REAPED_ELSEWHERE, pgid);
 }
 
 /// The twin of [`kill_tree_after_a_foreign_reap_sends_no_killpg`]. Same mutants.
@@ -58,7 +58,7 @@ fn terminate_tree_after_a_foreign_reap_sends_no_signal(#[fixture(stray_signal)] 
         Vec::<i32>::new(),
         "no SIGTERM by a reaped root's number"
     );
-    assert_one_reaped_elsewhere_warn(mark, pgid);
+    assert_says_the_group_was_skipped(err.error(), mark, REAPED_ELSEWHERE, pgid);
 }
 
 /// A root some other reaper reaped after this handle killed the tree: a later `kill_tree` answers `Ok`
@@ -66,7 +66,7 @@ fn terminate_tree_after_a_foreign_reap_sends_no_signal(#[fixture(stray_signal)] 
 /// sends nothing and has no reaped root's number to skip; and that kill caused the root's exit, so its
 /// reap elsewhere leaves nothing to answer for.
 ///
-/// Mutant: the later call kills the tree again, which skips the reaped root's group, fails and warns.
+/// Mutant: the later call kills the tree again, which skips the reaped root's group and fails.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn kill_tree_after_a_kill_tree_and_a_foreign_reap_answers_ok_from_the_killed_tree() {
@@ -92,7 +92,7 @@ fn kill_tree_after_a_kill_tree_and_a_foreign_reap_answers_ok_from_the_killed_tre
 /// answers `Unassessable`. (macOS answers this earlier, through its untrusted-root path.)
 ///
 /// Mutants: a `RootState::Unknown` root's group is signalled; the root is not killed through its
-/// pidfd; the warn does not say it was.
+/// pidfd; the error does not say it was; the skip is warned of beside the error.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn kill_tree_of_a_root_its_handle_cannot_read_kills_it_through_its_pidfd_alone() {
@@ -124,9 +124,8 @@ fn kill_tree_of_a_root_its_handle_cannot_read_kills_it_through_its_pidfd_alone()
         [(pid, crate::signal::Sig::Kill, crate::send_log::Via::Pidfd)],
         "the root is killed through its pidfd, and nothing else is sent"
     );
-    assert_one_untrusted_number_warn(mark, pid);
-    let warns = warns_since(mark, "");
-    assert!(warns[0].contains(ROOT_KILLED_BY_PIDFD), "{warns:?}");
+    let said = assert_says_the_group_was_skipped(&err, mark, UNTRUSTED_NUMBER, pid);
+    assert!(said.contains(ROOT_KILLED_BY_PIDFD), "{said}");
     drop(stdin);
     let status = child.wait().expect("reap the root");
     assert_eq!(status.signal(), Some(libc::SIGKILL), "the pidfd kill ended the root");
@@ -236,7 +235,7 @@ fn a_drop_reaps_a_root_its_handle_cannot_read_whichever_read_failed() {
 /// A root whose own handle cannot say whether it was reaped: `terminate_tree` sends no `SIGTERM` by
 /// its number, sends it one through its pidfd, which names it exactly, and answers `Unassessable`.
 ///
-/// Mutants: nothing is sent to the root; a `SIGTERM` goes to its group; the warn does not say it was
+/// Mutants: nothing is sent to the root; a `SIGTERM` goes to its group; the error does not say it was
 /// sent.
 #[cfg(target_os = "linux")]
 #[skuld::test]
@@ -282,9 +281,8 @@ fn terminate_tree_of_a_root_its_handle_cannot_read_terms_it_through_its_pidfd_al
         )],
         "the root is signalled through its pidfd, and nothing else is sent"
     );
-    assert_one_untrusted_number_warn(mark, pid);
-    let warns = warns_since(mark, "");
-    assert!(warns[0].contains(ROOT_TERMED_BY_PIDFD), "{warns:?}");
+    let said = assert_says_the_group_was_skipped(err.error(), mark, UNTRUSTED_NUMBER, pid);
+    assert!(said.contains(ROOT_TERMED_BY_PIDFD), "{said}");
     drop(stdin);
     let status = child.wait().expect("reap the root");
     assert_eq!(status.signal(), Some(libc::SIGTERM), "the pidfd SIGTERM ended the root");
@@ -292,7 +290,7 @@ fn terminate_tree_of_a_root_its_handle_cannot_read_terms_it_through_its_pidfd_al
 
 /// A root whose own handle cannot say whether it was reaped and ignores `SIGTERM`:
 /// `graceful_shutdown_tree` sends it the `SIGTERM` through its pidfd, and after the grace the kill
-/// through its pidfd, and nothing by its number. It ends `Unassessable` with one warn that says so.
+/// through its pidfd, and nothing by its number. It ends `Unassessable`, whose `detail` says so.
 ///
 /// Mutants: nothing is sent to the root; the kill after the grace is not sent; a second `SIGTERM`
 /// in its place; a `killpg` or a `SIGTERM` to the group.
@@ -336,22 +334,21 @@ fn graceful_shutdown_tree_of_a_root_its_handle_cannot_read_escalates_through_its
         [(pid, Graceful(Term), via_pidfd), (pid, Kill, via_pidfd)],
         "the SIGTERM, then the kill, both through the pidfd"
     );
-    assert_one_untrusted_number_warn(mark, pid);
-    let warns = warns_since(mark, "");
-    assert!(warns[0].contains(ROOT_TERMED_BY_PIDFD), "{warns:?}");
-    assert!(warns[0].contains(ROOT_KILLED_BY_PIDFD), "{warns:?}");
+    let said = assert_says_the_group_was_skipped(&err, mark, UNTRUSTED_NUMBER, pid);
+    assert!(said.contains(ROOT_TERMED_BY_PIDFD), "{said}");
+    assert!(said.contains(ROOT_KILLED_BY_PIDFD), "{said}");
     drop(stdin);
     let status = child.wait().expect("reap the root");
     assert_eq!(status.signal(), Some(libc::SIGKILL), "the kill ended the root");
 }
 
-/// The same root, but it exits on the `SIGTERM`: `graceful_shutdown_tree` sends no kill, and the one
-/// warn does not say it did. A hook after the `SIGTERM` checks it went out, releases the root's
+/// The same root, but it exits on the `SIGTERM`: `graceful_shutdown_tree` sends no kill, and its
+/// error does not say it did. A hook after the `SIGTERM` checks it went out, releases the root's
 /// stdin, then waits for the root to exit, so the grace's one look at the pidfd at expiry finds it
 /// readable. A `SIGTERM` that was not delivered lets the release end the root by itself, which shows
 /// in its status.
 ///
-/// Mutants: the kill is sent whatever the root did; the warn says it was; the grace wait misses the
+/// Mutants: the kill is sent whatever the root did; the error says it was; the grace wait misses the
 /// pidfd's exit.
 #[cfg(target_os = "linux")]
 #[skuld::test]
@@ -395,21 +392,20 @@ fn graceful_shutdown_tree_of_a_root_its_handle_cannot_read_sends_no_kill_to_one_
         [(pid, Graceful(Term), crate::send_log::Via::Pidfd)],
         "only the SIGTERM, through the pidfd"
     );
-    assert_one_untrusted_number_warn(mark, pid);
-    let warns = warns_since(mark, "");
-    assert!(warns[0].contains(ROOT_TERMED_BY_PIDFD), "{warns:?}");
-    assert!(!warns[0].contains(ROOT_KILLED_BY_PIDFD), "{warns:?}");
+    let said = assert_says_the_group_was_skipped(&err, mark, UNTRUSTED_NUMBER, pid);
+    assert!(said.contains(ROOT_TERMED_BY_PIDFD), "{said}");
+    assert!(!said.contains(ROOT_KILLED_BY_PIDFD), "{said}");
     let status = child.wait().expect("reap the root");
     assert_eq!(status.signal(), Some(libc::SIGTERM), "the SIGTERM ended the root");
 }
 
-/// After a foreign reap, `graceful_shutdown_tree` ends `Unassessable` with one warn and no sweep by
-/// the root's number, which would warn again and claim a `SIGTERM` was sent. (A macOS fd marker's
+/// After a foreign reap, `graceful_shutdown_tree` ends `Unassessable`, which names the group, with no sweep by
+/// the root's number, whose error would claim a `SIGTERM` was sent. (A macOS fd marker's
 /// holders still get their shutdown; here there are none left.)
 ///
 /// Mutant: the `Unassessable` falls through to the grace and the sweep.
 #[skuld::test]
-fn graceful_shutdown_tree_after_a_foreign_reap_warns_once_and_ends(#[fixture(stray_signal)] _stray: &Group) {
+fn graceful_shutdown_tree_after_a_foreign_reap_ends_with_no_sweep(#[fixture(stray_signal)] _stray: &Group) {
     crate::log_capture::install();
     let killed = record_kill_group();
     let termed = record_term_group();
@@ -431,18 +427,13 @@ fn graceful_shutdown_tree_after_a_foreign_reap_warns_once_and_ends(#[fixture(str
         Vec::<i32>::new(),
         "no SIGTERM by a reaped root's number"
     );
-    assert_one_reaped_elsewhere_warn(mark, pgid);
-    let warns = warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "exactly one warn: {warns:?}");
-    assert!(
-        !warns[0].contains("was sent before it"),
-        "no SIGTERM was sent: {warns:?}"
-    );
+    let said = assert_says_the_group_was_skipped(&err, mark, REAPED_ELSEWHERE, pgid);
+    assert!(!said.contains("was sent before it"), "no SIGTERM was sent: {said}");
 }
 
 /// After a foreign reap, an fd marker still kills its holders, by the pipe they hold, including one
 /// that left the group. Only what names the tree by the root's number is skipped, so the call is
-/// `Unassessable`, with one warn naming the group.
+/// `Unassessable`, naming the group.
 ///
 /// Mutant: no holders sweep after a foreign reap.
 #[cfg(target_os = "macos")]
@@ -474,14 +465,14 @@ fn kill_tree_after_a_foreign_reap_kills_a_holder_that_left_the_group(#[fixture(s
         "the holder that left the group is killed: {:?}",
         holders.killed()
     );
-    assert_one_reaped_elsewhere_warn(mark, pid);
+    assert_says_the_group_was_skipped(&err, mark, REAPED_ELSEWHERE, pid);
     holder.assert_dies();
 }
 
 /// After a foreign reap, `graceful_shutdown_tree` still shuts an fd marker's holders down by the
 /// pipe they hold: the `SIGTERM`, then, after the grace, a kill of any left. This holder ignores the
 /// `SIGTERM`, so only that kill ends it. Nothing goes out by the root's number, and the call is
-/// `Unassessable`, with one warn.
+/// `Unassessable`, naming the group.
 ///
 /// Mutants: no kill after the grace; a second `SIGTERM` in place of the kill. Either fails by
 /// assertion before the wait for the holder's death.
@@ -522,15 +513,13 @@ fn graceful_shutdown_tree_after_a_foreign_reap_kills_a_holder_that_ignores_sigte
         [nix::sys::signal::Signal::SIGTERM, nix::sys::signal::Signal::SIGKILL],
         "the SIGTERM, then the kill"
     );
-    assert_one_reaped_elsewhere_warn(mark, pid);
-    let warns = warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "exactly one warn: {warns:?}");
+    assert_says_the_group_was_skipped(&err, mark, REAPED_ELSEWHERE, pid);
     holder.assert_dies();
 }
 
 /// A `TreeWalk` fd marker has no group, but its sweep walks from the root's pid. After a foreign
 /// reap that pid may name another process, so the walk is skipped; the holders are still killed by
-/// the pipe they hold. The call is `Unassessable`, with one warn naming the walk.
+/// the pipe they hold. The call is `Unassessable`, naming the walk.
 ///
 /// Mutant: the root is checked only for a mechanism with a pgid.
 #[cfg(target_os = "macos")]
@@ -538,7 +527,7 @@ fn graceful_shutdown_tree_after_a_foreign_reap_kills_a_holder_that_ignores_sigte
 fn kill_tree_of_a_walk_marker_after_a_foreign_reap_walks_nothing_and_kills_the_holder(
     #[fixture(stray_signal)] _stray: &Group,
 ) {
-    use crate::test_child::reaped_elsewhere::{assert_one_reaped_elsewhere_walk_warn, escaped_holder_tree};
+    use crate::test_child::reaped_elsewhere::{assert_says_the_walk_was_skipped, escaped_holder_tree};
     crate::log_capture::install();
     let walks = crate::containment::treewalk::fault::record_walks();
     let holders = crate::containment::fdmarker::fault::record_holder_kills();
@@ -547,18 +536,16 @@ fn kill_tree_of_a_walk_marker_after_a_foreign_reap_walks_nothing_and_kills_the_h
     holder.kill_and_reap_behind(&child);
 
     let mark = crate::log_capture::mark();
-    let result = child.kill_tree();
+    let err = child
+        .kill_tree()
+        .expect_err("a walk whose root was reaped elsewhere is not assessable");
 
     assert_eq!(walks.walked(), Vec::<u32>::new(), "no walk from a reaped root's number");
-    assert!(
-        matches!(result, Err(crate::error::Error::Unassessable { .. })),
-        "a walk whose root was reaped elsewhere is not assessable: {result:?}"
-    );
     assert!(
         holders.killed().contains(&holder.pid),
         "the holder is killed: {:?}",
         holders.killed()
     );
-    assert_one_reaped_elsewhere_walk_warn(mark, pid);
+    assert_says_the_walk_was_skipped(&err, mark, pid);
     holder.assert_dies();
 }

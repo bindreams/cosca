@@ -14,8 +14,8 @@
 //! allowed to drift and never used for identity. Only on Windows is anything ordered (the tree
 //! walk's PID-reuse guard): not by the key but by an `OrderKey`, the process sequence number.
 //!
-//! The key is not portable across a reboot on every platform — see [`ProcessIdRecord`]
-//! for the persist/restore round trip and what it refuses.
+//! An id means the same process only within one boot, so it is stored beside the [`Session`] it was read in, and
+//! comes back as an [`UncheckedProcessId`].
 
 pub(crate) mod probe;
 pub(crate) mod stat_parse;
@@ -24,9 +24,17 @@ pub(crate) mod stat_parse;
 mod state;
 pub use state::{Existence, Liveness, Resolved};
 
-#[path = "identity/persist.rs"]
-mod persist;
-pub use persist::{Platform, ProcessIdRecord, TokenKind, RECORD_VERSION};
+#[path = "identity/session.rs"]
+mod session;
+pub use session::Session;
+
+#[path = "identity/unchecked.rs"]
+mod unchecked;
+pub use unchecked::UncheckedProcessId;
+
+#[cfg(feature = "serde")]
+#[path = "identity/decimal.rs"]
+mod decimal;
 
 #[path = "identity/tree.rs"]
 mod tree;
@@ -63,7 +71,8 @@ pub type RawPid = u32;
 /// `created_at`. Linux has two kinds, [`backend::Key`]; Windows and macOS one.
 #[cfg(not(target_os = "linux"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Key(u64);
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct Key(#[cfg_attr(feature = "serde", serde(with = "decimal"))] u64);
 
 #[cfg(not(target_os = "linux"))]
 impl Key {
@@ -71,19 +80,13 @@ impl Key {
         Key(v)
     }
 
-    fn raw(self) -> u64 {
+    pub(crate) fn raw(self) -> u64 {
         self.0
     }
 
-    /// A key restored from a record's `token`. The kind is ignored: only Linux keys have one, and
-    /// the record's platform has been checked first.
-    fn restored(token: u64, _kind: Option<&TokenKind>) -> Key {
-        Key(token)
-    }
-
-    /// The kind a record names for this key: none, off Linux.
-    fn wire_kind(self) -> Option<TokenKind> {
-        None
+    /// Whether the number depends on the time namespace it was read in: only Linux has them.
+    fn depends_on_time_ns(self) -> bool {
+        false
     }
 
     /// This backend's default kind, for tests that run on every platform.
@@ -349,7 +352,11 @@ fn read_ordered(kernel: &dyn Kernel, pid: RawPid, expected: Option<Key>, ask_par
 ///
 /// An id only names a process: to act on one, open a [`Process`](crate::Process) from it; for a
 /// process you spawn, use a [`Child`](crate::Child).
+///
+/// To keep one past this process, store it beside a [`Session`]: with the `serde` feature it is `Serialize`. It is
+/// read back as an [`UncheckedProcessId`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ProcessId {
     pid: RawPid,
     key: Key,
@@ -366,9 +373,8 @@ impl ProcessId {
         self.pid
     }
 
-    /// The key, for tests that compare it with a stated one. Production code orders by
-    /// [`OrderKey`] and never reads the key.
-    #[cfg(test)]
+    /// Ordering is by [`OrderKey`], never by this.
+    #[cfg(any(windows, test))]
     pub(crate) fn key(&self) -> Key {
         self.key
     }
@@ -843,12 +849,10 @@ pub(crate) use backend::proc_read::ProcOpenFailure;
 pub(crate) use backend::proc_read::{read_own, utf8, FileId, OpenFile, OwnUnreadable, ProcDir, ReadFailure};
 #[cfg(target_os = "linux")]
 pub(crate) use backend::proc_scan::ProcScan;
-#[cfg(target_os = "linux")]
-pub(crate) use backend::proc_view::{
-    pidfd_numbers, proc_view_in, proc_view_with, Numbering, ProcView, ViewUnreadable, DIVERGED_REASON,
-};
 #[cfg(all(target_os = "linux", test))]
 pub(crate) use backend::proc_view::{pidfd_pid_in, PidfdTarget};
+#[cfg(target_os = "linux")]
+pub(crate) use backend::proc_view::{proc_view_in, proc_view_with, ProcView, ViewUnreadable, DIVERGED_REASON};
 #[cfg(target_os = "linux")]
 pub(crate) use backend::Occupant;
 
@@ -1155,7 +1159,7 @@ impl ProcessId {
             },
             OfOpenedOutcome::Unopened { liveness } => OfOpenedOutcome::Unopened { liveness },
             OfOpenedOutcome::Gone => OfOpenedOutcome::Gone,
-            OfOpenedOutcome::Unknown(cause) => OfOpenedOutcome::Unknown(cause),
+            OfOpenedOutcome::Unknown { cause, opened } => OfOpenedOutcome::Unknown { cause, opened },
             OfOpenedOutcome::Overtaken(change) => OfOpenedOutcome::Overtaken(change),
         }
     }
@@ -1204,14 +1208,16 @@ pub(crate) use backend::kinfo;
 /// A kernel under which every by-pid identity read of `pid` answers `Unknown`: an access refusal
 /// (`hidepid` on Linux, a sandbox on macOS) for a live pid.
 ///
-/// Linux: a `stat` row for `pid` answering `EACCES`, which fails for every read through the kernel,
-/// a table scan's too. macOS: a row refusing every unique-id read of `pid`, so `ppid_of`,
-/// `is_running`, `exit_begun` and a process snapshot fail for `pid` too, not only the identity read.
-/// A snapshot therefore fails for `pid` first on macOS: a walk or sweep that reads `pid` after its
-/// snapshot takes [`unreadable_anchor`].
+/// Linux: a host before 6.9, `pid`'s own pidfd, and a `stat` row for `pid` answering `EACCES`, which
+/// fails for every read through the kernel, a table scan's too. macOS: a row refusing every unique-id
+/// read of `pid`, so `ppid_of`, `is_running`, `exit_begun` and a process snapshot fail for `pid` too,
+/// not only the identity read. A snapshot therefore fails for `pid` first on macOS: a walk or sweep
+/// that reads `pid` after its snapshot takes [`unreadable_anchor`].
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn unreadable(pid: RawPid) -> impl Kernel {
-    ticks_host(pid).on_read(&format!("{pid}/stat"), Err(libc::EACCES))
+    FakeKernel::over(&HostKernel)
+        .live_without_pidfs(pid, crate::child::front_cgroup_tests::pidfd_of(pid))
+        .on_read(&format!("{pid}/stat"), Err(libc::EACCES))
 }
 
 /// [`unreadable`] for the kernel of a children walk anchored at `pid`: the walk's own reads of the
@@ -1222,22 +1228,11 @@ pub(crate) fn unreadable_anchor(pid: RawPid) -> impl Kernel {
     unreadable(pid)
 }
 
-/// [`unreadable`] for an open by pid, which reads the `stat` only through a pidfd shown to be
-/// `pid`'s: Linux states the live process's own pidfd in place of the stand-in.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn unreadable_opened(pid: RawPid) -> impl Kernel {
-    let target = rustix::process::Pid::from_raw(pid as i32).expect("a live pid");
-    let pidfd =
-        rustix::process::pidfd_open(target, rustix::process::PidfdFlags::empty()).expect("the live pid's pidfd");
-    FakeKernel::over(&HostKernel)
-        .live_without_pidfs(pid, pidfd)
-        .on_read(&format!("{pid}/stat"), Err(libc::EACCES))
-}
-
 /// A kernel over the host's that states a host before Linux 6.9 for live `pid` (see
 /// [`FakeKernel::live_without_pidfs`]), its pidfd a stand-in that names no process: for a row about
-/// the `/proc` path of a read, whatever kernel runs the suite. A row whose kill must pass the pidfd
-/// proof gives `live_without_pidfs` the process's own pidfd instead.
+/// the `/proc` path of a read, whatever kernel runs the suite. An open that `/proc` cannot answer
+/// polls the pidfd, and the stand-in always reads as an exited process's: such a row, or one whose kill
+/// must reach the process, gives `live_without_pidfs` the process's own pidfd instead.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn ticks_host(pid: RawPid) -> FakeKernel<'static> {
     let stand_in = std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").expect("/dev/null opens"));
@@ -1271,12 +1266,6 @@ pub(crate) fn unreadable_anchor(pid: RawPid) -> FakeKernel<'static> {
         panic!("pid {pid} is live and has a record");
     };
     unreadable(pid).on_record(pid, unique.unique_id, record)
-}
-
-/// [`unreadable_opened`] on macOS: [`unreadable`], since an open by pid holds no descriptor there.
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) fn unreadable_opened(pid: RawPid) -> FakeKernel<'static> {
-    unreadable(pid)
 }
 
 /// The assert-free identity reads every `exit_only` check uses.

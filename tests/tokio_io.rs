@@ -484,7 +484,7 @@ async fn async_kill_on_drop_false_leaves_the_root_running() {
 #[cfg(feature = "tokio")]
 #[skuld::test]
 async fn async_kill_on_drop_false_leaves_a_contained_tree_running() {
-    // The spawn disarms the resource (see `Tree::honor_kill_on_drop`). On Linux this is a process
+    // The spawn disarms the resource (see `Child::commit`). On Linux this is a process
     // group, whose disarm is a no-op;
     // `linux_cgroup_v2_async_kill_on_drop_false_leaves_the_tree_running` pins the leaf's.
     use std::io::{Read as _, Write as _};
@@ -522,7 +522,7 @@ async fn linux_cgroup_v2_async_detach_leaves_the_tree_running(#[fixture(cgroup)]
 
 #[cfg(feature = "tokio")]
 /// `kill_on_drop(false)` must leave a cgroup-contained tree running, as `detach()` does (see
-/// `Tree::honor_kill_on_drop`).
+/// `Child::commit`).
 #[cfg(target_os = "linux")]
 #[skuld::test]
 async fn linux_cgroup_v2_async_kill_on_drop_false_leaves_the_tree_running(#[fixture(cgroup)] _group: &Group) {
@@ -659,10 +659,8 @@ async fn async_unix_fd3_null_is_accepted() {
     assert_eq!(status.code(), Some(0));
 }
 
-// Windows fd >= 3 routes through the async raw `CreateProcessW` backend (Plan 12 Task 8): the
-// MSVCRT fd-table wires the descriptor and the parent end is the overlapped pipe tokio adopts.
-// Its round-trips (both directions) + contained twin live in `tests/raw_windows_async.rs`,
-// alongside the rest of the raw-backend proofs.
+// On Windows the MSVCRT fd-table wires fd >= 3, and the parent end is the overlapped pipe tokio adopts.
+// Its round-trips (both directions) + contained twin live in `tests/raw_windows_async.rs`.
 
 #[cfg(feature = "tokio")]
 /// fd 3 as pipe_out: the testbin's `fd3-write` mode writes a token to fd 3; the parent

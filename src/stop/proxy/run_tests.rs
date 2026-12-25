@@ -35,10 +35,9 @@ use crate::ContainMode;
 
 /// The arguments that name `target` by its identity.
 fn args_for(target: ProcessId, event: CtrlEvent, caller: u32) -> ProxyArgs {
-    let record = target.to_record().expect("a Windows identity has a record");
     ProxyArgs {
-        target: record.pid,
-        target_key: record.token,
+        target: target.pid(),
+        target_key: target.key().raw(),
         event,
         caller,
     }
@@ -146,6 +145,20 @@ fn run_over(answers: Answers, event: CtrlEvent) -> (ProxyExit, Vec<Call>) {
     let console = FakeConsole::new(answers);
     let exit = run(&console, &args_for(ProcessId::current(), event, CALLER));
     (exit, console.calls())
+}
+
+/// Pid 0 names no process, so it is a target that is gone, and the console is not touched.
+///
+/// Mutant: the refused pid is answered as a failed step.
+#[skuld::test]
+fn a_target_of_pid_0_is_gone() {
+    let console = FakeConsole::new(SENDS);
+    let args = ProxyArgs {
+        target: 0,
+        ..args_for(ProcessId::current(), CtrlEvent::CtrlC, CALLER)
+    };
+    assert_eq!(run(&console, &args), ProxyAnswer::TargetGone.into());
+    assert_eq!(console.calls(), []);
 }
 
 /// The calls of a Ctrl+C that is sent, the longest sequence.

@@ -225,7 +225,6 @@ fn a_cause_round_trips_for_every_step_with_and_without_a_code() {
 #[skuld::test]
 fn each_step_has_its_number_and_says_whether_the_event_was_generated() {
     let table = [
-        (Step::TargetIdentity, 1, false),
         (Step::OpenTarget, 2, false),
         (Step::FreeConsole, 3, false),
         (Step::AttachConsole, 4, false),

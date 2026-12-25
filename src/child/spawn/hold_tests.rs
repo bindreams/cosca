@@ -381,7 +381,7 @@ fn a_held_child_whose_fork_holds_the_old_channel_still_shows_its_exec() {
     match wait.look().expect("a look") {
         Step::Done(Ok(Execed::Started)) => {}
         Step::Done(Ok(Execed::Garbled(e))) => panic!("the channel is unreadable: {e}"),
-        Step::Done(Err(e)) => panic!("the program started, and the look says it did not: {e}"),
+        Step::Done(Err(e)) => panic!("the program started, and the look says it did not: {e:?}"),
         Step::Wait(_) | Step::Recheck => panic!("the program started, and the look waits"),
     }
 }
@@ -408,7 +408,7 @@ fn a_failed_exec_after_release_is_the_error_spawn_gives() {
         Err(ResumeFailure::NotStarted(cause)) => cause,
         other => panic!("the program did not start: {other:?}"),
     };
-    let spawn_gives = fork_spawn::failed(pid, Failure::Exec(libc::ENOENT), None);
+    let spawn_gives = Error::from(fork_spawn::failed(pid, Failure::Exec(libc::ENOENT), None));
     match (&cause, &spawn_gives) {
         (Error::Io(cause), Error::Io(spawn_gives)) => {
             assert_eq!(cause.raw_os_error(), Some(libc::ENOENT), "{cause}");
@@ -470,7 +470,7 @@ fn a_held_child_killed_after_release_before_ready_did_not_start() {
         Err(ResumeFailure::NotStarted(cause)) => cause,
         other => panic!("the program did not start: {other:?}"),
     };
-    let spawn_gives = fork_spawn::died_before_exec(pid);
+    let spawn_gives = Error::from(fork_spawn::died_before_exec(pid));
     match (&cause, &spawn_gives) {
         (Error::Io(cause), Error::Io(spawn_gives)) => {
             assert_eq!(cause.kind(), spawn_gives.kind());
@@ -682,7 +682,7 @@ fn assert_refused(wait: ExecWait, pid: u32, call: Call) {
         kind: hold_kind(call),
         value: libc::EPERM as u16,
     });
-    let spawn_gives = fork_spawn::failed(pid, refused, None);
+    let spawn_gives = Error::from(fork_spawn::failed(pid, refused, None));
     assert_eq!(
         crate::error::Report(&cause).to_string(),
         crate::error::Report(&spawn_gives).to_string()

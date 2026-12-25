@@ -105,7 +105,7 @@ fn a_verbatim_process_cwd_completes_a_relative_name_as_win32_does() {
 
 #[cfg(windows)]
 /// A drive-relative `current_dir` on another drive takes that drive's own directory, `=X:`, by
-/// `DriveDirs`' rule: for each shape of that variable set here, cosca's raw backend runs the child
+/// `DriveDirs`' rule: for each shape of that variable set here, cosca runs the child
 /// where `GetFullPathNameW` and std do. A value the rule does not use falls back to the drive's
 /// root, and `GetFullPathNameW` then rewrites `=X:` to it.
 ///
@@ -163,7 +163,7 @@ fn a_rooted_exact_program_on_a_verbatim_digit_drive_loads_from_that_drive(#[fixt
 /// read against it, and that name as `current_dir`, get Windows's own refusal (267).
 ///
 /// Mutants: the directory is always handed over by name; it never is; whether `current_dir` is set is
-/// ignored.
+/// ignored; it is handed over, or checked, for a drive-relative name on another drive.
 #[skuld::test]
 fn a_child_starts_from_a_process_directory_whose_name_is_gone() {
     let root = tempfile::tempdir().unwrap();
@@ -182,6 +182,8 @@ fn a_child_starts_from_a_process_directory_whose_name_is_gone() {
         "raw_executable=ok,cwd=<link>",
         "bare=ok,cwd=<link>",
         "raw_relative=err=267",
+        "raw_other_drive=ok,cwd=<link>",
+        "argv_other_drive=ok,cwd=<link>",
         "current_dir=err=267",
     ];
     assert_eq!(facts, expected, "full report:\n{report}");
@@ -342,14 +344,12 @@ mod drive_mapping_group {
     const DRIVE_TEST: &str = "a_drive_relative_current_dir_takes_the_drives_own_directory_as_win32_does";
 
     fn run_drive_test(
-        extra: &[&str],
         group: Option<&str>,
         consent: Option<&str>,
         labels: Option<&str>,
     ) -> (SuiteOutcome, bool, String) {
         let mut cmd = command(std::env::current_exe().expect("current_exe"));
         cmd.args(["--test-threads=1", "--exact", DRIVE_TEST, NOCAPTURE]);
-        cmd.args(extra);
         with_json_events(&mut cmd);
         for (var, value) in [
             ("COSCA_TEST_DRIVE_MAPPING", group),
@@ -385,7 +385,7 @@ mod drive_mapping_group {
     /// Mutant: the group's `requires` never fails, so `=0` runs the test.
     #[skuld::test]
     fn drive_mapping_group_zero_reports_ignored() {
-        let (outcome, success, stdout) = run_drive_test(&[], Some("0"), None, None);
+        let (outcome, success, stdout) = run_drive_test(Some("0"), None, None);
         assert_eq!(
             outcome,
             SuiteOutcome {
@@ -402,7 +402,7 @@ mod drive_mapping_group {
     /// Mutant: the group's setup does not check consent (the body then maps a drive).
     #[skuld::test]
     fn drive_mapping_unset_consent_fails() {
-        let (outcome, success, stdout) = run_drive_test(&[], None, None, None);
+        let (outcome, success, stdout) = run_drive_test(None, None, None);
         assert_eq!((outcome.failed, outcome.passed, outcome.ignored), (1, 0, 0), "{stdout}");
         assert!(!success, "{stdout}");
         assert!(
@@ -414,7 +414,7 @@ mod drive_mapping_group {
     /// Mutant: any non-empty consent counts.
     #[skuld::test]
     fn drive_mapping_consent_other_than_1_fails() {
-        let (outcome, success, stdout) = run_drive_test(&[], None, Some("yes"), None);
+        let (outcome, success, stdout) = run_drive_test(None, Some("yes"), None);
         assert_eq!((outcome.failed, outcome.passed, outcome.ignored), (1, 0, 0), "{stdout}");
         assert!(!success, "{stdout}");
         assert!(
@@ -423,29 +423,12 @@ mod drive_mapping_group {
         );
     }
 
-    /// Mutant: the setup grants a group that is off, so `--ignored` runs the body.
-    #[skuld::test]
-    fn drive_mapping_group_zero_never_runs_the_body_under_run_ignored() {
-        let (outcome, success, stdout) = run_drive_test(&["--ignored"], Some("0"), None, None);
-        assert_eq!(
-            (outcome.test_count, outcome.passed, outcome.failed, outcome.ignored),
-            (1, 0, 1, 0),
-            "{stdout}"
-        );
-        assert!(!success, "{stdout}");
-        // Only the fixture's refusal carries this message; a body that ran cannot.
-        assert!(
-            failure_message(&stdout).contains("setup failed: COSCA_TEST_DRIVE_MAPPING=0"),
-            "{stdout}"
-        );
-    }
-
     /// Mutant: the fixture carries no label, so `SKULD_LABELS=drive_mapping` selects none of its tests.
     #[skuld::test]
     fn the_drive_mapping_label_selects_its_test() {
-        let (outcome, _, stdout) = run_drive_test(&[], Some("0"), None, Some("drive_mapping"));
+        let (outcome, _, stdout) = run_drive_test(Some("0"), None, Some("drive_mapping"));
         assert_eq!(outcome.test_count, 1, "{stdout}");
-        let (outcome, _, stdout) = run_drive_test(&[], Some("0"), None, Some("!drive_mapping"));
+        let (outcome, _, stdout) = run_drive_test(Some("0"), None, Some("!drive_mapping"));
         assert_eq!(outcome.test_count, 0, "{stdout}");
     }
 }

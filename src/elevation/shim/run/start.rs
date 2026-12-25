@@ -19,7 +19,7 @@ use super::run_loop::Loop;
 use super::signals;
 use super::{Exit, Shim};
 use crate::child::spawn::fork_exec::Spawned;
-use crate::child::spawn::invocation;
+use crate::child::spawn::program::Invocation;
 use crate::child::spawn::program::Program;
 use crate::elevation::shim::codes;
 use crate::elevation::shim::hooks::{Gate, Inject};
@@ -120,7 +120,7 @@ pub(super) fn start_and_supervise(shim: &mut Shim, args: &ShimArgs, owner: &Owne
     let search = search_env(args.search_path.as_deref(), &environment);
     let mut cmd = Command::new();
     cmd.arg(&args.program).args(&args.args);
-    let exec = match invocation(&cmd).and_then(|invocation| invocation.find(&search, &args.lookup_policy)) {
+    let exec = match Invocation::of(&cmd).find(&search, &args.lookup_policy) {
         Ok(exec) => exec,
         Err(error) => {
             // The wire carries only the errno; the written line keeps the entry.

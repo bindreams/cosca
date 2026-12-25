@@ -225,10 +225,10 @@ impl Command {
     /// `std::env::current_exe()?.with_file_name("helper.exe")` to reach the app directory
     /// explicitly.
     ///
-    /// Every Windows spawn is looked up by these rules, whether `executable`, `argv[0]` or a
-    /// [`commandline`](Self::commandline)'s first token names the program. Two are not:
-    /// [`raw_executable`](Self::raw_executable), whose file is completed and never searched for, and a
-    /// spawn [`elevate`](Self::elevate) launches through UAC.
+    /// Windows spawns look the program up by these rules, whether `executable`, `argv[0]` or a
+    /// [`commandline`](Self::commandline)'s first token names it, except for a
+    /// [`raw_executable`](Self::raw_executable) program (completed, never searched for) and a spawn
+    /// [`elevate`](Self::elevate) launches through UAC.
     ///
     /// A relative or empty `PATH` element is skipped, as is, with a `warn` in the log, one whose spelling
     /// holds no program: see [`lookup`](crate::lookup).
@@ -456,25 +456,12 @@ impl Command {
     ///
     /// It governs the search of a bare name's `PATH` (on Windows also the system directories) that
     /// cosca makes, in the spawn and in [elevation](Self::elevate)'s detection of its front (`sudo`,
-    /// `doas`, `pkexec`). A name with a separator is no search, and ignores it. The search for
-    /// the elevated program is not cosca's, and ignores it too: the front (`sudo`, `doas`, `pkexec`,
-    /// `osascript`, and on Windows the consent launch) looks that program up itself.
+    /// `doas`, `pkexec`). A name with a separator is no search, and ignores it. The front
+    /// (`sudo`, `doas`, `pkexec`, `osascript`, or the Windows consent launch) looks the elevated program
+    /// up itself, and ignores it too.
     pub fn on_lookup_error(&mut self, policy: ErrorPolicy) -> &mut Command {
         self.lookup_policy = policy;
         self
-    }
-
-    /// Set the executable spec directly: the POSIX elevation rewrite points its derived command
-    /// at the pinned backend binary.
-    #[cfg_attr(
-        not(unix),
-        allow(
-            dead_code,
-            reason = "a setter for the POSIX derived command, built only by the unix elevation rewrite; dead off unix"
-        )
-    )]
-    pub(crate) fn set_executable_spec(&mut self, spec: Option<ExecutableSpec>) {
-        self.executable = spec;
     }
 
     /// Keep `file` open for as long as this command, so a path through it stays valid until the
@@ -614,7 +601,8 @@ impl Command {
     /// The directory the child runs in, and the one a relative [`executable`](Self::executable) or
     /// [`raw_executable`](Self::raw_executable) program is read against. With none set it is this
     /// process's. On Windows the child then inherits it as this process has it: in a `\\?\` directory
-    /// `cmd` runs in the Windows directory instead. A program read against it gets it as if set here.
+    /// `cmd` runs in the Windows directory instead. When the program was read against it, it is passed on
+    /// as if set here; a drive-relative program on another drive is not read against it.
     ///
     /// On Windows the value is fully qualified from this process's directory and the child's
     /// environment, by the same rule on every route (elevated included): a relative one is appended
@@ -1268,10 +1256,10 @@ impl Command {
     /// the front does not hand its own directory to the program), and it carries `report`.
     ///
     /// It carries the stdio (moved out of this command: `ResolvedStdio::File` is not `Clone`), the
-    /// containment, kill-on-drop, `close_fds`, the creation flags and the lookup policy. It leaves
-    /// the elevation request off, so spawning it cannot elevate again, and the executable, the held files
-    /// and the fd-marker suppression at their defaults: an elevation refuses a caller's `executable`, and
-    /// only a wrapper's command is given the others.
+    /// containment, `close_fds`, the creation flags and the lookup policy. It leaves the elevation request
+    /// off, so spawning it cannot elevate again, and the executable, held files and fd-marker suppression
+    /// at their defaults (an elevation refuses a caller's `executable`; only a wrapper's command is given the
+    /// other two). Kill-on-drop stays at its default too: the spawn's commit reads this command's.
     pub(crate) fn derive_for_elevation(
         &mut self,
         arguments: Option<Arguments>,
@@ -1285,7 +1273,7 @@ impl Command {
             fds: std::mem::take(&mut self.fds),
             env_ops,
             cwd,
-            kill_on_drop: self.kill_on_drop,
+            kill_on_drop: true,
             contain: self.contain,
             closes_fds: self.closes_fds,
             elevation: crate::elevation::ElevationRequest::default(),

@@ -8,10 +8,11 @@
 //! warns. A read that [`open_pid_with`] makes again logs why at `debug`.
 //!
 //! The kernel floor, the per-syscall versions, and how a refused syscall is classified
-//! (`Unsupported` versus `Io`) are in the crate root's "Platform requirements". Without `openat2`
-//! the checked `/proc` view cannot be built, and `open_verified_with` of an id told by its
-//! `starttime` (a host before Linux 6.9) is `Unsupported` naming `openat2`; an id told by its pidfd's
-//! inode needs no `/proc` view.
+//! (`Unsupported` versus `Io`) are in the crate root's "Platform requirements". An id told by its
+//! `starttime` (a host before Linux 6.9) is proved by the checked `/proc` view, then the start time.
+//! Where `/proc` cannot tell, the open of a process that has exited is `Ok(None)`, and of a running one the
+//! failure: without `openat2`, which the view needs, `Unsupported` naming it. An id told by its pidfd's inode
+//! needs no `/proc` view.
 //! `spawn` calls no `pidfd_open`: the clone that makes the child gives its pidfd (see
 //! `child::spawn::fork_exec`).
 
@@ -22,8 +23,8 @@ use rustix::process::{Pid, PidfdFlags};
 use crate::error::Error;
 use crate::identity::stat_parse::Task;
 use crate::identity::{
-    log_read_again, Existence, FailedCall, HolderChange, Kernel, Liveness, Numbering, Occupant, OfOpenedOutcome,
-    Opened, ProcessId, Proof, RawPid, UnknownCause, ViewUnreadable,
+    log_read_again, Existence, FailedCall, HolderChange, Kernel, Liveness, Occupant, OfOpenedOutcome, Opened,
+    ProcessId, Proof, RawPid, UnknownCause, ViewUnreadable,
 };
 use crate::os_process::poll::{look_readable, PollFailure};
 use crate::os_process::{OpenFailure, OPEN_CONSEQUENCE};
@@ -45,8 +46,8 @@ pub(crate) fn open_verified_error_with(
 /// as exited).
 ///
 /// A `Pidfs` id is proved by its pidfd's inode and reads no `/proc`. For a `Ticks` id every `/proc`
-/// read goes through one checked `/proc` dirfd shown to describe `id`'s pid namespace; otherwise
-/// [`Error::Unassessable`], never a `Gone` off a foreign `/proc`.
+/// read goes through one checked `/proc` dirfd shown to be of this process's pid namespace. Without
+/// one, the answer is `Ok(None)` if the process the pidfd names has exited, else the view's error.
 pub(crate) fn open_verified_with(
     kernel: &dyn Kernel,
     id: ProcessId,
@@ -75,7 +76,8 @@ pub(crate) fn open_verified_with(
 }
 
 /// Open the process holding `pid` now, through `kernel`, with the pidfd its identity read opened.
-/// `Ok(None)`: no process holds the pid. A thread leading no group, which no pidfd opens before
+/// `Ok(None)`: no process holds the pid, or, before Linux 6.9, one that has exited and that `/proc` does not
+/// show. A thread leading no group, which no pidfd opens before
 /// Linux 6.9, is [`Error::NotThreadGroupLeader`] while it runs and `Ok(None)` once it has exited.
 ///
 /// The read is made again, with no cap, only when it saw the pid change holder
@@ -104,10 +106,16 @@ fn answer_of(
             .map(|()| None)
             .map_err(OpenFailure::Finished),
         OfOpenedOutcome::Gone => Ok(None),
-        OfOpenedOutcome::Unknown(cause) => Err(match cause.call() {
-            Some(call) => OpenFailure::Call(call),
-            None => OpenFailure::Finished(crate::identity::unqueryable(&format!("pid {pid}"), cause)),
-        }),
+        OfOpenedOutcome::Unknown { cause, opened } => {
+            let failure = match cause.call() {
+                Some(call) => OpenFailure::Call(call),
+                None => OpenFailure::Finished(crate::identity::unqueryable(&format!("pid {pid}"), cause)),
+            };
+            match opened {
+                Some(opened) => gone_if_exited(opened.fd.as_fd(), failure).map(|()| None),
+                None => Err(failure),
+            }
+        }
         OfOpenedOutcome::Overtaken(change) => return Err(change),
     })
 }
@@ -257,33 +265,35 @@ fn leading_no_group(pid: RawPid, liveness: Liveness, errno: rustix::io::Errno) -
     }
 }
 
-/// `pidfd_open` succeeded. Confirm that this process's `/proc` describes the target before
-/// comparing its start token, and read that token through the same `/proc` dirfd.
-///
-/// The pidfd's fdinfo `Pid:` is the target as the mounted procfs numbers it (`0` if invisible
-/// there). Equal to `id.pid()` means that procfs names the target under this number, so
-/// `{pid}/stat` describes it: the start token then tells a recycled pid from the original.
-/// Anything else is `Unassessable`.
+/// `pidfd_open` succeeded for `id`'s pid. The pidfd is `id`'s process when a `stat` read after the open, through a
+/// `/proc` shown to be of this process's own pid namespace, has `id`'s start time: that process held the pid before
+/// the open and after it, so at the open too. Another start time, or no process, is gone. Where the view or the read
+/// could not tell, the pidfd may ([`gone_if_exited`]).
 fn verify_pidfd_target(
     kernel: &dyn Kernel,
     id: ProcessId,
     pidfd: rustix::fd::OwnedFd,
 ) -> Result<Option<rustix::fd::OwnedFd>, OpenFailure> {
-    let proc_dir = kernel
-        .open_proc()
-        .map_err(|why| view_unreadable(id.pid(), why.into(), None))?;
-    match crate::identity::pidfd_numbers(kernel, &proc_dir, pidfd.as_fd(), id.pid()) {
-        Ok(Numbering::Matches) => {}
-        // Reaped after `pidfd_open`: gone, and nothing to signal.
-        Ok(Numbering::Reaped) => return Ok(None),
-        Err(why) => return Err(view_unreadable(id.pid(), why, None).into()),
-    }
-    // A pid recycled before open means the original is already gone. An unassessable pid
-    // (hidepid, EPERM) is NOT gone and must not be treated as one.
-    match id.exists_in_explained(kernel, &proc_dir) {
-        (Existence::Present, _) => Ok(Some(pidfd)),
-        (Existence::Gone, _) => Ok(None),
-        (Existence::Unknown, cause) => Err(existence_unread(id.pid(), cause, None)),
+    let failure = match crate::identity::proc_view_with(kernel).into_dir() {
+        Ok(proc_dir) => match id.exists_in_explained(kernel, &proc_dir) {
+            (Existence::Present, _) => return Ok(Some(pidfd)),
+            (Existence::Gone, _) => return Ok(None),
+            (Existence::Unknown, cause) => existence_unread(id.pid(), cause, None),
+        },
+        Err(why) => view_unreadable(id.pid(), why, None).into(),
+    };
+    gone_if_exited(pidfd.as_fd(), failure).map(|()| None)
+}
+
+/// What an open before Linux 6.9 answers when `/proc` could not tell who holds the pid, which `failure` says. `pidfd`,
+/// opened by the pid, names the process that held it at that open: the one meant or a later one. `Ok`: that one has
+/// exited, so the one meant is gone. While it runs, `failure`; when the `poll` cannot say, `failure` with the `poll`'s
+/// beside it.
+fn gone_if_exited(pidfd: std::os::fd::BorrowedFd<'_>, failure: OpenFailure) -> Result<(), OpenFailure> {
+    match look_readable(pidfd) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(failure),
+        Err(poll) => Err(failure.with_peer(Error::io_cause(crate::error::io_context("poll", poll.into())))),
     }
 }
 

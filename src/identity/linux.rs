@@ -52,7 +52,7 @@ use self::refusal::FailedCall;
 use super::probe::{classify_unreadable, SignalProbe};
 use super::stat_parse::{parse_pgrp, parse_ppid, parse_starttime_jiffies, running_from_stat, Task};
 use super::{
-    log_read_again, Candidate, Existence, GroupRead, Liveness, OrderedRead, ParentRead, RawPid, Resolved, TokenKind,
+    log_read_again, Candidate, Existence, GroupRead, Liveness, OrderedRead, ParentRead, RawPid, Resolved, Session,
     UnknownCause,
 };
 use crate::error::Error;
@@ -184,23 +184,23 @@ pub(super) fn signal_says_no_such_process(kernel: &dyn Kernel, pid: RawPid) -> b
 /// What makes a Linux process: `pidfs`, the inode of its pidfd, or, below Linux 6.9 where pidfds
 /// have no inode of their own, the `starttime` ticks `/proc` shows, and which task they are of. Two ids
 /// of different kinds never compare equal.
+///
+/// The variants' names are in the stored form of an id: a rename or a new one needs another `SESSION_VERSION`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "kebab-case")
+)]
 pub(crate) enum Key {
-    Pidfs(u64),
+    Pidfs(#[cfg_attr(feature = "serde", serde(with = "super::decimal"))] u64),
     /// The `starttime` ticks of a thread group's leader.
-    Ticks(u64),
+    Ticks(#[cfg_attr(feature = "serde", serde(with = "super::decimal"))] u64),
     /// The `starttime` ticks of a thread that leads no group, which `pidfd_open` refused.
-    ThreadTicks(u64),
+    ThreadTicks(#[cfg_attr(feature = "serde", serde(with = "super::decimal"))] u64),
 }
 
 impl Key {
-    /// The value, whichever the kind.
-    pub(super) fn raw(self) -> u64 {
-        match self {
-            Key::Pidfs(v) | Key::Ticks(v) | Key::ThreadTicks(v) => v,
-        }
-    }
-
     /// The `Ticks` key of `ticks`, the start time of a `task`.
     fn of_task(task: Task, ticks: u64) -> Key {
         match task {
@@ -209,28 +209,13 @@ impl Key {
         }
     }
 
-    /// A key restored from a record's `token` of the kind the record names, which validation has
-    /// shown to be a kind this build knows. A record whose kind disagrees with its boot gives a key
-    /// of the other kind, which [`of_stat`]'s arms read as `Gone`.
-    pub(super) fn restored(token: u64, kind: Option<&TokenKind>) -> Key {
-        debug_assert!(
-            matches!(kind, Some(TokenKind::Pidfs | TokenKind::Ticks | TokenKind::ThreadTicks)),
-            "a validated record names a kind of token this build knows, not {kind:?}"
-        );
-        match kind {
-            Some(TokenKind::Pidfs) => Key::Pidfs(token),
-            Some(TokenKind::ThreadTicks) => Key::ThreadTicks(token),
-            _ => Key::Ticks(token),
+    /// Whether the number depends on the time namespace it was read in: `/proc` shows a start time as the reader's
+    /// boot time has it.
+    pub(super) fn depends_on_time_ns(self) -> bool {
+        match self {
+            Key::Ticks(_) | Key::ThreadTicks(_) => true,
+            Key::Pidfs(_) => false,
         }
-    }
-
-    /// The kind a record names for this key.
-    pub(super) fn wire_kind(self) -> Option<TokenKind> {
-        Some(match self {
-            Key::Pidfs(_) => TokenKind::Pidfs,
-            Key::Ticks(_) => TokenKind::Ticks,
-            Key::ThreadTicks(_) => TokenKind::ThreadTicks,
-        })
     }
 
     /// The `Ticks` key of `v`: this backend's default kind, for tests that run on every platform.
@@ -345,9 +330,6 @@ fn look_at(kernel: &dyn Kernel, fd: std::os::fd::BorrowedFd<'_>) -> Look {
 /// What showed a read of a pid that the pid changed holder while it was read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HolderChange {
-    /// The pidfd opened for the pid shows its target reaped.
-    Reaped,
-    Opened,
     /// A `PIDFD_THREAD`-only pidfd's pid opens again as another holder or none (see [`held_pidfs`]).
     ThreadReplaced,
     /// A `stat` read failed with `ESRCH` while `kill(pid, 0)` finds a task ([`StatOutcome::Replaced`]).
@@ -361,8 +343,6 @@ pub(crate) enum HolderChange {
 impl std::fmt::Display for HolderChange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            HolderChange::Reaped => "the process its pidfd names was reaped",
-            HolderChange::Opened => "pidfd_open took the pid after refusing it",
             HolderChange::ThreadReplaced => "the thread its pidfd names no longer holds the pid",
             HolderChange::StatReplaced => "the task whose stat was read is gone and another holds the pid",
             HolderChange::InodeReplaced => "the process that held the pid before its stat read no longer holds it",
@@ -452,13 +432,31 @@ pub(crate) enum OfOpenedOutcome<H> {
     Unopened { liveness: Liveness },
     /// No process holds the pid.
     Gone,
-    /// The read could not tell, for this cause.
-    Unknown(UnknownCause),
+    /// The read could not tell, for this cause. `opened`: the pidfd an open by the pid gave beside a `stat` read
+    /// that could not (before Linux 6.9). It names the process that held the pid at that open.
+    Unknown {
+        cause: UnknownCause,
+        opened: Option<prove::Opened>,
+    },
     /// The read saw the pid change holder. It says nothing of who holds the pid now.
     Overtaken(HolderChange),
 }
 
 impl<H> OfOpenedOutcome<H> {
+    /// A read that could not tell, with no pidfd beside it.
+    fn unknown(cause: UnknownCause) -> Self {
+        OfOpenedOutcome::Unknown { cause, opened: None }
+    }
+
+    /// This answer of a `stat` read, with `opened`, the pidfd an open beside the read gave, kept where the read could
+    /// not tell.
+    fn beside(self, opened: Option<prove::Opened>) -> Self {
+        match self {
+            OfOpenedOutcome::Unknown { cause, .. } => OfOpenedOutcome::Unknown { cause, opened },
+            told => told,
+        }
+    }
+
     /// `read`, a read that found no `stat`.
     fn unread(read: StatOutcome) -> Self {
         debug_assert!(
@@ -468,8 +466,8 @@ impl<H> OfOpenedOutcome<H> {
         match read {
             StatOutcome::Gone => OfOpenedOutcome::Gone,
             StatOutcome::Replaced => OfOpenedOutcome::Overtaken(HolderChange::StatReplaced),
-            StatOutcome::Found(_) => OfOpenedOutcome::Unknown(UnknownCause::default()),
-            StatOutcome::Unknown(cause) => OfOpenedOutcome::Unknown(cause),
+            StatOutcome::Found(_) => OfOpenedOutcome::unknown(UnknownCause::default()),
+            StatOutcome::Unknown(cause) => OfOpenedOutcome::unknown(cause),
         }
     }
 }
@@ -484,14 +482,16 @@ pub(super) fn of_opened(kernel: &dyn Kernel, pid: RawPid) -> OfOpenedOutcome<Key
                     matches!(task, Task::GroupLeader),
                     "a pidfd that opened names a group leader"
                 );
-                held_ticks(kernel, pid, opened)
+                // The answer is the pidfd opened between the two `stat` reads.
+                drop(opened);
+                bracketed_open(kernel, pid, task)
             }
             Look::Gone => OfOpenedOutcome::Gone,
-            Look::Unknown(cause) => OfOpenedOutcome::Unknown(cause),
+            Look::Unknown(cause) => OfOpenedOutcome::unknown(cause),
         },
-        Err(NoPidfd::Thread) => unopened(kernel, pid),
+        Err(NoPidfd::Thread) => bracketed_open(kernel, pid, Task::Thread),
         Err(NoPidfd::Gone) => OfOpenedOutcome::Gone,
-        Err(NoPidfd::Unknown(cause)) => OfOpenedOutcome::Unknown(cause),
+        Err(NoPidfd::Unknown(cause)) => OfOpenedOutcome::unknown(cause),
     }
 }
 
@@ -507,7 +507,7 @@ fn held_pidfs(kernel: &dyn Kernel, pid: RawPid, ino: u64, opened: prove::Opened)
         match prove::prove(kernel, pid, ino) {
             Proof::Holds { fd, thread } => prove::Opened { fd, thread },
             Proof::Lost => return OfOpenedOutcome::Overtaken(HolderChange::ThreadReplaced),
-            Proof::Unknown(call) => return OfOpenedOutcome::Unknown(UnknownCause::of_call(call)),
+            Proof::Unknown(call) => return OfOpenedOutcome::unknown(UnknownCause::of_call(call)),
         }
     } else {
         opened
@@ -518,80 +518,60 @@ fn held_pidfs(kernel: &dyn Kernel, pid: RawPid, ino: u64, opened: prove::Opened)
     }
 }
 
-/// The `Ticks` key of the process `opened` names, which was opened by `pid`: its `stat` read through
-/// one `/proc` dirfd, then the pidfd's fdinfo read there ([`proc_view::pidfd_numbers`]). A target
-/// the fdinfo shows reaped may have left the pid to another process before the `stat` read:
-/// [`OfOpenedOutcome::Overtaken`], and so is a `stat` read that saw the holder change
-/// ([`StatOutcome::Replaced`]). A target the fdinfo numbers as `pid` held it through the read, and the
-/// `stat`, or its failure, was its own; a view not shown to be ours, or a `/proc` that does not open,
-/// answers with its reason ([`unviewable`]).
-fn held_ticks(kernel: &dyn Kernel, pid: RawPid, opened: prove::Opened) -> OfOpenedOutcome<Key> {
-    let read = match kernel.open_proc() {
-        Ok(dir) => {
-            let read = pid_file::read(kernel, &dir, pid, "stat");
-            match proc_view::pidfd_numbers(kernel, &dir, opened.fd.as_fd(), pid) {
-                Ok(proc_view::Numbering::Matches) => resolve_read(kernel, pid, read),
-                Ok(proc_view::Numbering::Reaped) => return OfOpenedOutcome::Overtaken(HolderChange::Reaped),
-                Err(why) => unviewable(kernel, pid, why),
-            }
-        }
-        Err(why) => unviewable(kernel, pid, why.into()),
-    };
-    match read {
-        StatOutcome::Found(stat) => match starttime_of(pid, &stat) {
-            Some(ticks) => OfOpenedOutcome::Held {
-                id: Key::Ticks(ticks),
-                opened,
-            },
-            None => OfOpenedOutcome::Unknown(UnknownCause::default()),
-        },
-        unread => OfOpenedOutcome::unread(unread),
-    }
-}
-
-/// What holds `pid`, which `pidfd_open` refused with `EINVAL` (before Linux 6.9): its `stat` read,
-/// the pid opened again, and the `stat` read again, through one `/proc` view. An open that now takes
-/// the pid, a read that sees the holder change ([`StatOutcome::Replaced`]), or two start times, is
-/// [`OfOpenedOutcome::Overtaken`]. A first read that shows the pid free is `Gone`, and one that sees
-/// the holder change is `Overtaken`, before the second open; one that says neither
-/// ([`unopened_stat`]) is the answer when the second open refuses the pid too.
-fn unopened(kernel: &dyn Kernel, pid: RawPid) -> OfOpenedOutcome<Key> {
+/// What holds `pid` before Linux 6.9, where an open just said that a `task` does: its `stat` read, the pid opened
+/// again, and the `stat` read again, through one `/proc` view. One start time in both reads is one process, which
+/// held the pid at the open between them: a pidfd that open gives is that process's.
+///
+/// An open that says the other kind of task, a read that sees the holder change ([`StatOutcome::Replaced`]), or two
+/// start times, is [`OfOpenedOutcome::Overtaken`]. A first read that shows the pid free is `Gone`, and one that sees
+/// the holder change is `Overtaken`, before the second open; one that says neither ([`start_in`]) is the answer when
+/// the second open says the same kind of task. An answer that could not tell keeps the second open's pidfd.
+fn bracketed_open(kernel: &dyn Kernel, pid: RawPid, task: Task) -> OfOpenedOutcome<Key> {
     let first = match proc_view::proc_view_with(kernel).into_dir() {
-        Ok(dir) => unopened_stat(kernel, &dir, pid).map(|seen| (dir, seen)),
+        Ok(dir) => start_in(kernel, &dir, pid).map(|(start, _)| (dir, start)),
         Err(why) => Err(OfOpenedOutcome::unread(unviewable(kernel, pid, why))),
     };
     if let Err(answer @ (OfOpenedOutcome::Gone | OfOpenedOutcome::Overtaken(_))) = first {
         return answer;
     }
-    match open(kernel, pid) {
-        Ok(_) => return OfOpenedOutcome::Overtaken(HolderChange::Opened),
-        Err(NoPidfd::Thread) => {}
-        Err(NoPidfd::Gone) => return OfOpenedOutcome::Gone,
-        Err(NoPidfd::Unknown(cause)) => return OfOpenedOutcome::Unknown(cause),
-    }
-    let (dir, (first, _)) = match first {
-        Ok(first) => first,
-        Err(answer) => return answer,
+    let opened = match (open(kernel, pid), task) {
+        (Ok(opened), Task::GroupLeader) => Some(opened),
+        (Err(NoPidfd::Thread), Task::Thread) => None,
+        (Ok(_), Task::Thread) | (Err(NoPidfd::Thread), Task::GroupLeader) => {
+            return OfOpenedOutcome::Overtaken(HolderChange::Kind)
+        }
+        (Err(NoPidfd::Gone), _) => return OfOpenedOutcome::Gone,
+        (Err(NoPidfd::Unknown(cause)), _) => return OfOpenedOutcome::unknown(cause),
     };
-    match unopened_stat(kernel, &dir, pid) {
-        Ok((now, stat)) if now == first => OfOpenedOutcome::Unopened {
-            liveness: running_from_stat(&stat, now, Task::Thread),
+    let (dir, first) = match first {
+        Ok(first) => first,
+        Err(answer) => return answer.beside(opened),
+    };
+    match start_in(kernel, &dir, pid) {
+        Ok((now, stat)) if now == first => match opened {
+            Some(opened) => OfOpenedOutcome::Held {
+                id: Key::Ticks(now),
+                opened,
+            },
+            None => OfOpenedOutcome::Unopened {
+                liveness: running_from_stat(&stat, now, Task::Thread),
+            },
         },
         Ok(_) => OfOpenedOutcome::Overtaken(HolderChange::StartTime),
-        Err(answer) => answer,
+        Err(answer) => answer.beside(opened),
     }
 }
 
-/// One read of `pid`'s `stat` in `dir` for [`unopened`]: the task's start time and `stat`. A read that
+/// One read of `pid`'s `stat` in `dir` for [`bracketed_open`]: the task's start time and `stat`. A read that
 /// sees the holder change is `Err(Overtaken)` ([`StatOutcome::Replaced`]); any other read that finds no
 /// task cannot tell who holds the pid: `Err` of what [`resolve_read`] makes of it, `Gone` or `Unknown`.
 /// A `stat` that `hidepid` hides says nothing of whether a task is there: `ENOENT` under
 /// `hidepid=invisible`, the same as of a task that is gone, or `EPERM` under `hidepid=noaccess`.
-fn unopened_stat(kernel: &dyn Kernel, dir: &ProcDir, pid: RawPid) -> Result<(u64, Vec<u8>), OfOpenedOutcome<Key>> {
+fn start_in(kernel: &dyn Kernel, dir: &ProcDir, pid: RawPid) -> Result<(u64, Vec<u8>), OfOpenedOutcome<Key>> {
     match read_in(kernel, dir, pid) {
         StatOutcome::Found(stat) => match starttime_of(pid, &stat) {
             Some(ticks) => Ok((ticks, stat)),
-            None => Err(OfOpenedOutcome::Unknown(UnknownCause::default())),
+            None => Err(OfOpenedOutcome::unknown(UnknownCause::default())),
         },
         unread => Err(OfOpenedOutcome::unread(unread)),
     }
@@ -995,61 +975,94 @@ fn boot_time_secs() -> Option<u64> {
         .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
-// Persisted-identity session scope ====================================================
-
-use super::persist::{Scope, ScopeReadError};
-
-const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
-const PID_NS_PATH: &str = "/proc/self/ns/pid";
-
-/// This host's boot session, as the things a saved token is relative to.
-///
-/// `boot_id` scopes the token, which restarts at every boot (the jiffy counter, the pidfs inode
-/// counter); the `/proc/self/ns/pid` inode scopes the PID, because a container shares the host's
-/// `boot_id` (it is not namespaced) while numbering its processes independently. Either alone
-/// would let a saved token be compared against an unrelated process.
-///
-/// Both reads are of the caller's own `/proc` entries, which no `hidepid` mount hides from the
-/// task itself; a failure there means `/proc` is not mounted at all.
-pub(super) fn session_scope() -> Result<Scope, ScopeReadError> {
-    session_scope_at(std::path::Path::new(BOOT_ID_PATH), std::path::Path::new(PID_NS_PATH))
+/// Whether a `ProcessId` can have `pid`. Not whether it may be signalled: the send decides that. An open by pid
+/// takes neither 0 nor a number above `i32::MAX`.
+#[cfg(any(feature = "serde", test))]
+pub(super) fn can_be_held(pid: RawPid) -> bool {
+    super::probe::signal_target(pid).is_some()
 }
 
-/// [`session_scope`] with the two `/proc` paths as parameters, so a test can point them at paths
-/// that really do not exist and exercise the failure without mocking a syscall.
-pub(super) fn session_scope_at(
-    boot_id_path: &std::path::Path,
-    pid_ns_path: &std::path::Path,
-) -> Result<Scope, ScopeReadError> {
-    use std::os::unix::fs::MetadataExt;
+// The current session =====
 
-    let boot_id = std::fs::read_to_string(boot_id_path).map_err(|source| ScopeReadError {
-        path: boot_id_path.display().to_string(),
-        source,
-    })?;
-    // Trimmed: the kernel appends a newline, and an untrimmed value would never match a
-    // record written by anything else that reads this file.
-    let boot_id = boot_id.trim();
-    // A BLANK value is refused, not stored. A container runtime that masks this file by
-    // bind-mounting /dev/null over it makes the read SUCCEED and return "", which would be
-    // stored as `Some("")` and then compare equal to the next boot's `Some("")` — silently
-    // turning the boot-session check into a no-op, which is the exact aliasing this record
-    // exists to prevent. Failing here surfaces it as `ScopeUnreadable` instead.
-    if boot_id.is_empty() {
-        return Err(ScopeReadError {
-            path: boot_id_path.display().to_string(),
-            source: std::io::Error::new(std::io::ErrorKind::InvalidData, "boot_id is empty"),
-        });
-    }
-    let pid_ns = std::fs::metadata(pid_ns_path)
-        .map_err(|source| ScopeReadError {
-            path: pid_ns_path.display().to_string(),
-            source,
-        })?
+pub(super) const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
+pub(super) const PID_NS_PATH: &str = "/proc/thread-self/ns/pid";
+pub(super) const TIME_NS_PATH: &str = "/proc/thread-self/ns/time";
+
+/// The boot scopes the key, since the pidfs inodes and the clock ticks both start over with it. The pid namespace
+/// scopes the pid, since a container numbers its processes itself, and most have the host's boot id. The time
+/// namespace scopes a start time, since the namespace shifts the boot time it is counted from.
+///
+/// The namespaces are the calling thread's: `/proc/self` shows the leader thread's, which go when that thread
+/// exits, although others run on. No `hidepid` mount hides a task's own `/proc` entries from it.
+pub(super) fn session() -> Result<Session, Error> {
+    session_at(BOOT_ID_PATH.as_ref(), PID_NS_PATH.as_ref(), TIME_NS_PATH.as_ref())
+}
+
+/// [`session`] over the files named, so that a test can name one that does not exist.
+pub(super) fn session_at(
+    boot_id: &std::path::Path,
+    pid_ns: &std::path::Path,
+    time_ns: &std::path::Path,
+) -> Result<Session, Error> {
+    use super::session::unreadable;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let booted = booted_at(boot_id).map_err(|e| unreadable(boot_id.display(), e))?;
+    let pid_ns = std::fs::metadata(pid_ns)
+        .map_err(|e| unreadable(pid_ns.display(), e))?
         .ino();
-    Ok(Scope {
-        boot_id: Some(boot_id.to_owned()),
+    let time_ns = match std::fs::metadata(time_ns) {
+        Ok(file) => Some(file.ino()),
+        // A kernel without time namespaces (before 5.6, or built without them).
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(unreadable(time_ns.display(), e)),
+    };
+    Ok(Session {
         pid_ns: Some(pid_ns),
+        time_ns,
+        ..booted
+    })
+}
+
+/// A session with only the boot id in the file at `path`: its `boot` if that is the kernel's own file, which is on
+/// procfs, and its `mounted_boot` if it is one mounted over that, which is on the filesystem it came from. Both are
+/// asked of one open file.
+fn booted_at(path: &std::path::Path) -> std::io::Result<Session> {
+    use std::io::{Read as _, Seek as _};
+
+    let mut file = std::fs::File::open(path)?;
+    let mut read = || -> std::io::Result<String> {
+        let mut id = String::new();
+        file.rewind()?;
+        file.read_to_string(&mut id)?;
+        Ok(id)
+    };
+    let id = read()?;
+    // A container runtime can bind `/dev/null` over the file.
+    let Some(boot_id) = super::session::boot_id(&id) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the file is empty",
+        ));
+    };
+    // `uuid`, beside `boot_id` on procfs, gives another id at each read. Mounted over it, it names no boot.
+    if read()? != id {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the file gives another id at each read",
+        ));
+    }
+    let id = Some(boot_id.to_owned());
+    Ok(if rustix::fs::fstatfs(&file)?.f_type == rustix::fs::PROC_SUPER_MAGIC {
+        Session {
+            boot: id,
+            ..Session::unscoped()
+        }
+    } else {
+        Session {
+            mounted_boot: id,
+            ..Session::unscoped()
+        }
     })
 }
 

@@ -2573,6 +2573,7 @@ pub(crate) fn attach_job(
                     },
                     cleanup: None,
                     not_started: true,
+                    needs_identity: false,
                     proven: Some(Box::new(proven)),
                     job_end: JobEnd::NoJob,
                 },
@@ -2619,6 +2620,7 @@ pub(crate) fn attach_job(
             .with_peers(unassigned),
             cleanup: crate::error::Failures::collect(cleanup),
             not_started: false,
+            needs_identity: false,
             proven: None,
             job_end,
         });

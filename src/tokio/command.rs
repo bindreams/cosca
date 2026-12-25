@@ -17,7 +17,7 @@ mod getters;
 ///
 /// Mirror the sync API: arbitrary descriptors (fd ≥ 3) work on every platform — parent pipe ends
 /// via `Child::fd_read_end`/`Child::fd_write_end` (Unix wires them through `fd_map`; Windows
-/// through the raw `CreateProcessW` backend's MSVCRT fd-table). Merging into a *piped* target works
+/// through the MSVCRT fd-table). Merging into a *piped* target works
 /// on all platforms, in both directions; a merge whose target is itself a merge is rejected.
 #[derive(Debug, Default)]
 pub struct Command {
@@ -140,7 +140,7 @@ impl Command {
     /// root, and a child contained in a cgroup leaf ([`Containment::CgroupV2`](crate::Containment::CgroupV2))
     /// is killed with its leaf. On Linux 6.9+ a process-group or session root's whole group is
     /// killed too, through the root's pidfd, while the group has a member, whoever reaped the root.
-    /// Below 6.9 the root alone is killed, and a `warn` says the group's members may be left
+    /// Below 6.9 the root alone is killed, and the error says the group's members may be left
     /// running. An elevation front is the exception: it is sent no signal of its own and no group
     /// kill, and is reaped only if it had exited, as its error says; a cgroup leaf's kill still ends
     /// what is in the leaf. Elsewhere this failure leaves the child running.

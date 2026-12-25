@@ -31,7 +31,7 @@ pub(super) struct ResolveInput<'a> {
     /// first failed probe whatever this says.
     pub policy: &'a ErrorPolicy,
     /// How Win32 completes a located name that is verbatim (`\\?\`) only because the cwd base is:
-    /// `GetFullPathNameW`, which the raw backend passes. Win32 normalises a name it completes
+    /// `GetFullPathNameW`, on a real host. Win32 normalises a name it completes
     /// against a verbatim cwd (`sub.\tool.exe` on `\\?\C:\d` is `\\?\C:\d\sub\tool.exe`), and
     /// the candidate is probed and returned as that. [`check_base`] completes the name so too, on a
     /// verbatim or device (`\\.\`) cwd, to refuse one that names no file. Nothing else reaches it: a name
@@ -46,13 +46,21 @@ pub(super) struct ResolveInput<'a> {
     pub child_drive_dir: &'a dyn Fn(&OsStr) -> Option<OsString>,
 }
 
+/// Whether `name` is completed from `cwd`, the directory the child runs in: a relative or rooted name, or a
+/// drive-relative one on the drive of `cwd`. Not a bare name, whose search never looks there, nor a name on
+/// another drive.
+pub(super) fn is_read_in(name: &Name, cwd: &Path) -> bool {
+    name.kind() == NameKind::Relative
+        && (!name.path().is_drive_relative() || drive_relative::on_drive_of(name.path(), cwd))
+}
+
 /// The checks of the base, made after the name's refusals and before [`search`]: first the refusals
 /// that depend on the base and read no disk, `InvalidInput`; then, for a name read against the base
-/// (`Relative`), the OS's error for a base that is missing or not a directory, naming the base: the
+/// ([`is_read_in`]), the OS's error for a base that is missing or not a directory, naming the base: the
 /// child could not run there, so a name under it is no miss.
 pub(super) fn check_base(input: &ResolveInput<'_>) -> Result<(), Error> {
     let name = input.program;
-    if name.kind() != NameKind::Relative {
+    if !is_read_in(name, input.cwd) {
         return Ok(());
     }
     let base = input.cwd;

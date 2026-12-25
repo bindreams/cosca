@@ -40,8 +40,10 @@ pub enum QuoteErrorKind {
 #[non_exhaustive]
 pub enum ElevationErrorKind {
     /// The requested (or auto-detected) backend is not on PATH, or the resolved
-    /// backend could not be executed, or the search for it could not be completed (source: the
-    /// lookup's error). See also [`Backend::Auto`](crate::elevation::Backend::Auto), which can
+    /// backend could not be executed (source: the exec's error), or the search for it could not be
+    /// completed (source: the lookup's error). An exec the host had no memory, process or descriptor
+    /// for is an [`Error::Io`], and one too long for it is [`CommandTooLong`](Self::CommandTooLong).
+    /// See also [`Backend::Auto`](crate::elevation::Backend::Auto), which can
     /// leave a request open for every caller.
     #[error("no usable elevation backend is available")]
     BackendUnavailable,
@@ -90,64 +92,55 @@ pub enum ElevationErrorKind {
     /// [`wait`](crate::Unreaped::wait) or [`leak`](crate::Unreaped::leak) settles it first.
     #[error("the elevation launch could not be tracked")]
     Untracked,
-    /// The composed elevation command exceeded this host's exec argument budget
-    /// (`kern.argmax` on macOS). A property of THIS command on THIS host, not of
-    /// the platform: a shorter command, or a host with a larger budget, succeeds.
+    /// Linux and macOS: the elevation command's arguments and environment exceeded this host's exec
+    /// budget: the backend's exec failed with `E2BIG` (the source), or, on macOS, the composed
+    /// AppleScript alone is over `kern.argmax` (no source). A property of THIS command on THIS host,
+    /// not of the platform: a shorter command, or a host with a larger budget, succeeds.
     #[error("the elevation command is too long for this host")]
     CommandTooLong,
 }
 
-/// Why a [`ProcessIdRecord`](crate::identity::ProcessIdRecord) could not be produced from,
-/// or turned back into, a [`ProcessId`](crate::identity::ProcessId).
+/// Why the current [`Session`](crate::identity::Session) could not be read, or why a stored session
+/// ([`Session::check`](crate::identity::Session::check)) or id
+/// ([`UncheckedProcessId::check`](crate::identity::UncheckedProcessId::check)) is refused.
 ///
-/// No variant says anything about whether the process is running — that is
-/// [`ProcessId::is_alive`](crate::identity::ProcessId::is_alive). These are all statements
-/// about whether a saved token can be *compared* on this host at all.
+/// No variant says whether the process runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
-pub enum RecordErrorKind {
-    /// The record's format version is not one this build knows how to read.
-    #[error("unknown record format version")]
+pub enum SessionErrorKind {
+    /// The stored session, or an older record read as one, has a format version this build does not read.
+    #[error("unknown format version")]
     UnknownVersion,
-    /// The record was written on a different OS. Start tokens are not comparable across
-    /// platforms — Linux's are per-boot values (a pidfd inode or boot-relative jiffies), macOS's a
-    /// per-boot counter (`p_uniqueid`), Windows's an absolute timestamp — so comparing across
-    /// platforms is meaningless.
-    #[error("the record was written on a different platform")]
+    /// The ids were stored on another OS, whose keys are other numbers.
+    #[error("stored on another platform")]
     ForeignPlatform,
-    /// The record's pid cannot name a single process on this platform: zero anywhere, or
-    /// above `i32::MAX` on Unix, where it would wrap negative and address a whole process
-    /// *group*. A restored identity is used for `kill(2)` and `pidfd_open`, so this is
-    /// rejected up front rather than left to fail — or, worse, succeed — later.
-    #[error("the record's pid cannot name a single process")]
-    InvalidPid,
-    /// Linux and macOS: the record was written in a different boot session, where the token's
-    /// counter (the pidfd inodes, the jiffies, the unique ids) started over. The saved token would
-    /// alias onto an unrelated process.
-    #[error("the record was written in a different boot session")]
+    /// The stored session has this version and platform but lacks its boot, has a blank one or two of them, or on
+    /// Linux lacks its pid namespace. cosca writes one boot and that namespace, so the file was damaged, edited,
+    /// merged with an older one or written by another program.
+    #[error("the stored session is incomplete")]
+    Incomplete,
+    /// The ids were stored in another boot. A key of that boot can be another process's in this one. A file shared
+    /// with another machine, a virtual one included, can name processes that still run there.
+    #[error("stored in another boot")]
     ForeignBootSession,
-    /// Linux and macOS: the record carries no boot identifier, so its boot session cannot be
-    /// checked.
-    #[error("the record carries no boot session identifier")]
-    MissingBootSession,
-    /// Linux: the record was written in a different pid namespace, where the same pid
-    /// number names a different process.
-    #[error("the record was written in a different pid namespace")]
+    /// Linux: the boot ids differ, but at least one is not the kernel's own: a container runtime (systemd-nspawn,
+    /// LXC) mounted a file over it. The ids are of an earlier start of this container, or of this same boot, stored
+    /// on the host, in another container or under another mount of `/proc`; cosca cannot tell which. Forget them only
+    /// if your program knows that nothing outside this container, or under another `/proc` in it, uses its file.
+    #[error("stored under a boot id that cannot be compared with the current one")]
+    IncomparableBootSession,
+    /// Linux: the ids were stored in another pid namespace, where a pid names another process.
+    #[error("stored in another pid namespace")]
     ForeignPidNamespace,
-    /// Linux: the record carries no pid namespace identifier.
-    #[error("the record carries no pid namespace identifier")]
-    MissingPidNamespace,
-    /// Linux: the record names a kind of token this build does not know.
-    #[error("the record's kind of token is unknown")]
-    UnknownTokenKind,
-    /// Linux: the record carries no kind of token, so it cannot be told which this is.
-    #[error("the record carries no kind of token")]
-    MissingTokenKind,
-    /// This host's own boot session could not be read, so a record could neither be written nor
-    /// checked. The only variant that is not about the record's contents; the failing path and the
-    /// OS error are in the error's `detail` and `source`.
-    #[error("this host's boot session could not be read")]
-    ScopeUnreadable,
+    /// Linux before 6.9: the ids were stored in another time namespace, where the same process has another start
+    /// time, or only one of the two sessions names one. Only from
+    /// [`UncheckedProcessId::check`](crate::identity::UncheckedProcessId::check).
+    #[error("stored in another time namespace")]
+    ForeignTimeNamespace,
+    /// This host's own session could not be read, which says nothing of the stored one. The file or call that
+    /// failed is in the error's `detail`, and its cause is the `source`.
+    #[error("the current session is unreadable")]
+    Unreadable,
 }
 
 /// A non-empty, ordered list of the errors that one operation's failure is made of, built only by
@@ -291,7 +284,8 @@ pub enum Error {
     /// variant naming `openat2` from:
     ///
     /// - a by-pid identity read, wait or kill;
-    /// - [`Process::open`](crate::Process::open) below Linux 6.9;
+    /// - [`Process::open`](crate::Process::open) and [`open_pid`](crate::Process::open_pid) below Linux
+    ///   6.9, of a process that runs (one that has exited is `Ok(None)`);
     /// - `parent` and `children` of a [`ProcessId`](crate::identity::ProcessId);
     /// - the group listing of a [`ProcessGroup`](crate::Containment::ProcessGroup) or
     ///   [`Session`](crate::Containment::Session) child's `kill_tree` (and `send_kill_tree`,
@@ -468,11 +462,10 @@ pub enum Error {
         detail: String,
         source: Arc<Error>,
     },
-    /// A persisted process identity could not be produced or restored — see
-    /// [`RecordErrorKind`] for why. `source` carries the OS error when the failure was a
-    /// failed read of this host's boot session rather than a rejected record.
-    IdentityRecord {
-        kind: RecordErrorKind,
+    /// The session that stored process ids are relative to could not be read, or is another one: see
+    /// [`SessionErrorKind`]. `source` is the cause of a failed read.
+    Session {
+        kind: SessionErrorKind,
         detail: String,
         source: Option<Arc<Error>>,
     },
@@ -492,7 +485,8 @@ pub enum Error {
     ///   the OS refused), or a password write to the elevation backend;
     /// - on Windows, a strict spawn whose root cannot be put in its Job Object and is not proved never
     ///   to have run: `source` is an [`Error::Containment`] naming the Job Object, whose own `detail`
-    ///   says what the proof saw (`detail` here is `None`) and whose source is the failed assignment;
+    ///   says what the proof saw (`detail` here says only what the teardown did beyond `fate`) and whose
+    ///   source is the failed assignment;
     /// - on macOS, a child whose status channel did not reach this process, or could not be read to its
     ///   end. At this process's descriptor limit, `source` names `RLIMIT_NOFILE` or carries `EMFILE`.
     ///
@@ -506,7 +500,7 @@ pub enum Error {
     /// them: the job's close ends it, and the fate is `Killed`.
     /// [`SuspendedChild::resume`](crate::SuspendedChild::resume) and its tokio twin hand a child back
     /// only when the job's kill ended it but the wait for its exit failed (Windows, the disarm
-    /// refusal): a frozen child they could not kill after a failed release is left running and warned,
+    /// refusal): a frozen child they could not kill after a failed release is left running,
     /// with `unreaped` `None` and `fate` `Running`, since its thread may stay frozen, so waiting for
     /// it could block for ever.
     ///
@@ -525,19 +519,26 @@ pub enum Error {
     /// [`TreeWalk`](crate::ContainMode::TreeWalk) root with none. An elevation front is sent nothing.
     ///
     /// A macOS child whose unique id never reached this process cannot be shown to be ours. It is not
-    /// handed back (`unreaped` is `None`), nor signalled or waited for by its pid, which a `warn` names,
+    /// handed back (`unreaped` is `None`), nor signalled or waited for by its pid, which the `detail` names,
     /// and cosca never collects its exit. `fate` is `Killed` when the child was killed among its own
     /// marker's holders and all of them were seen to exit, and `Running` otherwise.
     ///
     /// On Windows, a failed `ShellExecuteEx` launch is classified by its error (see `runas_failure`).
+    ///
+    /// A spawn that returns this error does not log it above `debug`; one whose future was dropped logs it
+    /// once at `warn`. Two things are warned of beside the error all the same: a process that the macOS fd
+    /// marker's sweep could not read or signal, and a cgroup leaf that could not be removed.
     MayHaveStarted {
         fate: ChildFate,
         /// Whether the child is an elevation front (`sudo`, `doas`, `osascript`), whose elevated
         /// program may outlive it: `fate` is then about the front only (see [`ChildFate`]), and the
         /// message says so. A pkexec child is the program itself, so this is `false` for it.
         wrapper_elevated: bool,
-        /// What the failed spawn did with its child, beyond `fate`: which front the child is and why
-        /// it was sent nothing. `None` when `fate` says it all. `Display` says it after the fate; the cause is `source`.
+        /// What the failed spawn did with its child, beyond `fate` and the failures in `cleanup`: which
+        /// front the child is and why it was sent nothing (not of one known to have ended), the pid of a
+        /// child left with no identity in `fate`, what of its tree was not killed, where a child in
+        /// `unreaped` goes. `None` when they say it all. `Display` says it after the fate; the cause is
+        /// `source`.
         detail: Option<String>,
         source: Arc<Error>,
         /// The child itself, when the spawn could not end it and hands it to the caller; see
@@ -548,11 +549,11 @@ pub enum Error {
         /// (`id: None`). Dropped while its thread is panicking, it is given up, not waited for.
         unreaped: Option<Box<crate::Unreaped>>,
         /// The failures of the teardown the failed spawn ran on its child, when something in it
-        /// failed: a refused kill, a failed wait, the members a tree kill left. Also a tree kill that was
-        /// skipped, and a tree that no kill vouches for, each as an [`Error::Unassessable`]: members may
-        /// still run. In the order they happened. Not in `source` (the cause alone); they come beside
-        /// it, as an exception's context does beside its cause. `Display` says that the teardown failed
-        /// too and how many failures are here; [`Report`] prints them in full.
+        /// failed: a refused kill of a child not known to have ended, a failed wait, the members a tree kill
+        /// left. Also a tree kill that was skipped, and a tree that no kill vouches for, each as an
+        /// [`Error::Unassessable`]: members may still run. In the order they happened. Not in `source` (the
+        /// cause alone); they come beside it, as an exception's context does beside its cause. `Display` says
+        /// that the teardown failed too and how many failures are here; [`Report`] prints them in full.
         cleanup: Option<Failures>,
     },
 }
@@ -584,9 +585,7 @@ impl std::fmt::Display for Error {
             Error::NotThreadGroupLeader { pid, detail, .. } => {
                 write!(f, "pid {pid} names a live thread, not a thread-group leader; {detail}")
             }
-            Error::IdentityRecord { kind, detail, .. } => {
-                write!(f, "persisted process identity is not usable here ({kind}): {detail}")
-            }
+            Error::Session { kind, detail, .. } => write!(f, "process identity session: {kind}: {detail}"),
             Error::MayHaveStarted {
                 fate,
                 wrapper_elevated,
@@ -624,7 +623,7 @@ impl std::error::Error for Error {
             | Error::Elevation { source, .. }
             | Error::Unassessable { source, .. }
             | Error::TimedOut { source, .. }
-            | Error::IdentityRecord { source, .. } => source.as_deref().map(|source| source as _),
+            | Error::Session { source, .. } => source.as_deref().map(|source| source as _),
             Error::NoConsole { .. } => None,
             Error::MemberNotKilled { source, .. }
             | Error::Communicate { source, .. }
@@ -727,14 +726,23 @@ impl std::fmt::Display for ChildFate {
     }
 }
 
+impl ChildFate {
+    /// Whether the child is known to have ended, or to be ending: it is dead, or a kill reached it.
+    pub(crate) fn is_end(&self) -> bool {
+        match self {
+            ChildFate::Reaped | ChildFate::Killed | ChildFate::Gone => true,
+            ChildFate::Running { .. } | ChildFate::Unknown => false,
+        }
+    }
+}
+
 /// What [`Error::MayHaveStarted`] appends to the fate of an elevation front: the elevated program
 /// behind it may still run, whenever the fate says the front is not running.
 fn elevated_note(fate: &ChildFate, wrapper_elevated: bool) -> &'static str {
-    match fate {
-        ChildFate::Reaped | ChildFate::Killed | ChildFate::Gone if wrapper_elevated => {
-            " (an elevated program behind it may still run)"
-        }
-        _ => "",
+    if wrapper_elevated && fate.is_end() {
+        " (an elevated program behind it may still run)"
+    } else {
+        ""
     }
 }
 
@@ -1034,6 +1042,10 @@ impl std::error::Error for IoContext {
 /// payload becomes one of the same kind over `e` (forwarding its `Display` and `source()`); a bare OS
 /// error is copied exactly. std forwards both through the `Arc` and the payload, so [`Report`] prints
 /// what `e` said and a coded `io::Error` below it stays a layer: the reason it must not rebuild.
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "called only by the POSIX holders of a shared error")
+)]
 pub(crate) fn shared_io(e: &Arc<std::io::Error>) -> std::io::Error {
     match e.raw_os_error() {
         Some(code) => std::io::Error::from_raw_os_error(code),
@@ -1216,7 +1228,7 @@ impl Error {
                 members,
                 source: Some(joined(source, peers)),
             },
-            Error::IdentityRecord { kind, detail, source } => Error::IdentityRecord {
+            Error::Session { kind, detail, source } => Error::Session {
                 kind,
                 detail,
                 source: Some(joined(source, peers)),
@@ -1282,22 +1294,36 @@ impl Error {
 
     /// [`with_peers`](Error::with_peers) for the first failure of a call that cannot return a leaf: an
     /// [`Error::Io`] has no slot for peers, so it goes below an [`Error::Unassessable`] of `detail`
-    /// instead, after `own`, the cause that variant has of its own, and before `peers`. Any other
-    /// variant keeps itself, with `peers` and then `own` as its peers, as for `with_peers`.
+    /// instead, before `peers`. Any other variant keeps itself, with `peers` as its peers.
     pub(crate) fn with_peers_or_unassessable(
         self,
         detail: impl FnOnce() -> String,
-        own: Option<Arc<Error>>,
         peers: impl IntoIterator<Item = Arc<Error>>,
     ) -> Error {
-        match self {
-            io @ Error::Io(_) => Error::Unassessable {
-                detail: detail(),
-                source: own,
-            }
-            .with_peers(std::iter::once(Arc::new(io)).chain(peers)),
-            other => other.with_peers(peers.into_iter().chain(own)),
+        if self.has_slot() {
+            return self.with_peers(peers);
         }
+        let unassessable = Error::Unassessable {
+            detail: detail(),
+            source: None,
+        };
+        unassessable.with_peers(std::iter::once(Arc::new(self)).chain(peers))
+    }
+
+    /// This error, the first failure of a call that also has `unassessable` to say, with both and `peers` in one:
+    /// itself, with `peers` and then `unassessable` as its [peers](Error::with_peers), when it has a slot for them.
+    /// A leaf has none: it goes below `unassessable`, before `peers`.
+    #[cfg(unix)]
+    pub(crate) fn beside_unassessable(self, unassessable: Error, peers: impl IntoIterator<Item = Arc<Error>>) -> Error {
+        debug_assert!(
+            matches!(unassessable, Error::Unassessable { .. }),
+            "{}",
+            Report(&unassessable)
+        );
+        if self.has_slot() {
+            return self.with_peers(peers.into_iter().chain([Arc::new(unassessable)]));
+        }
+        unassessable.with_peers(std::iter::once(Arc::new(self)).chain(peers))
     }
 
     /// Whether this error can hold the other failures of its call: every variant but a leaf
@@ -1409,7 +1435,7 @@ impl Error {
                 detail: append(detail),
                 source,
             },
-            Error::IdentityRecord { kind, detail, source } => Error::IdentityRecord {
+            Error::Session { kind, detail, source } => Error::Session {
                 kind,
                 detail: append(detail),
                 source,

@@ -73,50 +73,70 @@
 //! [`is_alive`](identity::ProcessId::is_alive) read the OS at that moment, and [`Process::open`]
 //! turns an id into a handle to act through.
 //!
-//! To keep an id past this process, [`to_record`](identity::ProcessId::to_record) makes an
-//! [`identity::ProcessIdRecord`] (serializable with the `serde` feature), and the only way back is
-//! `ProcessId::try_from`. It refuses a record that cannot be compared on this host, so a record
-//! cannot silently alias onto an unrelated process: [`RecordErrorKind`](error::RecordErrorKind)
-//! lists each refusal. A restored id says nothing about whether its process is still there:
-//! opening it does.
+//! To keep ids past this process, store them beside the [`Session`](identity::Session) they were read in. With
+//! the `serde` feature a `ProcessId` can be written, and it is read back as an
+//! [`UncheckedProcessId`](identity::UncheckedProcessId), which becomes a `ProcessId` again in one of two ways:
+//! [`check`](identity::UncheckedProcessId::check) refuses an id that means nothing in the current session
+//! ([`SessionErrorKind`](error::SessionErrorKind) lists why), and
+//! [`assume_current_session`](identity::UncheckedProcessId::assume_current_session) takes your word for it. Neither
+//! says whether the process still runs: opening it does.
 //!
 //! ```no_run
-//! use cosca::error::Error;
-//! use cosca::identity::{ProcessId, ProcessIdRecord, Resolved};
+//! # #[cfg(feature = "serde")]
+//! # mod example {
+//! use cosca::error::{Error as CoscaError, SessionErrorKind};
+//! use cosca::identity::{ProcessId, Session, UncheckedProcessId};
 //! use cosca::Process;
+//! use std::error::Error;
 //!
-//! // The id of a child this program spawned.
-//! fn save_child(child: &cosca::Child) -> Result<Option<ProcessIdRecord>, Error> {
-//!     match child.id() {
-//!         Some(id) => Ok(Some(id.to_record()?)),
-//!         // The OS refused to report its identity at spawn: there is no id to keep.
-//!         None => Ok(None),
-//!     }
+//! // Written with `Id = ProcessId`, read with `Id = UncheckedProcessId`.
+//! #[derive(serde::Serialize, serde::Deserialize)]
+//! struct Stored<Id> {
+//!     session: Session,
+//!     ids: Vec<Id>,
 //! }
 //!
-//! // The id of a process this program did not spawn.
-//! fn save_pid(pid: u32) -> Result<Option<ProcessIdRecord>, Error> {
-//!     match ProcessId::of(pid) {
-//!         Resolved::Found(id) => Ok(Some(id.to_record()?)),
-//!         // No process has this pid.
-//!         Resolved::Gone => Ok(None),
-//!         // The OS refused to say: a process may well be there.
-//!         Resolved::Unknown => {
-//!             eprintln!("could not read the identity of pid {pid}");
-//!             Ok(None)
+//! // The same file, without the ids: another version or platform may have written ones this build cannot decode.
+//! #[derive(serde::Deserialize)]
+//! struct Header {
+//!     session: Session,
+//! }
+//!
+//! fn load(json: &str) -> Result<Vec<ProcessId>, Box<dyn Error>> {
+//!     let Header { session } = serde_json::from_str(json)?;
+//!     match session.check() {
+//!         Ok(()) => {}
+//!         // Another boot: none of these processes runs here.
+//!         Err(CoscaError::Session {
+//!             kind: SessionErrorKind::ForeignBootSession,
+//!             ..
+//!         }) => return Ok(Vec::new()),
+//!         // They may still run, so the caller must not replace the file.
+//!         Err(e) => return Err(e.into()),
+//!     }
+//!     let stored: Stored<UncheckedProcessId> = serde_json::from_str(json)?;
+//!     let ids: Result<Vec<_>, _> = stored.ids.iter().map(|id| id.check(&session)).collect();
+//!     Ok(ids?)
+//! }
+//!
+//! // What to write in place of `json`, atomically: a temporary file renamed over the old one.
+//! fn append(json: &str, id: ProcessId) -> Result<String, Box<dyn Error>> {
+//!     let mut ids = load(json)?;
+//!     ids.push(id);
+//!     let session = Session::current()?;
+//!     Ok(serde_json::to_string(&Stored { session, ids })?)
+//! }
+//!
+//! fn stop_all(json: &str) -> Result<(), Box<dyn Error>> {
+//!     for id in load(json)? {
+//!         // `None`: that process is gone, and its pid may name another now.
+//!         if let Some(process) = Process::open(id)? {
+//!             process.kill()?;
 //!         }
 //!     }
+//!     Ok(())
 //! }
-//!
-//! // Later, possibly in another run of the program, from a stored record.
-//! fn stop(record: &ProcessIdRecord) -> Result<(), Error> {
-//!     let id = ProcessId::try_from(record)?;
-//!     match Process::open(id)? {
-//!         Some(process) => process.kill(),
-//!         // That process is gone, and its pid may name another now.
-//!         None => Ok(()),
-//!     }
-//! }
+//! # }
 //! ```
 //!
 //! # Asking a child to stop: [`stop`]
@@ -136,8 +156,8 @@
 //! Each requirement comes from a different syscall:
 //!
 //! - `pidfd_open` needs 5.3, and cosca requires it to read the identity of any process by its pid,
-//!   [`ProcessId::current`](identity::ProcessId::current) and
-//!   [`to_record`](identity::ProcessId::to_record) / `restore` included. A refusal is
+//!   [`ProcessId::current`](identity::ProcessId::current) included. (Reading the current
+//!   [`Session`](identity::Session) and checking a stored id do not need it.) A refusal is
 //!   [`Error::Unsupported`](error::Error::Unsupported); a transient failure such as `EMFILE` is
 //!   [`Error::Io`](error::Error::Io) naming the syscall (an identity read that meets one is
 //!   unknown, and a member of a process group whose pidfd cannot be opened is not signalled).
@@ -155,7 +175,8 @@
 //! - `fstatfs` on a pidfd is how 6.9+ is told, and so how an identity is read. A refusal is not
 //!   `Unsupported`: [`Process::open`] is [`Error::Io`](error::Error::Io) naming `pidfs_ino`, and an
 //!   identity read is unknown, so a spawned child has no [`id`](Child::id) and a containment that
-//!   needs one fails the spawn.
+//!   needs one fails the spawn. [`Session::current`](identity::Session::current) asks it of the boot
+//!   id's file too, and a refusal there is [`Error::Session`](error::Error::Session) with `Unreadable`.
 //! - `pidfd_send_signal` (5.1) makes the kill and terminate of a child or an open process, and the
 //!   sends a group's `_tree` forms make through a pidfd. A refused send is never repeated by the
 //!   process's number, so the child keeps running. A filter that answers `EPERM` gives the errno
@@ -192,7 +213,10 @@
 //!   [`Error::Unsupported`](error::Error::Unsupported)) is that error naming `openat2`,
 //!   from a by-pid identity read, wait or kill, and from a spawn inside
 //!   [`Error::MayHaveStarted`](error::Error::MayHaveStarted): a spawn reads the identity once the
-//!   child runs. On 6.9+ a by-pid identity read, an open and a spawn need no view; listing a
+//!   child runs. Before 6.9 a file mounted over this process's own `/proc/self/status` leaves the view
+//!   unproven, and the open of a running process is [`Error::Unassessable`](error::Error::Unassessable).
+//!   Whatever makes `/proc` unreadable there, the open of a process that has exited is `Ok(None)`. On
+//!   6.9+ a by-pid identity read, an open and a spawn need no view; listing a
 //!   process group or the process table, and a start time (`created_at`), still do.
 //!   [`ProcessId::current`](identity::ProcessId::current) needs only a readable `/proc/self/stat`
 //!   before 6.9, and on 6.9+ no `/proc` at all.
@@ -265,13 +289,11 @@
 //!
 //! | Route | Taken when | The child inherits |
 //! | --- | --- | --- |
-//! | `CreateProcessW` with a handle list | The command has [`executable`](Command::executable) or [`raw_executable`](Command::raw_executable), or a descriptor >= 3, and is not elevated | Only the handles cosca lists: its stdio ends and its descriptors >= 3 |
-//! | `std::process::Command` | The command has neither, no descriptor >= 3, and is not elevated; or it is elevated and the caller is already elevated | Every inheritable handle of this process (`bInheritHandles` TRUE, no list) |
+//! | `CreateProcessW` with a handle list | The command is not elevated, or the caller already is | Only the handles cosca lists: its stdio ends and its descriptors >= 3 |
 //! | `ShellExecuteEx(runas)` | The command is elevated and the caller is not | None: the child is created by a system service |
 //!
-//! An `.elevate()` spawn from an already-elevated process takes no UAC prompt: it follows the unelevated
-//! routing, and only the second row can apply, since elevation refuses descriptors >= 3 and the
-//! executable settings.
+//! An `.elevate()` spawn from an already-elevated process takes no UAC prompt. Elevation refuses
+//! descriptors >= 3, so its child inherits its stdio ends alone.
 //!
 //! # A child under a debugger
 //!

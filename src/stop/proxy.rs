@@ -217,11 +217,7 @@ async fn ask<D: StopWaits>(
     id: &ProcessId,
     exe: &Path,
 ) -> SendAnswer {
-    let record = match id.to_record() {
-        Ok(record) => record,
-        Err(e) => return SendAnswer::NotSent(e, UnsentKind::NotSent),
-    };
-    debug_assert_eq!(record.pid, target.pid(), "the child's identity names the child");
+    debug_assert_eq!(id.pid(), target.pid(), "the child's identity names the child");
     // A deadline that has passed before the start refuses the call: nothing is started, so nothing was sent.
     // One that passes during the start is not this: the proxy may have sent, and the wait after it is one look.
     if target.deadline_passed() {
@@ -234,8 +230,8 @@ async fn ask<D: StopWaits>(
         );
     }
     let args = ProxyArgs {
-        target: record.pid,
-        target_key: record.token,
+        target: id.pid(),
+        target_key: id.key().raw(),
         event,
         caller: std::process::id(),
     };
@@ -253,7 +249,7 @@ async fn ask<D: StopWaits>(
         .wait_proxy(
             &mut proxy,
             crate::wait::teardown_warn::LATE,
-            |after| warn_still_waiting(Some(proxy_pid), record.pid, event, after),
+            |after| warn_still_waiting(Some(proxy_pid), id.pid(), event, after),
             // The OS measures the proxy's wait on the real clock.
             target
                 .deadline()
@@ -307,7 +303,7 @@ async fn ask<D: StopWaits>(
     };
     #[cfg(test)]
     crate::containment::windows::observe::record_ctrl_send(crate::containment::windows::observe::CtrlSend::Proxy {
-        target: record.pid,
+        target: id.pid(),
         event,
         exit,
     });

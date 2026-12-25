@@ -205,13 +205,13 @@ fn macos_sync_spawn_identity_with_a_refused_reread_fails_a_contained_spawn_and_e
 }
 
 /// Spawns a blocker contained by `mode`, launched by `front`, whose identity re-read finds the pid
-/// holding another unique id (a reap and a reuse), so the child is `Gone`: its pid, and the warns the
-/// spawn logged. The child is really reaped, as the reuse needs: the id the pid then names is a row of
-/// the spawn's kernel.
-fn foreign_reread_warns(
+/// holding another unique id (a reap and a reuse), so the child is `Gone`. Answers its pid and the
+/// `detail` of the spawn's error; nothing is warned of. The child is really reaped, as the reuse needs:
+/// the id the pid then names is a row of the spawn's kernel.
+fn foreign_reread_detail(
     mode: crate::ContainMode,
     elevation: Option<crate::elevation::ElevationReport>,
-) -> (u32, Vec<String>) {
+) -> (u32, Option<String>) {
     crate::log_capture::install();
     let (mut cmd, writer) = sync_blocker();
     cmd.contain_with(mode);
@@ -235,38 +235,44 @@ fn foreign_reread_warns(
     let mark = crate::log_capture::mark();
     let outcome = spawn_over(&mut cmd, kernel);
     assert_ne!(pid.get(), 0, "the hook must have run");
-    let _ = outcome.expect_err("a pid with another unique id fails the spawn");
-    (pid.get(), crate::log_capture::warns_since(mark, ""))
+    let error = outcome.expect_err("a pid with another unique id fails the spawn");
+    assert_eq!(crate::log_capture::warns_since(mark, ""), Vec::<String>::new());
+    let Error::MayHaveStarted { detail, .. } = error else {
+        panic!("expected MayHaveStarted, got {error:?}");
+    };
+    (pid.get(), detail)
 }
 
 /// A spawn whose identity re-read finds another process leaves a session root unsignalled. macOS has
-/// no exact kill of its process group, so the one warn also says the group's members may be left
+/// no exact kill of its process group, so the error says the group's members may be left
 /// running.
 ///
 /// Mutant: the group's note is dropped.
 #[skuld::test]
-fn macos_sync_spawn_identity_failure_of_a_group_root_warns_that_its_members_may_be_left_running() {
-    let (pid, warns) = foreign_reread_warns(crate::ContainMode::Session, None);
-    assert_eq!(warns.len(), 1, "{warns:?}");
+fn macos_sync_spawn_identity_failure_of_a_group_root_says_its_members_may_be_left_running() {
+    let (pid, detail) = foreign_reread_detail(crate::ContainMode::Session, None);
+    let detail = detail.expect("the error says what was left");
     assert!(
-        warns[0].contains(&format!(
+        detail.contains(&format!(
             "members of the process group of pid {pid} may be left running"
         )),
-        "the one warn says the group's members may be left running: {warns:?}"
+        "{detail}"
     );
 }
 
-/// Whether any of `warns` says a process group's members may be left running.
-fn notes_a_group(warns: &[String]) -> bool {
-    warns.iter().any(|text| text.contains("members of the process group"))
+/// Whether `detail` says a process group's members may be left running.
+fn notes_a_group(detail: &Option<String>) -> bool {
+    detail
+        .as_ref()
+        .is_some_and(|text| text.contains("members of the process group"))
 }
 
 /// A tree walk's root leads no group of its own, so the cleanup notes none. Mutant: the note is
 /// made for any root.
 #[skuld::test]
 fn macos_sync_spawn_identity_failure_under_a_tree_walk_notes_no_group() {
-    let (_, warns) = foreign_reread_warns(crate::ContainMode::TreeWalk, None);
-    assert!(!notes_a_group(&warns), "{warns:?}");
+    let (_, detail) = foreign_reread_detail(crate::ContainMode::TreeWalk, None);
+    assert!(!notes_a_group(&detail), "{detail:?}");
 }
 
 /// A nested `Strongest` spawn (the marker is in the environment) leads no group of its own, so the
@@ -284,8 +290,8 @@ fn macos_sync_spawn_identity_failure_of_a_nested_member_notes_no_group() {
         return;
     };
     std::env::set_var(crate::containment::NESTED_ENV, "1");
-    let (_, warns) = foreign_reread_warns(crate::ContainMode::Strongest, None);
-    assert!(!notes_a_group(&warns), "{warns:?}");
+    let (_, detail) = foreign_reread_detail(crate::ContainMode::Strongest, None);
+    assert!(!notes_a_group(&detail), "{detail:?}");
 }
 
 /// A nested `Session` spawn is a root that leads its own group, so the cleanup notes the group as a root
@@ -303,8 +309,8 @@ fn macos_sync_spawn_identity_failure_of_a_nested_session_notes_its_group() {
         return;
     };
     std::env::set_var(crate::containment::NESTED_ENV, "1");
-    let (_, warns) = foreign_reread_warns(crate::ContainMode::Session, None);
-    assert!(notes_a_group(&warns), "{warns:?}");
+    let (_, detail) = foreign_reread_detail(crate::ContainMode::Session, None);
+    assert!(notes_a_group(&detail), "{detail:?}");
 }
 
 /// An elevation front's group is not its containment, and the front is sent nothing, so the cleanup
@@ -318,14 +324,14 @@ fn macos_sync_spawn_identity_failure_of_a_front_notes_no_group() {
             .is_some(),
         "sudo launches a front"
     );
-    let (_, warns) = foreign_reread_warns(crate::ContainMode::Session, sudo);
-    assert!(!notes_a_group(&warns), "{warns:?}");
+    let (_, detail) = foreign_reread_detail(crate::ContainMode::Session, sudo);
+    assert!(!notes_a_group(&detail), "{detail:?}");
 }
 
 /// At the re-read the child answers `ECHILD` (the test reaped it) yet its pid still names it, held
 /// by launchd (stated): a dead tracer's tracee in transit. That is neither a reap nor ours, so it
-/// is `Gone` (it exited, and is not ours to reap) with a warn naming the pid, and the error says its
-/// zombie is held.
+/// is `Gone` (it exited, and is not ours to reap), and the error names the pid and says its
+/// zombie is held. Nothing is warned of.
 ///
 /// Mutant: the launchd hold maps to `Unknown`, so the spawn answers `Unassessable` and a fate that
 /// claims the child may be running.
@@ -341,21 +347,18 @@ fn macos_sync_spawn_identity_held_by_launchd_is_gone() {
     });
     let mark = crate::log_capture::mark();
     let outcome = spawn_over(&mut cmd, kernel);
-    let (err, fate) = crate::child::spawn::failure::expect_may_have_started_with(
-        outcome.expect_err("a launchd hold fails the spawn"),
-    );
+    let error = outcome.expect_err("a launchd hold fails the spawn");
+    let detail = crate::test_child::detail_of(&error);
+    let (err, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
     assert!(
         matches!(&err, Error::Io(e) if e.to_string().contains("zombie is held")),
         "a hold by launchd has exited, and says its zombie is held: {err:?}"
     );
     assert_eq!(fate, crate::error::ChildFate::Gone, "a launchd-held zombie is gone");
-    // The hold and the teardown that leaves the child are one event: one warn.
-    let warns = crate::log_capture::warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert_eq!(crate::log_capture::warns_since(mark, ""), Vec::<String>::new());
     assert!(
-        warns[0].contains(&format!("child {}: launchd holds its zombie", pid.get()))
-            && warns[0].contains("reaped by someone else"),
-        "the one warn names the hold and the pid, and what became of the child: {warns:?}"
+        detail.contains(&format!("child {}: launchd holds its zombie", pid.get())),
+        "the error names the hold and the pid: {detail}"
     );
 }
 
@@ -674,7 +677,8 @@ fn a_contained_child_found_gone_has_its_markers_holders_killed() {
 }
 
 /// A contained root whose check is refused fails the spawn with the refusal, which kills the marker's
-/// holders and reaps the root. The spawn's one warn says that the process group was sent nothing.
+/// holders and reaps the root. The error's `detail` says that the process group was sent nothing, and nothing
+/// is warned of.
 ///
 /// Mutants: a root with a marker is not one whose tree needs its identity, so the attach fails and
 /// sweeps nothing; the group's note is made only for a child found gone; the error is built from the
@@ -683,6 +687,7 @@ fn a_contained_child_found_gone_has_its_markers_holders_killed() {
 fn a_contained_child_whose_identity_is_refused_has_its_markers_holders_killed() {
     let (error, pid, tree, mark) = fail_a_tree_at_its_identity_check(marked, refuse_the_check);
     assert!(!tree.grandchild_survived(), "the marker's holders are killed");
+    let detail = crate::test_child::detail_of(&error);
     let (cause, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
     assert!(matches!(cause, Error::Unassessable { .. }), "{cause:?}");
     assert_eq!(
@@ -692,12 +697,12 @@ fn a_contained_child_whose_identity_is_refused_has_its_markers_holders_killed() 
     );
     assert_eq!(fate, crate::error::ChildFate::Reaped);
     let warns = crate::log_capture::warns_since(mark, "");
-    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert_eq!(warns, Vec::<String>::new());
     assert!(
-        warns[0].contains(&format!(
+        detail.contains(&format!(
             "members of the process group of pid {pid} may be left running"
         )),
-        "{warns:?}"
+        "{detail}"
     );
 }
 
@@ -951,10 +956,9 @@ fn no_id() -> Error {
 }
 
 /// What a spawn that has no handle for its child came to: its error (a [`Error::MayHaveStarted`] that
-/// hands no child back), and the one warn the spawn said of the child.
+/// hands no child back).
 struct Refused {
     error: Error,
-    warn: String,
 }
 
 impl Refused {
@@ -963,6 +967,11 @@ impl Refused {
             panic!("a spawn of a child that may have started: {:?}", self.error);
         };
         *fate
+    }
+
+    /// What the error says of the child beyond its fate.
+    fn detail(&self) -> String {
+        crate::test_child::detail_of(&self.error)
     }
 
     /// The failures of the spawn's teardown, in the order they happened.
@@ -983,20 +992,13 @@ fn said_of(errors: &[&Error]) -> Vec<String> {
     errors.iter().map(|e| crate::error::said(*e)).collect()
 }
 
-/// What `leave_child_without_id` answered, and the one warn naming `pid` since `mark`, which must be the
-/// last warn: it is said after the sweep, whose own lines come first.
+/// What `leave_child_without_id` answered for `pid`, whose error names it; no warn since `mark` does.
 fn left_without_id(failure: super::SpawnFailure, pid: u32, mark: usize) -> Refused {
-    let warns = crate::log_capture::warns_since(mark, &format!("child {pid}"));
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    assert_eq!(
-        crate::log_capture::warns_since(mark, "").last(),
-        warns.first(),
-        "the warn naming the child is said last"
-    );
-    Refused {
-        error: failure.into(),
-        warn: warns[0].clone(),
-    }
+    let named = format!("child {pid}");
+    assert_eq!(crate::log_capture::warns_since(mark, &named), Vec::<String>::new());
+    let left = Refused { error: failure.into() };
+    assert!(left.detail().starts_with(&named), "{}", left.detail());
+    left
 }
 
 /// A contained child with no unique id, and a descendant, both holding its marker: the arm sweeps the
@@ -1053,7 +1055,7 @@ fn a_contained_child_with_no_id_is_killed_with_its_markers_holders() {
 
 /// A sweep can succeed without reaching the child: here the child holds no marker (it was spawned
 /// apart) and another process does. The holder is killed and waited for, the child still runs, and
-/// the fate says so: `Running`, with the warn saying the child was not among the holders.
+/// the fate says so: `Running`, with the `detail` saying the child was not among the holders.
 ///
 /// Mutant: `Killed` after any successful sweep.
 #[skuld::test]
@@ -1079,9 +1081,9 @@ fn a_sweep_that_succeeds_without_the_child_among_its_holders_leaves_the_fate_run
     assert_eq!(left.fate(), crate::error::ChildFate::Running { id: None });
     assert_eq!(said_of(&left.cleanup()), Vec::<String>::new());
     assert!(
-        left.warn.contains("was not found among its marker's holders"),
+        left.detail().contains("was not found among its marker's holders"),
         "{}",
-        left.warn
+        left.detail()
     );
     let status = holder.into_inner().wait().expect("reap the holder");
     assert_eq!(status.signal(), Some(libc::SIGKILL), "the holder was swept: {status:?}");
@@ -1090,7 +1092,7 @@ fn a_sweep_that_succeeds_without_the_child_among_its_holders_leaves_the_fate_run
 }
 
 /// A sweep whose pid listing fails cannot say it killed every holder: its failure is the one `cleanup`
-/// entry, the fate is `Running`, and the warn says the holders were not all killed.
+/// entry, the fate is `Running`, and the `detail` says the holders were not all killed.
 ///
 /// Mutant: the failed sweep is answered as a clean one.
 #[skuld::test]
@@ -1120,12 +1122,57 @@ fn a_failed_sweep_of_a_child_with_no_id_is_in_the_failures_cleanup() {
         "the failed sweep is the one failure: {cleanup:?}"
     );
     assert!(
-        left.warn.contains("its marker's holders were not all killed"),
+        left.detail().contains("its marker's holders were not all killed"),
         "{}",
-        left.warn
+        left.detail()
     );
     // Ended whatever the blind sweep did to it.
     drop(child);
+}
+
+/// A sweep that killed every holder and could not wait for one: the failed wait is the one `cleanup` entry, the
+/// `detail` says that the holders' exit could not all be seen, and the fate is `Running`.
+///
+/// Mutants: the failed wait is dropped; the clause is left out; the fate is `Killed` whatever the wait answered.
+#[skuld::test]
+fn a_sweep_whose_wait_fails_leaves_the_fate_running_and_says_so() {
+    use std::os::unix::process::ExitStatusExt;
+
+    crate::log_capture::install();
+    let kernel = Arc::new(FakeKernel::over(&HostKernel));
+    let (child, prepared) = marked_blocker(crate::identity::spawn_kernel(Arc::clone(&kernel)));
+    let pid = child.id();
+    kernel.state_subscribe_refused(crate::os_process::macos::ExitWatch::registration(pid), libc::ENOMEM);
+
+    let mark = crate::log_capture::mark();
+    let failure = super::leave_child_without_id(
+        pid,
+        no_id(),
+        super::Unidentified::MayHaveStarted {
+            holders: prepared.marker_holders(),
+        },
+        super::SpawnPolicy::SYNC,
+    );
+    let left = left_without_id(failure, pid, mark);
+
+    assert!(
+        kernel.all_rows_taken(),
+        "the wait watched the child, among the holders it killed"
+    );
+    assert_eq!(left.fate(), crate::error::ChildFate::Running { id: None });
+    let cleanup = left.cleanup();
+    assert!(
+        cleanup.len() == 1 && crate::error::first_os_code(cleanup[0]) == Some(libc::ENOMEM),
+        "the failed wait is the one failure: {cleanup:?}"
+    );
+    assert!(
+        left.detail().contains("; its marker's holders were killed")
+            && left.detail().ends_with("; their exit could not all be seen"),
+        "{}",
+        left.detail()
+    );
+    let status = child.into_inner().wait().expect("reap the root");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
 }
 
 /// The sweep's wait past its threshold warns once, naming the child and its tree's killed members,

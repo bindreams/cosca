@@ -3,9 +3,9 @@
 # elevation shim's, the fork-exec core's and the process groups' tests on it: first as the unprivileged user that
 # built them, with a setuid-root copy of the test binary for the tests that need one, then as root for the tests that
 # need root. `holders::of`'s tests run as that user too: on the oldest kernel `fdinfo` shows no inode and is not
-# readable by a process that is not dumpable, and `statx` names no mount. Its root caller's test runs in the root run. It
-# writes <result file> only on full success ("ok <tag> <uname -r>"); the host step reads that file,
-# so a guest that failed, or never ran, cannot pass the job.
+# readable by a process that is not dumpable, and `statx` names no mount. Its root caller's test runs in the root run.
+# It writes <result file> only on full success ("ok <tag> <uname -r>"); the host step reads that file, so a guest that
+# failed, or never ran, cannot pass the job.
 # Usage: shim-old-kernel-guest.sh <kernel tag, such as v5.6> <result file> <uid> <gid> <test binary>
 set -euo pipefail
 
@@ -37,6 +37,8 @@ groups_root=(COSCA_TEST_NAMESPACES=1 COSCA_TEST_NAMESPACES_CONSENT=1
     COSCA_TEST_TRACER=1 COSCA_TEST_TRACER_CONSENT=1 COSCA_TEST_UID_SWITCH=1 COSCA_TEST_UID_SWITCH_CONSENT=1
     "SKULD_LABELS=namespaces | tracer | uid_switch")
 filter='test(elevation::shim::) | test(child::spawn::fork_exec) | test(child::spawn::fork_spawn)'
+# Before Linux 5.14 a process that is not dumpable may not read its own `fdinfo`.
+filter+=' | test(a_caller_that_is_not_dumpable_opens_and_kills_a_process)'
 # A process group's kill, terminate, graceful shutdown and drop, sync and async. `test(child::graceful)` matches
 # `tokio::child::graceful` too, and `tokio::child::child_tests` holds the async drop's.
 group_filter='test(containment::unix::) | test(child::group_) | test(child::drop_) | test(child::graceful)'
@@ -93,6 +95,7 @@ for name in foreign_writer_of_a_is_refused owner_exit_before_answer_is_123 owner
     each_send_by_the_group_number_has_its_own_check_right_before_it \
     a_root_in_the_group_is_reached_by_its_one_resend_whatever_the_listing_found \
     a_sigterm_to_a_group_in_the_callers_session_names_the_refuser \
+    a_caller_that_is_not_dumpable_opens_and_kills_a_process \
     unix_kill_tree_reaps_the_grandchild unix_terminate_tree_reaps_the_grandchild \
     kill_group_signals_by_the_route_the_running_kernel_has \
     dropping_a_running_process_group_child_still_kills_the_group_and_does_not_warn \

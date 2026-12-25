@@ -1,8 +1,8 @@
 //! The `spawn-console-child <how> <new|new-group|plain> <streams> <argv...>` mode: run this binary again with
 //! `<argv...>` through `cosca::Command` (or its async twin), with `new_console()` for `new`, with
 //! `new_console()` and `new_process_group(true)` for `new-group`, and exit with its code.
-//! `<how>` is `sync` or `async`, with `-raw` after it for a spawn that names its `executable()`, which
-//! takes the raw `CreateProcessW` backend. `<streams>` is what the child's standard streams are:
+//! `<how>` is `sync` or `async`, with `-raw` after it for a spawn that names its `executable()`.
+//! `<streams>` is what the child's standard streams are:
 //! `inherit`, `piped` and `given` leave all three at the default, inherited; `mixed` makes stdout a pipe;
 //! `merged` makes stdin a pipe and merges stderr onto stdout. Only `sync` takes `mixed` and `merged`. A
 //! `{parent}` argument becomes this process's pid.

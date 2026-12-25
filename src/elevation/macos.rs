@@ -303,7 +303,7 @@ pub(crate) fn osascript_report() -> ElevationReport {
 ///
 /// Precondition: `launch` is what [`gui_structural_launch`] returned for `cmd`, so the
 /// program and `cmd.get_current_dir()` are absolute (that gate made them so), and there are no env ops and no
-/// containment. `kill_on_drop` is NOT gated (see that function), so the derived command carries it.
+/// containment. `kill_on_drop` is NOT gated (see that function).
 pub(crate) fn build_rewrite(
     cmd: &mut Command,
     launch: Launch,

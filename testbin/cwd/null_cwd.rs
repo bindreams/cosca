@@ -1,5 +1,5 @@
 //! Spawns from a process cwd that inheriting it (a NULL `lpCurrentDirectory`) and passing its string do
-//! not serve alike: one whose name is gone, and a verbatim one (M13). std passes `NULL` when no
+//! not serve alike: one whose name is gone, and a verbatim one. std passes `NULL` when no
 //! `current_dir` is set; so does cosca, unless the program was read against that cwd.
 
 use std::path::Path;
@@ -12,6 +12,7 @@ use crate::probe::{canonical, cosca_output, outcome, set_cwd, spawned, verbatim_
 pub fn gone_cwd(link: &str, image: &str) {
     let image = Path::new(image);
     let name = image.file_name().expect("the image's name");
+    let image_dir = image.parent().expect("the image's directory");
     outln!("set={}", outcome(&set_cwd(link.as_ref())));
     std::fs::remove_dir(link).expect("remove the junction");
     outln!("link_opens={}", Path::new(link).exists());
@@ -31,11 +32,17 @@ pub fn gone_cwd(link: &str, image: &str) {
         c.raw_executable(image).commandline("x");
     });
     row("bare", &|c| {
-        c.args([name])
-            .env("PATH", image.parent().expect("the image's directory"));
+        c.args([name]).env("PATH", image_dir);
     });
     row("raw_relative", &|c| {
         c.raw_executable(Path::new(".").join(name)).commandline("x");
+    });
+    let on_other_drive = Path::new("Q:").join(name);
+    row("raw_other_drive", &|c| {
+        c.raw_executable(&on_other_drive).commandline("x").env("=Q:", image_dir);
+    });
+    row("argv_other_drive", &|c| {
+        c.args([&on_other_drive]).env("=Q:", image_dir);
     });
     row("current_dir", &|c| {
         c.args([image]).current_dir(link);

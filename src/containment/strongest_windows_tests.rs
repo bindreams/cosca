@@ -7,7 +7,7 @@ use crate::child::spawn::fault::{self, SpawnPoint};
 use crate::containment::windows::fault::{force_next, set_before_job_kill, Step};
 use crate::error::{ChildFate, Error};
 use crate::test_child::Console;
-use crate::test_frozen::{InitialThread, Remote};
+use crate::test_frozen::{InitialThread, Remote, ResumeOnDrop};
 use crate::{ContainMode, Containment};
 
 const ERROR_ACCESS_DENIED: u32 = 5;
@@ -353,6 +353,7 @@ struct FailedResume {
     /// The resume's failure, checked to be the error's cause.
     cause: std::sync::Arc<Error>,
     cleanup: Option<crate::error::Failures>,
+    detail: Option<String>,
     fate: ChildFate,
     /// How many kills the root was sent by its handle.
     by_handle: u32,
@@ -375,6 +376,7 @@ fn fail_the_resume(cmd: &mut crate::Command, watch: ChildWatch) -> FailedResume 
         cleanup,
         fate,
         unreaped,
+        detail,
         ..
     } = error
     else {
@@ -390,6 +392,7 @@ fn fail_the_resume(cmd: &mut crate::Command, watch: ChildWatch) -> FailedResume 
     FailedResume {
         cause: source,
         cleanup,
+        detail,
         fate,
         by_handle: by_handle.count(),
         child: watch.into_child(),
@@ -416,13 +419,13 @@ fn a_child_whose_resume_failed_is_killed_once_by_its_job() {
 }
 
 /// A child whose resume failed and whose job refused the kill is ended by the job's close: its handle
-/// sends it nothing, and it is killed and not waited for. The refusal is in the error's `cleanup`; the
-/// spawn's one warn says that the close ends the child, and does not repeat the refusal.
+/// sends it nothing, and it is killed and not waited for. The refusal is in the error's `cleanup`, and
+/// its `detail` says that the close ends the child. Nothing is warned of.
 ///
 /// The test resumes the child after the spawn, so one the close did not end writes its marker and exits.
 ///
 /// Mutants: the root is killed by its handle too; the job stays open; the refusal is left out of
-/// `cleanup`; it is warned of too.
+/// `cleanup`; it is warned of too; the `detail` is left out.
 #[skuld::test]
 fn a_child_whose_resume_failed_and_whose_job_kill_is_refused_is_ended_by_its_jobs_close() {
     crate::log_capture::install();
@@ -458,12 +461,11 @@ fn a_child_whose_resume_failed_and_whose_job_kill_is_refused_is_ended_by_its_job
         Some(ERROR_INVALID_HANDLE as i32),
         "{cleanup:?}"
     );
+    assert_eq!(failed.detail, Some(format!("the job's close ends child {pid}")));
     assert_eq!(
         crate::log_capture::warns_since(mark, ""),
-        [format!(
-            "teardown after a failed spawn: the job's close ends child {pid}"
-        )],
-        "the one warn, without the refusal the error holds"
+        Vec::<String>::new(),
+        "the error holds it all"
     );
 }
 
@@ -480,12 +482,15 @@ fn a_child_whose_resume_failed_and_that_has_no_job_is_killed_by_its_handle() {
     let mut cmd = writes_marker(&dir.path().join("ran"), ContainMode::BestEffort);
     let mark = crate::log_capture::mark();
     let _assign = force_next(Step::Assign, ERROR_READ_FAULT);
-    let watch = ChildWatch::arm();
-    // Under the first mutant nothing kills the frozen child: end it before the wait, so the count fails
-    // and nothing hangs.
-    let _taken_as_killed = fault::set_between_kill_and_wait({
-        let child = std::rc::Rc::clone(&watch.remote);
-        move || child.borrow().as_ref().expect("the watch opened the child").end()
+    let frozen = std::rc::Rc::new(std::cell::Cell::new(None));
+    let watch = ChildWatch::arm_then({
+        let frozen = std::rc::Rc::clone(&frozen);
+        move |pid| frozen.set(Some(ResumeOnDrop(InitialThread::of(pid))))
+    });
+    // Under the first mutant nothing kills the frozen child: resumed before the wait, it ends by itself,
+    // so the count fails and nothing hangs. The resume of a killed child does nothing.
+    let _resumed = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::BetweenKillAndWait, move || {
+        drop(frozen.take())
     });
 
     let FailedResume {
@@ -494,6 +499,7 @@ fn a_child_whose_resume_failed_and_that_has_no_job_is_killed_by_its_handle() {
         fate,
         by_handle,
         child,
+        ..
     } = fail_the_resume(&mut cmd, watch);
 
     assert_eq!(by_handle, 1, "nothing else kills the child");

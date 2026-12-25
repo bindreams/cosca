@@ -4,8 +4,11 @@
 //! `<env>=0`, so an opted-out test is ignored, at list time too), a setup that fails the test
 //! unless `<env>_CONSENT` is exactly `1` (system-affecting groups only), and the group's label
 //! (lane selection, `SKULD_LABELS=<label>`).
+//!
+//! Only `requires` reads the off-switch: a disabled group's test run on request (`--ignored`, `--include-ignored`)
+//! still has its setup's consent or precondition check.
 
-/// Proof that the group is enabled (and consented to, where asked).
+/// What a group's fixture gives its test once the setup passed.
 ///
 /// The `cgroup` group also carries a [`StrayLeaves`] check that runs when the test ends.
 pub(crate) struct Group {
@@ -117,22 +120,6 @@ impl Drop for StrayLeaves {
 #[allow(dead_code, reason = "each root that includes this file uses a subset of the helpers")]
 pub mod cgroup_leaf;
 
-/// The rule behind every group: `Ok(false)` for `enabled_var=0`; `Err` naming the consent
-/// variable for an enabled group without exactly `<enabled_var>_CONSENT=1`.
-pub(crate) fn check_group(enabled_var: &str, var: impl Fn(&str) -> Option<String>) -> Result<bool, String> {
-    let consent = format!("{enabled_var}_CONSENT");
-    if require_enabled(enabled_var, &var).is_err() {
-        return Ok(false);
-    }
-    if var(&consent).as_deref() != Some("1") {
-        return Err(format!(
-            "tests under {enabled_var} touch real system state and run only in a sandbox (a container, VM or \
-             CI); set {consent}=1 there to consent, or {enabled_var}=0 to turn the group off"
-        ));
-    }
-    Ok(true)
-}
-
 /// A group's `requires`: `Err` only when `enabled_var` is `0`.
 pub(crate) fn require_enabled(enabled_var: &str, var: impl Fn(&str) -> Option<String>) -> Result<(), String> {
     if var(enabled_var).as_deref() == Some("0") {
@@ -141,19 +128,21 @@ pub(crate) fn require_enabled(enabled_var: &str, var: impl Fn(&str) -> Option<St
     Ok(())
 }
 
-/// A consent-asking group's setup: [`check_group`]'s rule, where `what` says what the group does.
+/// A consent-asking group's setup: `Err` without exactly `<enabled_var>_CONSENT=1`, where `what` says what the group
+/// does.
 pub(crate) fn require_consent(
     enabled_var: &str,
     what: &str,
     var: impl Fn(&str) -> Option<String>,
 ) -> Result<Group, String> {
-    match check_group(enabled_var, var) {
-        Ok(true) => Ok(Group::plain()),
-        // skuld runs the body of a test whose `requires` failed when ignored tests are included
-        // (`--run-ignored only`), so a group that is off refuses here as well.
-        Ok(false) => Err(format!("{enabled_var}=0")),
-        Err(why) => Err(format!("the group {what}: {why}")),
+    let consent = format!("{enabled_var}_CONSENT");
+    if var(&consent).as_deref() != Some("1") {
+        return Err(format!(
+            "the group {what}: tests under {enabled_var} touch real system state and run only in a sandbox (a \
+             container, VM or CI); set {consent}=1 there to consent, or {enabled_var}=0 to have its tests ignored"
+        ));
     }
+    Ok(Group::plain())
 }
 
 /// Declares a test group: the fixture `$fixture`, labelled `$label` (declared in
@@ -172,11 +161,10 @@ macro_rules! test_group {
         test_group!(@declare $label, $fixture, $env, require_consent($env, $what, |name| std::env::var(name).ok()));
     };
     ($label:ident => $fixture:ident, env = $env:literal, precondition = $check:path) => {
-        test_group!(@declare $label, $fixture, $env,
-            require_enabled($env, |name| std::env::var(name).ok()).and_then(|()| $check($env)).map(|()| Group::plain()));
+        test_group!(@declare $label, $fixture, $env, $check($env).map(|()| Group::plain()));
     };
     ($label:ident => $fixture:ident, env = $env:literal) => {
-        test_group!(@declare $label, $fixture, $env, require_enabled($env, |name| std::env::var(name).ok()).map(|()| Group::plain()));
+        test_group!(@declare $label, $fixture, $env, Ok(Group::plain()));
     };
     (@declare $label:ident, $fixture:ident, $env:literal, $setup:expr) => {
         mod $fixture {
@@ -225,7 +213,7 @@ fn names_an_x64_held_start(enabled_var: &str) -> Result<(), String> {
         format!(
             "the group needs an x64 build of cosca_testbin_held_start, named by {X64_HELD_START}, and {why}; build it \
              with `cargo build --target x86_64-pc-windows-msvc --bin cosca_testbin_held_start`, or set \
-             {enabled_var}=0 to turn the group off"
+             {enabled_var}=0 to have its tests ignored"
         )
     };
     let path = std::env::var_os(X64_HELD_START).ok_or_else(|| lacks("the variable is not set".into()))?;
@@ -293,7 +281,7 @@ fn kernel_signals_groups_through_pidfds(enabled_var: &str) -> Result<(), String>
     let lacks = |why: String| {
         format!(
             "the group needs Linux 6.9+, whose pidfd_send_signal takes PIDFD_SIGNAL_PROCESS_GROUP, and {why}; \
-             set {enabled_var}=0 to turn it off"
+             set {enabled_var}=0 to have its tests ignored"
         )
     };
     #[cfg(target_os = "linux")]
@@ -302,7 +290,7 @@ fn kernel_signals_groups_through_pidfds(enabled_var: &str) -> Result<(), String>
         Ok(GroupFlag::Refused(errno)) => Err(lacks(format!("this kernel refused the flag ({errno})"))),
         Err(what) => Err(format!(
             "the PIDFD_GROUP_SIGNAL group could not ask the kernel whether it takes PIDFD_SIGNAL_PROCESS_GROUP \
-             ({what}); set {enabled_var}=0 to turn it off"
+             ({what}); set {enabled_var}=0 to have its tests ignored"
         )),
     }
     #[cfg(not(target_os = "linux"))]
@@ -325,7 +313,7 @@ fn kernel_answers_pidfd_get_info(enabled_var: &str) -> Result<(), String> {
     let lacks = |why: String| {
         format!(
             "the group needs Linux 6.13+, whose pidfds answer PIDFD_GET_INFO with a cgroup id, and {why}; \
-             set {enabled_var}=0 to turn it off"
+             set {enabled_var}=0 to have its tests ignored"
         )
     };
     #[cfg(target_os = "linux")]
@@ -335,7 +323,7 @@ fn kernel_answers_pidfd_get_info(enabled_var: &str) -> Result<(), String> {
         let probe_failed = |what: String| {
             format!(
                 "the PIDFD_GET_INFO group could not ask the kernel whether it answers PIDFD_GET_INFO ({what}); \
-                 set {enabled_var}=0 to turn it off"
+                 set {enabled_var}=0 to have its tests ignored"
             )
         };
         let pidfd = own_pidfd().map_err(|e| probe_failed(format!("pidfd_open failed: {e}")))?;

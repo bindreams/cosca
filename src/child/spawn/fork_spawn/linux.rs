@@ -10,7 +10,7 @@
 //!   spawn's error holds the errno;
 //! - no ready record: the child ended before its `execve`; the program did not start, and the child is
 //!   torn down through its box. Exception: a refused placement, which goes to the attach (see
-//!   `OnFailure::refusing_placement`);
+//!   `OnFailure::prepared`);
 //! - a ready record and no errno: the program started, or was killed between the ready record and the
 //!   `execve`. `Ok` means the spawn could not prove the program did not start, and the child's wait
 //!   reports the signal.
@@ -28,7 +28,7 @@
 //! The child's steps are [`InChild`]'s (stdio, directory, process group, then cosca's own). Neither side
 //! waits for the other: no step may wait on the parent.
 //!
-//! A searched bare name is found before the clone ([`Invocation::find`](crate::child::spawn::Invocation::find)),
+//! A searched bare name is found before the clone ([`Invocation::find`](crate::child::spawn::program::Invocation::find)),
 //! by cosca's own search over the child's environment ([`lookup::find`](crate::lookup::find)); one that is
 //! not found is an error with no child made. The child only `execve`s the path. The [`Program`] is made
 //! only from the [`Exec`](crate::child::spawn::program::Exec) that `Invocation::find` made.
@@ -37,21 +37,21 @@ use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
-use super::{clone_child, died_before_exec, failed, may_have_started, not_started, tear_down_started, KIND_STEP};
-use crate::child::drop_teardown::Torn;
-use crate::child::owned::teardown::{Disposition, Reach};
+use super::{clone_child, died_before_exec, failed, not_started, KIND_STEP};
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::fork_exec::{CloneOptions, Handlers, Progress, SpawnError, Spawned, Status};
+use crate::child::spawn::held_teardown::tear_down_after_containment;
 use crate::child::spawn::hold::{self, Hold, PidfdEdge, HELD_LEN};
 use crate::child::spawn::in_child::{InChild, Step};
 use crate::child::spawn::moved_channel::{await_move, GateReader, MoveOutcome};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
 use crate::child::spawn::{
-    failure, held_teardown, kept_without_identity, named, owe_failed_kills, spawn_identity_error, Diagnosis,
-    SpawnFailure, SpawnLockGuard, Start,
+    failure, front_subtree, held_teardown, kept_without_identity, named, owe_failed_kills, spawn_identity_error,
+    Diagnosis, NotStartedCause, SpawnFailure, SpawnLockGuard, Start,
 };
 use crate::containment::cgroup::{CgroupLeaf, PlacementReport};
+use crate::containment::mechanism::FrontReach;
 use crate::containment::{ChildHandle, Prepared};
 use crate::error::{io_context, Error};
 use crate::identity::{FailedCall, Kernel, ProcessId, Resolved, SpawnKernel, UnknownCause, ViewUnreadable};
@@ -102,13 +102,11 @@ pub(in crate::child::spawn) struct OnFailure<'a> {
     pub(in crate::child::spawn) policy: SpawnPolicy,
     /// What the spawn's elevation achieved, for the child's box: a front is sent nothing.
     pub(in crate::child::spawn) elevation: Option<crate::elevation::ElevationReport>,
-    /// The cgroup leaf the child is placed in, if it has one: the child's placement report is recorded
-    /// on it, whatever becomes of the child.
-    pub(in crate::child::spawn) placement: Option<&'a mut CgroupLeaf>,
-    /// Whether the child must not run without its placement (its slot refuses a failed write). A child
-    /// of such a spawn that reported its placement refused is handed over as it is, ended: the attach
-    /// reads the report.
-    pub(in crate::child::spawn) refusing_placement: bool,
+    /// The spawn's containment, which has no tree yet. The child's placement report is recorded on its
+    /// cgroup leaf, if it has one, whatever becomes of the child. A child that must not run without its
+    /// placement ([`refuses_failed_placement`](Prepared::refuses_failed_placement)) and reported it refused is
+    /// handed over as it is, ended: the attach reads the report.
+    pub(in crate::child::spawn) prepared: &'a mut Prepared,
 }
 
 /// Spawns `program` after `steps` under `lock` ([`clone_child`] releases it). The box owns `kernel`.
@@ -137,8 +135,9 @@ pub(in crate::child::spawn) fn start_via(
         parent_end: None,
     };
     let unlistable = steps.unlistable().cloned();
-    let Spawned { child, mut status } = clone_child(fork, options, program, steps, lock)?;
-    conclude(child, &mut status, None, unlistable.as_ref(), kernel, on_failure)
+    let Spawned { child, status } = clone_child(fork, options, program, steps, lock)?;
+    let (started, _status) = conclude(child, status, None, unlistable.as_ref(), kernel, on_failure)?;
+    Ok(started)
 }
 
 /// Spawns `program` held before its `execve`, after `steps` (whose last is the hold [`prepare_hold`]
@@ -171,10 +170,10 @@ pub(in crate::child::spawn) fn start_held_via(
         parent_end: Some(gate.as_raw_fd()),
     };
     let unlistable = steps.unlistable().cloned();
-    let Spawned { child, mut status } = clone_child(fork, options, program, steps, lock)?;
-    let started = conclude(
+    let Spawned { child, status } = clone_child(fork, options, program, steps, lock)?;
+    let (started, status) = conclude(
         child,
-        &mut status,
+        status,
         Some(gate.as_fd()),
         unlistable.as_ref(),
         kernel,
@@ -368,7 +367,7 @@ pub(super) enum Verdict {
     /// The program started, or may have: the spawn goes on.
     Started,
     /// The program did not start, for this reason: the child is torn down.
-    NotStarted(Error),
+    NotStarted(NotStartedCause),
 }
 
 /// What failed for a child whose pidfd could not be moved above stdio.
@@ -414,7 +413,7 @@ pub(super) fn verdict(
                 died_before_exec(pid)
             }
         }),
-        Some(MoveOutcome::Failed(why)) => Verdict::NotStarted(why.error()),
+        Some(MoveOutcome::Failed(why)) => Verdict::NotStarted(NotStartedCause::Other(why.error())),
     }
 }
 
@@ -446,17 +445,43 @@ fn read_records(status: &mut Status, leaf: Option<&mut CgroupLeaf>) -> (io::Resu
     (progress, report)
 }
 
-/// What the status channel says of `child`: started, or torn down, and the program did not start. The
-/// child's placement report, if the channel holds one, is recorded on `on_failure.placement`. With
-/// `gate`, a held child's, the hold is waited for first ([`await_move`]). `unlistable` is [`failed`]'s.
+/// The failed start of the child `pid`, in `owned`, for `cause`, after which its program may be running: its
+/// containment is ended, and then the child.
+fn tear_down_contained(
+    owned: OwnedChild,
+    pid: u32,
+    cause: Error,
+    prepared: &mut Prepared,
+    policy: SpawnPolicy,
+) -> SpawnFailure {
+    let front = owned.tracked_kind().front();
+    // Captured while the leaf exists: its teardown removes it.
+    let reach = front_subtree(front.and(prepared.cgroup_leaf.as_ref()));
+    if front.is_some() {
+        prepared.watch_front(pid);
+    }
+    let handle = ChildHandle {
+        pid,
+        pidfd: owned.os_handle(),
+    };
+    // The failure is `cause` whatever the leaf's verdict says of the program.
+    _ = prepared.settle_verdict(handle);
+    let containment = prepared.tear_down(handle);
+    tear_down_after_containment(owned, cause, containment, reach, policy, &mut Diagnosis::default())
+}
+
+/// What the status channel says of `child`: started, and the channel comes back, or torn down, and the program
+/// did not start. The child's placement report, if the channel holds one, is recorded on the leaf of
+/// `on_failure.prepared`. With `gate`, a held child's, the hold is waited for first ([`await_move`]).
+/// `unlistable` is [`failed`]'s.
 pub(super) fn conclude(
     child: NewChild,
-    status: &mut Status,
+    mut status: Status,
     gate: Option<BorrowedFd<'_>>,
     unlistable: Option<&Arc<ViewUnreadable>>,
     kernel: SpawnKernel,
-    mut on_failure: OnFailure<'_>,
-) -> Result<Started, SpawnFailure> {
+    on_failure: OnFailure<'_>,
+) -> Result<(Started, Status), SpawnFailure> {
     let pid = child.pid.unsigned_abs();
     // First of all: the clone's pidfd takes the lowest free number, which can be a stdio slot that another
     // thread of the application may `dup2` over, closing it. A pidfd that cannot be moved is a failed spawn
@@ -465,33 +490,34 @@ pub(super) fn conclude(
     let pidfd = match crate::above_stdio::above_stdio_keeping(child.pidfd) {
         Ok(pidfd) => pidfd,
         Err((e, pidfd)) => {
-            _ = read_records(status, on_failure.placement.as_deref_mut());
+            _ = read_records(&mut status, on_failure.prepared.placement_leaf());
+            // The move fails mostly because no descriptor number is free, and the teardown opens files:
+            // `cgroup.kill`, and, to record where a front is, two at once.
+            drop(status);
             let cause = Error::Io(io_context(UNMOVABLE_PIDFD, e));
             let owned = OwnedChild::over_pidfd(kernel, Some(pid), pidfd, on_failure.elevation);
             return Err(match gate {
-                Some(_) => not_started(owned, cause, on_failure.policy),
-                None => {
-                    let torn_down = tear_down_started(owned, on_failure.policy, &mut Diagnosis::default());
-                    may_have_started(cause, None, torn_down)
-                }
+                Some(_) => not_started(owned, NotStartedCause::Other(cause), on_failure.policy),
+                None => tear_down_contained(owned, pid, cause, on_failure.prepared, on_failure.policy),
             });
         }
     };
     let held = gate.map(|gate| {
         await_move(
             &mut GateReader::new(gate, HELD_LEN),
-            status,
+            &mut status,
             &mut PidfdEdge(pidfd.as_fd()),
         )
     });
-    let (progress, report) = read_records(status, on_failure.placement.as_deref_mut());
+    let (progress, report) = read_records(&mut status, on_failure.prepared.placement_leaf());
     // A child whose refusing placement failed ended in its placement step: the attach reads the report,
     // which says why, and ends the child.
-    let refused = on_failure.refusing_placement && matches!(report, Some(PlacementReport::WriteFailed(_)));
+    let refused =
+        on_failure.prepared.refuses_failed_placement() && matches!(report, Some(PlacementReport::WriteFailed(_)));
     let verdict = verdict(pid, held, progress, status.kind(), refused, unlistable);
     let owned = OwnedChild::over_pidfd(kernel, Some(pid), pidfd, on_failure.elevation);
     match verdict {
-        Verdict::Started => Ok(Started { pid, owned }),
+        Verdict::Started => Ok((Started { pid, owned }, status)),
         Verdict::NotStarted(cause) => Err(not_started(owned, cause, on_failure.policy)),
     }
 }
@@ -501,7 +527,7 @@ pub(super) fn conclude(
 /// which a containment that needs the identity fails the attach with. One another party reaped is torn
 /// down, its containment first.
 ///
-/// `reach` is where the kill of a front's leaf goes. `held`: the child waits before its `execve`.
+/// `reach` is what places a front once its leaf is gone, and comes back with a child that is kept. `held`: the child waits before its `execve`.
 #[allow(
     clippy::too_many_arguments,
     reason = "what the spawn knows of the child, as macOS's takes it, which takes its unique id too"
@@ -511,14 +537,14 @@ pub(in crate::child::spawn) fn keep_or_tear_down(
     pid: u32,
     mut prepared: Prepared,
     check: (Resolved<ProcessId>, UnknownCause),
-    reach: Option<&dyn Reach>,
+    reach: FrontReach,
     held: bool,
     policy: SpawnPolicy,
     why: &mut Diagnosis,
-) -> Result<(OwnedChild, Prepared, Error), SpawnFailure> {
+) -> Result<(OwnedChild, Prepared, FrontReach, Error), SpawnFailure> {
     let (outcome, cause) = check;
     if matches!(outcome, Resolved::Unknown) {
-        return Ok((owned, prepared, kept_without_identity(pid, cause, why)));
+        return Ok((owned, prepared, reach, kept_without_identity(pid, cause, why)));
     }
     // A vanish is not a refusal: the child was reaped by another party.
     let handle = ChildHandle {
@@ -537,29 +563,15 @@ pub(in crate::child::spawn) fn keep_or_tear_down(
         };
         owe_failed_kills(prepared.tear_down_leaf().as_ref(), why);
         let torn = held_teardown::tear_down_unexecuted(owned, None, policy, why);
-        return Err(failure::failed_attach(true, error, None, None, torn));
+        return Err(failure::failed_attach(true, error, None, torn));
     }
-    // The containment goes first, whoever reaped the root: the teardown below waits for a contained
-    // front that the leaf's kill reached, and says what became of it.
-    let failed_kills = prepared.tear_down(handle);
-    owe_failed_kills(failed_kills.as_ref(), why);
-    let error = spawn_identity_error(outcome, cause);
-    let how = held_teardown::HeldTeardown {
-        id: None,
+    let containment = prepared.tear_down(handle);
+    Err(tear_down_after_containment(
+        owned,
+        spawn_identity_error(outcome, cause),
+        containment,
         reach,
-        disposition: Disposition::HandBack,
         policy,
-    };
-    // A child the teardown could not end comes back in the error.
-    let (detail, torn) = held_teardown::tear_down_held(owned, how, why);
-    let Torn {
-        fate,
-        unreaped,
-        cleanup,
-    } = torn;
-    // The containment's kills came before the teardown's.
-    Err(SpawnFailure::started(error, fate, unreaped)
-        .with_detail(detail)
-        .with_cleanup(failed_kills)
-        .with_cleanup(cleanup))
+        why,
+    ))
 }

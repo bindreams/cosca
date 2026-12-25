@@ -213,8 +213,8 @@ pub(crate) fn reject_unsupported_config(cmd: &Command) -> Result<(), Error> {
 /// **Reached only when a consent prompt is actually used.** `runas` returns
 /// `Transition::RunAsIs => RunasOutcome::AlreadyElevated` before it builds the
 /// `SHELLEXECUTEINFOW`, and `spawn_elevated`'s `AlreadyElevated` arm falls through to
-/// `spawn_unelevated` — so an already-elevated caller's `.elevate().no_window()` is carried by
-/// `CREATE_NO_WINDOW` on the ordinary backends and never touches this function.
+/// `spawn_raw` — so an already-elevated caller's `.elevate().no_window()` is carried by
+/// `CREATE_NO_WINDOW` on the ordinary spawn and never touches this function.
 ///
 /// The two lowerings differ observably for a graphical child: the show-command is the shell's
 /// initial show state for the whole launched application, where the creation flag concerns the
@@ -249,6 +249,7 @@ use windows::Win32::UI::Shell::{
 use crate::child::drop_teardown::Torn;
 use crate::child::owned::teardown::Disposition;
 use crate::child::owned::OwnedChild;
+use crate::child::spawn::failure::failed_after_steps;
 use crate::child::spawn::held_teardown::tear_down_failed_spawn;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::windows_raw::SpawnEnv;
@@ -302,7 +303,7 @@ pub(crate) fn shell_execute_failure(code: windows::core::HRESULT, inst_app: isiz
 /// rejected: a truncated `lpDirectory` would run the elevated child somewhere other than
 /// `current_dir()` asked for.
 ///
-/// The raw `CreateProcessW` backend refuses the same NUL, so this closes the interior-NUL
+/// The `CreateProcessW` spawn refuses the same NUL, so this closes the interior-NUL
 /// divergence between the elevated and unelevated paths. `ShellExecuteEx` RESOLVING a program
 /// `CreateProcessW` would refuse — completing an extension-less token, or dispatching `.lnk`,
 /// `.vbs`, `.msc`, … through an association — is closed by the gates in `plan_runas`, not here.
@@ -311,9 +312,9 @@ pub(crate) fn shell_execute_failure(code: windows::core::HRESULT, inst_app: isiz
 /// NUL is refused by the batch gate (`reject_batch_path`) and `lpParameters`'s per argv element, in
 /// [`elevated_params`].
 ///
-/// The predicate and its message come from the raw `CreateProcessW` backend rather than being
+/// The predicate and its message come from the `CreateProcessW` spawn rather than being
 /// restated here. Two copies of one sentence is exactly how the wording drifted apart before —
-/// "elevated program path" against "program path" — over a defect neither backend describes
+/// "elevated program path" against "program path" — over a defect neither route describes
 /// differently.
 fn wide_nul(what: &str, s: &OsStr) -> Result<Vec<u16>, Error> {
     ensure_no_nul_wide(what, s)?;
@@ -539,32 +540,15 @@ pub(crate) fn end_untracked(
     untracked_failure(read_failure, torn)
 }
 
-/// The failure of a launched child whose pid could not be read, after `torn`, the teardown of it.
-///
-/// The detail says what was done. The failed read is the cause (the `source`), and a failure of the
-/// teardown, which is not a failure of what the call was doing, is the cleanup.
+/// The failure of a launched child whose pid could not be read, after `torn`, the teardown of it: the failed
+/// read is the cause, and what the teardown did and what failed in it are beside it.
 fn untracked_failure(read_failure: windows::core::Error, torn: Torn) -> SpawnFailure {
-    let Torn {
-        fate,
-        unreaped,
-        cleanup,
-    } = torn;
-    let done = match fate {
-        ChildFate::Reaped => "; it was terminated or had exited, and its exit was collected",
-        ChildFate::Killed => "; it was terminated or exited, and its exit could not be collected",
-        ChildFate::Running { .. } => " and could not be terminated; it may still be running",
-        ChildFate::Gone | ChildFate::Unknown => "; what became of it could not be determined",
+    let cause = Error::Elevation {
+        kind: ElevationErrorKind::Untracked,
+        detail: "the elevated child launched but its pid could not be read (GetProcessId)".to_owned(),
+        source: Some(Error::io_cause(crate::error::win32_io_error(read_failure))),
     };
-    SpawnFailure::started(
-        Error::Elevation {
-            kind: ElevationErrorKind::Untracked,
-            detail: format!("the elevated child launched but its pid could not be read (GetProcessId){done}"),
-            source: Some(Error::io_cause(crate::error::win32_io_error(read_failure))),
-        },
-        fate,
-        unreaped,
-    )
-    .with_cleanup(cleanup)
+    failed_after_steps(cause, None, torn)
 }
 
 /// The effect: `ShellExecuteEx(runas)` on an already-validated payload, plus the identity read of
@@ -673,17 +657,15 @@ pub(crate) fn adopt_launched(
 pub(crate) fn spawn_elevated(
     cmd: &mut Command,
     env: &SpawnEnv,
-    kill_on_drop: bool,
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
 ) -> Result<crate::child::Child, SpawnFailure> {
     match launch_runas(&*cmd, env, policy, std::sync::Arc::clone(&kernel))? {
-        RunasOutcome::AlreadyElevated => spawn_already_elevated(cmd, env, kill_on_drop, policy, kernel),
+        RunasOutcome::AlreadyElevated => spawn_already_elevated(cmd, env, policy, kernel),
         RunasOutcome::Launched { owned, id } => Ok(crate::child::Child::from_parts(
             owned,
             id,
             BTreeMap::new(),
-            kill_on_drop,
             Attachment::uac_elevated(),
             policy,
             cmd.stop_action(),
@@ -697,7 +679,6 @@ pub(crate) fn spawn_elevated(
 fn spawn_already_elevated(
     cmd: &mut Command,
     env: &SpawnEnv,
-    kill_on_drop: bool,
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
 ) -> Result<crate::child::Child, SpawnFailure> {
@@ -708,7 +689,7 @@ fn spawn_already_elevated(
         cmd.get_current_dir().map(ToOwned::to_owned),
         crate::elevation::already_elevated_report(ElevatedStdio::Passthrough),
     );
-    crate::child::spawn::spawn_unelevated(&mut derived, kill_on_drop, policy, kernel, env)
+    crate::child::spawn::windows_raw::spawn_raw(&mut derived, env, policy, kernel)
 }
 
 #[cfg(test)]

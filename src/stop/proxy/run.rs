@@ -50,8 +50,8 @@ use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERRO
 
 use super::console::{Console, WaitOutcome, WatchError};
 use super::protocol::{Cause, CtrlEvent, ProxyAnswer, ProxyArgs, ProxyExit, Step};
-use crate::error::{win32_io_error, Error, RecordErrorKind};
-use crate::identity::{Platform, ProcessId, ProcessIdRecord, RECORD_VERSION};
+use crate::error::win32_io_error;
+use crate::identity::{Key, UncheckedProcessId};
 use crate::process::Process;
 use crate::role;
 
@@ -126,31 +126,12 @@ fn failed(step: Step, what: impl std::fmt::Display, e: windows::core::Error) -> 
 
 /// Opens the process `args` names by its identity and holds it, so its pid stays its own.
 fn open_target(args: &ProxyArgs) -> Result<Process, ProxyExit> {
-    let record = ProcessIdRecord {
-        version: RECORD_VERSION,
-        platform: Platform::Windows,
-        pid: args.target,
-        token: args.target_key,
-        boot_id: None,
-        pid_ns: None,
-        token_kind: None,
-    };
-    let id = match ProcessId::try_from(&record) {
-        Ok(id) => id,
+    let Ok(stored) = UncheckedProcessId::new(args.target, Key::from_raw(args.target_key)) else {
         // Pid 0 names no process.
-        Err(Error::IdentityRecord {
-            kind: RecordErrorKind::InvalidPid,
-            ..
-        }) => return Err(ProxyAnswer::TargetGone.into()),
-        Err(e) => {
-            debug_assert!(
-                false,
-                "a Windows record of this version is refused only for its pid: {e}"
-            );
-            role::line(role::PROXY, format_args!("the target's identity is refused: {e}"));
-            return Err(Cause::new(Step::TargetIdentity, crate::error::first_os_code(&e)).into());
-        }
+        return Err(ProxyAnswer::TargetGone.into());
     };
+    // The process that wrote the arguments is the one that started this proxy.
+    let id = stored.assume_current_session();
     match Process::open(id) {
         Ok(Some(target)) => Ok(target),
         Ok(None) => Err(ProxyAnswer::TargetGone.into()),

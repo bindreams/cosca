@@ -8,8 +8,9 @@ use super::{Exit, ExitWait, OsProcess, WaitFor};
 use crate::error::Error;
 use crate::wait::remaining;
 
-/// What the entry point does before any look: the watch-fault seam.
-fn enter() -> Result<(), Error> {
+/// The watch-fault seam, taken before a grace wait looks at anything: at the entry of each driver's exit wait, and of
+/// the blocking `Child`'s drain wait.
+pub(crate) fn enter() -> Result<(), Error> {
     #[cfg(test)]
     if crate::wait::fault::take_force_watch_error() {
         return Err(crate::wait::fault::forced_watch_error());

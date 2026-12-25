@@ -108,21 +108,10 @@ pub(crate) enum LeafError {
 }
 
 impl LeafError {
-    /// The check's error, for an [`Unplaceable`](LeafError::Unplaceable) leaf.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "called only by the linux-gated spawn")
-    )]
-    pub(crate) fn into_unplaceable(self) -> Option<crate::error::Error> {
-        match self {
-            LeafError::Unplaceable { source, .. } => Some(source),
-            _ => None,
-        }
-    }
-
     /// The failure of a spawn that asked for a cgroup and could not have it: [`Error::Containment`]
     /// naming the failed step and its path, with the OS error that failed it as its source; for a
-    /// refused `openat2`, the [`Error::Unsupported`](crate::error::Error::Unsupported) naming it.
+    /// refused `openat2`, the [`Error::Unsupported`](crate::error::Error::Unsupported) naming it; for an
+    /// [`Unplaceable`](LeafError::Unplaceable) leaf, the check's error.
     ///
     /// [`Error::Containment`]: crate::error::Error::Containment
     #[cfg_attr(

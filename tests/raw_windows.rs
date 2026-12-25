@@ -1,6 +1,6 @@
-//! Smoke tests for the testbin helper modes the raw-`CreateProcessW` backend tests rely on
-//! (`read-fd` / `write-fd` / `argv0-report` / `isatty-fd`). Windows-only: the raw backend and
-//! its fd/argv[0]/CRT-device proofs are a Windows concern.
+//! The Windows spawn through the public API, and smoke tests for the testbin helper modes its tests rely on
+//! (`read-fd` / `write-fd` / `argv0-report` / `isatty-fd`). Windows-only: the fd/argv[0]/CRT-device proofs
+//! are a Windows concern.
 //! These prove the four modes EXIST and emit their documented output over std pipes; the
 //! executable-vs-argv[0] independence itself is proven later via the crate's own `Command`.
 
@@ -46,7 +46,7 @@ fn testbin_write_fd_writes_to_the_target_fd() {
 fn testbin_read_fd_copies_the_source_fd_to_stdout() {
     // The lock is held for the spawn only: the window it closes (std marking its child-side pipe
     // handles inheritable and calling CreateProcessW with bInheritHandles=TRUE, while a concurrent
-    // cosca raw-backend spawn has its own child ends marked inheritable; see `spawn_lock`'s doc)
+    // cosca spawn has its own child ends marked inheritable; see `spawn_lock`'s doc)
     // ends inside `spawn()`, which closes std's child-side copies before returning.
     let mut child = common::spawn_locked(
         Command::new(common::testbin())
@@ -78,10 +78,10 @@ fn testbin_isatty_fd_reports_zero_for_a_pipe() {
     assert!(s.contains("isatty=0"), "got: {s}");
 }
 
-// Raw `CreateProcessW` backend, sync path (Plan 12 Task 4) =====
+// The program and argv[0], sync =====
 
 #[cfg(windows)]
-/// The raw backend loads `executable()` while the child's argv[0] is the command line's first
+/// The spawn loads `executable()` while the child's argv[0] is the command line's first
 /// token — the independence std cannot express on Windows. `argv0-report` echoes both, proving
 /// the loaded image (`testbin`) differs from the reported argv[0] (`pretend-name`).
 #[skuld::test]
@@ -104,7 +104,7 @@ fn executable_independent_of_argv0_on_windows() {
 
 #[cfg(windows)]
 /// An embedded NUL in the command line cannot reach `CreateProcessW` (it would truncate the
-/// wide buffer); the raw backend rejects it up front as an `Io` error.
+/// wide buffer); the spawn rejects it up front as an `Io` error.
 #[skuld::test]
 fn embedded_nul_in_commandline_is_rejected() {
     let e = common::command(common::Console::Hidden)
@@ -124,8 +124,7 @@ fn embedded_nul_in_commandline_is_rejected() {
 /// A NUL in an argument or in `commandline()` is named by its field on every shape of command, before
 /// anything starts.
 ///
-/// Mutant: a command with no `executable()` is handed to `std::process::Command`, whose refusal names no
-/// field.
+/// Mutant: with no `executable()`, the refusal names no field.
 #[skuld::test]
 fn a_nul_in_an_argument_or_the_command_line_is_named_on_every_command() {
     type Shape = fn(&mut cosca::Command);
@@ -211,23 +210,27 @@ fn batch_script_via_executable_is_unsupported() {
 }
 
 #[cfg(windows)]
-/// A token routed raw by fd 3, via `executable()` and via argv[0].
-fn raw_routed(token: &std::path::Path) -> [(&'static str, cosca::Command); 2] {
+/// `token` with a descriptor 3, via `executable()`, `argv[0]` and `commandline()`.
+fn with_fd_3(token: &std::path::Path) -> [(&'static str, cosca::Command); 3] {
     let mut exe = common::command(common::Console::Hidden);
     exe.executable(token).args(["x", "write-fd", "3", "ok"]);
     let mut argv0 = common::command(common::Console::Hidden);
     argv0.args([token.as_os_str(), "write-fd".as_ref(), "3".as_ref(), "ok".as_ref()]);
-    for c in [&mut exe, &mut argv0] {
+    let mut line = common::command(common::Console::Hidden);
+    line.commandline(format!("\"{}\" write-fd 3 ok", token.display()));
+    for c in [&mut exe, &mut argv0, &mut line] {
         c.fd(3, cosca::Stdio::null()).unwrap();
     }
-    [("executable()", exe), ("argv[0]", argv0)]
+    [("executable()", exe), ("argv[0]", argv0), ("commandline()", line)]
 }
 
 #[cfg(windows)]
 /// A batch file that only Win32's normalisation exposes resolves (the file exists) and must still
 /// be refused: `Path::extension()` reads `""`, `"bat "` and `None` for these three.
+///
+/// Mutant: the gate passes over a `commandline()`.
 #[skuld::test]
-fn a_batch_reached_through_normalisation_is_refused_on_the_raw_backend() {
+fn a_batch_reached_through_normalisation_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     for f in ["x.bat", ".bat"] {
         std::fs::write(dir.path().join(f), b"@echo off\n").unwrap();
@@ -235,7 +238,7 @@ fn a_batch_reached_through_normalisation_is_refused_on_the_raw_backend() {
     // Trailing dot; one trailing space; a file named `.bat`.
     for name in ["x.bat.", "x.bat ", ".bat"] {
         let token = dir.path().join(name);
-        for (via, mut c) in raw_routed(&token) {
+        for (via, mut c) in with_fd_3(&token) {
             match c.spawn() {
                 Err(e @ cosca::error::Error::Unsupported { .. }) => {
                     assert!(e.to_string().contains("CVE-2024-24576"), "{via} {name:?}: {e}");
@@ -251,13 +254,15 @@ fn a_batch_reached_through_normalisation_is_refused_on_the_raw_backend() {
 
 #[cfg(windows)]
 /// Controls: a `.exe` whose stem merely contains `.bat` runs, as does a plain one.
+///
+/// Mutant: a step after the gate refuses a name with `.bat` in it.
 #[skuld::test]
-fn an_exe_named_like_a_batch_still_runs_on_the_raw_backend() {
+fn an_exe_named_like_a_batch_still_runs() {
     let dir = tempfile::tempdir().unwrap();
     for name in ["x.bat.exe", "tool.exe"] {
         let token = dir.path().join(name);
         std::fs::copy(common::testbin(), &token).unwrap();
-        for (via, mut c) in raw_routed(&token) {
+        for (via, mut c) in with_fd_3(&token) {
             let child = c.spawn().unwrap_or_else(|e| panic!("{via} {name:?}: {e}"));
             assert!(child.wait().unwrap().success(), "{via} {name:?}");
         }
@@ -376,7 +381,7 @@ fn a_nul_bearing_program_token_is_refused_as_a_nul_on_either_side_of_the_batch_r
     }
 }
 
-// Raw backend, sync fd >= 3 via the MSVCRT lpReserved2 table (Plan 12 Task 5) =====
+// Sync fd >= 3 via the MSVCRT lpReserved2 table =====
 
 #[cfg(windows)]
 /// A child-writes pipe on fd 3 delivers the child's bytes to the parent's read end — proving the
@@ -524,7 +529,7 @@ fn a_commandline_only_child_gets_fd_3() {
     assert_eq!(s, "commandline-only-fd3");
 }
 
-// Containment over the raw backend (Plan 12 Task 6) =====
+// Containment =====
 
 #[cfg(windows)]
 /// A CONTAINED child with fd >= 3 lands in OUR Job Object:
@@ -551,7 +556,7 @@ fn contained_raw_child_is_in_our_job() {
 }
 
 #[cfg(windows)]
-/// `kill_tree` on a CONTAINED raw-backend child (`executable()`) ends it. The child blocks on a
+/// `kill_tree` on a CONTAINED child ends it. The child blocks on a
 /// piped stdin the test holds and releases right after the kill, so a `kill_tree` that sends
 /// nothing lets it exit 0 (`more.com` leaves on EOF) and fails the exit-code assertion; it is
 /// proved by the exit event (`wait`) and the kill's exit code `1`.
@@ -578,12 +583,12 @@ fn contained_raw_child_is_killed_by_kill_tree() {
     assert_eq!(
         child.wait().expect("reap").code(),
         Some(1),
-        "kill_tree must kill the raw-backend child (exit code 1), not leave it to exit on EOF"
+        "kill_tree must kill the child (exit code 1), not leave it to exit on EOF"
     );
 }
 
 #[cfg(windows)]
-/// An UNCONTAINED executable spawn (no `.contain()`) reports `Containment::None` — the raw backend
+/// An UNCONTAINED executable spawn (no `.contain()`) reports `Containment::None` — the spawn
 /// wires containment only when requested; without it the child is a lone process.
 #[skuld::test]
 fn uncontained_raw_child_has_no_containment() {
@@ -729,8 +734,7 @@ impl Drop for Planted {
 /// A bare program that is only beside this process's own image is not found, by a spawn or by
 /// `cosca::lookup::find`.
 ///
-/// Mutant: a command with no `executable()` is handed to `std::process::Command`, which searches that
-/// directory.
+/// Mutant: with no `executable()`, the search visits that directory.
 #[skuld::test]
 fn an_argv_only_program_beside_the_host_executable_is_not_found() {
     let name = format!("cosca-beside-the-host-{}", std::process::id());
@@ -760,8 +764,7 @@ fn an_argv_only_program_beside_the_host_executable_is_not_found() {
 /// whatever the command does to its environment. The `whoami.exe` planted on that `PATH` is no program,
 /// so a spawn that takes it fails.
 ///
-/// Mutant: such a command is handed to `std::process::Command`, which searches a `PATH` the command
-/// changes, or a contained child's, first.
+/// Mutant: the search goes to a `PATH` the command changes, or a contained child's, first.
 #[skuld::test]
 fn an_argv_only_program_is_found_in_the_system_directories_before_the_childs_path() {
     let dir = tempfile::tempdir().unwrap();
@@ -915,8 +918,7 @@ fn an_unlisted_inheritable_handle_does_not_reach_the_child() {
 #[cfg(windows)]
 /// The same for a command with no `executable()`, by the same probe.
 ///
-/// Mutant: such a command is handed to `std::process::Command`, whose child inherits every inheritable
-/// handle.
+/// Mutant: with no `executable()`, the child inherits every inheritable handle.
 #[skuld::test]
 fn an_unlisted_inheritable_handle_does_not_reach_the_child_of_an_argv_only_command() {
     let (mut reader, writer) = common::inheritable_pipe();
@@ -1048,9 +1050,9 @@ fn raw_spawn_with_two_null_parent_std_handles_gives_the_child_two_null() {
 
 #[cfg(windows)]
 /// A parent whose std handles are `INVALID_HANDLE_VALUE` (what a parent with none hands down) is
-/// treated as one whose are null, as `std` treats it: the child of the raw backend gets null where
-/// it would get this process's handle, and no handle of this process leaks. `std`'s own route hands
-/// down the -1 itself, which is the same absence of a handle.
+/// treated as one whose are null, as `std` treats it: cosca's child gets null where
+/// it would get this process's handle, and no handle of this process leaks. `std` itself hands
+/// down the -1, which is the same absence of a handle.
 #[skuld::test]
 fn raw_spawn_with_invalid_parent_std_handles_gives_the_child_null() {
     for set in ["invalid:all", "invalid:stdout"] {

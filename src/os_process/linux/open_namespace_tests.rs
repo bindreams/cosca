@@ -19,15 +19,14 @@ use crate::test_child::fixture_path;
 use crate::test_child::namespaces as ns;
 use crate::test_groups::{namespaces, Group};
 
-/// A status file mounted over `/proc/<pid>/status` is a mount below the checked `/proc`, which no
-/// read crosses: the view is `Unassessable` naming the refused crossing. A live foreign kill does
-/// not depend on the view (the success path proves its target through the pidfd's fdinfo), so it
-/// keeps working.
+/// Before Linux 6.9, a file mounted over this process's `/proc/<pid>/status` leaves the view unproven: no read
+/// crosses a mount below the checked `/proc`. An open by id is then `Unassessable` with the refused crossing
+/// (`EXDEV`), and the process it names was sent nothing.
 ///
-/// Mutants: "the success path requires a `Same` `proc_view_with`" — every live `open_verified_with` is
-/// then `Unassessable`; "read `status` with a plain `openat`" — the fake status is read as real.
+/// Mutants: "the open does not ask the view": the child opens; "read `status` with a plain `openat`": the fake
+/// status is read as real.
 #[skuld::test]
-fn namespaces_a_status_mounted_over_below_proc_keeps_live_foreign_kills_working(#[fixture(namespaces)] _group: &Group) {
+fn namespaces_a_status_mounted_over_below_proc_leaves_an_open_unassessable(#[fixture(namespaces)] _group: &Group) {
     ns::run(fixture_path!(fixture_status_mounted_over));
 }
 
@@ -37,27 +36,25 @@ fn fixture_status_mounted_over() {
         return;
     }
     ns::enter_private_mount_ns();
-    // A live foreign process: opened through `open_verified_error_with`, then killed. Its
-    // identity is read before the mount: `of` answers `Unknown` once a file is mounted over `/proc`.
-    let mut child = crate::test_child::blocker();
-    // The `/proc` path, as the rows below: the identity is the `starttime`.
-    let id = crate::identity::ticks_id(child.id());
-    // Read now as well: a read through the view is `Unknown` once a file is mounted below `/proc`.
+    // The ids are read before the mount: `of` answers `Unknown` once a file is mounted below `/proc`.
+    let (child, live) = crate::test_child::live_exiting_member();
+    let id = crate::identity::ticks_id(live.pid());
     let own_id = crate::identity::ticks_id(std::process::id());
     let scratch = tempfile::tempdir().expect("tempdir");
     let status = scratch.path().join("status");
     std::fs::write(&status, "Name:\tcosca\nState:\tR (running)\n").expect("write the fake status");
     ns::bind_over(&status, &PathBuf::from(format!("/proc/{}/status", std::process::id())));
 
-    let process = crate::os_process::open(id)
-        .expect("a live foreign open must not depend on the /proc view")
-        .expect("the live child opens");
-    crate::os_process::kill(&*process).expect("a live foreign kill must not depend on the /proc view");
-    let status = child.wait().expect("reap the killed child");
-    assert!(!status.success(), "the child must have been killed, got {status:?}");
-
-    let own = super::open_verified_error_with(&HostKernel, own_id);
-    assert!(matches!(own, Ok(Some(_))), "got {own:?}");
+    for (whose, id) in [("the child", id), ("this process", own_id)] {
+        match crate::Process::open(id) {
+            Err(ref e @ Error::Unassessable { ref detail, .. }) => {
+                assert!(detail.contains(UNREADABLE_STATUS_REASON), "{whose}: {detail}");
+                assert_eq!(crate::error::first_os_code(e), Some(libc::EXDEV), "{whose}: {e:?}");
+            }
+            other => panic!("{whose}: expected Unassessable, got {other:?}"),
+        }
+    }
+    crate::test_child::release_unsignalled(child);
 
     match proc_view_with(&HostKernel) {
         ProcView::Unassessable(why) => {
@@ -73,10 +70,9 @@ fn fixture_status_mounted_over() {
 }
 
 /// A REAL outer procfs: a process that is pid 1 of a new pid namespace, whose `/proc` is still
-/// the outer one. Its `NSpid` has two entries, and the pidfd's fdinfo numbers it differently
-/// from its own `getpid()`.
+/// the outer one. Its `NSpid` has two entries.
 ///
-/// Mutant: "ignore the fdinfo mismatch" — the outer `/proc/1` is the outer init, whose start
+/// Mutant: "the view is not asked" — the outer `/proc/1` is the outer init, whose start
 /// token differs from this `ProcessId`'s, so `open_verified_with` answers `Ok(None)` (gone) for a live
 /// target.
 #[skuld::test]
@@ -112,14 +108,10 @@ fn fixture_pid_ns_inner() {
     let ticks = crate::identity::stat_parse::parse_starttime_jiffies(&stat).expect("own starttime parses");
     let own = crate::identity::ProcessId::from_parts_for_test(1, crate::identity::Key::Ticks(ticks));
 
-    // `pidfd_open(1)` opens this very process; the outer procfs numbers it differently.
+    // `pidfd_open(1)` opens this very process; the outer procfs shows another one at 1.
     match super::open_verified_error_with(&HostKernel, own) {
         Err(Error::Unassessable { detail, .. }) => {
             assert!(detail.contains("outer pid namespace"), "{detail}");
-            assert!(
-                !detail.contains("numbers the target 1 "),
-                "the outer procfs must number this process differently from its own pid 1: {detail}"
-            );
         }
         other => panic!("the success path under an outer procfs must be Unassessable, got {other:?}"),
     }
@@ -280,7 +272,7 @@ fn assert_unassessable_existence(result: Result<Option<rustix::fd::OwnedFd>, Err
 }
 
 /// The start-token read goes through the `/proc` dirfd that was checked, not through `/proc`
-/// looked up by path again. After the pidfd's fdinfo confirms the mounted `/proc`, a different
+/// looked up by path again. After the view confirms the mounted `/proc`, a different
 /// `/proc` is mounted over it; the read must still see the checked one.
 ///
 /// Mutant: "read `/proc/{pid}/stat` by path" — the fake stat has another start token, so a

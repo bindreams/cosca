@@ -345,12 +345,12 @@ fn first_os_code_walks_the_chain_of_any_variant() {
         Some(code),
         "NotThreadGroupLeader, under io_context"
     );
-    let record = Error::IdentityRecord {
-        kind: crate::error::RecordErrorKind::ScopeUnreadable,
+    let session = Error::Session {
+        kind: crate::error::SessionErrorKind::Unreadable,
         detail: "d".into(),
         source: Some(os()),
     };
-    assert_eq!(first_os_code(&record), Some(code), "IdentityRecord");
+    assert_eq!(first_os_code(&session), Some(code), "Session");
     let containment = Error::Containment {
         detail: "d".into(),
         source: Some(os()),
@@ -540,7 +540,7 @@ fn io_errors_of_any_variant_lists_the_io_errors_of_its_chain() {
 #[cfg(unix)]
 #[skuld::test]
 fn with_note_keeps_each_variant_and_appends() {
-    use crate::error::{ElevationErrorKind, RecordErrorKind};
+    use crate::error::{ElevationErrorKind, SessionErrorKind};
     let os = || std::io::Error::from_raw_os_error(libc::EACCES);
     let cause = || Arc::new(Error::Io(os()));
     let note = "left running";
@@ -603,15 +603,15 @@ fn with_note_keeps_each_variant_and_appends() {
     .with_note(note);
     assert!(matches!(&e, Error::NotThreadGroupLeader { pid: 7, detail, .. } if detail == "d; left running"));
     assert_eq!(first_os_code(&e), Some(libc::EACCES));
-    let e = Error::IdentityRecord {
-        kind: RecordErrorKind::ForeignPlatform,
+    let e = Error::Session {
+        kind: SessionErrorKind::ForeignPlatform,
         detail: "d".into(),
         source: Some(cause()),
     }
     .with_note(note);
     assert!(matches!(
         &e,
-        Error::IdentityRecord { kind: RecordErrorKind::ForeignPlatform, detail, .. } if detail == "d; left running"
+        Error::Session { kind: SessionErrorKind::ForeignPlatform, detail, .. } if detail == "d; left running"
     ));
     assert_eq!(first_os_code(&e), Some(libc::EACCES));
 }
@@ -1468,6 +1468,49 @@ fn peers_join_a_member_not_killed_and_a_several() {
         matches!(&e, Error::Several(list) if codes_of(list) == CODES.map(Some)),
         "{e:?}"
     );
+}
+
+/// A failure beside an `Unassessable` of the same call is the answer, with the peers and then the `Unassessable`
+/// below it, when it can hold them; a leaf goes below the `Unassessable`, ahead of the peers.
+///
+/// Mutants: only an `Io` is taken for a leaf; the `Unassessable`, or a peer, is dropped.
+#[cfg(unix)]
+#[skuld::test]
+fn a_failure_beside_an_unassessable_holds_it_or_a_leaf_goes_below_it() {
+    let skipped = || Error::Unassessable {
+        detail: "skipped".into(),
+        source: None,
+    };
+    let members = |e: &Error| match e {
+        Error::Unassessable {
+            source: Some(source), ..
+        }
+        | Error::Containment {
+            source: Some(source), ..
+        } => {
+            let Error::Several(list) = &**source else {
+                panic!("two failures below it: {e:?}");
+            };
+            list.iter().map(|member| said(&**member)).collect::<Vec<_>>()
+        }
+        other => panic!("neither the failure nor the `Unassessable` is the answer: {other:?}"),
+    };
+    let held = Error::Containment {
+        detail: "failed".into(),
+        source: None,
+    };
+    let answer = held.beside_unassessable(skipped(), [coded(CODES[0])]);
+    assert!(matches!(answer, Error::Containment { .. }), "{answer:?}");
+    assert_eq!(members(&answer), [said(&*coded(CODES[0])), said(&skipped())]);
+    let leaves: [fn() -> Error; 2] = [
+        || Error::Io(std::io::Error::from_raw_os_error(CODES[1])),
+        || Error::NoConsole { detail: "c".into() },
+    ];
+    for leaf in leaves {
+        let answer = leaf().beside_unassessable(skipped(), [coded(CODES[0])]);
+        assert!(matches!(answer, Error::Unassessable { .. }), "{answer:?}");
+        assert_eq!(members(&answer), [said(&leaf()), said(&*coded(CODES[0]))]);
+    }
 }
 
 /// An `Error::Io`, `Quote` and `NoConsole` have no cause to hold peers: a site that can have peers

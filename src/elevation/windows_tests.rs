@@ -705,7 +705,7 @@ fn elevation_accepts_no_window() {
 /// `PCWSTR` stops at the first NUL, so every `SHELLEXECUTEINFOW` string field is TRUNCATED rather
 /// than rejected when it contains one. Each truncation changes what an ELEVATED process does:
 /// a different image loads, a different working directory applies, or the argument line is cut
-/// short. The raw `CreateProcessW` backend already refuses all three via its own NUL checks, so
+/// short. The `CreateProcessW` spawn already refuses all three via its own NUL checks, so
 /// leaving them unchecked here would make THIS divergence depend on whether `.elevate()` was
 /// called. A separate, still-open divergence — `ShellExecuteEx` resolving a program
 /// `CreateProcessW` would refuse, whether by PATHEXT-completing an extension-less token or by
@@ -1072,7 +1072,7 @@ fn a_nul_after_a_batch_extension_is_blamed_on_the_nul_not_the_batch_gate() {
 }
 
 /// WHICH field a MULTI-poisoned request names. Every leg above poisons exactly one, so none of
-/// them pins the order. The program is judged first, as on the raw backend, so a poisoned program
+/// them pins the order. The program is judged first, as by the `CreateProcessW` spawn, so a poisoned program
 /// path is named ahead of a poisoned argument or directory.
 #[skuld::test]
 fn a_poisoned_program_path_is_named_before_a_poisoned_argument_or_directory() {
@@ -1109,7 +1109,7 @@ fn a_poisoned_program_path_is_named_before_a_poisoned_argument_or_directory() {
     }
 }
 
-/// The program is judged first, as on the raw backend.
+/// The program is judged first, as by the `CreateProcessW` spawn.
 #[skuld::test]
 fn the_batch_gate_is_named_before_a_poisoned_working_directory() {
     for elevated in [false, true] {
@@ -1122,7 +1122,7 @@ fn the_batch_gate_is_named_before_a_poisoned_working_directory() {
     }
 }
 
-/// The program is judged first, as on the raw backend.
+/// The program is judged first, as by the `CreateProcessW` spawn.
 #[skuld::test]
 fn the_batch_gate_is_named_before_a_poisoned_argument() {
     for elevated in [false, true] {
@@ -1134,16 +1134,16 @@ fn the_batch_gate_is_named_before_a_poisoned_argument() {
     }
 }
 
-/// Every non-empty subset of the fields both backends check for a NUL (program, working directory,
-/// argument) poisoned at once: the elevated launch and the raw `CreateProcessW` backend give the
+/// Every non-empty subset of the fields both routes check for a NUL (program, working directory,
+/// argument) poisoned at once: the elevated launch and the `CreateProcessW` spawn give the
 /// same refusal, so they check the fields in one order and word each refusal alike: a wording
 /// difference reads to a caller as two different defects.
 ///
 /// A clean program is this test
-/// binary: the raw lookup refuses a missing one before the arguments. Every row carries a NUL, so
-/// the raw spawn is refused before `CreateProcessW`.
+/// binary: that spawn's lookup refuses a missing one before the arguments. Every row carries a NUL, so
+/// it is refused before `CreateProcessW`.
 #[skuld::test]
-fn every_poisoned_subset_of_the_shared_fields_gets_one_refusal_on_the_elevated_and_raw_backends() {
+fn every_poisoned_subset_of_the_shared_fields_gets_one_refusal_on_both_routes() {
     let exe = std::env::current_exe().expect("current_exe");
     let poisoned_program = nul_between(&exe.to_string_lossy(), "junk");
     let poisoned_dir = nul_between(r"C:\work", "junk");
@@ -1177,20 +1177,20 @@ fn every_poisoned_subset_of_the_shared_fields_gets_one_refusal_on_the_elevated_a
         let refused = crate::child::spawn::failure::expect_not_started(raw.spawn().expect_err(&label));
         let what = format!("{label}: raw: the NUL refusal");
         let raw = expect_io(&refused, std::io::ErrorKind::InvalidInput, &what).to_string();
-        assert_eq!(elevated, raw, "{label}: the backends name different fields");
+        assert_eq!(elevated, raw, "{label}: the routes name different fields");
     }
 }
 
 /// A program refused on its shape is named before a poisoned working directory or argument, by the
-/// elevated launch, and by the raw backend through either setter and through neither. Every row carries a NUL, so no spawn reaches `CreateProcessW` even if it admits the
-/// program.
+/// elevated launch, and by the `CreateProcessW` spawn through either setter and through neither. Every
+/// row carries a NUL, so no spawn reaches `CreateProcessW` even if it admits the program.
 ///
 /// Mutants: `plan_runas` reads the directory or the arguments before `reject_elevated_program`;
 /// `exact_in` reads the directory before the program; `Name::new` admits a verbatim share-less UNC
 /// name; `target` reads the directory before the program
 /// with neither setter.
 #[skuld::test]
-fn a_shape_refused_program_is_named_before_the_directory_and_the_arguments_on_both_backends() {
+fn a_shape_refused_program_is_named_before_the_directory_and_the_arguments_on_both_routes() {
     use std::ffi::OsString;
 
     for program in [
@@ -1482,9 +1482,9 @@ fn an_hresult_cause_keeps_its_hex_unless_it_is_a_win32_code() {
 /// teardown's [`Torn`]. How the child is ended is tested by
 /// `a_uac_child_whose_pid_cannot_be_read_is_waited_for_and_a_refused_kill_hands_it_back`.
 ///
-/// Mutants: a reaped child worded as running, or a refused one as killed; a pid shown in the
-/// detail; a failure's text in the detail; the teardown's failure or the failed read missing from
-/// where it goes (the teardown's is the `cleanup`, the read the `source`).
+/// Mutants: the teardown's `detail` is dropped; the fate is not the teardown's; a failure's text in a detail; the
+/// teardown's failure or the failed read missing from where it goes (the teardown's is the `cleanup`, the read
+/// the `source`).
 #[skuld::test]
 fn an_untracked_childs_failure_follows_how_its_teardown_ended() {
     use super::untracked_failure;
@@ -1494,12 +1494,8 @@ fn an_untracked_childs_failure_follows_how_its_teardown_ended() {
     use windows::core::{Error as WinError, HRESULT};
 
     let win = |code| WinError::from_hresult(HRESULT::from_win32(code));
-    let torn = |fate, cleanup: Option<Failures>| Torn {
-        fate,
-        unreaped: None,
-        cleanup,
-    };
-    // The detail, the cause and the cleanup of a failure that says the program may have started.
+    // The cause's detail and source, the failure's own detail, the cleanup and the fate, of a failure that says
+    // the program may have started.
     let taken = |failure: SpawnFailure| match failure {
         SpawnFailure::MayHaveStarted {
             cause,
@@ -1508,11 +1504,13 @@ fn an_untracked_childs_failure_follows_how_its_teardown_ended() {
             cleanup,
             ..
         } => {
-            assert!(detail.is_none(), "the detail is in the error: {detail:?}");
-            let Error::Elevation { detail, source, .. } = *cause else {
+            let Error::Elevation {
+                detail: said, source, ..
+            } = *cause
+            else {
                 panic!("an untracked child is an elevation error")
             };
-            (detail, source, cleanup, fate)
+            (said, source, detail, cleanup, fate)
         }
         other => panic!("expected `may have started`, got {other:?}"),
     };
@@ -1522,42 +1520,32 @@ fn an_untracked_childs_failure_follows_how_its_teardown_ended() {
             crate::error::win32_io_error(win(5)),
         ))])
     };
+    let unread = "the elevated child launched but its pid could not be read (GetProcessId)";
 
-    let (detail, source, cleanup, fate) = taken(untracked_failure(win(6), torn(ChildFate::Reaped, None)));
-    assert_eq!(fate, ChildFate::Reaped);
-    assert!(cleanup.is_none(), "{cleanup:?}");
-    assert!(detail.contains("pid could not be read (GetProcessId)"), "{detail}");
-    assert!(
-        detail.ends_with("it was terminated or had exited, and its exit was collected"),
-        "{detail}"
-    );
-    assert_eq!(
-        crate::error::first_os_code(&*source.expect("the failed read is the cause")),
-        Some(6)
-    );
+    for ended in [ChildFate::Reaped, ChildFate::Killed] {
+        let (said, source, detail, cleanup, fate) = taken(untracked_failure(win(6), Torn::left(ended)));
+        assert_eq!(fate, ended);
+        assert_eq!(said, unread);
+        assert_eq!(
+            crate::error::first_os_code(&*source.expect("the failed read is the cause")),
+            Some(6)
+        );
+        assert_eq!(detail, None, "the fate says it");
+        assert!(cleanup.is_none(), "{cleanup:?}");
+    }
 
-    let (detail, _, cleanup, fate) = taken(untracked_failure(win(6), torn(ChildFate::Killed, None)));
-    assert_eq!(fate, ChildFate::Killed);
-    assert!(cleanup.is_none(), "{cleanup:?}");
-    assert!(
-        detail.ends_with("it was terminated or exited, and its exit could not be collected"),
-        "{detail}"
-    );
-
-    let (detail, source, cleanup, fate) = taken(untracked_failure(
+    let left = "the child could not be terminated";
+    let (said, source, detail, cleanup, fate) = taken(untracked_failure(
         win(6),
-        torn(ChildFate::Running { id: None }, refusal()),
+        Torn {
+            detail: Some(left.to_owned()),
+            cleanup: refusal(),
+            ..Torn::left(ChildFate::Running { id: None })
+        },
     ));
     assert_eq!(fate, ChildFate::Running { id: None });
-    assert!(!detail.contains("pid 0"), "{detail}");
-    assert!(
-        detail.ends_with("and could not be terminated; it may still be running"),
-        "{detail}"
-    );
-    assert!(
-        !detail.contains(&win(6).message()) && !detail.contains(&win(5).message()),
-        "a failure's text is in the detail: {detail}"
-    );
+    assert_eq!(said, unread);
+    assert_eq!(detail.as_deref(), Some(left), "the teardown's detail");
     assert_eq!(
         crate::error::first_os_code(&*source.expect("the failed read is the cause")),
         Some(6)
@@ -1583,7 +1571,6 @@ fn an_already_elevated_spawn_leaves_the_callers_command_without_a_report() {
     let child = super::spawn_already_elevated(
         &mut cmd,
         &env,
-        true,
         crate::child::spawn::policy::SpawnPolicy::SYNC,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
     )
@@ -1622,7 +1609,6 @@ fn an_already_elevated_spawn_reports_itself_elevated_and_hands_on_no_unlisted_ha
     let child = super::spawn_already_elevated(
         &mut cmd,
         &env,
-        true,
         crate::child::spawn::policy::SpawnPolicy::SYNC,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
     )
@@ -1662,7 +1648,6 @@ fn an_already_elevated_spawn_runs_in_the_completed_current_dir() {
     let child = super::spawn_already_elevated(
         &mut cmd,
         &env,
-        true,
         crate::child::spawn::policy::SpawnPolicy::SYNC,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
     )

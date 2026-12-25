@@ -515,7 +515,7 @@ pub fn report_field<'a>(report: &'a str, key: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no field {key} in report: {report}"))
 }
 
-/// Build a `CreateProcessW`-style command line from plain args, the way the raw backend's own
+/// Build a `CreateProcessW`-style command line from plain args, the way the spawn's own
 /// quoter would join them (`cosca::quote::windows::join_wide`). ONE definition for every test
 /// crate that needs a `.commandline(...)`-shaped string from argv-like input: two copies could
 /// drift apart and agree on the wrong quoting.

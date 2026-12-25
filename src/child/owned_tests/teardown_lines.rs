@@ -23,22 +23,17 @@ use crate::signal::Sent;
 /// The pid of the child every row tears down.
 pub(crate) const PID: u32 = super::teardown::PID;
 
-/// Where a child goes that a caller hands back.
-pub(crate) const HANDED_BACK: &str = "; handed back to the caller in the error";
-
 /// What the refused kill's error says.
 const REFUSED: &str = "cosca-refused-5b0e";
 
-/// What the failed wait's error says in the clause, a log line: the error the teardown holds,
-/// through `Report`.
+/// What a log line says of the failed wait, beside the clause: the error the teardown holds, through `Report`.
 pub(crate) fn wait_error() -> String {
-    crate::error::io_said("other error")
+    crate::error::io_said("waiting for the child: other error")
 }
 
-/// What the refused kill says of itself in the clause, a log line: the error the teardown holds,
-/// through `Report`.
+/// What a log line says of the refused kill, beside the clause: the error the teardown holds, through `Report`.
 pub(crate) fn refusal() -> String {
-    crate::error::io_said(REFUSED)
+    crate::error::io_said(format!("killing child {PID}: {REFUSED}"))
 }
 
 /// What the teardown's kill answered.
@@ -81,6 +76,8 @@ pub(crate) struct Row {
     pub(crate) leave: String,
     /// The clause of a caller that hands the child back.
     pub(crate) hand_back: String,
+    /// The failures of the teardown, which a log line says after the clause.
+    pub(crate) failures: Vec<String>,
 }
 
 impl Row {
@@ -90,6 +87,16 @@ impl Row {
             Disposition::HandBack => &self.hand_back,
         }
     }
+
+    /// The clause and the failures, as a log line has them.
+    pub(crate) fn line(&self, disposition: Disposition) -> String {
+        let clause = self.clause(disposition);
+        if self.failures.is_empty() {
+            clause.to_owned()
+        } else {
+            format!("{clause} ({})", self.failures.join("; "))
+        }
+    }
 }
 
 /// The table.
@@ -97,9 +104,10 @@ pub(crate) fn rows() -> Vec<Row> {
     use log::Level::{Debug, Warn};
     // What a clause says of a child: the teardown's, after a kill; the look's, after a refused one.
     let after_a_kill = format!("teardown of child {PID}");
-    let after_a_refusal = format!("child {PID} could not be terminated ({})", refusal());
+    let ended = format!("child {PID}");
+    let after_a_refusal = format!("child {PID} could not be terminated");
     let orphaned = "not ours to reap (launchd holds its zombie, because its tracer died)";
-    let failed = format!("the wait failed: {}", wait_error());
+    let failed = "the wait failed";
     let same = |kill, found, level, clause: String| Row {
         kill,
         found,
@@ -107,14 +115,16 @@ pub(crate) fn rows() -> Vec<Row> {
         uncollected: false,
         leave: clause.clone(),
         hand_back: clause,
+        failures: vec![],
     };
-    let by_disposition = |kill, found, clause: String| Row {
+    let by_disposition = |kill, found, clause: String, failures| Row {
         kill,
         found,
         level: Warn,
         uncollected: true,
         leave: format!("{clause}{LEFT}"),
-        hand_back: format!("{clause}{HANDED_BACK}"),
+        hand_back: clause,
+        failures,
     };
     let mut rows = vec![
         // The kill reached the child: the wait that follows is the reap.
@@ -136,7 +146,12 @@ pub(crate) fn rows() -> Vec<Row> {
             Warn,
             format!("{after_a_kill}: {orphaned}"),
         ),
-        by_disposition(Kill::Delivered, Found::WaitFailed, format!("{after_a_kill}: {failed}")),
+        by_disposition(
+            Kill::Delivered,
+            Found::WaitFailed,
+            format!("{after_a_kill}: {failed}"),
+            vec![wait_error()],
+        ),
         // The child was already gone: no kill reached it, so the line does not say "after the kill".
         same(
             Kill::Nothing,
@@ -156,36 +171,37 @@ pub(crate) fn rows() -> Vec<Row> {
             Warn,
             format!("{after_a_kill}: {orphaned}"),
         ),
-        by_disposition(Kill::Nothing, Found::WaitFailed, format!("{after_a_kill}: {failed}")),
-        // The kill was refused: one look, named by the refusal, and no kill reached the child.
-        same(
-            Kill::Refused,
-            Found::Exited,
-            Debug,
-            format!("{after_a_refusal}: reaped it"),
+        by_disposition(
+            Kill::Nothing,
+            Found::WaitFailed,
+            format!("{after_a_kill}: {failed}"),
+            vec![wait_error()],
         ),
+        // The kill was refused: one look, which names the refusal unless the child has ended.
+        same(Kill::Refused, Found::Exited, Debug, format!("{ended}: reaped it")),
         same(
             Kill::Refused,
             Found::ReapedElsewhere,
             Debug,
-            format!("{after_a_refusal}: reaped by someone else"),
+            format!("{ended}: reaped by someone else"),
         ),
-        same(
+        same(Kill::Refused, Found::Orphaned, Warn, format!("{ended}: {orphaned}")),
+        by_disposition(
             Kill::Refused,
-            Found::Orphaned,
-            Warn,
-            format!("{after_a_refusal}: {orphaned}"),
+            Found::WaitFailed,
+            format!("{after_a_refusal}: {failed}"),
+            vec![refusal(), wait_error()],
         ),
-        by_disposition(Kill::Refused, Found::WaitFailed, format!("{after_a_refusal}: {failed}")),
-        // Still running: a caller that leaves it says it keeps running and nothing reaps it, and one
-        // that hands it back says so.
+        // Still running: a caller that leaves it says it keeps running and nothing reaps it. The clause of
+        // one that hands it back does not say where it goes: that is known where the answer ends.
         Row {
             kill: Kill::Refused,
             found: Found::Running,
             level: Warn,
             uncollected: true,
             leave: format!("{after_a_refusal}{LEAVING_RUNNING}"),
-            hand_back: format!("{after_a_refusal}{HANDED_BACK}"),
+            hand_back: after_a_refusal.clone(),
+            failures: vec![refusal()],
         },
     ];
     // A kill that found the exit begun is said as a delivered one.
@@ -199,6 +215,7 @@ pub(crate) fn rows() -> Vec<Row> {
             uncollected: row.uncollected,
             leave: row.leave.clone(),
             hand_back: row.hand_back.clone(),
+            failures: row.failures.clone(),
         })
         .collect();
     rows.extend(exited);
@@ -252,15 +269,14 @@ pub(crate) fn outcome_after_a_tree_kill(row: &Row, subject: &str, disposition: D
 }
 
 /// What no clause says, whoever says it.
-const NEVER_SAID: [&str; 3] = ["not waited on", "torn down through", "left uncollected"];
+const NEVER_SAID: [&str; 4] = ["not waited on", "torn down through", "left uncollected", "handed back"];
 
 /// What a clause says of where the child goes, or what is done to it: it says at most one.
-fn fates() -> [&'static str; 3] {
-    [HANDED_BACK, LEFT, LEAVING_RUNNING]
+fn fates() -> [&'static str; 2] {
+    [LEFT, LEAVING_RUNNING]
 }
 
-/// The clause says one thing of the child's fate, in the one wording, and no wording of an earlier
-/// round.
+/// The clause says one thing of the child's fate, in the one wording, and nothing of [`NEVER_SAID`].
 #[track_caller]
 fn assert_one_wording(clause: &str) {
     let said: Vec<_> = fates().into_iter().filter(|fate| clause.contains(fate)).collect();
@@ -276,10 +292,11 @@ fn assert_one_wording(clause: &str) {
 /// The table's own rows state one wording per fate, and the real teardown says each row's clause at
 /// its level, and leaves the child uncollected as the row says.
 ///
-/// Mutants: a clause is worded apart from `Disposition::suffix`; "after the kill" is said of a kill
+/// Mutants: a clause is worded apart from `Disposition::suffix`; it says that the child is handed back;
+/// "after the kill" is said of a kill
 /// that reached nothing; the leave wording is the hand-back one; a failed wait or a look that finds
 /// the child running leaves it collected, or a reaped one uncollected; a kill that found the exit begun
-/// (`Sent::Exited`) is not waited for as a delivered one is.
+/// (`Sent::Exited`) is not waited for as a delivered one is; a failure is lost, or is in the clause.
 #[skuld::test]
 fn the_teardown_says_every_row_as_the_table_states_it() {
     for row in rows() {
@@ -299,6 +316,10 @@ fn the_teardown_says_every_row_as_the_table_states_it() {
                 row.kill,
                 row.found
             );
+            let failures = torn.remains().failures;
+            let failures: Vec<_> = failures.iter().flat_map(|failures| failures.iter()).collect();
+            let failures: Vec<_> = failures.into_iter().map(|e| crate::error::said(&**e)).collect();
+            assert_eq!(failures, row.failures, "{:?} {:?} {disposition:?}", row.kill, row.found);
         }
     }
 }
@@ -348,30 +369,30 @@ fn the_reap_after_a_tree_kill_is_said_of_the_subject_its_caller_names() {
 }
 
 /// Every caller says every row as one line: its own name, a colon, the clause, at the clause's
-/// level. A line at warn is the one warn of the event; a lower one is logged on its own. A caller
-/// whose error has no place for the teardown's failures says a row with a refused kill, whose
-/// refusal is a failure, at warn.
+/// level. A line at warn is the one warn of the event; a lower one is logged on its own. An answer that is dropped says that a child its caller would have handed
+/// back is left.
 ///
 /// Mutants: a caller words the clause itself or drops its own name; a line is logged at the wrong
-/// level; a clause is logged twice.
+/// level; a clause is logged twice; a dropped answer says that the child is handed back, or does not say
+/// that it is left.
 #[skuld::test]
 fn every_caller_says_every_row_as_one_line_under_its_own_name() {
     crate::log_capture::install();
     for row in rows() {
         for disposition in [Disposition::Leave, Disposition::HandBack] {
-            for (label, say, warns_every_failure) in callers() {
+            for (label, say, answers_a_call) in callers() {
                 // The teardown logs nothing of its own but the OS layer's: the callers log the clause.
                 let torn = outcome(&row, disposition);
-                let level = if warns_every_failure && row.kill == Kill::Refused {
-                    log::Level::Warn
+                let left = if answers_a_call && disposition.hands_back(&torn.remains()) {
+                    LEFT
                 } else {
-                    row.level
+                    ""
                 };
                 let mark = crate::log_capture::mark();
-                say(torn);
+                say(torn, disposition);
                 assert_eq!(
                     crate::log_capture::records_since_on_current_thread(mark, ""),
-                    [(level, format!("{label}: {}", row.clause(disposition)))],
+                    [(row.level, format!("{label}: {}{left}", row.line(disposition)))],
                     "{label} {:?} {:?} {disposition:?}",
                     row.kill,
                     row.found
@@ -381,10 +402,10 @@ fn every_caller_says_every_row_as_one_line_under_its_own_name() {
     }
 }
 
-type Say = fn(TeardownOutcome);
+type Say = fn(TeardownOutcome, Disposition);
 
-/// Each caller's name, what it logs of an outcome, and whether its error has no place for the
-/// teardown's failures.
+/// Each caller's name, what it logs of an outcome its error has no place for, or whose call was dropped,
+/// and whether that is the answer of a call: its child may then be one the caller would have handed back.
 fn callers() -> Vec<(&'static str, Say, bool)> {
     use crate::containment::dispatch::TeardownCaller;
     let mut callers: Vec<(&'static str, Say, bool)> = Vec::new();
@@ -392,29 +413,25 @@ fn callers() -> Vec<(&'static str, Say, bool)> {
     {
         callers.push((
             TeardownCaller::Drop.label(),
-            |torn| say_in_a_report(TeardownCaller::Drop, torn),
+            // A drop never hands its child back.
+            |torn, _| say_in_a_report(TeardownCaller::Drop, torn, Disposition::Leave),
             false,
         ));
         callers.push((
             TeardownCaller::FailedRun.label(),
-            |torn| say_in_a_report(TeardownCaller::FailedRun, torn),
-            false,
-        ));
-        callers.push((
-            TeardownCaller::NotStartedResume.label(),
-            |torn| say_in_a_report(TeardownCaller::NotStartedResume, torn),
+            |torn, disposition| say_in_a_report(TeardownCaller::FailedRun, torn, disposition),
             true,
         ));
         callers.push((
-            TeardownCaller::FinishElevated.label(),
-            |torn| say_in_a_report(TeardownCaller::FinishElevated, torn),
-            false,
+            TeardownCaller::NotStartedResume.label(),
+            |torn, disposition| say_in_a_report(TeardownCaller::NotStartedResume, torn, disposition),
+            true,
         ));
     }
     #[cfg(any(target_os = "linux", windows))]
     callers.push((
         TeardownCaller::FailedSpawn.label(),
-        |torn| {
+        |torn, _| {
             use crate::child::owned::teardown::{Expect, HandleTeardown};
             use crate::os_process::child::KillRefusal;
             let expect = Expect {
@@ -428,10 +445,14 @@ fn callers() -> Vec<(&'static str, Say, bool)> {
     callers
 }
 
-/// What a `Child`'s drop, a failed run's teardown and `finish_elevated` do with an outcome: fold its
-/// clause into the event's one report and emit it.
+/// What a `Child`'s drop does with an outcome, and a failed run whose call was dropped: fold its
+/// clause into the event's one report and warn of it.
 #[cfg(unix)]
-fn say_in_a_report(caller: crate::containment::dispatch::TeardownCaller, torn: TeardownOutcome) {
+fn say_in_a_report(
+    caller: crate::containment::dispatch::TeardownCaller,
+    torn: TeardownOutcome,
+    disposition: Disposition,
+) {
     use crate::containment::dispatch::DropView;
     use crate::signal::RootState;
 
@@ -441,6 +462,7 @@ fn say_in_a_report(caller: crate::containment::dispatch::TeardownCaller, torn: T
         root: RootState::Unreaped,
     };
     let mut report = crate::child::drop_report::DropReport::new(&view);
-    report.fold_clause(torn);
-    report.emit();
+    let remains = report.fold_clause(torn);
+    let report = report.line();
+    crate::child::owned::teardown::Remains { report, ..remains }.warn_dropped(disposition);
 }

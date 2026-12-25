@@ -1,5 +1,5 @@
 use super::{BackendSet, FrontState, Host, Os, PosixFront, RequestFacts, Transition};
-use crate::elevation::elevation_tests::{facts, forwarding, found_pkexec, polkit_121, unavailable};
+use crate::elevation::elevation_tests::{facts, forwarding, found_pkexec, unavailable};
 use crate::elevation::{Auth, Backend, Privilege};
 use crate::error::Error;
 use std::path::PathBuf;
@@ -33,7 +33,7 @@ fn all_backends() -> BackendSet {
     BackendSet {
         sudo: FrontState::Found(PathBuf::from("/usr/bin/sudo")),
         doas: FrontState::Found(PathBuf::from("/usr/bin/doas")),
-        pkexec: found_pkexec(polkit_121()),
+        pkexec: found_pkexec(),
         osascript: FrontState::Absent,
     }
 }
@@ -111,7 +111,7 @@ fn auto_never_selects_pkexec() {
         BackendSet {
             sudo: FrontState::Absent,
             doas: FrontState::Absent,
-            pkexec: found_pkexec(polkit_121()),
+            pkexec: found_pkexec(),
             osascript: FrontState::Absent,
         },
         false,
@@ -685,7 +685,7 @@ fn macos_pkexec_is_unsupported_not_backend_unavailable() {
     // wrongly invite installing it. Even with a fabricated pkexec path present,
     // the verdict must be a platform Unsupported.
     let mut h = macos_host(false);
-    h.available.pkexec = found_pkexec(polkit_121());
+    h.available.pkexec = found_pkexec();
     assert_eq!(
         unsupported_platform(h.plan(Privilege::Elevated, facts(Backend::Pkexec, Auth::Gui))),
         "macos"

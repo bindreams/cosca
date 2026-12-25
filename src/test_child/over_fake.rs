@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use crate::child::owned::unreaped::DropKind;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::containment::fake::FakeContains;
@@ -29,11 +30,10 @@ pub(crate) fn child_over(fake: &FakeProcess) -> Child {
 
 /// [`child_over`], with the elevation `report` its spawn would have kept.
 fn child_reported(fake: &FakeProcess, report: Option<crate::elevation::ElevationReport>) -> Child {
-    Child::from_parts(
+    let mut child = Child::from_parts(
         OwnedChild::new(Box::new(fake.clone().with_pid(ABSENT_PID)), report),
         Some(ProcessId::from_parts_for_test(ABSENT_PID, Key::for_test(1))),
         BTreeMap::new(),
-        false,
         Attachment {
             tree: Tree::none(),
             #[cfg(windows)]
@@ -43,7 +43,9 @@ fn child_reported(fake: &FakeProcess, report: Option<crate::elevation::Elevation
         stop_over_a_fake(),
         #[cfg(windows)]
         Default::default(),
-    )
+    );
+    child.armed = false;
+    child
 }
 
 /// The stop of a child over a fake. Unix: the default, which sends through the fake's tables. Windows: the
@@ -254,11 +256,12 @@ pub(crate) fn ended_at_the_block(writer: crate::PipeWriter) -> (block_probe::Arm
 }
 
 pub(crate) fn unreaped_over(fake: &FakeProcess, id: Option<ProcessId>) -> Unreaped {
-    Unreaped::new(
-        OwnedChild::new(Box::new(fake.clone()), None),
-        id,
-        SpawnPolicy::SYNC.unreaped_drop,
-    )
+    unreaped_dropping(fake, id, SpawnPolicy::SYNC.unreaped_drop)
+}
+
+/// [`unreaped_over`] whose drop does what `drop_kind` says.
+pub(crate) fn unreaped_dropping(fake: &FakeProcess, id: Option<ProcessId>, drop_kind: DropKind) -> Unreaped {
+    Unreaped::new(OwnedChild::new(Box::new(fake.clone()), None), id, drop_kind)
 }
 
 /// A boxed `Unreaped` over a fake that has exited, so dropping it waits for nothing.

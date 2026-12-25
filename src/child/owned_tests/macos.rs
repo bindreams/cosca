@@ -213,7 +213,7 @@ fn a_sync_drop_of_a_child_the_kernel_reaped_returns() {
     // and exits, the kernel reaps it, and the drop returns all the same (`ECHILD`): the output is
     // what shows the kill.
     let (stdin, writer) = crate::test_child::held_writer_stdin();
-    let teardown = crate::child::spawn::fault::release_at_drop_kill(writer);
+    let teardown = crate::child::spawn::fault::release_between_kill_and_wait(writer);
     cmd.stdin(stdin).expect("stdin");
     cmd.stdout(crate::Stdio::pipe()).expect("stdout");
     let mut child = cmd.spawn().expect("spawn");

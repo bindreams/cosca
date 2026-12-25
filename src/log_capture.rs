@@ -173,6 +173,17 @@ pub(crate) fn warns_since(mark: usize, marker: &str) -> Vec<String> {
         .collect()
 }
 
+/// [`warns_since`] for every thread: what an event that ends on a pool thread said. As for a
+/// [`WarnWatch`], one test per process is assumed.
+#[cfg(test)]
+pub(crate) fn warns_on_any_thread_since(mark: usize) -> Vec<String> {
+    RECORDS.lock().unwrap()[mark..]
+        .iter()
+        .filter(|logged| logged.level <= log::Level::Warn)
+        .map(|logged| logged.text.clone())
+        .collect()
+}
+
 #[cfg(test)]
 #[path = "log_capture_tests.rs"]
 mod log_capture_tests;

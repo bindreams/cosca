@@ -264,8 +264,7 @@ mod probe {
         crate::completion::device_cwd("slash_dot", &format!("//./{slashed}"), image, &render);
     }
 
-    /// `CreateProcessW` given `tool.exe.` as a relative `lpApplicationName`, as main's raw backend
-    /// passed a relative `raw_executable()`: the file Win32 itself loads.
+    /// The file Win32 itself loads for `tool.exe.` given as a relative `lpApplicationName`.
     fn win32_tool(d: &Path, render: &Render) -> String {
         use std::os::windows::ffi::OsStrExt;
         use windows::core::{PCWSTR, PWSTR};

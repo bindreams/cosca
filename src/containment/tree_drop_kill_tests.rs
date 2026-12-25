@@ -3,8 +3,7 @@
 //! not end is looked at once, never waited for. Every row drops a `Child` over a mechanism and a root of
 //! stated answers.
 
-use crate::child::owned::teardown::{Disposition, Remains};
-use crate::containment::dispatch::TeardownCaller;
+use crate::child::owned::teardown::Disposition;
 use crate::containment::fake::FakeContains;
 use crate::containment::Containment;
 use crate::error::ChildFate;
@@ -26,11 +25,6 @@ fn exited() -> ReapAnswer {
     ReapAnswer::Exited(ExitRecord::Status(std::process::ExitStatus::default()))
 }
 
-/// Tears `child` down as its `Drop` does.
-fn drop_now(child: &mut Child) -> Remains {
-    child.tear_down(TeardownCaller::Drop, Disposition::Leave)
-}
-
 /// A drop whose tree's kill completed sends the root no kill of its own and reaps it: the tree's kill
 /// ended it.
 ///
@@ -41,7 +35,7 @@ fn a_drop_sends_the_root_no_kill_after_its_tree_kill() {
     let (fake, sends) = FakeContains::new(Containment::Session, false);
     let mut child = child_with(&root, fake);
 
-    let remains = drop_now(&mut child);
+    let remains = child.tear_down_dropped();
 
     assert_eq!(*sends.lock().unwrap(), ["kill"], "one kill of the tree");
     assert_eq!(
@@ -75,7 +69,7 @@ fn a_drop_after_a_timed_out_tree_kill_does_not_wait_for_the_member_it_named() {
     // A block the drop made on the member would end it here.
     let blocking = crate::wait::block_probe::on_blocking(move || drop(writer));
 
-    let remains = drop_now(&mut child);
+    let remains = child.tear_down_dropped();
 
     assert_eq!(id.is_alive(), Liveness::Alive, "the drop waited for the member");
     assert_eq!(
@@ -102,7 +96,7 @@ fn a_drop_whose_tree_kill_missed_the_root_looks_once_and_warns_with_its_pid() {
     let mut child = child_with(&root, fake.missing_the_root());
 
     let mark = crate::log_capture::mark();
-    let remains = drop_now(&mut child);
+    let remains = child.tear_down_dropped();
 
     assert_eq!(root.signal_calls(), [], "nothing was sent to the root");
     assert_eq!(root.looks(), 1, "one look at the root, and no wait");
@@ -140,7 +134,7 @@ fn a_drop_whose_tree_kill_could_not_tell_its_reach_says_so_and_does_not_wait() {
     let mut child = child_with(&root, fake);
 
     let mark = crate::log_capture::mark();
-    let remains = drop_now(&mut child);
+    let remains = child.tear_down_dropped();
 
     assert_eq!(root.signal_calls(), [], "nothing was sent to the root");
     assert_eq!(root.looks(), 1, "one look at the root, and no wait");
@@ -156,7 +150,7 @@ fn a_drop_whose_tree_kill_could_not_tell_its_reach_says_so_and_does_not_wait() {
 }
 
 /// A tree the teardown's kill cannot vouch for (the walk saw the root running, and killed it) may still have
-/// members: a failed run's cleanup says so, and so does a failed password write's (Unix), in one warn each.
+/// members: a failed run's cleanup answers so, and so does a failed password write's (Unix), and neither warns.
 ///
 /// Mutant: an unvouched tree adds nothing to the cleanup (its text reaches only the warn).
 #[skuld::test]
@@ -168,7 +162,9 @@ fn an_unvouched_tree_is_in_the_cleanup() {
     type TearDown = fn(Child) -> (ChildFate, Option<Failures>, HandedBack<()>);
     let rows: &[(&str, TearDown)] = &[
         ("a failed run", |child| {
-            crate::test_child::tear_down_holding_failures(child, (), Disposition::HandBack)
+            let (fate, cleanup, _, handed_back) =
+                crate::test_child::tear_down_holding_parts(child, (), Disposition::HandBack);
+            (fate, cleanup, handed_back)
         }),
         #[cfg(unix)]
         ("a failed password write", |child| {
@@ -195,7 +191,7 @@ fn an_unvouched_tree_is_in_the_cleanup() {
             .answering_kills([TreeKillOutcome::Ran(Err(seen_running))])
             .reaching_the_root();
         let mut child = child_with(&root, fake);
-        child.kill_on_drop = true;
+        child.armed = true;
 
         let mark = crate::log_capture::mark();
         let (fate, cleanup, handed_back) = tear_down(child);
@@ -212,7 +208,7 @@ fn an_unvouched_tree_is_in_the_cleanup() {
             "{row}: {cleanup:?}"
         );
         let warns = crate::log_capture::warns_since(mark, "could not be vouched for");
-        assert_eq!(warns.len(), 1, "{row}: {warns:?}");
+        assert_eq!(warns, Vec::<String>::new(), "{row}");
     }
 }
 
@@ -287,7 +283,7 @@ fn drop_with_root_kill(
     let mut child = child_with(&root, fake.answering_kills([outcome]));
 
     let mark = crate::log_capture::mark();
-    let remains = drop_now(&mut child);
+    let remains = child.tear_down_dropped();
 
     assert_eq!(root.signal_calls(), [crate::signal::Sig::Kill], "{row}: one kill");
     (
@@ -300,13 +296,72 @@ fn drop_with_root_kill(
 
 /// Each failure of `remains`, in full.
 #[cfg(unix)]
-fn failures_of(remains: &Remains) -> Vec<String> {
+fn failures_of(remains: &crate::child::owned::teardown::Remains) -> Vec<String> {
     remains
         .failures
         .iter()
         .flat_map(|failures| failures.iter())
         .map(|failure| crate::error::Report(&**failure).to_string())
         .collect()
+}
+
+/// Unix: a skipped kill leaves the root to its own, which the OS refuses, of a root known to have ended: recorded
+/// ended before, or reaped elsewhere when the skip was decided. The refusal changes nothing: it is no failure of the
+/// drop, and is said once, at `debug`.
+///
+/// Mutants, for each: the refusal is dropped unsaid; it is among the failures.
+#[cfg(unix)]
+#[skuld::test]
+fn a_refused_kill_of_a_root_known_to_have_ended_is_said_at_debug() {
+    use crate::containment::dispatch::TreeKillOutcome;
+    use crate::containment::{Refusal, Skip, Why};
+    use crate::os_process::child::PeekOutcome;
+    use crate::os_process::fake::failed_signal;
+
+    crate::log_capture::install();
+    let unread = || {
+        Why::untrusted(&crate::signal::RootState::of_peek(Err(std::io::Error::other(
+            "no peek",
+        ))))
+    };
+    let rows: [(&str, Why, bool, ChildFate); 2] = [
+        ("recorded ended", unread(), true, ChildFate::Reaped),
+        (
+            "not ours",
+            Why::MayNameAnother(Refusal::Unpinned(ABSENT_PID), None),
+            false,
+            ChildFate::Gone,
+        ),
+    ];
+    for (row, why, recorded, fate) in rows {
+        let skip = Skip {
+            action: format!("signal its process group (pgid {ABSENT_PID})"),
+            why,
+            root_alone: true,
+            no_holder_reached: false,
+            holders: None,
+        };
+        let root = root_looking([crate::os_process::fake::Answer::Running])
+            .peeks_always(|| Ok(PeekOutcome::Running))
+            .signals([failed_signal(libc::EPERM)])
+            .reaps(recorded.then(exited));
+        let (fake, _) = FakeContains::new(Containment::ProcessGroup, false);
+        let mut child = child_with(&root, fake.answering_kills([TreeKillOutcome::Skipped(skip)]));
+        child.tree.drained(recorded);
+        let mark = crate::log_capture::mark();
+
+        let remains = child.tear_down_dropped();
+
+        assert_eq!(remains.fate, fate, "{row}");
+        let refusal = std::io::Error::from_raw_os_error(libc::EPERM).to_string();
+        let failures = failures_of(&remains);
+        assert!(
+            !failures.iter().any(|failure| failure.contains(&refusal)),
+            "{row}: {failures:?}"
+        );
+        let said = crate::log_capture::records_since_on_current_thread(mark, &refusal);
+        assert!(matches!(said.as_slice(), [(log::Level::Debug, _)]), "{row}: {said:?}");
+    }
 }
 
 /// Unix: the root's own kill is refused, and the root has exited (a zombie of another user's keeps its
@@ -363,10 +418,11 @@ fn a_drop_whose_running_root_refuses_its_kill_reports_it() {
 }
 
 /// Unix: a drop whose walk was not made says what was killed in its place: the members the tree held, by identity,
-/// if it held any, and the root, through its handle, if that kill was delivered.
+/// if it held any, and the root, through its handle, if that kill was delivered. The `detail` of a failed run's
+/// error says the same.
 ///
 /// Mutants: a root that refused its kill is said to be killed; members killed beside such a root go unsaid; a tree
-/// that held none is said to have had members killed.
+/// that held none is said to have had members killed; the error's `detail` does not say it.
 #[cfg(unix)]
 #[skuld::test]
 fn a_drop_whose_walk_was_not_made_says_what_it_killed_instead() {
@@ -386,22 +442,26 @@ fn a_drop_whose_walk_was_not_made_says_what_it_killed_instead() {
     ];
     for (members, delivered, said) in rows {
         let row = (members.len(), delivered);
-        let root = root_reaping(if delivered {
-            vec![exited()]
-        } else {
-            vec![ReapAnswer::Running, exited()]
-        })
-        .signals([if delivered {
-            Ok(Sent::Delivered)
-        } else {
-            failed_signal(libc::EPERM)
-        }])
-        .exits([Answer::Running]);
-        let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
-        let mut child = child_with(&root, fake.unwalked().killing_again(members.iter().copied()));
+        let unwalked = || {
+            let root = root_reaping(if delivered {
+                vec![exited()]
+            } else {
+                vec![ReapAnswer::Running, exited()]
+            })
+            .signals([if delivered {
+                Ok(Sent::Delivered)
+            } else {
+                failed_signal(libc::EPERM)
+            }])
+            .exits([Answer::Running]);
+            let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
+            let child = child_with(&root, fake.unwalked().killing_again(members.iter().copied()));
+            (root, child)
+        };
+        let (root, mut child) = unwalked();
 
         let mark = crate::log_capture::mark();
-        _ = drop_now(&mut child);
+        _ = child.tear_down_dropped();
 
         assert_eq!(root.signal_calls(), [crate::signal::Sig::Kill], "{row:?}: one kill");
         let warns = crate::log_capture::warns_since(mark, "");
@@ -418,6 +478,20 @@ fn a_drop_whose_walk_was_not_made_says_what_it_killed_instead() {
             warn.contains("killed by identity"),
             !members.is_empty(),
             "{row:?}: {warn}"
+        );
+
+        let (_root, mut child) = unwalked();
+        child.armed = true;
+        let (_, _, detail, _) = crate::test_child::tear_down_holding_parts(child, (), Disposition::Leave);
+        let detail = detail.unwrap_or_default();
+        // The report joins it to the tree's own words.
+        let said = said.as_deref().map(|said| said.trim_start_matches("; "));
+        assert!(said.is_none_or(|said| detail.contains(said)), "{row:?}: {detail}");
+        assert_eq!(detail.contains("killed regardless"), delivered, "{row:?}: {detail}");
+        assert_eq!(
+            detail.contains("killed by identity"),
+            !members.is_empty(),
+            "{row:?}: {detail}"
         );
     }
 }
@@ -443,7 +517,7 @@ fn a_drop_of_a_front_the_rule_saw_exited_does_not_look_again_when_its_kill_is_re
         let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
         let mut child = crate::test_child::over_fake::front_with(&root, fake.answering_kills([outcome]));
         let mark = crate::log_capture::mark();
-        let remains = drop_now(&mut child);
+        let remains = child.tear_down_dropped();
         assert_eq!(root.signal_calls(), [crate::signal::Sig::Kill], "{row}: one kill");
         let dropped: Dropped = (
             remains.fate,
@@ -482,7 +556,7 @@ fn a_drop_whose_walk_found_no_root_does_not_look_again_when_its_kill_is_refused(
     let no_root = TreeKillOutcome::NoRoot(ABSENT_PID, None);
     let mut child = child_with(&root, fake.answering_kills([no_root]));
 
-    let remains = drop_now(&mut child);
+    let remains = child.tear_down_dropped();
 
     assert_eq!(root.signal_calls(), [crate::signal::Sig::Kill], "one kill");
     let refusal = crate::error::io_said(std::io::Error::from_raw_os_error(libc::EPERM));
@@ -526,7 +600,7 @@ fn a_drop_whose_look_after_a_refused_kill_fails_answers_the_refusal_alone_and_lo
             };
 
             let mark = crate::log_capture::mark();
-            let remains = drop_now(&mut child);
+            let remains = child.tear_down_dropped();
 
             assert!(
                 matches!(remains.fate, ChildFate::Running { .. }),
@@ -599,7 +673,7 @@ fn a_failed_cgroup_kill_in_a_drop_is_the_trees_failure_whatever_became_of_the_fr
         let mut child = front_with(&root, fake.answering_kills([outcome]));
 
         let mark = crate::log_capture::mark();
-        let remains = drop_now(&mut child);
+        let remains = child.tear_down_dropped();
 
         let kills = sends.lock().unwrap().iter().filter(|send| **send == "kill").count();
         assert_eq!(kills, 1, "{row}: one kill of the leaf");
@@ -607,8 +681,9 @@ fn a_failed_cgroup_kill_in_a_drop_is_the_trees_failure_whatever_became_of_the_fr
         let mut said = format!("Child::drop: contained-tree teardown did not fully succeed: {FAILED}");
         if fate == left {
             said.push_str(&format!(
-                "; elevation front pid {ABSENT_PID} is left running and unreaped: its cgroup was not killed, and a \
-                 kill of the front would orphan the elevated program"
+                "; elevation front pid {ABSENT_PID} is left running and unreaped: its cgroup was not killed, and it \
+                 was sent no kill of its own, as it is {}; the elevated program may be running",
+                crate::elevation::front::what_it_is(crate::elevation::front::Front::Sudo)
             ));
         }
         let (warned, failures) = if failed {
@@ -633,7 +708,7 @@ fn a_drop_over_a_tree_already_killed_sends_nothing() {
     let mut child = child_with(&root, fake);
     child.send_kill_tree().expect("the mechanism's kill completed");
 
-    _ = drop_now(&mut child);
+    _ = child.tear_down_dropped();
 
     assert_eq!(*sends.lock().unwrap(), ["kill"], "the drop sent the tree nothing");
     assert_eq!(root.signal_calls(), [], "the drop sent the root nothing");
@@ -688,7 +763,7 @@ fn a_drop_over_an_untrusted_skip_kills_a_root_it_pins_through_its_handle() {
         let mut child = child_with(&root, fake.answering_kills([TreeKillOutcome::Skipped(skip)]));
 
         if drop {
-            let remains = drop_now(&mut child);
+            let remains = child.tear_down_dropped();
             if !killed.is_empty() {
                 assert_eq!(
                     remains.fate,
@@ -728,7 +803,7 @@ fn a_drop_whose_job_kill_failed_says_the_jobs_close_ends_the_child() {
     );
 
     let mark = crate::log_capture::mark();
-    let remains = drop_now(&mut child);
+    let remains = child.tear_down_dropped();
 
     assert_eq!(root.signal_calls(), [], "nothing was sent to the root");
     assert_eq!(remains.fate, ChildFate::Killed);

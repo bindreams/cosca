@@ -952,11 +952,7 @@ fn answer_of(unobserved: impl IntoIterator<Item = Error>) -> Result<(), Error> {
     let Some(first) = unobserved.next() else {
         return Ok(());
     };
-    Err(first.with_peers_or_unassessable(
-        || EXITS_UNOBSERVED.to_owned(),
-        None,
-        unobserved.map(std::sync::Arc::new),
-    ))
+    Err(first.with_peers_or_unassessable(|| EXITS_UNOBSERVED.to_owned(), unobserved.map(std::sync::Arc::new)))
 }
 
 fn root_unobserved(cause: Error) -> Error {

@@ -1485,7 +1485,7 @@ fn members_exited_by_is_false_only_for_a_member_still_running() {
     let mut wait = KillWait::none(&HostKernel);
     wait.reaching([id]);
     assert!(!wait.members_exited_by(passed), "a live member at a passed `until`");
-    let refused = crate::identity::unreadable_opened(id.pid());
+    let refused = crate::identity::unreadable(id.pid());
     let mut unreadable = KillWait::none(&refused);
     unreadable.reaching([id]);
     assert!(

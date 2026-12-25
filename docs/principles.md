@@ -67,6 +67,11 @@ Each runs through [`wait_warning`](../src/wait/teardown_warn.rs), as the armed d
 drain do on Unix: it takes the wait as an argument and warns before it if what it waits for has not
 ended within the threshold.
 
+The child an elevated spawn asks `pkexec` its version with is spawned under the same policy. If that
+spawn fails, its waits are those above; if the child's output cannot be read, its armed drop waits, and
+warns, as principle 3 says. One that cannot be killed is given up, as a dropped `Unreaped` of a tokio
+call is.
+
 What the spawn waits for on the pool is bounded by the child's own progress. An ordinary Linux
 spawn's clone completes at the child's `exec` or exit (the kernel holds the parent until then), so a
 child stopped by `SIGSTOP`, or stuck in D state, between the clone and `exec` holds the pool thread.
@@ -122,7 +127,7 @@ calling thread. So a resume that needs no teardown needs no runtime. Only a tear
 runtime a refused disarm is torn down on the calling thread, as the child's drop would be, and
 reports the teardown's real fate. Otherwise, with no runtime or when the runtime is shutting down and
 cancels the hop, the teardown does not run: its closure is dropped, and the child it held is dropped
-as its handle's drop does (a refused disarm's child is armed first, so the drop kills it). Only a
+as its handle's drop does (a refused disarm's child is still armed, so the drop kills it). Only a
 `spawn_blocking` call made after the shutdown began drops the closure on the calling thread; a task
 already queued is dropped by the pool's shutdown, on a pool or shutdown thread. The error says so,
 and its fate is `Unknown`, since nothing reports what the drop did.
@@ -273,11 +278,10 @@ nothing of the group, so the root's state answers that check, as below 6.9. Belo
 path keeps its own rule. A tree call, a drop
 and the cleanup of an elevated spawn that cannot finish send by the group's number, checked against
 the root's state, and send nothing once that check fails. The
-cleanup of an abandoned spawn does the same while its child is unreaped, and sends the group of a
-reaped child nothing. The cleanup of a spawn that fails at its identity read sends the group
-nothing, whatever the root's state. These last two `warn` once that members of the root's process
-group may be left running. On macOS, which has no exact kill of a group, the cleanup of a group
-root whose spawn fails at its identity read warns the same; if the root is contained with an fd
+cleanup of an abandoned spawn and that of a spawn that fails at its identity read send the group
+nothing, whatever the root's state, and the errors of both say that members of the root's process
+group may be left running. On macOS, which has no exact kill of a group, the error of a group root
+whose spawn fails at its identity read says the same; if the root is contained with an fd
 marker, the marker's holders are killed first, by their own identities. A tree walk's root with no
 marker has its descendants killed first instead, by a walk from the unique id the child reported.
 On Linux a member's identity is told through a pidfd on every kernel (its inode on 6.9+), so a
@@ -380,6 +384,8 @@ Handled outcomes are logged by class:
 - A failed kill or signal that no returned error carries logs at least at `warn` and names the
   resource. A mechanism failure may log at `error`. The cooperative signal of a call dropped before it
   answered is the exception above.
+- A refused kill of a child that is then known to have ended, or that another kill reached, changes
+  nothing: `debug`.
 - A drop that leaves behind something the caller did not ask to keep logs at least at `warn` and
   names it. A deliberate `detach()` or `kill_on_drop(false)` is not such a leftover.
 
@@ -473,9 +479,10 @@ A test runs in a throwaway VM or container, on CI, or with the owner's consent, 
 If neither holds, it runs normally on a developer's machine.
 
 Every group this principle covers declares its own `COSCA_TEST_<GROUP>` (principle 9), even where
-host support doesn't vary: `=0` says this host can't support or run the group. Consent is a
-separate gate, `COSCA_TEST_<GROUP>_CONSENT`: disabling a group with `=0` is itself an explicit
-decision, so consent is only asked of an enabled group, and nothing else stands in for it. Only an
+host support doesn't vary: `=0` says this host can't support or run the group, and its tests are
+ignored. Consent is a separate gate, `COSCA_TEST_<GROUP>_CONSENT`, asked of every test of the group
+that runs, and nothing else stands in for it. That includes a test of a disabled group run on request
+(skuld's `--ignored` or `--include-ignored`). Only an
 explicit `COSCA_TEST_<GROUP>_CONSENT=1` gives consent; any other value, unset included, fails the
 test rather than running it. The check is a skuld fixture, and a missing consent is
 a hard failure (a panic or an assertion), never a return. For example, a CI step that cannot run
