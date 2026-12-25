@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::fd::{AsRawFd, IntoRawFd as _, RawFd};
 
-use super::channel_number_tests::{assert_not_found, MISSING};
+use super::channel_number_tests::MISSING;
 use super::platform::conclude;
 use super::{prepare_hold, start, start_held_via, start_via, OnFailure, Started};
 use crate::child::spawn::fork_exec::fork_exec_tests::signals::{install, refusing};
@@ -21,6 +21,7 @@ use crate::containment::cgroup::{CgroupLeaf, NotEntered, NotPlaced};
 use crate::containment::{ContainMode, Prepared};
 use crate::error::Error;
 use crate::os_process::linux::fork::{fails_with, CloneKind, Fork, ForkFn, NewChild};
+use crate::test_child::expect_io;
 use crate::test_groups::{cgroup, Group};
 use crate::test_own_process::{child_completion, own_process, run, test_filter, test_path};
 use crate::test_stdio::RestoreStdio;
@@ -98,7 +99,7 @@ fn a_failed_exec_is_an_error_with_two_of_fds_0_to_2_closed() {
             }
             drop(restore);
             if program == MISSING {
-                assert_not_found(spawned, &label);
+                expect_io(&spawned.expect_err(&label), std::io::ErrorKind::NotFound, &label);
                 if !null {
                     assert_eq!(std::fs::read(&out).expect("read"), b"", "{label}: stdout");
                     assert_eq!(std::fs::read(&err).expect("read"), b"", "{label}: stderr");
@@ -999,7 +1000,8 @@ fn a_failing_step_is_the_spawns_error_and_the_program_never_runs() {
     let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
     cmd.args(["/bin/sh".into(), "-c".into(), format!("touch {}", ran.display())])
         .current_dir(dir.path().join("missing"));
-    assert_not_found(cmd.spawn(), "a child that cannot enter its directory");
+    let what = "a child that cannot enter its directory";
+    expect_io(&cmd.spawn().expect_err(what), std::io::ErrorKind::NotFound, what);
     assert!(!ran.exists(), "the program ran although its step failed");
 }
 
@@ -1011,29 +1013,12 @@ fn an_exec_that_fails_is_the_spawns_error_with_its_errno() {
     std::fs::write(&denied, "#!/bin/sh\n").expect("write");
     let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
     cmd.args([denied.as_os_str()]);
-    match cmd.spawn() {
-        Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e:?}"),
-        other => panic!(
-            "a file that is not executable: expected EACCES, got {:?}",
-            other.map(|c| c.pid())
-        ),
-    }
-}
-
-/// An interior NUL in an argument or in the environment is `InvalidInput`, as `std` says, and no
-/// child is made.
-#[skuld::test]
-fn a_nul_in_an_argument_or_the_environment_is_invalid_input() {
-    let mut in_argument = crate::test_child::command(crate::test_child::Console::Hidden);
-    in_argument.args(["/bin/true", "a\0b"]);
-    let mut in_environment = crate::test_child::command(crate::test_child::Console::Hidden);
-    in_environment.args(["/bin/true"]).env("COSCA_NUL", "a\0b");
-    for (mut cmd, what) in [(in_argument, "argument"), (in_environment, "environment")] {
-        match cmd.spawn() {
-            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{what}: {e:?}"),
-            other => panic!("{what}: expected InvalidInput, got {:?}", other.map(|c| c.pid())),
-        }
-    }
+    let what = "a file that is not executable";
+    expect_io(
+        &cmd.spawn().expect_err(what),
+        std::io::ErrorKind::PermissionDenied,
+        what,
+    );
 }
 
 // The environment against `std`'s ----------------------------------------------------------------

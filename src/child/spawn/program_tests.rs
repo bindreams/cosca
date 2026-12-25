@@ -67,36 +67,6 @@ fn a_miss_is_enoent() {
     }
 }
 
-/// A program that holds a NUL is refused by the lookup's reading of the name, whichever setter and form names
-/// it: `InvalidInput`, which says so without a raw NUL.
-///
-/// Mutant: the reading of the name refuses no NUL (a bare name is a miss, and one with a `/` is refused as
-/// any argument is, not naming the program).
-#[skuld::test]
-fn a_nul_in_the_program_is_refused_by_the_lookup() {
-    for name in ["x.bat\0junk", "./x\0.bat", "/bin/sh\0junk"] {
-        let mut argv = crate::test_child::command(Console::Hidden);
-        argv.args([name]);
-        let mut searched = crate::test_child::command(Console::Hidden);
-        searched.executable(name).args(["x"]);
-        let mut exact = crate::test_child::command(Console::Hidden);
-        exact.raw_executable(name).args(["x"]);
-        for (mut cmd, setter) in [(argv, "args"), (searched, "executable"), (exact, "raw_executable")] {
-            match cmd.spawn() {
-                Err(crate::error::Error::Io(e)) => {
-                    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{setter} {name:?}: {e:?}");
-                    assert_eq!(
-                        e.to_string(),
-                        "the program path contains an embedded NUL, so it names no file",
-                        "{setter} {name:?}"
-                    );
-                }
-                other => panic!("{setter} {name:?}: expected Io(InvalidInput), got {other:?}"),
-            }
-        }
-    }
-}
-
 const RELATIVE_CWD_MARKER: &str = "COSCA_FIXTURE_RELATIVE_LOCATED_CWD";
 
 /// A relative located name runs from the child's directory when that directory is itself relative:

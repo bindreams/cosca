@@ -9,7 +9,7 @@ use std::io::Read as _;
 
 use crate::PipeWriter;
 
-use crate::test_child::Console;
+use crate::test_child::{expect_io, Console};
 use std::os::unix::process::ExitStatusExt as _;
 use std::time::Duration;
 
@@ -107,10 +107,8 @@ fn kill_of_an_exited_front_returns_any_other_failure() {
     drop(stdin);
     crate::test_child::wait_until_zombie(child.pid());
     child.proc.script_over(|f| f.signals([failed_signal(libc::EINVAL)]));
-    match child.kill() {
-        Err(Error::Io(io)) => assert_eq!(io.kind(), std::io::ErrorKind::InvalidInput, "{io}"),
-        other => panic!("expected the kill's own failure, got {other:?}"),
-    }
+    let failed = child.kill().expect_err("the kill's own failure");
+    expect_io(&failed, std::io::ErrorKind::InvalidInput, "the kill's own failure");
     assert!(child.wait().expect("wait").success());
 }
 
@@ -331,10 +329,8 @@ fn graceful_shutdown_of_a_front_that_exits_before_its_escalation() {
         if errno == libc::EPERM {
             assert!(result.expect("a refused kill of an exited front is Ok").success());
         } else {
-            match result {
-                Err(Error::Io(io)) => assert_eq!(io.kind(), std::io::ErrorKind::InvalidInput, "{io}"),
-                other => panic!("expected the kill's own failure, got {other:?}"),
-            }
+            let failed = result.expect_err("the kill's own failure");
+            expect_io(&failed, std::io::ErrorKind::InvalidInput, "the kill's own failure");
             assert!(child.wait().expect("wait").success());
         }
         assert_eq!(
@@ -880,10 +876,7 @@ fn a_refused_escalation_of_a_child_that_cannot_run_as_another_user_is_the_io_and
     let err = child
         .graceful_shutdown(Duration::ZERO)
         .expect_err("the kill is refused");
-    match &err {
-        Error::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}"),
-        other => panic!("expected the raw Io(PermissionDenied), got {other:?}"),
-    }
+    expect_io(&err, std::io::ErrorKind::PermissionDenied, "the raw refusal");
     let logged = crate::log_capture::records_since_on_current_thread(mark, "forced grace-watch failure");
     let call = format!("graceful_shutdown({})", child.pid());
     assert!(

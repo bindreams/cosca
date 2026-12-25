@@ -1,6 +1,7 @@
 use super::Secret;
-use crate::error::{Error, Report};
+use crate::error::Report;
 use crate::test_alloc;
+use crate::test_child::expect_io;
 
 /// `text` in UTF-16.
 fn wide(text: &str) -> Vec<u16> {
@@ -72,10 +73,7 @@ fn from_utf16_refuses_invalid_utf16_and_says_nothing_of_the_content() {
     ];
     let shown = invalid.map(|units| {
         let err = Secret::from_utf16(&units).expect_err("an unpaired surrogate");
-        match &err {
-            Error::Io(io) => assert_eq!(io.kind(), std::io::ErrorKind::InvalidInput, "{io:?}"),
-            other => panic!("expected Io(InvalidInput), got {other:?}"),
-        }
+        expect_io(&err, std::io::ErrorKind::InvalidInput, "an unpaired surrogate");
         format!("{err:?}\n{}", Report::new(&err))
     });
     // What differs between the inputs shows in none of the errors.

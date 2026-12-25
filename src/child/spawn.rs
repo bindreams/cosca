@@ -62,12 +62,73 @@ pub(crate) fn spawn_uncommitted<K: crate::identity::Kernel + Send + 'static>(
     spawn_over(cmd, policy, crate::identity::spawn_kernel(kernel))
 }
 
-/// Checks each pair `cmd` sets in the child's environment, before anything is spawned.
-fn ensure_child_pairs(cmd: &Command) -> Result<(), SpawnFailure> {
+/// Refuses `cmd` if a field its caller wrote cannot be handed to a child, before anything is opened, searched
+/// or prepared: its environment calls and, on Unix, a NUL in any other field, by the
+/// caller's own name for it (an elevation tool's command line shifts the arguments). In order: the program, the
+/// arguments, the environment, `current_dir`, the program of `Auth::Askpass`.
+///
+/// Windows checks the other fields where it reads them.
+pub(crate) fn ensure_deliverable(cmd: &Command) -> Result<(), Error> {
+    #[cfg(unix)]
+    ensure_deliverable_argv(cmd)?;
     for op in cmd.env_ops() {
-        if let EnvOp::Set(key, value) = op {
-            crate::lookup::env::ensure_child_pair(key, value).not_started()?;
+        match op {
+            EnvOp::Set(key, value) => crate::lookup::env::ensure_child_pair(key, value)?,
+            EnvOp::Remove(key) => crate::lookup::env::ensure_no_nul_key(key)?,
+            EnvOp::Clear => {}
         }
+    }
+    #[cfg(unix)]
+    {
+        if let Some(dir) = cmd.get_current_dir() {
+            ensure_no_nul("current_dir()", dir.as_os_str())?;
+        }
+        if let crate::elevation::Auth::Askpass(program) = cmd.elevation_auth_with_secret() {
+            ensure_no_nul("the Auth::Askpass program", program.as_os_str())?;
+        }
+    }
+    Ok(())
+}
+
+/// [`ensure_deliverable`] for the program and the arguments. A `commandline()` that does not split has no
+/// words to check: [`invocation`] refuses it.
+#[cfg(unix)]
+fn ensure_deliverable_argv(cmd: &Command) -> Result<(), Error> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let words;
+    let argv: Vec<&OsStr> = match cmd.get_arguments() {
+        Arguments::Empty => Vec::new(),
+        Arguments::Argv(argv) => argv.iter().map(|arg| arg.as_os_str()).collect(),
+        Arguments::CommandLine(line) => {
+            words = crate::quote::posix::split(line.as_bytes()).unwrap_or_default();
+            words.iter().map(|word| OsStr::from_bytes(word)).collect()
+        }
+    };
+    let mut argv = argv.into_iter().enumerate();
+    // With no `executable()`, argv[0] is the program.
+    let program = match cmd.get_executable() {
+        Some(executable) => Some(executable.path().as_os_str()),
+        None => argv.next().map(|(_, argv0)| argv0),
+    };
+    if let Some(program) = program {
+        crate::lookup::refuse_nul(program)?;
+    }
+    for (index, arg) in argv {
+        ensure_no_nul(format_args!("argument {index}"), arg)?;
+    }
+    Ok(())
+}
+
+/// `InvalidInput` saying that `what` holds a NUL, if `value` does.
+#[cfg(unix)]
+fn ensure_no_nul(what: impl std::fmt::Display, value: &std::ffi::OsStr) -> Result<(), Error> {
+    if value.as_encoded_bytes().contains(&0) {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{what} contains an embedded NUL"),
+        )));
     }
     Ok(())
 }
@@ -79,9 +140,8 @@ fn spawn_over(
     kernel: crate::identity::SpawnKernel,
 ) -> Result<Child, SpawnFailure> {
     assert_spawn_lock_not_held();
-    // Once, before the routes split (elevated or not, then the backends): routes whose search reads
-    // no pair would otherwise skip the check.
-    ensure_child_pairs(cmd)?;
+    // Once, before the routes split (elevated or not, then the backends).
+    ensure_deliverable(cmd).not_started()?;
     let kill_on_drop = cmd.get_kill_on_drop();
     // One reading before the routes split; see `windows_raw::SpawnEnv`.
     #[cfg(windows)]
@@ -235,7 +295,7 @@ pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
 ) -> Result<(Child, hold::Hold), SpawnFailure> {
     assert_spawn_lock_not_held();
     debug_assert!(!cmd.get_elevate(), "a held spawn is never elevated");
-    ensure_child_pairs(cmd)?;
+    ensure_deliverable(cmd).not_started()?;
     let kill_on_drop = cmd.get_kill_on_drop();
     let elevation = cmd.elevation_report().cloned();
     spawn_reported(
@@ -350,7 +410,7 @@ fn spawn_reported<S: Start>(
             .find(&env, cmd.get_on_lookup_error())
             .not_started()?;
         if let Some(dir) = &exec.cwd {
-            enter_in_child(&mut steps, dir).not_started()?;
+            enter_in_child(&mut steps, dir);
         }
         exec
     };
@@ -453,7 +513,7 @@ fn spawn_reported<S: Start>(
             .map_err(crate::containment::cgroup::CheckFailure::into_error)
             .not_started()?;
         }
-        let program = program::Program::of(&exec, &env).not_started()?;
+        let program = program::Program::of(&exec, &env);
 
         let guard = spawn_lock();
         let on_failure = fork_spawn::OnFailure {
@@ -1027,7 +1087,7 @@ pub(crate) fn build_std_command(cmd: &Command, env: &windows_raw::SpawnEnv) -> R
 /// start-suspended child.
 #[cfg(target_os = "macos")]
 fn program_for(cmd: &Command, exec: &program::Exec, env: &crate::Env) -> Result<program::Program, Error> {
-    let program = program::Program::of(exec, env)?;
+    let program = program::Program::of(exec, env);
     if cmd.flags_request().suspended == Some(crate::Suspension::StartSuspended) {
         program.start_suspended()
     } else {
@@ -1052,16 +1112,8 @@ fn cwd_for<'a>(invocation: &Invocation, env: &'a windows_raw::SpawnEnv) -> Resul
 /// directory the child runs in, both relative to the cwd it inherited (see
 /// `crate::lookup::exact::anchor_posix`).
 #[cfg(unix)]
-fn enter_in_child(steps: &mut in_child::InChild, dir: &std::path::Path) -> Result<(), Error> {
-    use std::os::unix::ffi::OsStrExt;
-    let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
-        Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "current_dir() contains an embedded NUL",
-        ))
-    })?;
-    steps.enter(dir);
-    Ok(())
+fn enter_in_child(steps: &mut in_child::InChild, dir: &std::path::Path) {
+    steps.enter(program::cstring(dir.as_os_str()));
 }
 
 /// The program to load and the directory to run it in.
@@ -1164,8 +1216,7 @@ impl Invocation {
 
 /// What `cmd` runs. On Windows it rejects an interior NUL and then a `.bat`/`.cmd` (BatBadBut), so that a
 /// NUL is not reported as a batch file; the std backend's `lookup::windows::Name::new`, which comes after,
-/// would refuse the NUL too. On Unix `crate::lookup` refuses a NUL (`refuse_nul`): here for an `Exact`
-/// program, in [`Invocation::find`] for any other.
+/// would refuse the NUL too. On Unix a spawn has refused one before this ([`ensure_deliverable`]).
 pub(crate) fn invocation(cmd: &Command) -> Result<Invocation, Error> {
     let invocation = match cmd.get_arguments() {
         Arguments::Empty => return Err(Error::Io(std::io::Error::other("no program specified"))),
@@ -2353,6 +2404,10 @@ mod parent_std;
 #[cfg(test)]
 #[path = "spawn_tests.rs"]
 pub(crate) mod spawn_tests;
+
+#[cfg(all(test, unix))]
+#[path = "spawn/embedded_nul_tests.rs"]
+mod embedded_nul_tests;
 
 #[cfg(test)]
 #[path = "spawn/spawn_lock_tests.rs"]

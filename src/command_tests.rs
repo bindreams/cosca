@@ -1,7 +1,7 @@
 use crate::command::{Arguments, Command, ExecutableSpec};
 use crate::containment::Nesting;
 use crate::stdio::{Stdio, StdioKind};
-use crate::test_child::Console;
+use crate::test_child::{expect_io, Console};
 use crate::{ContainMode, Fd};
 use std::ffi::OsString;
 use std::path::Path;
@@ -112,10 +112,7 @@ fn explicit_pipe_out_on_fd3_attaches() {
 fn fd_rejects_negative_slot_with_invalid_input() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     let err = cmd.fd(-1, Stdio::null()).expect_err("a negative fd must be rejected");
-    match err {
-        crate::error::Error::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput),
-        other => panic!("expected Io(InvalidInput), got {other:?}"),
-    }
+    expect_io(&err, std::io::ErrorKind::InvalidInput, "fd -1");
     // The rejection must not have inserted anything into the map.
     assert_eq!(cmd.get_fds().next(), None);
 }
@@ -126,10 +123,7 @@ fn fd_rejects_negative_slot_with_invalid_input() {
 fn fd_rejects_i32_min_slot_with_invalid_input() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     let err = cmd.fd(i32::MIN, Stdio::null()).expect_err("i32::MIN must be rejected");
-    match err {
-        crate::error::Error::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput),
-        other => panic!("expected Io(InvalidInput), got {other:?}"),
-    }
+    expect_io(&err, std::io::ErrorKind::InvalidInput, "fd i32::MIN");
 }
 
 #[skuld::test]

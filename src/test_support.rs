@@ -141,7 +141,7 @@ pub(crate) fn program(cmd: &crate::Command, env: &crate::Env) -> crate::child::s
     let exec = invocation(cmd)
         .and_then(|invocation| invocation.find(env, cmd.get_on_lookup_error()))
         .expect("the program is found");
-    Program::of(&exec, env).expect("no NUL")
+    Program::of(&exec, env)
 }
 
 /// The exec of the file `path`, found as a spawn finds it, with `argv` and exactly the environment `env`.
