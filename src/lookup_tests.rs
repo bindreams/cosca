@@ -1,5 +1,6 @@
 use super::*;
 use crate::lookup::env::env_of;
+use crate::test_child::expect_io;
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -269,10 +270,9 @@ fn a_directory_named_like_the_program_is_not_returned() {
 /// `is_err()` alone passes vacuously — the file does not exist either — so it would not have
 /// caught the planted-sibling case at all. See `lookup`'s module doc for the kind rule.
 pub(crate) fn assert_refused_on_shape<T: std::fmt::Debug>(name: &str, got: Result<T, Error>) {
-    match got {
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => {}
-        other => panic!("{name:?} names no file and must be refused on shape, got {other:?}"),
-    }
+    let what = format!("{name:?} names no file and must be refused on shape");
+    let refused = got.expect_err(&what);
+    expect_io(&refused, std::io::ErrorKind::InvalidInput, &what);
 }
 
 /// `got` is the error of an entry the search could not examine: of the cause's kind, with `code` down

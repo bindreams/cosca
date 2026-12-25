@@ -1,13 +1,7 @@
 use super::*;
+use crate::test_child::expect_io;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-
-fn invalid_input_message(r: Result<Anchored, Error>) -> String {
-    match r {
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => e.to_string(),
-        other => panic!("expected Io(InvalidInput), got {other:?}"),
-    }
-}
 
 #[skuld::test]
 fn an_absolute_program_is_returned_unchanged() {
@@ -32,7 +26,8 @@ fn backslashes_and_drive_letters_are_ordinary_bytes() {
 #[skuld::test]
 fn a_name_that_names_no_file_is_refused() {
     for n in ["", ".", "..", "dir/", "a/.", "a/..", "/"] {
-        let msg = invalid_input_message(anchor_posix(OsStr::new(n), None));
+        let refused = anchor_posix(OsStr::new(n), None).expect_err(n);
+        let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, n).to_string();
         assert!(msg.contains("names no file"), "{n:?}: {msg}");
     }
 }
@@ -41,7 +36,8 @@ fn a_name_that_names_no_file_is_refused() {
 #[skuld::test]
 fn an_interior_nul_is_refused_and_named() {
     for n in ["to\0ol", "a\0b", "x\0/"] {
-        let msg = invalid_input_message(anchor_posix(OsStr::new(n), None));
+        let refused = anchor_posix(OsStr::new(n), None).expect_err(n);
+        let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, n).to_string();
         assert!(msg.contains("NUL"), "{n:?}: {msg}");
         assert!(!msg.contains('\0'), "the refusal must not carry a raw NUL: {msg:?}");
     }

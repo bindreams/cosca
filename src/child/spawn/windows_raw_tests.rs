@@ -7,8 +7,7 @@
 use super::*;
 use crate::command::Command;
 use crate::error::Error;
-use crate::lookup::env::env_of;
-use crate::test_child::Console;
+use crate::test_child::{expect_io, Console};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStringExt;
 
@@ -25,18 +24,7 @@ fn nul_between(prefix: &str, suffix: &str) -> OsString {
 
 /// The name was accepted and searched, and nothing matched: the spawn's miss.
 fn assert_not_found<T: std::fmt::Debug>(name: &str, got: Result<T, Error>) {
-    match got {
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-        other => panic!("{name:?} was searched and missed, so it must be NotFound, got {other:?}"),
-    }
-}
-
-/// The `Display` of an `Io(InvalidInput)` refusal; panics on anything else, naming what came back.
-fn invalid_input_message(via: &str, r: Result<(), Error>) -> String {
-    match r {
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => e.to_string(),
-        other => panic!("{via}: expected Io(InvalidInput), got {other:?}"),
-    }
+    expect_io(&got.expect_err(name), std::io::ErrorKind::NotFound, name);
 }
 
 /// Every way a caller can name a program, in one place: `reject_batch_program` reads
@@ -74,13 +62,12 @@ fn a_nul_before_a_batch_extension_is_diagnosed_as_a_nul_not_a_batch_refusal() {
     let token = nul_between(r"C:\tools\setup", ".bat");
     // Premise: the shared gate refuses this as a NUL as well, never as a batch file — so an
     // `Unsupported` reaching the caller could only be the batch rule misfiring.
-    invalid_input_message(
-        "the shared gate",
-        crate::child::spawn::reject_batch_path(std::path::Path::new(&token)),
-    );
+    let what = "the shared gate";
+    let refused = crate::child::spawn::reject_batch_path(std::path::Path::new(&token)).expect_err(what);
+    expect_io(&refused, std::io::ErrorKind::InvalidInput, what);
     for (via, c) in commands_with_token(&token) {
-        // An `Ok`, or any downstream error kind, panics in the helper.
-        let msg = invalid_input_message(via, reject_batch_program(&c));
+        let refused = reject_batch_program(&c).expect_err(via);
+        let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, via).to_string();
         assert!(
             !msg.contains('\0'),
             "{via}: the refusal must not carry a raw NUL into logs: {msg:?}"
@@ -107,7 +94,8 @@ fn a_clean_batch_token_is_still_refused_as_a_batch() {
 fn a_nul_in_the_program_token_is_not_blamed_on_the_environment() {
     let token = nul_between("setup.bat", "junk");
     for (via, c) in commands_with_token(&token) {
-        let msg = invalid_input_message(via, reject_batch_program(&c));
+        let refused = reject_batch_program(&c).expect_err(via);
+        let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, via).to_string();
         assert!(
             msg.contains("program path"),
             "{via}: must name the program path, got {msg}"
@@ -126,7 +114,8 @@ fn a_nul_in_the_program_token_is_not_blamed_on_the_environment() {
 fn a_nul_in_an_argument_is_blamed_on_its_index() {
     let mut c = crate::test_child::command(Console::Hidden);
     c.args([OsString::from("a"), nul_between("b", "c"), OsString::from("d")]);
-    let msg = invalid_input_message("argv", super::raw_program_and_line(&c).map(|_| ()));
+    let refused = super::raw_program_and_line(&c).map(drop).expect_err("argv");
+    let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, "argv").to_string();
     assert!(msg.contains("argument 1"), "must name the offending element, got {msg}");
 }
 
@@ -172,51 +161,108 @@ fn target_takes_an_executable_with_a_blank_command_line() {
     assert_eq!(got.file, exe);
 }
 
-/// The containment marker is an op after the user's, so it takes the name std gives it: after a
-/// user's `env_remove("__cosca_group_root")`, that spelling, as on the std path.
-#[skuld::test]
-fn the_containment_marker_is_named_as_std_names_it() {
-    let removed = "__cosca_group_root";
-    let mut std_cmd = std::process::Command::new("unused");
-    std_cmd.env_remove(removed).env(crate::containment::NESTED_ENV, "1");
-    let std_name: Vec<_> = std_cmd.get_envs().map(|(k, _)| k.to_os_string()).collect();
-    assert_eq!(std_name, [OsString::from(removed)], "std control");
-
-    let env = env_of([("A", "1")]);
-    let user_ops = [EnvOp::Remove(removed.into())];
-    let ops = child_ops(&user_ops, true);
-    let block = env_block::ChildEnv::capture(&env, &ops).into_block();
-    assert_eq!(String::from_utf16(&block).unwrap(), "A=1\0__cosca_group_root=1\0\0");
+/// `cmd`'s [`SpawnEnv`] where this process's block is `entries`.
+fn env_over(cmd: &Command, entries: &[&str]) -> SpawnEnv {
+    let block = entries
+        .iter()
+        .flat_map(|e| e.encode_utf16().chain([0]))
+        .chain([0])
+        .collect();
+    spawn_env_over(cmd, block, || Ok(PathBuf::from(EXACT_CWD))).unwrap()
 }
 
-/// A contained std command carries the reading's whole environment, so std does not merge this
-/// process's environment again at `CreateProcessW`. `get_envs` lists only what was set explicitly,
-/// so the snapshot's own entry shows only when the reading's capture is what was set. The
-/// `env_clear` has no stable getter; `tests/windows_env_block.rs` pins it through a child.
+/// The entries of the block a raw spawn hands its child.
+fn block_entries(env: &SpawnEnv) -> Vec<String> {
+    let block = String::from_utf16(&env.block).unwrap();
+    block
+        .strip_suffix("\0\0")
+        .unwrap()
+        .split('\0')
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A child whose environment nothing changes gets the block as it was read, an entry with no `=` included.
+///
+/// Mutant: the block is always built from the variables read.
 #[skuld::test]
-fn a_contained_std_command_carries_the_readings_environment() {
-    let block: Vec<u16> = "COSCA_ONLY_IN_READING=r\0GONE=g\0\0".encode_utf16().collect();
-    let reading = EnvReading {
-        env: Env::from_block(&block),
-        block,
-        marker_present: false,
-        is_root: true,
-        contained: true,
-        ops: vec![EnvOp::Set("A".into(), "1".into()), EnvOp::Remove("GONE".into())],
-    };
-    let mut std_cmd = std::process::Command::new("unused");
-    reading.apply_to_std(&mut std_cmd);
-    let envs: Vec<_> = std_cmd
-        .get_envs()
-        .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
-        .collect();
+fn an_unchanged_child_gets_the_block_as_it_was_read() {
+    let cmd = crate::test_child::command(Console::Hidden);
+    let entries = ["Path=a", "JUNK", "PATH=b", r"=C:=C:\x"];
+    assert_eq!(block_entries(&env_over(&cmd, &entries)), entries);
+}
+
+/// A contained root's child gets the marker, also through `env_clear`, and every other entry as it was; the
+/// `PATH` searched is the first, which the child reads.
+///
+/// Mutants: the marker goes before the calls; adding it merges a duplicated name.
+#[skuld::test]
+fn a_contained_roots_child_gets_the_marker_after_the_calls_and_every_entry() {
+    let entries = ["Path=a", "zz=1", "PATH=b"];
+    let mut cmd = crate::test_child::command(Console::Hidden);
+    cmd.contain();
+    let env = env_over(&cmd, &entries);
     assert_eq!(
-        envs,
+        block_entries(&env),
+        ["Path=a", "zz=1", "PATH=b", "__COSCA_GROUP_ROOT=1"]
+    );
+    assert_eq!(env.child.get("PATH"), Some(OsStr::new("a")));
+    cmd.env_clear().env("A", "1");
+    assert_eq!(
+        block_entries(&env_over(&cmd, &entries)),
+        ["A=1", "__COSCA_GROUP_ROOT=1"]
+    );
+}
+
+/// What std is handed. A contained child's command gets the whole reading. An uncontained one gets the
+/// command's calls and the `=X:` its directory was completed from: std merges them into a reading of its
+/// own, so any other variable of this one would mix the two. `get_envs` lists only what was set explicitly,
+/// a removal as a name with no value. The `env_clear` has no stable getter; `tests/windows_env_block.rs` pins
+/// it through a child.
+///
+/// Mutants: any variable of the reading is pinned; the `=Q:` the reading lacks is not removed; a `=Q:` that
+/// names no directory is removed.
+#[skuld::test]
+fn std_is_handed_the_calls_alone_or_a_contained_childs_whole_environment() {
+    let entries = [
+        "Path=p",
+        "COSCA_ONLY_IN_READING=r",
+        "GONE=g",
+        "COSCA_TWICE=a",
+        "cosca_twice=b",
+    ];
+    let handed = |configure: &dyn Fn(&mut Command)| {
+        let mut cmd = crate::test_child::command(Console::Hidden);
+        configure(&mut cmd);
+        let mut std_cmd = std::process::Command::new("unused");
+        env_over(&cmd, &entries).apply_to_std(cmd.env_ops(), &mut std_cmd);
+        let envs: Vec<_> = std_cmd
+            .get_envs()
+            .map(|(k, v)| match v {
+                Some(v) => format!("{}={}", k.to_str().unwrap(), v.to_str().unwrap()),
+                None => format!("-{}", k.to_str().unwrap()),
+            })
+            .collect();
+        envs
+    };
+    assert_eq!(handed(&|c| _ = c.env("A", "1").env_remove("GONE")), ["A=1", "-GONE"]);
+    assert_eq!(
+        handed(&|c| _ = c.contain()),
         [
-            (OsString::from("A"), Some(OsString::from("1"))),
-            (OsString::from("COSCA_ONLY_IN_READING"), Some(OsString::from("r"))),
+            "COSCA_ONLY_IN_READING=r",
+            "COSCA_TWICE=a",
+            "GONE=g",
+            "Path=p",
+            "__COSCA_GROUP_ROOT=1",
         ]
     );
+    // The reading has no `=Q:`, so one set since must not reach the child.
+    assert_eq!(handed(&|c| _ = c.current_dir("Q:sub")), ["-=Q:"]);
+    assert_eq!(
+        handed(&|c| _ = c.env("=Q:", "nowhere").current_dir("Q:sub")),
+        ["=Q:=nowhere"]
+    );
+    assert_eq!(handed(&|_| {}), [""; 0], "an unchanged child inherits from std");
 }
 
 // `target`: the Search/Exact distinction, at the one site that applies it ────────────
@@ -343,10 +389,8 @@ fn target_rejects_an_empty_exact_program() {
     // CreateProcessW treats the two alike is undocumented. Fail closed rather than find out.
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.raw_executable("").args(["tool"]);
-    match image(&cmd) {
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => {}
-        other => panic!("an empty exact program must be Io(InvalidInput), got {other:?}"),
-    }
+    let what = "an empty exact program";
+    expect_io(&image(&cmd).expect_err(what), std::io::ErrorKind::InvalidInput, what);
 }
 
 /// End to end, the batch gate's token check runs first, and it refuses a name that names no file
@@ -359,13 +403,9 @@ fn a_spawn_of_a_program_that_names_no_file_is_invalid_input() {
         let mut search = crate::test_child::command(Console::Hidden);
         search.executable(n).args(["tool"]);
         for (via, mut c) in [("raw_executable", exact), ("executable", search)] {
-            match c.spawn() {
-                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => {}
-                other => panic!(
-                    "{via}({n:?}) names no file and must be Io(InvalidInput), got {:?}",
-                    other.map(|_| "a child")
-                ),
-            }
+            let what = format!("{via}({n:?}), which names no file");
+            let refused = c.spawn().map(drop).expect_err(&what);
+            expect_io(&refused, std::io::ErrorKind::InvalidInput, &what);
         }
     }
 }
@@ -380,10 +420,8 @@ fn target_rejects_an_exact_program_that_names_no_file() {
     for n in [r"C:\t\dir\", r"C:\t\.", ".", "..", "C:", r"C:\t\...", r"C:\t\. "] {
         let mut cmd = crate::test_child::command(Console::Hidden);
         cmd.raw_executable(n).args(["tool"]);
-        match image(&cmd) {
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => {}
-            other => panic!("{n:?} names no file and must be Io(InvalidInput), got {other:?}"),
-        }
+        let what = format!("{n:?}, which names no file");
+        expect_io(&image(&cmd).expect_err(&what), std::io::ErrorKind::InvalidInput, &what);
     }
 }
 
@@ -719,6 +757,68 @@ fn fixture_a_drive_relative_current_dir_is_one_directory_on_every_route() {
             assert_eq!(&got, want, "{how}, {route}");
         }
     }
+}
+
+/// Without containment, an env call for another name, or a `current_dir` completed from an `=X:`, leaves
+/// the program an argv-only spawn finds: std searches a `PATH` it is handed before the system directories,
+/// so it is handed none the command does not name. The re-executed fixture's `PATH` begins with a directory
+/// whose `whoami.exe` is no program; the control shows that a spawn which names `PATH` finds that file.
+///
+/// Mutants: an uncontained command is handed the reading's `PATH`; an `env_clear` and the whole reading are
+/// handed to it.
+#[skuld::test]
+fn an_env_call_for_another_name_leaves_the_program_std_finds() {
+    let (dir, _, drive) = tool_in_a_directory();
+    std::fs::write(dir.path().join("whoami.exe"), b"").unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let mut path = dir.path().as_os_str().to_owned();
+    path.push(";");
+    path.push(std::env::var_os("PATH").expect("PATH"));
+    let fixture = crate::test_child::fixture_path!(fixture_an_env_call_for_another_name_leaves_the_program_std_finds);
+    let mut cmd = crate::test_child::fixture_command(fixture);
+    cmd.env(FIXTURE_PLANTED_MARKER, dir.path())
+        .env(FIXTURE_PLANTED_DRIVE, drive)
+        .env(format!("={drive}"), dir.path())
+        .env("PATH", path)
+        .current_dir(dir.path());
+    crate::test_child::run_fixture_command(fixture, cmd);
+}
+
+const FIXTURE_PLANTED_MARKER: &str = "COSCA_FIXTURE_STD_ROUTE_PLANTED";
+const FIXTURE_PLANTED_DRIVE: &str = "COSCA_FIXTURE_STD_ROUTE_PLANTED_DRIVE";
+
+/// The child half of [`an_env_call_for_another_name_leaves_the_program_std_finds`].
+#[skuld::test]
+fn fixture_an_env_call_for_another_name_leaves_the_program_std_finds() {
+    let Some(dir) = crate::test_child::expected_cwd(FIXTURE_PLANTED_MARKER) else {
+        return; // picked up by an ordinary suite run: deliberately inert
+    };
+    let drive = std::env::var(FIXTURE_PLANTED_DRIVE).unwrap();
+    // Whether the bare `whoami` ran to success, or why it did not spawn.
+    let whoami = |configure: &dyn Fn(&mut Command)| {
+        let mut cmd = crate::test_child::command(Console::Hidden);
+        cmd.args(["whoami"]);
+        configure(&mut cmd);
+        assert!(
+            !crate::child::spawn::routes_to_raw_backend(&cmd),
+            "precondition: the std route"
+        );
+        cmd.output()
+            .map(|out| out.status.success())
+            .map_err(|e| format!("{e:?}"))
+    };
+    assert_eq!(
+        whoami(&|c| _ = c.env("COSCA_UNRELATED", "1")),
+        Ok(true),
+        "an env call for another name"
+    );
+    assert_eq!(
+        whoami(&|c| _ = c.current_dir(format!("{drive}sub"))),
+        Ok(true),
+        "a drive-relative current_dir and no call"
+    );
+    let named = whoami(&|c| _ = c.env("PATH", &dir));
+    assert!(named.is_err(), "control: a named PATH goes first: {named:?}");
 }
 
 /// The uncontained std route, which std hands this process's environment as of `CreateProcessW`, is

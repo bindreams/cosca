@@ -64,7 +64,9 @@ fn fixture_group_stat_overmount() {
     let listed = members(&HostKernel, pid as i32).expect("a listed group");
 
     let identified = listed.members.iter().map(|member| member.id.pid());
-    let found: Vec<_> = identified.chain(listed.numbered.iter().map(|(pid, _)| *pid)).collect();
+    let found: Vec<_> = identified
+        .chain(listed.numbered.iter().map(|member| member.pid))
+        .collect();
     assert_eq!(found, [pid], "{listed:?}");
     assert!(listed.unreadable.is_empty(), "{listed:?}");
 }

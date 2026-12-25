@@ -3,16 +3,15 @@
 use std::ffi::OsStr;
 
 use super::*;
+use crate::test_child::expect_io;
 
 fn kind_of(name: &str) -> NameKind {
     classify(OsStr::new(name)).unwrap_or_else(|e| panic!("{name:?} is refused: {e:?}"))
 }
 
 fn assert_refused(name: &str) {
-    match classify(OsStr::new(name)) {
-        Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{name:?}: {e:?}"),
-        other => panic!("{name:?}: expected InvalidInput, got {other:?}"),
-    }
+    let refused = classify(OsStr::new(name)).expect_err(name);
+    expect_io(&refused, std::io::ErrorKind::InvalidInput, &format!("{name:?}"));
 }
 
 /// Mutants: a name with a separator is bare; a relative name is absolute.

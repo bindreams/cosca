@@ -5,7 +5,7 @@
 //! Cosca's exit or a signal after `A` is seen only by that check, after the clone: a step before the
 //! clone that fails meanwhile answers its own failure (117), not 123 or 124.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 
 use rustix::fs::OFlags;
@@ -25,9 +25,8 @@ use crate::elevation::shim::codes;
 use crate::elevation::shim::hooks::{Gate, Inject};
 use crate::elevation::shim::protocol::{Errno, Frame, NotExecuted, Refusal, ShimArgs};
 use crate::elevation::shim::step::{conclude, LoopState};
-use crate::lookup::env::path_of;
 use crate::os_process::linux::fork::{fails_with, fork_with_pidfd, ForkFn, NewChild};
-use crate::Command;
+use crate::{Command, Env};
 
 /// A pipe, both ends close-on-exec.
 fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
@@ -81,12 +80,12 @@ fn open_failure(path: &std::path::Path) -> OwnedFd {
 
 /// The environment the program's lookup reads: `PATH` alone, from `search_path` if cosca sent one,
 /// else from `environment`. Empty if neither has one.
-fn search_env(search_path: Option<&OsStr>, environment: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
-    let search = search_path.or_else(|| path_of(environment));
+fn search_env(search_path: Option<&OsStr>, environment: &Env) -> Env {
+    let mut search = Env::new();
+    if let Some(path) = search_path.or_else(|| environment.get("PATH")) {
+        search.set("PATH", path);
+    }
     search
-        .map(|path| (OsString::from("PATH"), path.to_owned()))
-        .into_iter()
-        .collect()
 }
 
 pub(super) fn start_and_supervise(shim: &mut Shim, args: &ShimArgs, owner: &OwnedFd) -> Result<i32, Exit> {
@@ -116,9 +115,8 @@ pub(super) fn start_and_supervise(shim: &mut Shim, args: &ShimArgs, owner: &Owne
     // is `execve`.
     // One read serves the lookup and the program. Left in, `role::HELPER_ENV` would make the program's
     // own `init_helpers` play the shim.
-    let environment: Vec<(OsString, OsString)> = std::env::vars_os()
-        .filter(|(name, _)| name != crate::role::HELPER_ENV)
-        .collect();
+    let mut environment = Env::from_process().expect("a Unix read of the environment does not fail");
+    environment.remove(crate::role::HELPER_ENV);
     let search = search_env(args.search_path.as_deref(), &environment);
     let mut cmd = Command::new();
     cmd.arg(&args.program).args(&args.args);
@@ -131,7 +129,7 @@ pub(super) fn start_and_supervise(shim: &mut Shim, args: &ShimArgs, owner: &Owne
             return Err(shim.not_executed(NotExecuted::ExecFailed(Errno(errno)), &why, &error));
         }
     };
-    let program = Program::of(&exec, environment).expect("argv carries no NUL: ShimArgs::parse checked");
+    let program = Program::of(&exec, &environment);
     let gate_path = shim.hooks.and_then(|h| h.child_gate());
     let prepared = Prepared::new(
         inherited,

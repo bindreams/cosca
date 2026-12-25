@@ -4,6 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::child::spawn::invocation;
+use crate::lookup::env::env_of;
 use crate::lookup::ErrorPolicy;
 use crate::test_child::Console;
 
@@ -38,7 +39,7 @@ fn a_located_name_is_the_program_as_written_and_is_not_looked_up() {
             cmd.current_dir(cwd);
         }
         let exec = invocation(&cmd)
-            .and_then(|invocation| invocation.find(&[], &ErrorPolicy::STOP))
+            .and_then(|invocation| invocation.find(&crate::Env::new(), &ErrorPolicy::STOP))
             .expect("a located name is not looked up");
         PathBuf::from(&exec.program)
     };
@@ -58,41 +59,11 @@ fn a_miss_is_enoent() {
     let bin = tempfile::tempdir().expect("tempdir");
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.args(["tool"]);
-    let env = [("PATH".into(), bin.path().into())];
+    let env = env_of([("PATH", bin.path())]);
     match invocation(&cmd).and_then(|invocation| invocation.find(&env, &ErrorPolicy::STOP)) {
         Err(crate::error::Error::Io(e)) => assert_eq!(e.raw_os_error(), Some(libc::ENOENT), "{e:?}"),
         Err(other) => panic!("expected a miss, got {other:?}"),
         Ok(exec) => panic!("expected a miss, found {:?}", exec.program),
-    }
-}
-
-/// A program that holds a NUL is refused by the lookup's reading of the name, whichever setter and form names
-/// it: `InvalidInput`, which says so without a raw NUL.
-///
-/// Mutant: the reading of the name refuses no NUL (a bare name is a miss, and one with a `/` is refused as
-/// any argument is, not naming the program).
-#[skuld::test]
-fn a_nul_in_the_program_is_refused_by_the_lookup() {
-    for name in ["x.bat\0junk", "./x\0.bat", "/bin/sh\0junk"] {
-        let mut argv = crate::test_child::command(Console::Hidden);
-        argv.args([name]);
-        let mut searched = crate::test_child::command(Console::Hidden);
-        searched.executable(name).args(["x"]);
-        let mut exact = crate::test_child::command(Console::Hidden);
-        exact.raw_executable(name).args(["x"]);
-        for (mut cmd, setter) in [(argv, "args"), (searched, "executable"), (exact, "raw_executable")] {
-            match cmd.spawn() {
-                Err(crate::error::Error::Io(e)) => {
-                    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{setter} {name:?}: {e:?}");
-                    assert_eq!(
-                        e.to_string(),
-                        "the program path contains an embedded NUL, so it names no file",
-                        "{setter} {name:?}"
-                    );
-                }
-                other => panic!("{setter} {name:?}: expected Io(InvalidInput), got {other:?}"),
-            }
-        }
     }
 }
 
@@ -176,7 +147,7 @@ fn the_errno_of_a_lookup_error_is_its_code_down_the_chain_or_einval() {
     let error_of = |program: &str, path: Option<OsString>| {
         let mut cmd = crate::Command::new();
         cmd.arg(program).current_dir(root.path());
-        let env: Vec<(OsString, OsString)> = path.map(|path| ("PATH".into(), path)).into_iter().collect();
+        let env = env_of(path.map(|path| ("PATH", path)));
         match invocation(&cmd).and_then(|invocation| invocation.find(&env, &ErrorPolicy::STOP)) {
             Ok(exec) => panic!("{program:?} was found: {:?}", exec.argv()),
             Err(error) => error,

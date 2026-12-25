@@ -604,7 +604,7 @@ fn spawn_unelevated_runs_a_plain_child() {
         SpawnPolicy::SYNC,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         #[cfg(unix)]
-        std::env::vars_os().collect(),
+        crate::Env::from_process().expect("read the environment"),
         #[cfg(windows)]
         &env,
     )
@@ -2425,4 +2425,16 @@ fn an_elevated_spawn_refuses_a_pair_no_child_can_be_given() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Dropping the call without a word would leave the child a variable its caller asked to remove.
+///
+/// Mutant: the check reads `EnvOp::Set` alone.
+#[skuld::test]
+fn an_env_remove_of_a_name_that_holds_a_nul_is_refused() {
+    let mut c = crate::test_child::command(crate::test_child::Console::Hidden);
+    c.args(["cosca-no-such-program"]).env_remove("COSCA\0NUL");
+    let error = c.spawn().map(drop).expect_err("a NUL in the name");
+    let io = crate::test_child::expect_io(&error, std::io::ErrorKind::InvalidInput, "a NUL in the name");
+    assert_eq!(io.to_string(), "the environment key contains a NUL");
 }

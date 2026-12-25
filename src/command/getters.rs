@@ -1,14 +1,14 @@
-//! What a [`Command`] is configured to do, read back: one `get_*` per setting, except the environment's
-//! (`env`, `envs`, `env_remove`, `env_clear`) and [`graceful_stop`](Command::graceful_stop), whose closure
-//! cannot be read back. A setting with more than one setter (`arg`/`args`/`commandline`,
-//! `executable`/`raw_executable`) is read as one enum.
+//! What a [`Command`] is configured to do, read back: one `get_*` per setting, except
+//! [`graceful_stop`](Command::graceful_stop), whose closure cannot be read back. A setting with more than one
+//! setter (`arg`/`args`/`commandline`, `executable`/`raw_executable`) is read as one enum.
 //!
 //! Each answers what the command holds now, as the setters recorded it, never what a spawn would make of
 //! it. A spawn takes the descriptors' targets (see [`get_fds`](Command::get_fds)) and leaves the rest.
 
+use std::ffi::OsStr;
 use std::path::Path;
 
-use super::{Arguments, Command, ExecutableSpec};
+use super::{Arguments, Command, EnvOp, ExecutableSpec};
 use crate::containment::Nesting;
 use crate::elevation::{Auth, AuthKind, Backend, EnvSanitizer};
 use crate::lookup::ErrorPolicy;
@@ -56,6 +56,29 @@ impl Command {
 
     fn fd_kind(&self, slot: Fd) -> Option<StdioKind> {
         self.fds.get(&slot).map(|target| target.kind())
+    }
+
+    /// Each variable [`env`](Self::env) or [`envs`](Self::envs) set, with its value, and each that
+    /// [`env_remove`](Self::env_remove) removed, with `None`, since the last [`env_clear`](Self::env_clear):
+    /// one item per variable set or removed, in call order, so the last of a name is the one that holds. What
+    /// the child inherits is not listed; [`get_env_clear`](Self::get_env_clear) says whether it is inherited at
+    /// all.
+    pub fn get_envs(&self) -> impl Iterator<Item = (&OsStr, Option<&OsStr>)> + '_ {
+        let since_clear = self
+            .env_ops
+            .iter()
+            .rposition(|op| matches!(op, EnvOp::Clear))
+            .map_or(0, |clear| clear + 1);
+        self.env_ops[since_clear..].iter().filter_map(|op| match op {
+            EnvOp::Set(name, value) => Some((name.as_os_str(), Some(value.as_os_str()))),
+            EnvOp::Remove(name) => Some((name.as_os_str(), None)),
+            EnvOp::Clear => None,
+        })
+    }
+
+    /// Whether [`env_clear`](Self::env_clear) was called: the child then inherits nothing.
+    pub fn get_env_clear(&self) -> bool {
+        self.env_ops.iter().any(|op| matches!(op, EnvOp::Clear))
     }
 
     /// The directory set with [`current_dir`](Self::current_dir), as written; `None` if it was not called.

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use super::*;
 use crate::lookup::env::env_of;
 use crate::lookup::NameKind;
+use crate::test_child::expect_io;
 
 fn plant(dir: &Path, name: &str, mode: u32) -> PathBuf {
     let path = dir.join(name);
@@ -30,13 +31,6 @@ pub(crate) fn looping_entry(root: &Path) -> PathBuf {
         "precondition: the entry cannot be examined"
     );
     entry
-}
-
-fn kind_of(result: Result<Option<Target>, Error>) -> std::io::ErrorKind {
-    match result {
-        Err(Error::Io(e)) => e.kind(),
-        other => panic!("expected an I/O error, got {other:?}"),
-    }
 }
 
 /// The first file that exists is the match, with or without the execute bit.
@@ -363,17 +357,13 @@ fn a_name_that_cannot_name_a_file_is_invalid_input() {
     let bin = tempfile::tempdir().unwrap();
     let path = path_of(&[bin.path()]);
     for name in ["to\0ol", "", ".", "..", "bin/"] {
-        assert_eq!(
-            kind_of(find_on(name, None, &path)),
-            std::io::ErrorKind::InvalidInput,
-            "{name:?}"
-        );
+        let refused = find_on(name, None, &path).expect_err(name);
+        expect_io(&refused, std::io::ErrorKind::InvalidInput, &format!("{name:?}"));
     }
     // With nothing to probe, only the check itself can refuse the NUL.
-    assert_eq!(
-        kind_of(find_on("to\0ol", None, OsStr::new(""))),
-        std::io::ErrorKind::InvalidInput
-    );
+    let what = "a NUL, with no PATH entry";
+    let refused = find_on("to\0ol", None, OsStr::new("")).expect_err(what);
+    expect_io(&refused, std::io::ErrorKind::InvalidInput, what);
 }
 
 /// A name that names no file is refused whatever the directory: a located one under a directory that
@@ -387,10 +377,11 @@ fn a_name_that_names_no_file_is_refused_before_the_directory_is_looked_at() {
     let missing = root.path().join("missing");
     for dir in [&missing, &file] {
         for name in ["sub/", "./", "sub/.", "sub/.."] {
-            assert_eq!(
-                kind_of(find_in(name, Some(dir), &[])),
+            let refused = find_in(name, Some(dir), &[]).expect_err(name);
+            expect_io(
+                &refused,
                 std::io::ErrorKind::InvalidInput,
-                "{name:?} under {dir:?}"
+                &format!("{name:?} under {dir:?}"),
             );
         }
     }
@@ -477,10 +468,8 @@ fn find_refuses_a_pair_a_child_cannot_be_given() {
     let tool = plant(bin.path(), "tool", 0o755);
     let bin = bin.path().as_os_str();
     for (key, value) in [("PATH=/x", "y"), ("", "y")] {
-        match find_in("tool", None, &[("PATH", bin), (key, OsStr::new(value))]) {
-            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{key:?}: {e}"),
-            other => panic!("{key:?}: expected Io(InvalidInput), got {other:?}"),
-        }
+        let refused = find_in("tool", None, &[("PATH", bin), (key, OsStr::new(value))]).expect_err(key);
+        expect_io(&refused, std::io::ErrorKind::InvalidInput, &format!("{key:?}"));
     }
     assert_eq!(
         find_in("tool", None, &[("PATH", bin), ("=C:", OsStr::new("/c"))]).unwrap(),

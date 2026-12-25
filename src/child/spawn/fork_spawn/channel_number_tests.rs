@@ -4,20 +4,12 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
 use crate::error::Error;
 use crate::os_process::fork::CloneKind;
+use crate::test_child::expect_io;
 use crate::test_own_process::{own_process, test_path, Completion};
 use crate::Stdio;
 
 /// A program that does not exist: the exec of one that no search looks for fails with `ENOENT`.
 pub(super) const MISSING: &str = "/nonexistent/cosca-fork-spawn-tests";
-
-#[track_caller]
-pub(super) fn assert_not_found<T>(spawned: Result<T, Error>, what: &str) {
-    match spawned {
-        Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{what}: {e:?}"),
-        Err(other) => panic!("{what}: expected the exec's ENOENT, got {other:?}"),
-        Ok(_) => panic!("{what}: the spawn of a program that does not exist succeeded"),
-    }
-}
 
 /// Fills every free descriptor number below the soft `RLIMIT_NOFILE` with a duplicate of fd 0, and
 /// returns them: the table is then full.
@@ -99,7 +91,9 @@ fn assert_a_failed_exec_is_reported<T>(done: &Completion, spawn: fn(&mut crate::
     for target in targets {
         cmd.fd(target, Stdio::null()).expect("map a child fd");
     }
-    assert_not_found(spawn(&mut cmd), "a child fd on every number the channel can take");
+    let what = "a child fd on every number the channel can take";
+    let failed = spawn(&mut cmd).map(drop).expect_err(what);
+    expect_io(&failed, std::io::ErrorKind::NotFound, what);
 }
 
 /// A child fd on the number the status channel took must not hide a failed exec.

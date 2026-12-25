@@ -1,13 +1,13 @@
 //! A Unix spawn makes its decisions about the environment from the one reading of it that it is handed.
 
-use std::ffi::OsString;
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use crate::child::spawn::policy::SpawnPolicy;
-use crate::containment::NESTED_ENV;
-use crate::Containment;
+use crate::containment::{Nesting, NESTED_ENV};
+use crate::lookup::env::env_of;
+use crate::{Containment, Env};
 
 const TOOL: &str = "cosca-env-once-tool";
 
@@ -24,7 +24,7 @@ fn write_tool(dir: &Path, printed: &str) {
 }
 
 /// Runs `cmd` over `inherited`, and returns its containment and output.
-fn run_tool(cmd: &mut crate::Command, inherited: Vec<(OsString, OsString)>) -> (Containment, String) {
+fn run_tool(cmd: &mut crate::Command, inherited: Env) -> (Containment, String) {
     cmd.stdout(crate::Stdio::pipe()).expect("set the stdout pipe");
     let kill_on_drop = cmd.get_kill_on_drop();
     let mut child = crate::child::spawn::spawn_reported(
@@ -78,10 +78,7 @@ fn every_decision_comes_from_the_environment_the_spawn_read() {
         "precondition: this process's PATH is not the one the spawn is handed"
     );
 
-    let inherited = vec![
-        (OsString::from("PATH"), dir.path().as_os_str().to_owned()),
-        (OsString::from(NESTED_ENV), OsString::from("1")),
-    ];
+    let inherited = env_of([("PATH", dir.path().as_os_str()), (NESTED_ENV, "1".as_ref())]);
     let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
     cmd.args([TOOL]).contain_with(crate::ContainMode::BestEffort);
     let (containment, out) = run_tool(&mut cmd, inherited);
@@ -98,21 +95,85 @@ fn every_decision_comes_from_the_environment_the_spawn_read() {
     );
 }
 
-/// A child whose environment nothing changes gets the reading as it is: every entry of a name it carries
-/// twice, in the reading's order.
+/// A child gets the reading with only the names its command gives changed, and every other entry in its
+/// place, those of a name carried twice included, so it reads the first. A set name is changed where it is
+/// first and its later entries go; a removed one goes whole.
 ///
-/// Mutants: the child gets one entry per name; the list is sorted.
+/// Mutants: a change merges every duplicated name, or sorts the list; a set keeps the later entries; a
+/// removal takes the first entry only.
 #[skuld::test]
-fn a_child_gets_every_entry_of_a_name_the_reading_carries_twice() {
-    let pair = |key: &str, value: &str| (OsString::from(key), OsString::from(value));
-    let inherited = vec![
-        pair("Z", "1"),
-        pair("COSCA_TWICE", "b"),
-        pair("A", "2"),
-        pair("COSCA_TWICE", "a"),
+fn a_child_gets_every_entry_its_command_does_not_name() {
+    let inherited = [("Z", "1"), ("COSCA_TWICE", "b"), ("A", "2"), ("COSCA_TWICE", "a")];
+    type Change = fn(&mut crate::Command);
+    let cases: [(&str, Change, &str); 6] = [
+        ("nothing", |_| {}, "Z=1\nCOSCA_TWICE=b\nA=2\nCOSCA_TWICE=a\n"),
+        (
+            "another name set",
+            |c| _ = c.env("A", "3"),
+            "Z=1\nCOSCA_TWICE=b\nA=3\nCOSCA_TWICE=a\n",
+        ),
+        (
+            "a new name",
+            |c| _ = c.env("B", "3"),
+            "B=3\nZ=1\nCOSCA_TWICE=b\nA=2\nCOSCA_TWICE=a\n",
+        ),
+        (
+            "the name set",
+            |c| _ = c.env("COSCA_TWICE", "c"),
+            "Z=1\nCOSCA_TWICE=c\nA=2\n",
+        ),
+        ("the name removed", |c| _ = c.env_remove("COSCA_TWICE"), "Z=1\nA=2\n"),
+        (
+            "the marker added",
+            |c| _ = c.contain_with(crate::ContainMode::Session),
+            "Z=1\nCOSCA_TWICE=b\nA=2\nCOSCA_TWICE=a\n__COSCA_GROUP_ROOT=1\n",
+        ),
     ];
-    let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
-    cmd.args(["/usr/bin/env"]);
-    let (_, out) = run_tool(&mut cmd, inherited);
-    assert_eq!(out, "Z=1\nCOSCA_TWICE=b\nA=2\nCOSCA_TWICE=a\n");
+    for (what, change, want) in cases {
+        let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
+        cmd.args(["/usr/bin/env"]);
+        change(&mut cmd);
+        let (_, out) = run_tool(&mut cmd, env_of(inherited));
+        assert_eq!(out, want, "{what}");
+    }
+}
+
+/// The calls apply in the order they were made, then the marker: `env_clear` drops what was inherited and
+/// set before it, and a contained root's marker survives it. An opaque root's child loses an inherited one.
+///
+/// Mutants: the marker is set before the calls; `Clear` is ignored; an opaque root keeps the marker.
+#[skuld::test]
+fn the_calls_apply_in_order_and_then_the_marker() {
+    let session = |nesting| {
+        let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
+        cmd.contain_with(crate::ContainMode::Session).nesting(nesting);
+        cmd
+    };
+    let entries = |cmd: &crate::Command, inherited: Env| {
+        let (env, marker_present) = super::child_env_of(cmd, inherited);
+        let env: Vec<_> = env
+            .raw()
+            .iter()
+            .map(|(k, v)| format!("{k:?}={v:?}").replace('"', ""))
+            .collect();
+        (env.join(" "), marker_present)
+    };
+    let mut cleared = session(Nesting::Mark);
+    cleared
+        .env("B", "1")
+        .env_clear()
+        .env("Z", "2")
+        .env("A", "3")
+        .env_remove("Z");
+    assert_eq!(
+        entries(&cleared, env_of([("I", "1")])),
+        ("A=3 __COSCA_GROUP_ROOT=1".to_owned(), false)
+    );
+    assert_eq!(
+        entries(
+            &session(Nesting::Opaque),
+            env_of([("Z", "1"), (NESTED_ENV, "1"), ("A", "2")])
+        ),
+        ("Z=1 A=2".to_owned(), true)
+    );
 }

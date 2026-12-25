@@ -1,66 +1,43 @@
-//! The environment a unix child gets, built in the parent from the one reading of this process's
-//! environment the spawn makes (`vars_os`), changed by the command's ops. The program lookup
-//! ([`super::program`]) and the child share it, so the `PATH` that is searched is the `PATH` the child has.
-//!
-//! The reading drops an `environ` entry with no `=` after its first byte, so no Unix child gets one.
+//! What a spawn does to the environment its child inherits. The [`Env`] is the spawn's one reading of this
+//! process's. On Unix and the raw Windows route the program lookup searches the result, so the `PATH` that
+//! is searched is the `PATH` the child has.
 
-use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use crate::command::EnvOp;
+#[cfg(unix)]
+use crate::{command::Command, containment::MarkerOp};
+use crate::{containment::NESTED_ENV, Env};
 
-use crate::command::{Command, EnvOp};
-use crate::containment::MarkerOp;
-
-/// The environment `cmd`'s child gets: `inherited` (this process's, as the spawn read it) with `cmd`'s ops
-/// applied, then the spawn's change to the nesting marker (see [`child_env_over`] for the form), and
-/// whether `inherited` carries the marker (this process is inside a contained root's tree), for
-/// [`prepare`](crate::containment::prepare). The change is decided here so that the program is searched
-/// for over the `PATH` the child has.
-pub(super) fn child_env_of(cmd: &Command, inherited: Vec<(OsString, OsString)>) -> (Vec<(OsString, OsString)>, bool) {
-    let marker_present = inherited.iter().any(|(key, _)| key == crate::containment::NESTED_ENV);
-    let marker = crate::containment::child_marker_op(&cmd.contain_request(), marker_present);
-    (
-        child_env_over(inherited.into_iter(), cmd.env_ops(), marker),
-        marker_present,
-    )
-}
-
-/// `inherited` with `ops` applied in order, then `marker`.
-///
-/// When nothing changes it, this is `inherited` as it is, in its order with duplicates kept. When anything
-/// changes it (an op, or a `marker` other than `Keep`), it is in name order with one entry per name, the
-/// last.
-pub(super) fn child_env_over(
-    inherited: impl Iterator<Item = (OsString, OsString)>,
-    ops: &[EnvOp],
-    marker: MarkerOp,
-) -> Vec<(OsString, OsString)> {
-    if ops.is_empty() && marker == MarkerOp::Keep {
-        return inherited.collect();
-    }
-    let mut env: BTreeMap<OsString, OsString> = inherited.collect();
+/// Apply a command's environment calls to `env`, in the order they were made.
+pub(crate) fn apply(env: &mut Env, ops: &[EnvOp]) {
     for op in ops {
         match op {
-            EnvOp::Set(key, value) => {
-                env.insert(key.clone(), value.clone());
-            }
-            EnvOp::Remove(key) => {
-                env.remove(key);
-            }
-            EnvOp::Clear => env.clear(),
+            EnvOp::Set(name, value) => env.set(name, value),
+            EnvOp::Remove(name) => env.remove(name),
+            EnvOp::Clear => *env = Env::new(),
         }
     }
-    match marker {
-        MarkerOp::Keep => {}
-        MarkerOp::Set => {
-            env.insert(OsString::from(crate::containment::NESTED_ENV), OsString::from("1"));
-        }
-        MarkerOp::Remove => {
-            env.remove(OsStr::new(crate::containment::NESTED_ENV));
-        }
-    }
-    env.into_iter().collect()
 }
 
-#[cfg(test)]
+/// Give a child the nesting marker. After [`apply`], so that it survives an `env_clear`.
+pub(super) fn mark(env: &mut Env) {
+    env.set(NESTED_ENV, "1");
+}
+
+/// The environment `cmd`'s child gets: `env` (this process's, as the spawn read it) with `cmd`'s calls
+/// applied, then the spawn's change to the nesting marker, and whether `env` carried the marker (this
+/// process is inside a contained root's tree), for [`prepare`](crate::containment::prepare).
+#[cfg(unix)]
+pub(super) fn child_env_of(cmd: &Command, mut env: Env) -> (Env, bool) {
+    let marker_present = env.get(NESTED_ENV).is_some();
+    apply(&mut env, cmd.env_ops());
+    match crate::containment::child_marker_op(&cmd.contain_request(), marker_present) {
+        MarkerOp::Keep => {}
+        MarkerOp::Set => mark(&mut env),
+        MarkerOp::Remove => env.remove(NESTED_ENV),
+    }
+    (env, marker_present)
+}
+
+#[cfg(all(test, unix))]
 #[path = "child_env_tests.rs"]
 mod child_env_tests;

@@ -8,6 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::error::Error;
+use crate::test_child::expect_io;
 
 /// A script in `dir` called `name`, with `body` and `mode`.
 fn script(dir: &Path, name: &str, body: &str, mode: u32) -> PathBuf {
@@ -34,13 +35,6 @@ fn spawn_error(mut cmd: crate::Command, what: &str) -> Error {
     }
 }
 
-fn assert_kind(error: &Error, kind: std::io::ErrorKind, what: &str) {
-    match error {
-        Error::Io(e) => assert_eq!(e.kind(), kind, "{what}: {e:?}"),
-        other => panic!("{what}: expected {kind:?}, got {other:?}"),
-    }
-}
-
 /// The child's own `PATH` is searched: not this process's.
 ///
 /// Mutant: the search reads this process's `PATH`.
@@ -63,7 +57,7 @@ fn an_empty_or_relative_path_element_is_not_searched() {
     for path in ["", ".", ":", "./", ":."] {
         let mut cmd = command();
         cmd.args(["tool"]).env("PATH", path).current_dir(dir.path());
-        assert_kind(
+        expect_io(
             &spawn_error(cmd, path),
             std::io::ErrorKind::NotFound,
             &format!("PATH {path:?}"),
@@ -78,11 +72,11 @@ fn an_empty_or_relative_path_element_is_not_searched() {
 fn a_child_with_no_path_searches_nothing() {
     let mut cmd = command();
     cmd.args(["sh", "-c", "exit 3"]).env_clear();
-    assert_kind(&spawn_error(cmd, "env_clear"), std::io::ErrorKind::NotFound, "no PATH");
+    expect_io(&spawn_error(cmd, "env_clear"), std::io::ErrorKind::NotFound, "no PATH");
 
     let mut removed = command();
     removed.args(["sh", "-c", "exit 3"]).env_remove("PATH");
-    assert_kind(
+    expect_io(
         &spawn_error(removed, "env_remove"),
         std::io::ErrorKind::NotFound,
         "PATH removed",
@@ -102,7 +96,7 @@ fn a_match_without_the_execute_bit_is_permission_denied_and_no_later_entry_runs(
     let path = std::env::join_paths([first.path(), second.path()]).expect("join");
     let mut cmd = command();
     cmd.args(["tool"]).env("PATH", path);
-    assert_kind(
+    expect_io(
         &spawn_error(cmd, "the first match"),
         std::io::ErrorKind::PermissionDenied,
         "a file without the execute bit",
@@ -143,7 +137,7 @@ fn a_located_name_is_read_against_the_childs_directory() {
         .args(["elsewhere/tool"])
         .env("PATH", on_path.path())
         .current_dir(dir.path());
-    assert_kind(
+    expect_io(
         &spawn_error(missing, "missing"),
         std::io::ErrorKind::NotFound,
         "a located miss",
@@ -233,7 +227,7 @@ fn a_miss_fails_the_spawn_before_the_stdio_is_set_up() {
         cmd.stderr(Stdio::merge(Fd::STDOUT)).expect("stderr");
         cmd
     };
-    assert_kind(
+    expect_io(
         &spawn_error(setup("cosca-lookup-no-such-program"), "a name on no PATH"),
         std::io::ErrorKind::NotFound,
         "a miss",
@@ -270,12 +264,10 @@ const TWICE_MARKER: &str = "COSCA_TESTCFG_LOOKUP_PATH_TWICE";
 const TWICE_CASE_ENV: &str = "COSCA_TESTCFG_LOOKUP_PATH_TWICE_CASE";
 
 /// The program found is the one in the `PATH` the child gets, when the inherited environment carries
-/// `PATH` twice: a child whose environment nothing changes gets both and reads the first, and a
-/// contained root's, which carries the nesting marker, gets the sorted map, whose one `PATH` is the
-/// last. Each case runs in a fresh re-exec: the environment is process-wide.
+/// `PATH` twice: the child gets both and reads the first, also a contained root's, which is given the
+/// nesting marker. Each case runs in a fresh re-exec: the environment is process-wide.
 ///
-/// Mutants: the program is searched over the environment as an unmarked spawn would have it; a child
-/// gets one entry of a name.
+/// Mutants: a change to the environment keeps the last `PATH`; a child gets one entry of a name.
 #[skuld::test]
 fn the_program_found_is_in_the_path_the_child_gets() {
     if !crate::test_child::is_marked_fixture_reexec(TWICE_MARKER) {
@@ -298,33 +290,31 @@ fn the_program_found_is_in_the_path_the_child_gets() {
     let case = std::env::var(TWICE_CASE_ENV).expect("case");
     let mut cmd = command();
     cmd.args(["tool"]);
-    let want = match case.as_str() {
-        "plain" => 5,
+    let mut env = command();
+    env.args(["/usr/bin/env"]);
+    match case.as_str() {
+        "plain" => {}
         "contained" => {
             cmd.contain_with(crate::ContainMode::Session);
-            7
+            env.contain_with(crate::ContainMode::Session);
         }
         other => panic!("no case {other:?}"),
-    };
-    assert_eq!(exit_code(cmd), Some(want), "{case}");
-
-    if case == "plain" {
-        let mut env = command();
-        env.args(["/usr/bin/env"]);
-        let out = env.output().expect("run env");
-        assert_eq!(out.status.code(), Some(0), "{out:?}");
-        let paths: Vec<&[u8]> = out
-            .stdout
-            .split(|&b| b == b'\n')
-            .filter(|line| line.starts_with(b"PATH="))
-            .collect();
-        let entry = |dir: &Path| [b"PATH=", dir.as_os_str().as_bytes()].concat();
-        assert_eq!(
-            paths,
-            [entry(first.path()), entry(last.path())],
-            "the child's own entries"
-        );
     }
+    assert_eq!(exit_code(cmd), Some(5), "{case}");
+
+    let out = env.output().expect("run env");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let paths: Vec<&[u8]> = out
+        .stdout
+        .split(|&b| b == b'\n')
+        .filter(|line| line.starts_with(b"PATH="))
+        .collect();
+    let entry = |dir: &Path| [b"PATH=", dir.as_os_str().as_bytes()].concat();
+    assert_eq!(
+        paths,
+        [entry(first.path()), entry(last.path())],
+        "{case}: the child's own entries"
+    );
 }
 
 /// Replaces this process's environment with its own, but `PATH` twice: `first`, then `last`. A
@@ -435,7 +425,7 @@ fn a_file_removed_after_the_search_fails_the_spawn_with_enoent() {
     let mut cmd = command();
     cmd.args(["tool"])
         .env("PATH", [first.as_os_str(), second.as_os_str()].join(OsStr::new(":")));
-    let (env, _) = child_env::child_env_of(&cmd, std::env::vars_os().collect());
+    let (env, _) = child_env::child_env_of(&cmd, crate::Env::from_process().expect("read the environment"));
     let exec = super::super::invocation(&cmd)
         .expect("an invocation")
         .find(&env, cmd.get_on_lookup_error())
@@ -445,7 +435,7 @@ fn a_file_removed_after_the_search_fails_the_spawn_with_enoent() {
         found,
         "precondition: the search found the first file"
     );
-    let program = Program::of(&exec, env).expect("no NUL");
+    let program = Program::of(&exec, &env);
     std::fs::remove_file(&found).expect("remove the file the search found");
     let started = start_uncontained(&program, InChild::default());
     let failure = match started {

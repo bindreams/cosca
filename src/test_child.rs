@@ -88,6 +88,22 @@ mod kevent_eintr;
 
 pub(crate) use crate::test_spawn::console_flags::Console;
 
+// Assertions =====
+
+/// The `io::Error` of `error`. Panics, naming `what` and what came back, unless `error` is `Error::Io` of
+/// `kind`.
+#[track_caller]
+pub(crate) fn expect_io<'a>(
+    error: &'a crate::error::Error,
+    kind: std::io::ErrorKind,
+    what: &str,
+) -> &'a std::io::Error {
+    match error {
+        crate::error::Error::Io(e) if e.kind() == kind => e,
+        other => panic!("{what}: expected Io({kind:?}), got {other:?}"),
+    }
+}
+
 // The Command factory =====
 
 /// The one place a test builds a [`crate::Command`]. On Windows a [`Console::Hidden`] command asks

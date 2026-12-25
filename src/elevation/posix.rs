@@ -658,16 +658,11 @@ impl SanitizedEnv {
 }
 
 /// The caller's `.env()` through the request's sanitizer. A kept name that is not
-/// `[A-Za-z_][A-Za-z0-9_]*` is `Unsupported` for every caller. `Remove`/`Clear` are refused before
-/// this runs, so only `Set` is read.
+/// `[A-Za-z_][A-Za-z0-9_]*` is `Unsupported` for every caller.
 fn sanitized_env(cmd: &Command) -> Result<SanitizedEnv, Error> {
-    let mut map: std::collections::BTreeMap<OsString, OsString> = std::collections::BTreeMap::new();
-    for op in cmd.env_ops() {
-        if let EnvOp::Set(k, v) = op {
-            map.insert(k.clone(), v.clone());
-        }
-    }
-    let (kept, stripped) = cmd.get_sanitize_env().apply(map.into_iter().collect());
+    let mut env = crate::Env::new();
+    crate::child::spawn::child_env::apply(&mut env, cmd.env_ops());
+    let (kept, stripped) = cmd.get_sanitize_env().apply(env.raw().to_vec());
     if let Some((k, _)) = kept.iter().find(|(k, _)| !valid_env_name(k)) {
         return Err(unsupported_env_name(k));
     }

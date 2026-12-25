@@ -132,8 +132,8 @@ fn confirm(kernel: &dyn Kernel, id: ProcessId) -> Result<ConfirmOutcome, Error> 
 }
 
 /// `pid`'s unique id for an open. `Ok(None)`: it is gone. A failed read is `Unassessable`, with the
-/// failure as its source; the caller names what its refusal leaves undone (`consequence`), since what
-/// was already sent differs by caller. It logs nothing.
+/// failure as its source; the caller names what that leaves undone (`consequence`): an open opens
+/// nothing, and an armed watch observes no exit. It logs nothing.
 pub(crate) fn read_for_open(kernel: &dyn Kernel, pid: u32, consequence: &str) -> Result<Option<UniqInfo>, Error> {
     kernel.unique_info(pid).read().map_err(|failure| Error::Unassessable {
         detail: format!("pid {pid} identity could not be read; {consequence}"),

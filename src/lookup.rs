@@ -226,7 +226,7 @@ pub fn find(program: &OsStr, base: Option<&Path>, env: &Env, policy: &ErrorPolic
 }
 
 /// Refuse a program that holds a NUL, which no path can.
-fn refuse_nul(program: &OsStr) -> Result<(), Error> {
+pub(crate) fn refuse_nul(program: &OsStr) -> Result<(), Error> {
     if program.as_encoded_bytes().contains(&0) {
         return Err(invalid_input(
             "the program path contains an embedded NUL, so it names no file".into(),

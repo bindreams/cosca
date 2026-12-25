@@ -79,7 +79,7 @@ fn is_elevated_agrees_with_integrity_level() {
 use crate::command::Command;
 use crate::error::Error;
 use crate::stdio::Stdio;
-use crate::test_child::Console;
+use crate::test_child::{expect_io, Console};
 
 fn is_unsupported<T>(r: Result<T, Error>) -> bool {
     matches!(r, Err(Error::Unsupported { .. }))
@@ -324,17 +324,9 @@ fn an_empty_current_dir_is_refused_on_the_elevated_route() {
     for elevated in [false, true] {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args([r"C:\Windows\System32\whoami.exe"]).current_dir("").elevate();
-        match plan(&c, &win_host(elevated)) {
-            Err(Error::Io(e)) => assert_eq!(
-                e.kind(),
-                std::io::ErrorKind::InvalidFilename,
-                "elevated={elevated}: {e}"
-            ),
-            other => panic!(
-                "elevated={elevated}: expected Io(InvalidFilename), got {:?}",
-                other.map(|_| "Ok")
-            ),
-        }
+        let what = format!("elevated={elevated}");
+        let refused = plan(&c, &win_host(elevated)).map(drop).expect_err(&what);
+        expect_io(&refused, std::io::ErrorKind::InvalidFilename, &what);
     }
 }
 
@@ -347,13 +339,9 @@ fn a_percent_in_current_dir_is_refused() {
         c.args([r"C:\Windows\System32\whoami.exe"])
             .current_dir(r"C:\work\%TEMP%")
             .elevate();
-        match plan(&c, &win_host(elevated)) {
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => {}
-            other => panic!(
-                "elevated={elevated}: expected Io(InvalidInput), got {:?}",
-                other.map(|_| "Ok")
-            ),
-        }
+        let what = format!("elevated={elevated}");
+        let refused = plan(&c, &win_host(elevated)).map(drop).expect_err(&what);
+        expect_io(&refused, std::io::ErrorKind::InvalidInput, &what);
     }
 }
 
@@ -394,10 +382,9 @@ fn a_percent_in_the_completed_current_dir_is_refused() {
 
 /// The message of a `plan_runas` refusal with `InvalidInput`; panics on anything else.
 fn percent_refusal(got: Result<super::RunasStep, Error>, written: &str) -> String {
-    match got {
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => e.to_string(),
-        other => panic!("{written:?}: expected Io(InvalidInput), got {:?}", other.map(|_| "Ok")),
-    }
+    let what = format!("{written:?}");
+    let refused = got.map(drop).expect_err(&what);
+    expect_io(&refused, std::io::ErrorKind::InvalidInput, &what).to_string()
 }
 
 /// The affirmative leg with a `current_dir()`: `lpDirectory` carries it, wide and NUL-terminated.
@@ -1185,17 +1172,12 @@ fn every_poisoned_subset_of_the_shared_fields_gets_one_refusal_on_the_elevated_a
             raw.current_dir(&poisoned_dir);
         }
 
-        let elevated = match plan(&elevated, &win_host(false)) {
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => e.to_string(),
-            other => panic!(
-                "{label}: elevated: expected the NUL refusal, got {:?}",
-                other.map(|_| "Ok")
-            ),
-        };
-        let raw = match crate::child::spawn::failure::expect_not_started(raw.spawn().expect_err(&label)) {
-            Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput => e.to_string(),
-            other => panic!("{label}: raw: expected the NUL refusal, got {other:?}"),
-        };
+        let refused = plan(&elevated, &win_host(false)).map(drop).expect_err(&label);
+        let what = format!("{label}: elevated: the NUL refusal");
+        let elevated = expect_io(&refused, std::io::ErrorKind::InvalidInput, &what).to_string();
+        let refused = crate::child::spawn::failure::expect_not_started(raw.spawn().expect_err(&label));
+        let what = format!("{label}: raw: the NUL refusal");
+        let raw = expect_io(&refused, std::io::ErrorKind::InvalidInput, &what).to_string();
         assert_eq!(elevated, raw, "{label}: the backends name different fields");
     }
 }

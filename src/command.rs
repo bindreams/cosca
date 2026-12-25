@@ -21,11 +21,28 @@ mod getters;
 ///
 /// # The child's environment
 ///
-/// A Unix child gets this process's environment, read once by the spawn, with the [`env`](Command::env)
-/// calls applied in order. An `environ` entry with no `=` after its first byte is not passed on. When
-/// nothing changes the environment, the child gets every entry in this process's order, those of a name
-/// carried twice included. When an `env` call or the [nesting](Command::nesting) marker changes it, the
-/// child gets it in name order, and only the last entry of such a name.
+/// A child gets this process's environment, read by the spawn, with the [`env`](Command::env) calls
+/// applied in order and then the [nesting](Command::nesting) marker, by the rules of [`Env`](crate::Env).
+/// Each changes only the name it gives: every other entry stays in its place, those of a name carried twice
+/// included, and a child that asks for such a name is given the first. An entry with no `=` after its first
+/// character is not passed on: on Unix never, on Windows when the environment is changed.
+///
+/// On Windows std starts a command that has no [`executable`](Command::executable),
+/// [`raw_executable`](Command::raw_executable), [`close_fds`](Command::close_fds) or fd >= 3. std shapes
+/// that child's environment:
+///
+/// - Not [contained](Command::contain), with no env call and no drive-relative
+///   [`current_dir`](Command::current_dir) on another drive: this process's block as it is, duplicates
+///   included.
+/// - Any other child that is not contained: sorted, one entry per name. Of a name this process holds twice
+///   and no call names, the last.
+/// - Contained: always sorted, one entry per name. Of such a name, the first.
+///
+/// To choose, set the name with `env`, or use `executable`: its child gets every entry and reads the first.
+///
+/// A name removed and set again is spelled as the later call spells it. A child std starts that is not
+/// contained, with no `env_clear` before, keeps the inherited spelling instead. For a name this process
+/// does not hold, it keeps the spelling of the first call that named it.
 ///
 /// # Programs started without cosca
 ///
@@ -239,8 +256,11 @@ impl Command {
     /// **A spawn that is not launched through UAC and reaches no trigger — no
     /// `executable`/`raw_executable`, no `close_fds`, no `fd` mapping a descriptor >= 3 — stays on the
     /// DEFAULT Windows backend, `std::process::Command`, and none of this applies.** `Command::new().arg("helper").spawn()` alone does not route through the
-    /// raw backend, so it is resolved by `std::process::Command` itself, which — unlike the rule
-    /// above — DOES search the app directory.
+    /// raw backend, so it is resolved by `std::process::Command` itself, which, unlike the rule above,
+    /// searches the app directory, the system directories, then this process's `PATH`. The child's own `PATH`
+    /// comes before all of them when an env call names `PATH`, after `env_clear`, and when the command is
+    /// contained. So a contained and an uncontained spawn of one bare name can run different programs; with
+    /// `executable` both run the same one.
     ///
     /// A relative or empty `PATH` element is skipped, as is, with a `warn` in the log, one whose spelling
     /// holds no program: see [`lookup`](crate::lookup).
@@ -568,6 +588,9 @@ impl Command {
         self
     }
 
+    /// Remove the variable `k` from the child's environment.
+    ///
+    /// A spawn refuses a `k` that holds a NUL with [`std::io::ErrorKind::InvalidInput`], before any child exists.
     pub fn env_remove(&mut self, k: impl Into<OsString>) -> &mut Command {
         self.env_ops.push(EnvOp::Remove(k.into()));
         self
@@ -635,12 +658,11 @@ impl Command {
     /// done in the parent, once per spawn. A child started unelevated, or by a caller already
     /// elevated, gets the `=E:` it was completed from; one started through the consent prompt gets
     /// a fresh environment, and only the completed directory carries over. A drive-relative one on
-    /// another drive therefore gives an unelevated child started without
-    /// [`executable`](Self::executable), [`raw_executable`](Self::raw_executable) or an fd >= 3 an
-    /// environment block rebuilt by std (sorted, one entry per name) instead of this process's
-    /// block as it is. The `=E:` rule is [`executable`](Self::executable)'s:
-    /// it stands in for Win32's own test, which opens the value as a directory, so some
-    /// hand-written values come out differently.
+    /// another drive therefore gives an unelevated child started by std an environment block
+    /// built by std instead of this process's block as it is ([The child's
+    /// environment](Self#the-childs-environment)). The `=E:` rule is
+    /// [`executable`](Self::executable)'s: it stands in for Win32's own test, which opens the
+    /// value as a directory, so some hand-written values come out differently.
     ///
     /// On Windows an empty value is refused at spawn as [`std::io::ErrorKind::InvalidFilename`], on
     /// every route.

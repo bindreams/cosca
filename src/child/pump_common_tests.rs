@@ -7,7 +7,7 @@ use super::{merge, Collected, Finished, Pump};
 use crate::error::Error;
 use crate::pipe::{PipeReader, PipeWriter};
 use crate::stdio::Fd;
-use crate::test_child::Console;
+use crate::test_child::{expect_io, Console};
 use crate::test_pattern::pattern_bytes;
 use crate::Stdio;
 
@@ -120,10 +120,7 @@ fn input_without_a_piped_stdin_is_invalid_input() {
     c.stdout(Stdio::pipe()).expect("stdout");
     let mut child = c.spawn().expect("spawn");
     let error = child.communicate(Some(b"x")).expect_err("input has nowhere to go");
-    assert!(
-        matches!(&error, crate::error::Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput),
-        "{error:?}"
-    );
+    expect_io(&error, io::ErrorKind::InvalidInput, "input has nowhere to go");
     let out = child.communicate(None).expect("the pipes were not taken");
     assert_eq!(out.stdout, if cfg!(windows) { &b"out\r\n"[..] } else { &b"out\n"[..] });
 }
@@ -414,28 +411,24 @@ fn an_io_first_failure_is_the_answer_at_every_count_and_each_later_one_is_a_warn
 
     let mark = crate::log_capture::mark();
     let answer = merge(Ok(exit_zero()), Some(failed(BrokenPipe)), all()).expect_err("everything failed");
-    assert_eq!(io_kind(&answer), BrokenPipe, "the pump's failure is first: {answer:?}");
+    expect_io(&answer, BrokenPipe, "the pump's failure is first");
     assert_eq!(warned_streams(mark), ["stdout", "stderr", "stdin"]);
 
     let mark = crate::log_capture::mark();
     let answer = merge(Ok(exit_zero()), None, all()).expect_err("the streams failed");
-    assert_eq!(
-        io_kind(&answer),
-        PermissionDenied,
-        "stdout's failure is first: {answer:?}"
-    );
+    expect_io(&answer, PermissionDenied, "stdout's failure is first");
     assert_eq!(warned_streams(mark), ["stderr", "stdin"]);
 
     let mark = crate::log_capture::mark();
     let no_stdout = finished(Err(failed(Unsupported)), Ok(Vec::new()), Err(failed(NotFound)));
     let answer = merge(Ok(exit_zero()), None, no_stdout).expect_err("two failed");
-    assert_eq!(io_kind(&answer), NotFound, "{answer:?}");
+    expect_io(&answer, NotFound, "stdin's failure, stdout having none");
     assert_eq!(warned_streams(mark), ["stdin"]);
 
     let mark = crate::log_capture::mark();
     let only_stdin = finished(Err(failed(ConnectionReset)), Ok(Vec::new()), Ok(Vec::new()));
     let answer = merge(Ok(exit_zero()), None, only_stdin).expect_err("one failed");
-    assert_eq!(io_kind(&answer), ConnectionReset, "{answer:?}");
+    expect_io(&answer, ConnectionReset, "stdin's lone failure");
     assert!(warned_streams(mark).is_empty());
 
     // The wait's own `Io` is first too.
@@ -446,7 +439,7 @@ fn an_io_first_failure_is_the_answer_at_every_count_and_each_later_one_is_a_warn
         all(),
     )
     .expect_err("everything failed");
-    assert_eq!(io_kind(&answer), io::ErrorKind::TimedOut, "{answer:?}");
+    expect_io(&answer, io::ErrorKind::TimedOut, "the wait's own failure is first");
     assert_eq!(warned_streams(mark), ["pump", "stdout", "stderr", "stdin"]);
 }
 
@@ -458,11 +451,7 @@ fn an_io_first_failure_is_the_answer_at_every_count_and_each_later_one_is_a_warn
 fn a_stream_failure_after_a_successful_exit_is_returned_and_none_returns_the_bytes() {
     let failing = finished(Ok(()), Ok(b"out".to_vec()), Err(failed(io::ErrorKind::NotFound)));
     let answer = merge(Ok(exit_zero()), None, failing).expect_err("stderr failed");
-    assert_eq!(
-        io_kind(&answer),
-        io::ErrorKind::NotFound,
-        "a lone failure is the `Io` as it is"
-    );
+    expect_io(&answer, io::ErrorKind::NotFound, "a lone failure is the `Io` as it is");
 
     let out = merge(
         Ok(exit_zero()),

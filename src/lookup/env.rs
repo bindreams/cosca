@@ -1,9 +1,6 @@
-//! An environment ([`Env`]), which of its pairs a child can be given, and the `PATH` a search reads from
-//! it. On Windows also the environment block, and the wide strings handed to Win32.
+//! An environment ([`Env`]), and which of its pairs a child can be given. On Windows also the environment block, and the wide strings handed to Win32.
 
 use std::ffi::OsStr;
-#[cfg(unix)]
-use std::ffi::OsString;
 
 use crate::error::Error;
 
@@ -31,6 +28,17 @@ use posix::{process_entries, EnvKey};
 #[cfg(windows)]
 pub(crate) use wide::{debug_assert_no_nul_wide, ensure_no_nul_wide, to_wide_nul};
 
+/// Refuse a name that holds a NUL, with `InvalidInput`: no variable has one.
+pub(crate) fn ensure_no_nul_key(key: &OsStr) -> Result<(), Error> {
+    if key.as_encoded_bytes().contains(&0) {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the environment key contains a NUL",
+        )));
+    }
+    Ok(())
+}
+
 /// Refuse a pair no child can read back as the variable it names, with `InvalidInput`:
 ///
 /// - a NUL in either part, at which the child's entry would end;
@@ -50,10 +58,8 @@ pub(crate) fn ensure_child_pair(key: &OsStr, value: &OsStr) -> Result<(), Error>
             message,
         )))
     };
+    ensure_no_nul_key(key)?;
     let name = key.as_encoded_bytes();
-    if name.contains(&0) {
-        return refused("the environment key contains a NUL".into());
-    }
     if value.as_encoded_bytes().contains(&0) {
         return refused("the environment value contains a NUL".into());
     }
@@ -67,19 +73,6 @@ pub(crate) fn ensure_child_pair(key: &OsStr, value: &OsStr) -> Result<(), Error>
         ));
     }
     Ok(())
-}
-
-/// The `PATH` of `env`: the value of its first entry named exactly `PATH`, as `getenv` reads it. `None`
-/// when it has none.
-///
-/// That is `getenv`'s answer only because no name holds `=` after its first character: a spawn
-/// refuses such a pair ([`ensure_child_pair`]), and the reading of this process's environment never
-/// makes one. A pair `("PATH=/x", "y")` would be the child's `PATH`, `/x=y`, and not taken here.
-#[cfg(unix)]
-pub(crate) fn path_of(env: &[(OsString, OsString)]) -> Option<&OsStr> {
-    env.iter()
-        .find(|(name, _)| name == "PATH")
-        .map(|(_, value)| value.as_os_str())
 }
 
 #[cfg(test)]

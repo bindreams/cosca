@@ -4,9 +4,8 @@
 skuld::default_labels!(crate::test_harness::ROOT);
 
 use crate::command::Command;
-use crate::error::Error;
 use crate::test_child::Console;
-use crate::test_child::{cwd_and_path_tools, CWD_TOOL_EXIT, PATH_TOOL_EXIT};
+use crate::test_child::{cwd_and_path_tools, expect_io, CWD_TOOL_EXIT, PATH_TOOL_EXIT};
 
 fn exit_code(c: &mut Command) -> Option<i32> {
     c.spawn().expect("spawn").wait().expect("wait").code()
@@ -32,10 +31,8 @@ fn a_bare_exact_name_missing_from_the_childs_cwd_is_not_found_on_path() {
         .args(["tool"])
         .current_dir(empty.path())
         .env("PATH", on_path.path());
-    match c.spawn() {
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-        other => panic!("expected Io(NotFound), got {other:?}"),
-    }
+    let what = "a tool that is only on PATH";
+    expect_io(&c.spawn().expect_err(what), std::io::ErrorKind::NotFound, what);
 }
 
 #[skuld::test]
@@ -48,10 +45,12 @@ fn an_exact_name_that_names_no_file_is_refused_on_posix() {
             .args(["tool"])
             .current_dir(cwd.path())
             .env("PATH", on_path.path());
-        match c.spawn() {
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => {}
-            other => panic!("{n:?} names no file and must be Io(InvalidInput), got {other:?}"),
-        }
+        let failed = c.spawn().expect_err(n);
+        expect_io(
+            &failed,
+            std::io::ErrorKind::InvalidInput,
+            &format!("{n:?} names no file"),
+        );
     }
 }
 
@@ -215,10 +214,6 @@ fn a_relative_current_dir_is_entered_from_a_cwd_that_has_no_path() {
 #[skuld::test]
 fn an_empty_cwd_fails_an_exact_program_as_it_fails_a_search_one() {
     let (cwd, _on_path) = cwd_and_path_tools();
-    let kind = |c: &mut Command| match c.spawn() {
-        Err(Error::Io(e)) => e.kind(),
-        other => panic!("expected Io, got {other:?}"),
-    };
     let mut exact = crate::test_child::command(Console::Hidden);
     exact.raw_executable("tool").args(["tool"]).current_dir("");
     let mut search = crate::test_child::command(Console::Hidden);
@@ -226,8 +221,9 @@ fn an_empty_cwd_fails_an_exact_program_as_it_fails_a_search_one() {
         .executable(cwd.path().join("tool"))
         .args([cwd.path().join("tool")])
         .current_dir("");
-    assert_eq!(kind(&mut search), std::io::ErrorKind::NotFound);
-    assert_eq!(kind(&mut exact), std::io::ErrorKind::NotFound);
+    for (arm, mut c) in [("search", search), ("exact", exact)] {
+        expect_io(&c.spawn().expect_err(arm), std::io::ErrorKind::NotFound, arm);
+    }
 }
 
 // argv[0] =====

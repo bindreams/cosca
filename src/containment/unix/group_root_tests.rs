@@ -5,7 +5,7 @@ use nix::sys::signal::Signal;
 
 use super::{state, GroupState};
 use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
-use crate::containment::unix::{answer_of, KillReach, Reach};
+use crate::containment::unix::{answer_of, KillReach, MemberOutcome, Reach};
 use crate::containment::{Root, RootReach};
 use crate::error::{first_os_code, Error};
 use crate::identity::{FakeKernel, HostKernel};
@@ -54,7 +54,16 @@ fn kernel(listed: Listed, pgid: i32) -> FakeKernel<'static> {
 
 /// The pass over group `pgid` after its `SIGKILL`: the root's reach, and the kill's answer.
 fn pass(kernel: &FakeKernel<'_>, pgid: i32, root: &dyn Root) -> (RootReach, Result<(), Error>) {
-    let mut killed = KillReach::default();
+    pass_after(KillReach::default(), kernel, pgid, root)
+}
+
+/// [`pass`], of a kill whose earlier passes left `killed`.
+fn pass_after(
+    mut killed: KillReach,
+    kernel: &FakeKernel<'_>,
+    pgid: i32,
+    root: &dyn Root,
+) -> (RootReach, Result<(), Error>) {
     let state = state(
         kernel,
         pgid,
@@ -63,7 +72,7 @@ fn pass(kernel: &FakeKernel<'_>, pgid: i32, root: &dyn Root) -> (RootReach, Resu
         Some(root),
         &mut killed,
     );
-    assert!(killed.members.is_empty(), "the root is no member: {killed:?}");
+    assert!(killed.members().is_empty(), "the root is no member: {killed:?}");
     let ran = answer_of(state, pgid, Signal::SIGKILL, Reach::Group).map_err(Unkilled::from);
     let (report, wait) = killed.tree_kill(TreeKillOutcome::Ran(ran), kernel).split();
     let TreeKillOutcome::Ran(answer) = report.outcome else {
@@ -432,6 +441,45 @@ fn a_root_whose_group_cannot_be_proved_is_of_unknown_reach_with_the_cause_in_the
     }
 }
 
+/// The root's group is the one the kill's own kernel tells: that place alone decides what the root is sent and
+/// whether it was reached. Here this process, held by its pidfd, stands for the root.
+///
+/// Mutants: the host is asked instead; a failed ask is another group; a free number is another group.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_roots_group_is_asked_of_the_kills_kernel() {
+    use std::os::fd::AsFd as _;
+
+    use rustix::io::Errno;
+
+    const GROUP: i32 = 1234;
+    let pid = std::process::id();
+    let pidfd = crate::containment::cgroup::test_support::pidfd_of(pid);
+    for (group, sent, expected) in [
+        (Ok(GROUP), &[Sig::Kill][..], RootReach::Reached),
+        (Ok(GROUP + 1), &[], RootReach::NotReached),
+        (Err(Errno::SRCH), &[], RootReach::Reached),
+        (Err(Errno::ACCESS), &[], RootReach::Unknown),
+    ] {
+        let kernel = kernel(Listed::Nothing, GROUP).on_process_group(pid, group);
+        let root = StatedRoot::unreaped()
+            .with_pidfd(pidfd.as_fd(), &HostKernel)
+            .answering(Sent::Delivered);
+
+        let (reach, answer) = pass(&kernel, GROUP, &root);
+
+        assert_eq!(root.signal_calls(), sent, "{group:?}");
+        assert_eq!(reach, expected, "{group:?}");
+        match answer {
+            Ok(()) => assert_ne!(expected, RootReach::Unknown, "{group:?}"),
+            Err(error) => {
+                assert_eq!(expected, RootReach::Unknown, "{group:?}: {error:?}");
+                assert_eq!(first_os_code(&error), Some(libc::EACCES), "{group:?}: {error:?}");
+            }
+        }
+    }
+}
+
 /// A root whose group's read is refused is sent nothing, and its reach is not known, with the errno in the answer.
 ///
 /// Mutant: an unreadable group is another group, so the root is not reached.
@@ -456,32 +504,80 @@ fn a_root_whose_group_cannot_be_read_is_of_unknown_reach() {
     assert!(kernel.all_rows_taken());
 }
 
-/// A pass of a kill that has reached the root already (a later pass of a marker's sweep) sends it nothing more.
+/// A pass that finds the root in another group sends it nothing and records nothing of it, so what an earlier pass of
+/// the same kill found of the root is still in the kill's answer.
 ///
-/// Mutant: the root is resent the kill whatever reached it before.
+/// Mutant: a pass that did not judge the root clears its entry.
+#[skuld::test]
+fn a_pass_that_finds_the_root_elsewhere_leaves_what_an_earlier_pass_found_of_it() {
+    let cause = |errno| std::sync::Arc::new(Error::Io(std::io::Error::from_raw_os_error(errno)));
+    for (earlier, expected, errno) in [
+        (
+            MemberOutcome::Refused(cause(libc::EPERM)),
+            RootReach::NotReached,
+            libc::EPERM,
+        ),
+        (
+            MemberOutcome::NotAssessed(cause(libc::EIO)),
+            RootReach::Unknown,
+            libc::EIO,
+        ),
+    ] {
+        let row = format!("{earlier:?}");
+        let (child, stdin) = held_root(None);
+        let pid = child.pid();
+        let root = child.proc.hold(pid);
+        let sends = Capture::start();
+        let killed = KillReach {
+            root: Some((pid, earlier)),
+            ..KillReach::default()
+        };
+
+        let (reach, answer) = pass_after(killed, &kernel(Listed::Nothing, ELSEWHERE), ELSEWHERE, &root);
+
+        assert_eq!(sends.entries(), [], "{row}");
+        drop(sends);
+        assert_eq!(reach, expected, "{row}");
+        let error = answer.expect_err("what the earlier pass found is in the answer");
+        assert_eq!(first_os_code(&error), Some(errno), "{row}: {error:?}");
+        drop(stdin);
+        child.wait().expect("the root exits on EOF");
+    }
+}
+
+/// A pass of a kill that has reached the root already, by a delivered signal or by finding it ended (a later pass of a
+/// marker's sweep), sends it nothing more, though a read of it now would find it running in the group.
+///
+/// Mutants: the root is resent the kill whatever reached it before; only a delivered kill keeps it from being read
+/// again.
 #[skuld::test]
 fn a_root_already_reached_gets_no_resend() {
-    let (child, stdin) = held_root(None);
-    let pid = child.pid();
-    let root = child.proc.hold(pid);
-    let sends = Capture::start();
-    let mut killed = KillReach {
-        root: RootReach::Reached,
-        ..KillReach::default()
-    };
+    for reached in [MemberOutcome::Delivered, MemberOutcome::Ended] {
+        let row = format!("{reached:?}");
+        let (child, stdin) = held_root(None);
+        let pid = child.pid();
+        let root = child.proc.hold(pid);
+        let sends = Capture::start();
+        let mut killed = KillReach {
+            root: Some((pid, reached)),
+            ..KillReach::default()
+        };
 
-    let state = state(
-        &kernel(Listed::Nothing, pid as i32),
-        pid as i32,
-        Signal::SIGKILL,
-        super::group_tests::TO_THE_GROUP,
-        Some(&root),
-        &mut killed,
-    );
+        let state = state(
+            &kernel(Listed::Nothing, pid as i32),
+            pid as i32,
+            Signal::SIGKILL,
+            super::group_tests::TO_THE_GROUP,
+            Some(&root),
+            &mut killed,
+        );
 
-    assert!(matches!(state, GroupState::Cleared), "{state:?}");
-    assert_eq!(killed.root, RootReach::Reached);
-    assert_eq!(sends.entries(), [], "nothing more was sent");
-    drop(stdin);
-    assert!(child.wait().expect("the root exits on EOF").success());
+        assert_eq!(sends.entries(), [], "{row}: nothing more was sent");
+        drop(sends);
+        assert!(matches!(state, GroupState::Cleared), "{row}: {state:?}");
+        let found = killed.root.as_ref().map(|(_, outcome)| format!("{outcome:?}"));
+        assert_eq!(found.as_deref(), Some(&row[..]), "{killed:?}");
+        drop(stdin);
+        assert!(child.wait().expect("the root exits on EOF").success(), "{row}");
+    }
 }

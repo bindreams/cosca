@@ -360,7 +360,7 @@ fn start_placed(
 fn sh(script: &str) -> super::program::Program {
     let mut cmd = crate::Command::new();
     cmd.executable("/bin/sh").args(["sh", "-c", script]);
-    crate::test_support::program(&cmd, std::env::vars_os().collect())
+    crate::test_support::program(&cmd, &crate::Env::from_process().expect("read the environment"))
 }
 
 /// [`start_uncontained`] of `/bin/sh -c script`, in this process's environment. The spawn's error is the
