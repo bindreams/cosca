@@ -183,20 +183,22 @@ impl Prepared {
 
     /// macOS: the tree a failed spawn kills of the child `pid`, whose unique id is `unique`, before it ends
     /// the child itself: the marker's holders if there is a marker, else a tree walk's root and its
-    /// descendants, by identity. `None` for any other child: a group has no exact kill, and a child that is no
-    /// root has no tree of its own. An elevation front is the caller's to leave out.
+    /// descendants, by identity. The child is the root of either, so the kill tells what it did to it
+    /// ([`RootReach`](crate::containment::RootReach)). `None` for any other child: a group has no exact kill, and a
+    /// child that is no root has no tree of its own. An elevation front is the caller's to leave out.
     #[cfg(target_os = "macos")]
     pub(crate) fn tree_to_kill(self, pid: u32, unique: u64) -> Option<Tree> {
+        use crate::containment::fdmarker::Marker;
         use crate::containment::treewalk::Walker;
 
-        match self.tree_name() {
-            TreeName::Marker => self.marker_holders(),
-            TreeName::Walk => {
-                let root = crate::identity::ProcessId::from_parts(pid, unique);
-                Some(Tree::contained(Mechanism::Walk(Walker::new(root, self.kernel))))
-            }
-            TreeName::Group | TreeName::NotItsOwn => None,
-        }
+        let root = crate::identity::ProcessId::from_parts(pid, unique);
+        let mechanism = match self.tree_name() {
+            // Its group is not named, as a group has no exact kill.
+            TreeName::Marker => Mechanism::Marker(Marker::new(self.marker?, root, None)),
+            TreeName::Walk => Mechanism::Walk(Walker::new(root, self.kernel)),
+            TreeName::Group | TreeName::NotItsOwn => return None,
+        };
+        Some(Tree::contained(mechanism))
     }
 
     /// macOS: how the attach names the child's tree.
@@ -1006,8 +1008,8 @@ pub(crate) struct Unkilled {
     /// Every member left but the root. For a walk, in the order it found them; for a mechanism that
     /// is not a walk, its one error.
     pub(crate) members: Vec<MemberLeft>,
-    /// The root, when a walk left it. Only a `TreeWalk` walk can: the root's own death then settles it.
-    /// Boxed so that a `Result` of an `Unkilled` stays small.
+    /// The root, when a `TreeWalk` walk left it, or any kill whose caller gave it no root to ask and so ends the root
+    /// itself. The root's own death then settles it. Boxed so that a `Result` of an `Unkilled` stays small.
     pub(crate) root: Option<Box<Error>>,
     /// Whether a `TreeWalk` walk met a process it could not read, which the members then name too.
     pub(crate) process_unread: bool,
@@ -1079,14 +1081,15 @@ impl Unkilled {
 
 #[cfg(target_os = "macos")]
 impl Unkilled {
-    /// What is left for a caller that ends the root right after the walk, and reports it if it cannot: the
-    /// members, and in place of a root the walk left, that the tree cannot be vouched for
-    /// ([`UnvouchedKind::RootSeenRunning`]).
-    pub(crate) fn beside_the_roots_end(self) -> Result<(), Error> {
-        let root = self
-            .root
-            .map(|_| Box::new(UnvouchedKind::RootSeenRunning.unvouched_error()));
-        Unkilled { root, ..self }.unsettled(false)
+    /// What is left for a caller that ends the root right after the kill: the root's own failure, for that end to
+    /// report or settle, and the rest. The rest is the members, and in place of a root the kill left, that the tree
+    /// cannot be vouched for ([`UnvouchedKind::RootSeenRunning`]).
+    pub(crate) fn beside_the_roots_end(mut self) -> (Option<Error>, Result<(), Error>) {
+        let left = self.root.take().map(|root| *root);
+        self.root = left
+            .is_some()
+            .then(|| Box::new(UnvouchedKind::RootSeenRunning.unvouched_error()));
+        (left, self.unsettled(false))
     }
 }
 
@@ -1139,8 +1142,8 @@ pub(crate) enum UnvouchedKind {
     /// `SIGTERM` walk reached that no sweep of the call that walked has vouched for. What they forked
     /// was never looked for.
     HeldMembersGone,
-    /// A walk saw the root running and left it. If the root's own kill then ended it, the call was
-    /// `Ok`. What the root forked meanwhile was never looked for.
+    /// A walk, or a failed macOS spawn's sweep of its marker's holders, saw the root running and left it. If the root's
+    /// own kill then ended it, the call was `Ok`. What the root forked meanwhile was never looked for.
     RootSeenRunning,
     /// A kill, this settlement's own or an earlier one, left something running that it could not name
     /// (members the handle holds no identity for, or members since gone), and the settlement
@@ -1165,7 +1168,7 @@ impl UnvouchedKind {
                  checked what they forked"
             }
             UnvouchedKind::RootSeenRunning => {
-                "the walk found the root running, and what the root forked meanwhile was never looked for"
+                "the kill found the root running, and what the root forked meanwhile was never looked for"
             }
             UnvouchedKind::Earlier => {
                 "a kill left something running that it could not name, and no later walk has checked what it forked"

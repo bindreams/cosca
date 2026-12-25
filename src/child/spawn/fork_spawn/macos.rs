@@ -29,7 +29,7 @@ use crate::child::owned::teardown::Disposition;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::failure::failed_after_steps;
 use crate::child::spawn::fork_exec::{CloneOptions, Handlers, MoveFailure, Progress, Reporter, SpawnError, Spawned};
-use crate::child::spawn::held_teardown::{reap_after_tree_kill, tear_down_held, HeldTeardown};
+use crate::child::spawn::held_teardown::{settle_after_tree_kill, tear_down_held, HeldTeardown};
 use crate::child::spawn::in_child::{InChild, Step};
 use crate::child::spawn::moved_channel::{
     await_move, gate_pair, send_part, ArmedEdge, ExecWait, Execed, GateReader, MoveFailed, MoveOutcome,
@@ -41,7 +41,7 @@ use crate::child::spawn::{
     Diagnosis, NotStartedCause, SpawnFailure, SpawnLockGuard, TreeSweep, Unidentified,
 };
 use crate::containment::mechanism::FrontReach;
-use crate::containment::Prepared;
+use crate::containment::{Prepared, RootReach};
 use crate::elevation::front::TrackedKind;
 use crate::elevation::ElevationReport;
 use crate::error::{io_context, Error, Failures};
@@ -339,9 +339,12 @@ pub(in crate::child::spawn) fn keep_or_tear_down(
 
 /// The failed spawn, for `cause`, of the child `pid`, in `owned`, whose unique id is `unique` and whose program
 /// may have started: its tree, if it has one that can be named ([`Prepared::tree_to_kill`]), is killed, the
-/// child is ended through its box, or only reaped if that kill reached it, and then the killed are waited for
-/// ([`sweep_tree`]). What failed of the
-/// sweep is in the failure's `cleanup`, before what failed of the child's teardown. `why` leads its `detail`.
+/// child is settled, and then the killed are waited for ([`sweep_tree`]). What failed of the sweep is in the failure's
+/// `cleanup`, before what failed of the child's own kill. `why` leads its `detail`.
+///
+/// The child is sent one kill in all, by its tree's kill or through its box, as both open it by the same unique id and
+/// send by the same token. One that its tree's kill reached is only reaped. One whose send failed there is looked at
+/// once, and handed back if it still runs. Any other is ended through its box.
 ///
 /// A walk from a root that is gone kills nothing, as its descendants were reparented: that is its failure.
 ///
@@ -363,26 +366,33 @@ fn swept_and_torn_down(
         note_group_left_running(prepared.group_is_containment().then_some(pid), why);
         prepared.tree_to_kill(pid, unique)
     };
-    let end = |reached| {
+    let end = |reach, left| {
         let disposition = Disposition::HandBack;
-        if reached {
-            return reap_after_tree_kill(owned, None, disposition, policy, why);
+        match (reach, left) {
+            (RootReach::Reached, _) => settle_after_tree_kill(owned, None, None, disposition, policy, why),
+            (RootReach::SendFailed, Some(refused)) => {
+                settle_after_tree_kill(owned, None, Some(refused), disposition, policy, why)
+            }
+            // The sweep has logged why it did not try a child that it left (`Unknown`).
+            (reach, _) => {
+                debug_assert_ne!(reach, RootReach::SendFailed, "a failed send has its failure");
+                let how = HeldTeardown {
+                    id: None,
+                    reach: FrontReach::none(),
+                    disposition,
+                    policy,
+                };
+                tear_down_held(owned, how, why)
+            }
         }
-        let how = HeldTeardown {
-            id: None,
-            reach: FrontReach::none(),
-            disposition,
-            policy,
-        };
-        tear_down_held(owned, how, why)
     };
     let Some(tree) = tree else {
-        return failed_after_steps(cause, None, end(false));
+        return failed_after_steps(cause, None, end(RootReach::NotReached, None));
     };
     let TreeSweep {
         answer,
         waited,
-        reached: _,
+        among: _,
         between: torn_down,
     } = sweep_tree(&tree, pid, policy, end);
     let swept = [answer.err(), waited.err()].into_iter().flatten().map(Arc::new);

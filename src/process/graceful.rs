@@ -186,7 +186,7 @@ impl Process {
         call: Option<&Settling>,
     ) -> (Result<(), Error>, crate::containment::KillWait<'a>) {
         let (report, mut wait) = crate::containment::treewalk::hard_kill(kernel, self.id, self).split();
-        let landed = wait.root_reach() == crate::containment::RootReach::Reached;
+        let landed = wait.root_reach().landed();
         // The root is left as any member is, and the error holds every member.
         let answer = match call {
             Some(Settling { tree, walks, .. }) => {

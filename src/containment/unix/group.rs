@@ -188,6 +188,16 @@ impl MemberOutcome {
         MemberOutcome::NotTried(Arc::new(cause))
     }
 
+    /// Why the process may still run. `None`: it was reached, or had ended.
+    pub(crate) fn into_failure(self) -> Option<Arc<Error>> {
+        match self {
+            MemberOutcome::Delivered | MemberOutcome::Ended => None,
+            MemberOutcome::Refused(cause) | MemberOutcome::NotAssessed(cause) | MemberOutcome::NotTried(cause) => {
+                Some(cause)
+            }
+        }
+    }
+
     /// What `outcome`, that of the one `SIGKILL` to `pid` through a handle, says of it.
     pub(crate) fn of_kill(pid: RawPid, outcome: KillOutcome) -> MemberOutcome {
         match outcome {

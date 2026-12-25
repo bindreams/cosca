@@ -171,7 +171,7 @@ pub(crate) fn tear_down_after_failed_windows_attach(
         let disposition = Disposition::HandBack;
         let outcome = match job_end {
             JobEnd::NoJob => return tear_down_failed_spawn(child, id, disposition, policy, why),
-            JobEnd::Killed => return reap_after_tree_kill(child, id, disposition, policy, why),
+            JobEnd::Killed => return settle_after_tree_kill(child, id, None, disposition, policy, why),
             JobEnd::Closed => TeardownOutcome::ended_by_job_close(child.pid()),
         };
         let torn = HandleTeardown::new(outcome, Expect::of(&child));
@@ -199,19 +199,24 @@ pub(crate) fn tear_down_failed_spawn(
     returned_torn(child, id, torn, disposition, policy.unreaped_drop, why)
 }
 
-/// Reaps `child`, which a failed spawn holds and the kill of its tree reached: it is sent nothing more. The rest is as
-/// for [`tear_down_failed_spawn`].
+/// Settles `child`, which a failed spawn holds and the kill of its tree sent its one kill: it is sent nothing more. One
+/// that the kill reached is reaped. One whose send failed with `refused` is looked at once: reaped if it has exited,
+/// else left running. The rest is as for [`tear_down_failed_spawn`].
 #[cfg(any(windows, target_os = "macos"))]
-pub(crate) fn reap_after_tree_kill(
+pub(crate) fn settle_after_tree_kill(
     child: OwnedChild,
     id: Option<ProcessId>,
+    refused: Option<crate::error::Error>,
     disposition: Disposition,
     policy: SpawnPolicy,
     why: &mut Diagnosis,
 ) -> Torn {
-    let outcome = child
-        .begin_reap_after_tree_kill(id, child.teardown_subject(), disposition, policy.teardown_warn_after)
-        .settle(&child);
+    let outcome = match refused {
+        None => child
+            .begin_reap_after_tree_kill(id, child.teardown_subject(), disposition, policy.teardown_warn_after)
+            .settle(&child),
+        Some(refused) => child.look_after_refused_kill(id, refused, disposition),
+    };
     let torn = HandleTeardown::new(outcome, Expect::of(&child));
     returned_torn(child, id, torn, disposition, policy.unreaped_drop, why)
 }

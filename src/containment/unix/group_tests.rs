@@ -925,7 +925,7 @@ fn a_member_whose_pid_is_taken_during_the_second_looks_stat_read_is_no_survivor(
 }
 
 /// A pass lists the group through the kernel it is given, and a member's identity is made by
-/// opening its pidfd: where that kernel fails the open, the kill's record has the member as not assessed, and nothing
+/// opening its pidfd: where that kernel fails the open, the member is unassessed, and nothing
 /// is sent. Mutant: "`converge` hands `HostKernel` to the listing": the open succeeds and the kill
 /// goes through the pidfd.
 #[cfg(target_os = "linux")]
@@ -939,15 +939,22 @@ fn converge_sigkill_lists_through_its_kernel_and_sends_nothing_when_a_pidfd_cann
 
     let kernel = FakeKernel::over(&HostKernel).on_pidfd_open(pid, Err(rustix::io::Errno::MFILE));
     let capture = Capture::start();
-    let (state, killed) = sigkill_pass(&kernel, pid);
+    let state = super::converge(
+        &kernel,
+        pid as i32,
+        Signal::SIGKILL,
+        TO_THE_GROUP,
+        Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
+        &mut crate::containment::unix::KillReach::default(),
+    );
     let sent = (capture.group_steps(), capture.entries());
     drop(capture);
 
-    assert!(matches!(state, Ok(GroupState::Cleared)), "the record has it: {state:?}");
     assert!(
-        matches!(killed.outcomes.as_slice(), [(name, Some(super::MemberOutcome::NotAssessed(why)))]
-            if name.pid() == pid && first_os_code(why) == Some(libc::EMFILE)),
-        "got {killed:?}"
+        matches!(&state, Ok(GroupState::Unassessed { members }) if members.len() == 1
+            && members[0].0 == pid
+            && first_os_code(&members[0].1) == Some(libc::EMFILE)),
+        "got {state:?}"
     );
     assert!(sent.0.is_empty() && sent.1.is_empty(), "nothing was sent: {sent:?}");
 }
