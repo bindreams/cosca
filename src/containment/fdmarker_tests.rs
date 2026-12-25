@@ -996,7 +996,7 @@ fn kill_tree_kills_an_unmarked_process_that_joins_the_group_after_its_first_list
 /// `kill_tree` answers `Ok` where other code reaps the root between the group's listing and the resend to a member that
 /// the group's own `SIGKILL` ended: that resend cannot be made, and the member is dead by the end of the kill.
 ///
-/// Mutants: there is no look at the end; a pass's own verdict has the member too.
+/// Mutants: a pass does not end with a look at its failures; a pass's own verdict has the member too.
 #[skuld::test]
 fn kill_tree_is_ok_where_the_root_is_reaped_before_the_resend_to_a_dead_member() {
     use std::os::unix::process::ExitStatusExt as _;
@@ -1276,7 +1276,7 @@ fn a_member_that_the_groups_step_did_not_try_is_sent_its_kill_by_its_marker() {
 /// A marker holder that refuses its kill is sent no second one by the next pass, in the tree's group or not. It is in
 /// the kill's error once while it runs, and not at all once it has exited.
 ///
-/// Mutant: there is no look at the end.
+/// Mutant: a pass does not end with a look at its failures.
 #[skuld::test]
 fn a_holder_that_refuses_and_then_exits_was_sent_one_kill_and_is_in_no_error() {
     use crate::containment::dispatch::TreeKillOutcome;
@@ -1326,12 +1326,162 @@ fn a_holder_that_refuses_and_then_exits_was_sent_one_kill_and_is_in_no_error() {
     }
 }
 
-/// `finish_sweep` names what went wrong and no more: the still-forking text appears only for a sweep
+/// A holder that refuses its kill can leave a child that holds the marker, and exit, after a later pass has listed the
+/// tree. Its exit brings another pass, which finds the child and kills it, whether or not the two are in the tree's
+/// group. The child is no descendant of the root by then.
+///
+/// The pass that sees the exits counts them, and the next one counts the child. So the answer is `Ok` where two
+/// refusers exit, and that the tree was still changing where one does: the count did not fall.
+///
+/// Mutants: a pass does not count an exit, seen by the group's step or at its end (the child outlives the kill).
+#[skuld::test]
+fn a_child_that_a_refuser_leaves_as_it_exits_is_killed_by_the_next_pass() {
+    let _serialize = crate::spawn_lock();
+    for (grouped, two) in [(true, true), (false, true), (true, false), (false, false)] {
+        assert_a_refusers_child_is_killed(grouped, two);
+    }
+}
+
+/// [`a_child_that_a_refuser_leaves_as_it_exits_is_killed_by_the_next_pass`] for a holder in the tree's group or outside
+/// it. `two`: the group's leader refuses and exits as the holder does; else it has exited before the kill.
+fn assert_a_refusers_child_is_killed(grouped: bool, two: bool) {
+    use crate::containment::unix::fault::{refuse_group_sends, set_after_listing};
+    use std::cell::RefCell;
+    use std::os::unix::process::CommandExt as _;
+    use std::rc::Rc;
+
+    let row = format!("in the group: {grouped}, two refusers exit: {two}");
+    let mut leader = join_group(member_command(0));
+    let (leader_pid, pgid) = (leader.id(), leader.id() as i32);
+    let mut cmd = std::process::Command::new("/bin/sh");
+    // Once released it leaves a `cat` that echoes what the test writes, and exits.
+    cmd.arg("-c")
+        .arg("echo $$; exec 3<&0; read _ignored; cat <&3 3<&- & exit 0")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .process_group(if grouped { pgid } else { 0 });
+    let prepared = install_on(&mut cmd, &[]).expect("install the marker on the holder");
+    let mut holder = join_group(cmd);
+    let holder_pid = holder.id();
+    let mut leader_stdin = leader.stdin.take();
+    if !two {
+        drop(leader_stdin.take());
+        crate::test_child::wait_until_zombie(leader_pid);
+    }
+    let marker = super::Marker::new(prepared, inert_root(), Some(pgid));
+    let root = crate::test_support::stated_root::StatedRoot::unreaped();
+    let stdin = Rc::new(RefCell::new(holder.stdin.take().expect("piped stdin")));
+    let refused = (refuse_group_sends(), crate::signal::seams::refuse_kills());
+    let second = Rc::new(RefCell::new(None));
+    let _first = set_after_listing({
+        let (stdin, second) = (Rc::clone(&stdin), Rc::clone(&second));
+        move || {
+            let armed = set_after_listing(move || {
+                drop(leader_stdin);
+                std::io::Write::write_all(&mut *stdin.borrow_mut(), b"\n").expect("release the holder");
+                for pid in [leader_pid, holder_pid] {
+                    crate::test_child::wait_until_zombie(pid);
+                }
+                drop(refused);
+            });
+            *second.borrow_mut() = Some(armed);
+        }
+    });
+
+    let answer = marker.kill_tree(Some(&root)).outcome().into_result();
+
+    second.borrow().as_ref().expect("a first pass").assert_fired();
+    // A `cat` that lives echoes this, and exits at the end of its input.
+    crate::test_child::write_to_possibly_dead_stdin(&mut *stdin.borrow_mut(), b"x");
+    drop(stdin);
+    let mut echoed = Vec::new();
+    let mut out = holder.stdout.take().expect("piped stdout");
+    std::io::Read::read_to_end(&mut out, &mut echoed).expect("read to the end of the child's output");
+    assert!(
+        echoed.is_empty(),
+        "{row}: the child outlived the kill, which answered {answer:?}"
+    );
+    match answer {
+        Ok(()) => assert!(two, "{row}"),
+        Err(left) => {
+            assert!(!two, "{row}: {left:?}");
+            assert_still_changing(&left.into_error());
+        }
+    }
+    holder.wait().expect("reap the holder");
+    leader.wait().expect("reap the leader");
+}
+
+/// Asserts that `error` is that of a sweep that stopped on a count that did not fall, and of nothing else.
+#[track_caller]
+fn assert_still_changing(error: &crate::error::Error) {
+    assert!(
+        matches!(error, crate::error::Error::Unassessable { source: None, .. }),
+        "{error:?}"
+    );
+    let said = crate::error::said(error);
+    assert!(said.contains("the tree was still changing"), "{said}");
+}
+
+/// Refusers that exit one in each pass leave a count that does not fall, though none of them forked: the kill answers
+/// that the tree was still changing, and names none of them.
+///
+/// Mutant: a pass does not count an exit (`Ok`).
+#[skuld::test]
+fn refusers_that_exit_in_successive_passes_end_the_kill_as_still_changing() {
+    use crate::containment::unix::fault::{refuse_group_sends, set_after_listing};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let _serialize = crate::spawn_lock();
+    let mut leader = join_group(member_command(0));
+    let pgid = leader.id() as i32;
+    let mut refusers = [0; 2].map(|_| join_group(member_command(pgid)));
+    // Unreaped, the leader keeps its group's number.
+    drop(leader.stdin.take());
+    crate::test_child::wait_until_zombie(leader.id());
+    let marker = marker_without_holders(inert_root(), Some(pgid), host_kernel());
+    let root = crate::test_support::stated_root::StatedRoot::unreaped();
+    let [second, third] = refusers.each_mut().map(|refuser| {
+        let (pid, stdin) = (refuser.id(), refuser.stdin.take());
+        move || {
+            drop(stdin);
+            crate::test_child::wait_until_zombie(pid);
+        }
+    });
+    let armed = Rc::new(RefCell::new(Vec::new()));
+    let _first = set_after_listing({
+        let armed = Rc::clone(&armed);
+        move || {
+            let later = Rc::clone(&armed);
+            let guard = set_after_listing(move || {
+                second();
+                let guard = set_after_listing(third);
+                later.borrow_mut().push(guard);
+            });
+            armed.borrow_mut().push(guard);
+        }
+    });
+    let refused = (refuse_group_sends(), crate::signal::seams::refuse_kills());
+
+    let answer = marker.kill_tree(Some(&root)).outcome().into_result();
+
+    drop(refused);
+    let armed = armed.take();
+    assert_eq!(armed.len(), 2, "three passes listed the group: {answer:?}");
+    armed.iter().for_each(crate::oneshot_hook::Armed::assert_fired);
+    assert_still_changing(&answer.expect_err("the count did not fall").into_error());
+    for mut child in refusers.into_iter().chain([leader]) {
+        child.wait().expect("reap the child");
+    }
+}
+
+/// `finish_sweep` names what went wrong and no more: the still-changing text appears only for a sweep
 /// that stopped on a count that did not fall, and the incomplete text only for an incomplete one.
 #[skuld::test]
 fn finish_sweep_names_only_the_causes_that_apply() {
     const INCOMPLETE: &str = "could not be assessed or signalled";
-    const FORKING: &str = "still forking";
+    const CHANGING: &str = "still changing";
     let finish = |incomplete, still_forking| super::Marker::finish_sweep(0x1, Ok(()), incomplete, still_forking);
     let message = |result: Result<(), crate::error::Error>| match result {
         Err(crate::error::Error::Unassessable { detail, .. }) => detail,
@@ -1339,13 +1489,13 @@ fn finish_sweep_names_only_the_causes_that_apply() {
     };
 
     let incomplete_only = message(finish(true, false));
-    assert!(incomplete_only.contains(INCOMPLETE) && !incomplete_only.contains(FORKING));
+    assert!(incomplete_only.contains(INCOMPLETE) && !incomplete_only.contains(CHANGING));
 
-    let forking_only = message(finish(false, true));
-    assert!(forking_only.contains(FORKING) && !forking_only.contains(INCOMPLETE));
+    let changing_only = message(finish(false, true));
+    assert!(changing_only.contains(CHANGING) && !changing_only.contains(INCOMPLETE));
 
     let both = message(finish(true, true));
-    assert!(both.contains(INCOMPLETE) && both.contains(FORKING));
+    assert!(both.contains(INCOMPLETE) && both.contains(CHANGING));
 
     assert!(finish(false, false).is_ok(), "a sweep with neither cause is Ok");
 }

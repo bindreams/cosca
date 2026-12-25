@@ -1143,8 +1143,7 @@ pub(crate) enum UnvouchedKind {
     /// was never looked for.
     HeldMembersGone,
     /// A walk, or a failed macOS spawn's sweep of its marker's holders, left the root: it refused its kill, or could not
-    /// be opened, signalled or asked again. If the root's own kill then ended it, the call was `Ok`. What the root forked
-    /// meanwhile was never looked for.
+    /// be opened, signalled or asked again. What the root forked meanwhile was never looked for.
     RootSeenRunning,
     /// A kill, this settlement's own or an earlier one, left something running that it could not name
     /// (members the handle holds no identity for, or members since gone), and the settlement

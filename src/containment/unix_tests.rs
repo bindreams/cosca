@@ -1193,58 +1193,34 @@ fn a_kills_error_has_each_process_that_it_left_once() {
     }
 }
 
-/// A process that the kill failed to reach, and that has exited by the end of the kill, is no survivor: its failure is
-/// in no error. One that still runs keeps it, as does a root that cannot be looked at. It holds for a member and for the
-/// root, whose own handle is asked.
+/// A plain group is listed once, so a member that refused its kill stays a refuser though it exits after that pass:
+/// what it forked since the listing was not looked for.
 ///
-/// Mutants: there is no look at the end; one kind of failure is not looked at; the root is not looked at, or is taken to
-/// have exited when it cannot be.
+/// Mutant: the kill looks at its failures once more after its last pass.
 #[skuld::test]
-fn a_process_that_has_exited_by_the_end_of_the_kill_is_not_in_its_error() {
-    use super::MemberOutcome::{NotAssessed, NotTried, Refused};
-    use crate::containment::RootReach;
-    use crate::test_child::{member_command, StdChild};
+fn a_member_that_refuses_and_exits_after_the_pass_of_a_groups_kill_is_still_its_refuser() {
+    use crate::test_child::{await_member_ready, member_command, StdChild};
 
-    type Failure = fn(std::sync::Arc<crate::error::Error>) -> super::MemberOutcome;
-    type Look = fn() -> Result<bool, crate::error::Error>;
+    let mut leader = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut leader);
+    let pgid = leader.id() as i32;
+    let mut member = StdChild::spawn(&mut member_command(pgid));
+    await_member_ready(&mut member);
+    let root = StatedRoot::unreaped_leading(leader.id());
+    let mut killed = super::KillReach::default();
+    let refused = (super::fault::refuse_group_sends(), crate::signal::seams::refuse_kills());
 
-    let kinds: [(&str, Failure); 3] = [
-        ("refused", Refused),
-        ("not assessed", NotAssessed),
-        ("not tried", NotTried),
-    ];
-    for (row, failure) in kinds {
-        let failed = || Some(failure(member_cause(libc::EPERM).into()));
-        for exits in [false, true] {
-            let mut member = StdChild::spawn(&mut member_command(0));
-            let id = crate::identity::ProcessId::of(member.id()).found();
-            let mut killed = super::KillReach::default();
-            killed.send_to(id.expect("it resolves").into(), || false, failed);
-            if exits {
-                member.kill().expect("end the member");
-                await_zombie(member.id());
-            }
+    // `kill_group_tree`, with the member's exit between its two steps.
+    kill_group(&HostKernel, pgid, Some(&root), &mut killed).expect("the member's failure is in the record");
+    drop(member.stdin.take());
+    await_zombie(member.id());
+    let (error, _) = error_of_the_record(killed, false, Some(&root));
 
-            let (error, _) = error_of_the_record(killed, false, None);
-
-            assert_eq!(error.is_none(), exits, "{row}, it exits: {exits}: {error:?}");
-        }
-        let looks: [(&str, Look, bool); 3] = [
-            ("it runs", || Ok(false), false),
-            ("it has exited", || Ok(true), true),
-            ("it cannot be looked at", || Err(member_cause(libc::EIO)), false),
-        ];
-        for (look, exited, clears) in looks {
-            let root = StatedRoot::unreaped().exiting(exited);
-            let mut killed = super::KillReach::default();
-            killed.send_to_root(std::process::id(), || false, failed);
-
-            let (error, reach) = error_of_the_record(killed, false, Some(&root));
-
-            assert_eq!(error.is_none(), clears, "the root: {row}, {look}: {error:?}");
-            assert_eq!(reach == RootReach::Ended, clears, "the root: {row}, {look}: {reach:?}");
-        }
-    }
+    drop(refused);
+    let error = error.expect("the member refused, and the group was not listed again");
+    assert!(matches!(error, crate::error::Error::Containment { .. }), "{error:?}");
+    let said = crate::error::Report(&error).to_string();
+    assert_eq!(said.matches(&format!("pid {}:", member.id())).count(), 1, "{said}");
 }
 
 /// A process that the kill had met and sent nothing, because its send could not be tried or found it outside the tree,
@@ -1408,16 +1384,18 @@ fn a_refuser_is_sent_one_kill_over_three_passes_and_named_once_unless_it_exits()
 
 /// A later pass whose root's check fails does not list the group, whose number may name another. Where the pass before it
 /// met a new member, in a listing after the kill's first, that member may have forked since: that is an error, once. So
-/// is one that the kill had met and sent nothing before that pass. The members of the first listing were sent the group's `SIGKILL` before it, so after that one there is no error.
+/// is one that the kill had met and sent nothing before that pass. The members of the first listing were sent the
+/// group's `SIGKILL` before it, so after that one there is no error, unless one of them refused: it ran on, and
+/// may have forked until it exited. After a later listing any member that the kill had not reached may have.
 ///
-/// Mutants: that pass lists the group; it is no error, or always one; every member of the record is new to each listing;
-/// the first listing counts as any other; every listing is a first one; the first pass counts as the first listing,
-/// though it made none.
+/// Mutants: an exit since the last listing is no error; one before it is; one whose send failed otherwise counts after
+/// the first listing, or does not after a later one; that pass lists the group; it is no error, or always one; every
+/// member of the record is new to each listing; the first listing counts as any other; every listing is a first one.
 #[skuld::test]
 fn a_later_pass_whose_roots_check_fails_is_an_error_only_after_a_new_member() {
     use super::MemberOutcome::{self, NotTried};
     use crate::test_child::{await_member_ready, member_command, StdChild};
-    use Step::{Join, List, Meet, Unchecked};
+    use Step::{Exit, Fail, Join, List, Meet, Unchecked};
 
     enum Step {
         /// A new process joins the group.
@@ -1426,11 +1404,16 @@ fn a_later_pass_whose_roots_check_fails_is_an_error_only_after_a_new_member() {
         Meet(fn() -> Option<MemberOutcome>),
         /// A pass whose root's check passes.
         List,
+        /// A new process joins the group, and a pass lists it, whose kill of it fails with this errno. The group's own
+        /// kill, if this pass makes it, is refused.
+        Fail(i32),
+        /// The process of the last `Fail` exits, and the pass ends with its look.
+        Exit,
         /// A first pass whose root's check fails: an error, and nothing is sent or listed.
         Unchecked,
     }
     // What comes before the pass whose check fails, and whether that pass is an error.
-    let rows: [(&str, &[Step], bool); 6] = [
+    let rows: [(&str, &[Step], bool); 10] = [
         ("nobody joins", &[List, List], false),
         ("a member of the first listing", &[Join, List], false),
         (
@@ -1448,6 +1431,26 @@ fn a_later_pass_whose_roots_check_fails_is_an_error_only_after_a_new_member() {
             "a member met before, found outside the tree",
             &[List, Meet(|| None), List],
             true,
+        ),
+        (
+            "a refuser of the first listing exits after it",
+            &[Fail(libc::EPERM), Exit],
+            true,
+        ),
+        (
+            "a member of the first listing whose send failed otherwise exits after it",
+            &[Fail(libc::EIO), Exit],
+            false,
+        ),
+        (
+            "a member whose send failed exits after a later listing, which met nobody",
+            &[List, Fail(libc::EIO), List, Exit],
+            true,
+        ),
+        (
+            "a refuser exits before the last listing",
+            &[Fail(libc::EPERM), Exit, List],
+            false,
         ),
     ];
     for (row, steps, fails) in rows {
@@ -1488,6 +1491,27 @@ fn a_later_pass_whose_roots_check_fails_is_an_error_only_after_a_new_member() {
                     // Unreaped, the leader keeps its group's number.
                     await_zombie(leader.id());
                 }
+                Fail(errno) => {
+                    let member = join();
+                    let id = crate::identity::ProcessId::of(member.id()).found();
+                    members.push(member);
+                    let refused = (
+                        super::fault::refuse_group_sends(),
+                        crate::signal::seams::fail_kills_with(*errno),
+                    );
+                    let (answer, listed) = pass(&unreaped, &mut killed);
+                    drop(refused);
+                    answer.expect(row);
+                    assert_eq!(listed, [(id.expect("it resolves"), true)], "{row}");
+                    leader.kill().expect("end the leader, which this pass did not");
+                    await_zombie(leader.id());
+                }
+                Exit => {
+                    let member = members.last_mut().expect("a member to exit");
+                    drop(member.stdin.take());
+                    await_zombie(member.id());
+                    killed.settle_exits(Some(&unreaped), None, &HostKernel);
+                }
                 Unchecked => {
                     let (answer, listed) = pass(&reaped, &mut killed);
                     answer.expect_err(row);
@@ -1526,46 +1550,103 @@ fn a_later_pass_whose_roots_check_fails_is_an_error_only_after_a_new_member() {
     }
 }
 
-/// A kill given no handle on its root looks at a root that it left by the root's identity, once no pass is left: one
-/// that has exited is not left, and one that runs, or whose identity the mechanism does not know, is. Given a handle,
-/// the handle alone is asked.
+/// The look that ends a pass makes a failure `Ended` where its process has exited by then, says so once
+/// ([`KillReach::exits`](super::KillReach::exits)), and leaves any other: the process runs, or cannot be looked at. A
+/// member is asked by its identity, and the root through its handle alone, or, with none, by its identity, if the
+/// mechanism knows it.
 ///
-/// Mutants: a root with no handle is not looked at; its identity is asked beside its handle.
+/// Mutants: one kind of failure is not looked at; the root is not looked at, or not by its identity; its identity is
+/// asked beside its handle; a root that cannot be looked at has exited; an exit is not noted, or is noted twice.
 #[skuld::test]
-fn a_root_that_a_kill_left_with_no_handle_on_it_is_looked_at_by_its_identity() {
-    use super::MemberOutcome::{NotAssessed, NotTried, Refused};
-    use crate::containment::RootReach;
+fn the_look_that_ends_a_pass_settles_the_failures_of_exited_processes() {
+    use super::MemberOutcome::{Ended, NotAssessed, NotTried, Refused};
     use crate::test_child::{member_command, StdChild};
 
+    type Look = fn() -> Result<bool, crate::error::Error>;
+    /// Whom the entry is of, and what the look has to ask.
+    #[derive(Clone, Copy)]
+    enum Of {
+        Member,
+        Root { handle: Option<Look>, known: bool },
+    }
     let kinds: [fn(std::sync::Arc<crate::error::Error>) -> super::MemberOutcome; 3] = [Refused, NotAssessed, NotTried];
-    for (kind, failure) in kinds.into_iter().enumerate() {
-        for exits in [false, true] {
-            let mut child = StdChild::spawn(&mut member_command(0));
-            let id = crate::identity::ProcessId::of(child.id()).found().expect("it resolves");
-            let killed = |root_id| {
-                let mut killed = super::KillReach {
-                    root_id,
-                    ..Default::default()
-                };
-                let failed = || Some(failure(member_cause(libc::EPERM).into()));
-                killed.send_to_root(id.pid(), || false, failed);
-                killed
+    let handled = |look: Look| Of::Root {
+        handle: Some(look),
+        known: true,
+    };
+    // Whether the entry is settled where the process runs, and where it has exited.
+    let rows: [(&str, Of, [bool; 2]); 6] = [
+        ("a member", Of::Member, [false, true]),
+        (
+            "a root by its identity",
+            Of::Root {
+                handle: None,
+                known: true,
+            },
+            [false, true],
+        ),
+        (
+            "a root nobody can ask",
+            Of::Root {
+                handle: None,
+                known: false,
+            },
+            [false, false],
+        ),
+        (
+            "a root whose handle says it runs",
+            handled(|| Ok(false)),
+            [false, false],
+        ),
+        ("a root whose handle says it exited", handled(|| Ok(true)), [true, true]),
+        (
+            "a root whose handle fails",
+            handled(|| Err(member_cause(libc::EIO))),
+            [false, false],
+        ),
+    ];
+    let mut child = StdChild::spawn(&mut member_command(0));
+    let id = crate::identity::ProcessId::of(child.id()).found().expect("it resolves");
+    for exited in [false, true] {
+        if exited {
+            child.kill().expect("end the process");
+            await_zombie(child.id());
+        }
+        for ((what, of, settled), (kind, failure)) in rows
+            .iter()
+            .flat_map(|row| kinds.iter().enumerate().map(move |kind| (row, kind)))
+        {
+            let row = format!("{what}, failure {kind}, it has exited: {exited}");
+            let failed = || Some(failure(member_cause(libc::EPERM).into()));
+            let mut killed = super::KillReach::default();
+            let (root, root_id) = match *of {
+                Of::Member => {
+                    killed.send_to(id.into(), || false, failed);
+                    (None, None)
+                }
+                Of::Root { handle, known } => {
+                    killed.send_to_root(id.pid(), || false, failed);
+                    (
+                        handle.map(|look| StatedRoot::unreaped().exiting(look)),
+                        known.then_some(id),
+                    )
+                }
             };
-            let [known, unknown, handled] = [Some(id), None, Some(id)].map(killed);
-            if exits {
-                child.kill().expect("end the root");
-                await_zombie(child.id());
-            }
-            let row = format!("failure {kind}, it exits: {exits}");
+            let root = root.as_ref().map(|root| root as &dyn crate::containment::Root);
 
-            let (error, reach) = error_of_the_record(known, false, None);
-            assert_eq!(error.is_none(), exits, "{row}: {error:?}");
-            assert_eq!(reach == RootReach::Ended, exits, "{row}: {reach:?}");
-            let (error, _) = error_of_the_record(unknown, false, None);
-            assert!(error.is_some(), "{row}: with no identity there is nobody to ask");
-            let running = StatedRoot::unreaped().exiting(|| Ok(false));
-            let (error, _) = error_of_the_record(handled, false, Some(&running));
-            assert!(error.is_some(), "{row}: its handle says that it runs");
+            for _pass in 0..2 {
+                killed.settle_exits(root, root_id, &HostKernel);
+            }
+
+            let settled = settled[usize::from(exited)];
+            let exits: Vec<_> = killed.exits().collect();
+            assert_eq!(exits, if settled { vec![id.pid()] } else { vec![] }, "{row}");
+            let entry = match of {
+                Of::Member => killed.entry(id.into()).clone(),
+                Of::Root { .. } => killed.root.map(|(_, outcome)| outcome),
+            };
+            assert_eq!(matches!(entry, Some(Ended)), settled, "{row}: {entry:?}");
+            assert!(entry.is_some(), "{row}: the entry stays");
         }
     }
 }

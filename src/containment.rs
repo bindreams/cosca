@@ -79,17 +79,21 @@ pub enum Containment {
     /// verify the target's identity before signalling; the process group (when one was
     /// created) is signalled by `killpg(pgid)` with no additional re-verification beyond what
     /// the process-group mechanism already does, so it carries the process group's pgid-reuse caveat.
-    /// `kill_tree` (SIGKILL) re-snapshots the host and repeats until a pass finds nothing or the
-    /// new-identity count stops falling (no fixed pass count). `Err` can then also mean the tree
-    /// was still forking: a process forked during the last pass may be left running. A later pass
-    /// sends the group no second signal: it lists the group again and kills by its identity each member the kill
-    /// has not sent to, so a process that joined the group between passes is killed too. Before each pass
-    /// uses the group's number, it checks that the root has not been reaped, since an unreaped root keeps that
-    /// number from being given to another group. If other code in the program reaps the root while the kill runs, the
-    /// group is not listed again, and `Err` says so when a listing after the kill's first had just found a new
-    /// process, whose own children may be left running. So in a program that reaps its own children (`SIGCHLD` set
-    /// to `SIG_IGN`, or a `waitpid(-1)` loop), a process that joins or is forked into the group around the first
-    /// listing may be left running under an `Ok`. `terminate_tree` (SIGTERM, catchable and ignorable) takes exactly one
+    /// `kill_tree` (SIGKILL) re-snapshots the host and repeats until a pass finds nothing or its count
+    /// stops falling (no fixed pass count). A pass counts each new process, and each one that the kill could not
+    /// reach and that has exited since, as it may have forked until then. `Err` can then also mean the tree
+    /// was still changing, by forks or by such exits: a process forked during the last pass may be left
+    /// running. A later pass sends the group no second signal: it lists the group again and kills by its
+    /// identity each member the kill has not sent to, so a process that joined the group between passes is
+    /// killed too. Before each pass uses the group's number, it checks that the root has not been reaped,
+    /// since an unreaped root keeps that number from being given to another group. If other code in
+    /// the program reaps the root while the kill runs, the group is not listed again, and `Err`
+    /// says so when a process may have forked into it since the last listing: a listing after the
+    /// kill's first had just found a new process, or one that the kill could not reach has exited
+    /// since. So in a program that reaps its own children (`SIGCHLD` set to `SIG_IGN`, or a
+    /// `waitpid(-1)` loop), a process that joins or is forked into the group around the first
+    /// listing may be left running under an `Ok`. `terminate_tree` (SIGTERM, catchable and
+    /// ignorable) takes exactly one
     /// pass and does not chase forks. In that pass, and in a chosen signal sent to a tree, the signal
     /// goes to the tree's process group, where it has one, and once by its identity to each member the
     /// walk or the marker scan finds; a member of the group that the walk or the scan also finds is sent

@@ -1053,7 +1053,6 @@ impl Marker {
     pub(crate) fn kill_tree(&self, root: Option<&dyn Root>) -> TreeKill<'_> {
         let ran = |sent: Result<(), Error>| sent.map_err(Unkilled::from);
         let mut killed = KillReach::default();
-        killed.root_id = self.root;
         let outcome = match self.look_at(root) {
             // Nothing shows whom the root's number names, so only the holders are the tree.
             None => TreeKillOutcome::Ran(ran(
@@ -1182,9 +1181,12 @@ impl Marker {
     /// discovery, not deferred to `kill_holder` — `kill_holder` still re-verifies at signal time
     /// (the window between discovery and signal, not between passes).
     ///
-    /// Returns how many identities this pass found that no earlier pass of the sweep had seen, or that one had seen and
-    /// sent nothing, and the group's step now has: `new_walk`, `new_holders`, and the members new to the group's step
-    /// ([`KillReach::newly_listed`]) that neither has. On pass 1 that includes the root and the members still visible.
+    /// Returns how many processes another pass must follow for, each counted once:
+    /// - those that no earlier pass of the sweep had seen, or that one had seen and sent nothing, and the group's step
+    ///   now has: `new_walk`, `new_holders`, and the members new to the group's step ([`KillReach::newly_listed`]). On
+    ///   pass 1 that includes the root and the members still visible;
+    /// - those that the kill had not reached, and that this pass saw exited ([`KillReach::exits`]).
+    ///
     /// `hard_kill` loops on it through [`run_passes`], which is pure.
     ///
     /// **Termination.** The sweep stops on a count that does not fall; the rule and why are in
@@ -1236,6 +1238,7 @@ impl Marker {
             incomplete,
             killed,
         } = state;
+        let exits_before = killed.exits().len();
         let walk = matches!(scope, Scope::Full(_));
         let group_root = match scope {
             Scope::Full(root) => root,
@@ -1373,17 +1376,15 @@ impl Marker {
         // the channel that pass reads (an intermediate in the group whose child lost the marker
         // below a scrubbing spawn path but still chains by ppid would be killed, reparenting
         // that child to launchd before the snapshot sees it — reachable by no channel at all).
-        // The members new to the group's step that no other channel of this pass has found.
-        let mut joined = 0;
+        let mut found: std::collections::HashSet<ProcessId> = new_walk.iter().chain(&new_holders).copied().collect();
         if walk {
             // `kill_group`/`term_group` errors are kept as they are (`Error::Containment`/`Error::Unassessable`), never
             // stringified into an `io::Error`.
             let this_pass_group_result: Result<(), Error> = match (self.pgid, signal) {
                 (Some(pgid), Sig::Kill) => {
                     let answer = crate::containment::unix::kill_group(&*self.kernel, pgid, group_root, killed);
-                    let found: std::collections::HashSet<_> = new_walk.iter().chain(&new_holders).copied().collect();
                     for (id, tried) in killed.newly_listed() {
-                        joined += usize::from(!found.contains(&id));
+                        found.insert(id);
                         if tried {
                             seen.insert(id);
                         }
@@ -1419,10 +1420,6 @@ impl Marker {
             }
         }
 
-        let found = new_walk.len() + new_holders.len() + joined;
-        if found == 0 {
-            return 0;
-        }
         use crate::containment::treewalk::kill_by_identity;
         use crate::identity::Liveness;
         for id in new_walk {
@@ -1453,7 +1450,12 @@ impl Marker {
                 || self.kill_holder(id, signal),
             );
         }
-        found
+        // A process that the kill did not reach may have forked until it exited, after this pass's listings. So its
+        // exit counts, for another pass to look.
+        state.killed.settle_exits(group_root, self.root, &*self.kernel);
+        let exited = state.killed.exits().skip(exits_before);
+        let exited = exited.filter(|pid| !found.iter().any(|id| id.pid() == *pid)).count();
+        found.len() + exited
     }
 
     /// Fold `incomplete` and `still_forking` (the sweep ended on a count that did not fall) into
@@ -1477,8 +1479,8 @@ impl Marker {
             }
             if still_forking {
                 causes.push(
-                    "the tree was still forking when the sweep stopped, so a process it forked \
-                     during the last pass may be left running, unnamed",
+                    "the tree was still changing when the sweep stopped, so a process forked during the last pass \
+                     may be left running, unnamed",
                 );
             }
             let msg = format!(

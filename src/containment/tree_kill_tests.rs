@@ -92,64 +92,6 @@ fn a_send_only_kill_tree_waits_for_nothing() {
     _ = member.wait();
 }
 
-/// A kill given no handle on its root looks at a root that it left once more: one that has exited by then is not left,
-/// and had ended, and the members left stay. One that runs stays left. A kill that left no root looks at nothing.
-///
-/// Mutants: the root stays left though it has exited; the members left go with it; a root that runs is cleared; the look
-/// is made with no root left.
-#[skuld::test]
-fn a_root_that_a_kill_left_and_that_has_exited_is_not_left() {
-    use crate::containment::dispatch::Unkilled;
-    use crate::containment::RootReach;
-
-    let failed = |pid| Error::MemberNotKilled {
-        pid,
-        source: std::sync::Arc::new(Error::Io(std::io::Error::other("refused"))),
-    };
-    for (root, member, exited) in [false, true]
-        .into_iter()
-        .flat_map(|root| [(root, false), (root, true)])
-        .flat_map(|(root, member)| [(root, member, false), (root, member, true)])
-    {
-        let row = format!("a root left: {root}, a member left: {member}, the root has exited: {exited}");
-        let ran = if root || member {
-            Err(Unkilled {
-                members: member.then(|| failed(7).into()).into_iter().collect(),
-                root: root.then(|| Box::new(failed(ROOT_PID))),
-                process_unread: false,
-            })
-        } else {
-            Ok(())
-        };
-        let looks = Cell::new(0);
-
-        let (report, wait) = TreeKill::of(TreeKillOutcome::Ran(ran), &HostKernel)
-            .root_reach(RootReach::SendFailed)
-            .looking_at_the_root(|| {
-                looks.set(looks.get() + 1);
-                exited
-            })
-            .split();
-
-        assert_eq!(looks.get(), u32::from(root), "{row}");
-        let reach = if root && exited {
-            RootReach::Ended
-        } else {
-            RootReach::SendFailed
-        };
-        assert_eq!(wait.root_reach(), reach, "{row}");
-        let TreeKillOutcome::Ran(answer) = report.outcome else {
-            panic!("{row}: {report:?}");
-        };
-        let left = match &answer {
-            Ok(()) => (false, 0),
-            Err(left) => (left.root.is_some(), left.members.len()),
-        };
-        assert_eq!(left, (root && !exited, usize::from(member)), "{row}: {answer:?}");
-        assert_eq!(answer.is_ok(), left == (false, 0), "{row}: {answer:?}");
-    }
-}
-
 /// The root is waited for, through its owner's handle, once its kill landed.
 ///
 /// Mutant: the root is not waited for; it is waited for when its kill was refused.

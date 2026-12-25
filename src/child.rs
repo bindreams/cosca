@@ -429,13 +429,13 @@ impl Child {
     ///
     /// **macOS `Containment::FdMarker`:** `Err` means at least one known or suspected tree member
     /// could not be assessed or signalled this call. The error's text, with its sources, names the pid of
-    /// each one that the kill found and that had not exited by its end; one that it could not find has no
-    /// name there. Unlike `TreeWalk`'s [`Error::MembersLeft`] (below), it holds no list of them. The tree
+    /// each one that the kill found and that had not exited when the kill last looked; one that it could not
+    /// find has no name there. Unlike `TreeWalk`'s [`Error::MembersLeft`] (below), it holds no list of them. The tree
     /// may still be partially alive after such an `Err`.
     /// This is a real, expected outcome on a real host (e.g. a member that `exec`s a setuid binary
     /// becomes unqueryable), not a bug to route around by ignoring the `Result`. `Err` can also mean
-    /// the tree was still forking when the sweep stopped: a process forked during the last pass may
-    /// be left running.
+    /// the tree was still changing when the sweep stopped (it kept forking, or members that the kill could not reach
+    /// kept exiting, and may have forked before that): a process forked during the last pass may be left running.
     ///
     /// The mechanism's kill is the one kill, and it ends the root with the rest: nothing is sent to the
     /// root after it, and a kill that failed is the answer, holding what it left. Where the mechanism
