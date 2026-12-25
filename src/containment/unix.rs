@@ -184,6 +184,10 @@ pub(crate) struct KillReach {
     outcomes: Vec<(MemberName, Option<MemberOutcome>)>,
     /// Where in `outcomes` each name is.
     places: std::collections::HashMap<MemberName, usize>,
+    /// Where in `outcomes` the members are that the last pass over the group listed and no earlier step of the kill had
+    /// met. `None`: no pass was made.
+    #[cfg(any(test, target_os = "macos"))]
+    last_listing: Option<std::ops::Range<usize>>,
     /// The root's pid and its entry. Apart from `outcomes`: its owner waits for it, not the kill's wait. `None`:
     /// outside the group, or not looked at.
     pub(crate) root: Option<(RawPid, MemberOutcome)>,
@@ -228,6 +232,17 @@ impl KillReach {
         &mut self.outcomes[place].1
     }
 
+    /// The members that the last pass over the group met first ([`kill_group`]), each with whether its one `SIGKILL` was
+    /// tried.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn newly_listed(&self) -> impl Iterator<Item = (crate::identity::ProcessId, bool)> + '_ {
+        let listed = self.last_listing.clone().unwrap_or_default();
+        self.outcomes[listed].iter().filter_map(|(name, outcome)| {
+            let tried = !matches!(outcome, None | Some(MemberOutcome::NotTried(_)));
+            Some((name.identity()?, tried))
+        })
+    }
+
     /// The members whose `SIGKILL` was delivered or found their exit begun: the kill's wait waits for them. Not a member
     /// that was already gone.
     pub(crate) fn members(&self) -> Vec<MemberName> {
@@ -246,10 +261,14 @@ impl KillReach {
             None => (RootReach::NotReached, None),
             Some((_, MemberOutcome::Delivered | MemberOutcome::Ended)) => (RootReach::Reached, None),
             Some((pid, MemberOutcome::Refused(cause))) => (
-                RootReach::NotReached,
+                RootReach::SendFailed,
                 Some(Error::of_member(pid, "refused the signal", cause, false)),
             ),
-            Some((pid, MemberOutcome::NotAssessed(cause) | MemberOutcome::NotTried(cause))) => (
+            Some((pid, MemberOutcome::NotAssessed(cause))) => (
+                RootReach::SendFailed,
+                Some(Error::of_member(pid, "could not be assessed", cause, true)),
+            ),
+            Some((pid, MemberOutcome::NotTried(cause))) => (
                 RootReach::Unknown,
                 Some(Error::of_member(pid, "could not be assessed", cause, true)),
             ),
@@ -293,6 +312,10 @@ fn refusal_first(failures: impl Iterator<Item = Error>) -> Option<Error> {
 ///
 /// `killed` is the kill's record ([`KillReach`]). A later pass of a kill that has sent the group its `SIGKILL` lists the
 /// group again, and sends by identity to each member that the record allows.
+///
+/// Where the root's check fails, nothing is sent or listed. On a first pass that is the error. On a later one it is an
+/// error only when the pass before it met a member that the kill had not: that one may have forked into the group before
+/// its kill, and nothing looks for its child.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn kill_group(
     kernel: &dyn Kernel,
@@ -300,7 +323,24 @@ pub(crate) fn kill_group(
     root: Option<&dyn Root>,
     killed: &mut KillReach,
 ) -> Result<(), Error> {
-    kill_group_checked(kernel, pgid, root, killed).unwrap_or_else(|why| Err(unchecked(pgid, Signal::SIGKILL, &why)))
+    let earlier = killed.last_listing.take();
+    let met = killed.outcomes.len();
+    let checked = kill_group_checked(kernel, pgid, root, killed);
+    killed.last_listing = Some(met..killed.outcomes.len());
+    checked.unwrap_or_else(|why| match earlier {
+        None => Err(unchecked(pgid, Signal::SIGKILL, &why)),
+        Some(new) if new.is_empty() => {
+            log::debug!("process group {pgid}: {why}, so it is not listed again; its last listing met no new member");
+            Ok(())
+        }
+        Some(_) => Err(Error::Unassessable {
+            detail: format!(
+                "process group {pgid}: {why}, so its number may name another group, and it was not listed again; its \
+                 last listing met a new member, so a process forked into it since may be left running"
+            ),
+            source: why.cause(),
+        }),
+    })
 }
 
 /// [`kill_group`], with the root's check that stopped the send as the outer `Err`: nothing was sent.
@@ -333,7 +373,8 @@ pub(crate) mod fault {
     use std::cell::{Cell, RefCell};
 
     #[cfg(target_os = "linux")]
-    pub(crate) use super::group::fault::{list_instead, set_after_listing};
+    pub(crate) use super::group::fault::list_instead;
+    pub(crate) use super::group::fault::set_after_listing;
 
     thread_local! {
         static TERMED: RefCell<Option<Vec<i32>>> = const { RefCell::new(None) };

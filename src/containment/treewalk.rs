@@ -955,7 +955,7 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
     let root_reach = {
         let outcome = KillOutcome::of(crate::containment::root::kill_root(held, begun));
         let reach = match outcome {
-            KillOutcome::NotOpened(_) | KillOutcome::Refused(_) => RootReach::NotReached,
+            KillOutcome::NotOpened(_) | KillOutcome::Refused(_) => RootReach::SendFailed,
             KillOutcome::Terminated | KillOutcome::Exited | KillOutcome::AlreadyGone => RootReach::Reached,
         };
         root_left = left_behind(root, outcome).map(|root| root.error).or(root_left);

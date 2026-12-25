@@ -1102,10 +1102,6 @@ fn a_later_pass_of_a_kill_sends_the_group_nothing_and_a_new_member_one_kill() {
         kill_group(&HostKernel, pgid, Some(&root), &mut killed).expect(pass);
     }
 
-    // A pass whose root's check fails does not trust the number, for the listing either.
-    let reaped = StatedRoot::with_state(leader.id(), || crate::signal::RootState::Reaped);
-    let unchecked = kill_group(&HostKernel, pgid, Some(&reaped), &mut killed).expect_err("the check failed");
-    assert!(unchecked.to_string().contains("was reaped elsewhere"), "{unchecked}");
     let steps = sends.group_steps();
     let to_the_group = |step: &&GroupStep| matches!(step, GroupStep::Group(_, libc::SIGKILL));
     assert_eq!(steps.iter().filter(to_the_group).count(), 1, "{steps:?}");
@@ -1116,18 +1112,93 @@ fn a_later_pass_of_a_kill_sends_the_group_nothing_and_a_new_member_one_kill() {
     assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
 }
 
+/// A later pass whose root's check fails does not list the group, whose number may name another. Where the pass before it
+/// met a new member, which may have forked since, that is an error, once; else the group was seen to its end.
+///
+/// Mutants: that pass lists the group; it is no error, or always one; every member of the record is new to each listing.
+#[skuld::test]
+fn a_later_pass_whose_roots_check_fails_is_an_error_only_after_a_new_member() {
+    use crate::test_child::{await_member_ready, member_command, StdChild};
+
+    for joins in [false, true] {
+        let mut leader = StdChild::spawn(&mut member_command(0));
+        await_member_ready(&mut leader);
+        let pgid = leader.id() as i32;
+        let unreaped = StatedRoot::unreaped_leading(leader.id());
+        let reaped = StatedRoot::with_state(leader.id(), || crate::signal::RootState::Reaped);
+        let mut killed = super::KillReach::default();
+        let mut pass = |root: &StatedRoot<'_>| {
+            let answer = kill_group(&HostKernel, pgid, Some(root), &mut killed);
+            (answer, killed.newly_listed().collect::<Vec<_>>())
+        };
+        let (first, _) = pass(&unreaped);
+        first.expect("the first pass");
+        // Unreaped, the leader keeps its group's number.
+        await_zombie(leader.id());
+        let join = || {
+            let mut member = StdChild::spawn(&mut member_command(pgid));
+            await_member_ready(&mut member);
+            member
+        };
+        let mut joined = joins.then(join);
+        let expected: Vec<_> = joined
+            .iter()
+            .map(|member| {
+                (
+                    crate::identity::ProcessId::of(member.id())
+                        .found()
+                        .expect("it resolves"),
+                    true,
+                )
+            })
+            .collect();
+        let (second, listed) = pass(&unreaped);
+        second.expect("the second pass");
+        assert_eq!(listed, expected, "joins: {joins}");
+        // Joins after the last listing: a pass that lists the group in spite of its check would kill it.
+        let mut late = join();
+
+        let (unchecked, listed) = pass(&reaped);
+
+        assert_eq!(listed, [], "joins: {joins}");
+        match unchecked {
+            Ok(()) => assert!(!joins, "a member that joined may have forked"),
+            Err(error) => {
+                assert!(joins, "{error:?}");
+                assert!(matches!(error, crate::error::Error::Unassessable { .. }), "{error:?}");
+                let said = error.to_string();
+                assert!(
+                    said.contains("was reaped elsewhere") && said.contains("not listed again"),
+                    "{said}"
+                );
+            }
+        }
+        let (again, _) = pass(&reaped);
+        again.expect("the failed check is said once");
+        assert_eq!(
+            late.wait().expect("reap the last one").code(),
+            Some(1),
+            "it was sent nothing"
+        );
+        if let Some(member) = &mut joined {
+            member.wait().expect("reap the member");
+        }
+    }
+}
+
 /// What the passes of a kill found of its root makes one entry, and that is the kill's answer: a root reached is in no
 /// error, and one not reached is one error beside the mechanism's own failure, a refusal first. The root is no member
 /// of the kill's wait. A pass here is a look for the root's exit and the answer of a send, which the entry may not allow.
 ///
 /// Mutants: each pass leaves an error of its own; a send after a refusal replaces it; a root not tried, or one that
-/// refused and then exited, stays an error; the root's error is dropped; a root not tried is reached; the mechanism's
+/// refused and then exited, stays an error; the root's error is dropped; a root not tried is reached; one whose send
+/// failed reads as one not tried, or not in the tree; the mechanism's
 /// failure is answered before the refusal; the root is a member of the kill's wait.
 #[skuld::test]
 fn what_a_kill_left_of_its_root_is_in_its_answer_once() {
     use super::MemberOutcome::{self, Delivered, Ended, NotAssessed, NotTried, Refused};
     use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
-    use crate::containment::RootReach::{self, NotReached, Reached, Unknown};
+    use crate::containment::RootReach::{self, NotReached, Reached, SendFailed, Unknown};
     use crate::error::{first_os_code, Error};
     use libc::{EACCES, EINVAL, EIO, EMFILE, EPERM};
 
@@ -1139,25 +1210,25 @@ fn what_a_kill_left_of_its_root_is_in_its_answer_once() {
     type Passes = Vec<(bool, MemberOutcome)>;
     let rows: Vec<(Passes, bool, RootReach, &[i32])> = vec![
         (vec![], false, NotReached, &[]),
-        (vec![refused(EPERM)], true, NotReached, &[EPERM, EMFILE]),
-        (vec![unread(EIO)], false, Unknown, &[EIO]),
-        (vec![unread(EIO)], true, Unknown, &[EMFILE, EIO]),
+        (vec![refused(EPERM)], true, SendFailed, &[EPERM, EMFILE]),
+        (vec![unread(EIO)], false, SendFailed, &[EIO]),
+        (vec![unread(EIO)], true, SendFailed, &[EMFILE, EIO]),
         (vec![untried(EIO)], false, Unknown, &[EIO]),
         (vec![untried(EIO), untried(EINVAL)], false, Unknown, &[EINVAL]),
-        (vec![refused(EPERM), refused(EACCES)], false, NotReached, &[EPERM]),
+        (vec![refused(EPERM), refused(EACCES)], false, SendFailed, &[EPERM]),
         (
             vec![untried(EIO), refused(EPERM), refused(EACCES)],
             false,
-            NotReached,
+            SendFailed,
             &[EPERM],
         ),
         (
             vec![refused(EPERM), untried(EIO), refused(EACCES)],
             false,
-            NotReached,
+            SendFailed,
             &[EPERM],
         ),
-        (vec![unread(EIO), refused(EPERM)], false, Unknown, &[EIO]),
+        (vec![unread(EIO), refused(EPERM)], false, SendFailed, &[EIO]),
         (vec![untried(EIO), (false, Delivered)], false, Reached, &[]),
         (vec![untried(EIO), (false, Ended)], false, Reached, &[]),
         (vec![refused(EPERM), exited()], false, Reached, &[]),
@@ -1193,7 +1264,7 @@ fn what_a_kill_left_of_its_root_is_in_its_answer_once() {
         assert_eq!(first_os_code(&error), codes.first().copied(), "{row}: {error:?}");
         assert_eq!(
             matches!(error, Error::Containment { .. }),
-            reach == NotReached,
+            codes[0] == EPERM,
             "{row}: {error:?}"
         );
         let said = crate::error::Report(&error).to_string();

@@ -82,15 +82,13 @@ pub enum Containment {
     /// `src/containment/unix.rs` applies to it.
     /// `kill_tree` (SIGKILL) re-snapshots the host and repeats until a pass finds nothing or the
     /// new-identity count stops falling (no fixed pass count). `Err` can then also mean the tree
-    /// was still forking: a process forked during the last pass may be left running. A LATER pass
-    /// sends the group no second signal: it lists the group again and kills by its identity each member the kill has
-    /// not sent to (closing a gap the single-shot `ProcessGroup` mechanism does not need to close: a
-    /// process joining the group strictly between passes), but ONLY when that pass's own
-    /// marker-holder scan just confirmed a live, `getpgid`-verified member of the group — proof
-    /// the pgid had not yet been recycled at that instant — so a later pass never adds a NEW,
-    /// unconditional instance of the reuse risk beyond pass 1's existing one (see
-    /// `Marker::sweep_pass`, `src/containment/fdmarker.rs`, for the full argument and its
-    /// stated limits). `terminate_tree` (SIGTERM, catchable and ignorable) takes exactly one
+    /// was still forking: a process forked during the last pass may be left running. A later pass
+    /// sends the group no second signal: it lists the group again and kills by its identity each member the kill
+    /// has not sent to, so a process that joined the group between passes is killed too. Before each pass
+    /// uses the group's number, it checks that the root has not been reaped, since an unreaped root keeps that
+    /// number from being given to another group. If other code in the program reaps the root while the kill runs, the
+    /// group is not listed again, and `Err` says so when its last listing had found a new process, whose own
+    /// children may be left running. `terminate_tree` (SIGTERM, catchable and ignorable) takes exactly one
     /// pass and does not chase forks. In that pass, and in a chosen signal sent to a tree, the signal
     /// goes to the tree's process group, where it has one, and once by its identity to each member the
     /// walk or the marker scan finds; a member of the group that the walk or the scan also finds is sent

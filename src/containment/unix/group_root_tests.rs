@@ -255,7 +255,7 @@ fn a_root_that_refuses_its_resend_is_in_the_kills_answer_whatever_the_listing_fo
 
             drop(refusing);
             let row = (elevation.is_some(), listed);
-            assert_eq!(reach, RootReach::NotReached, "{row:?}");
+            assert_eq!(reach, RootReach::SendFailed, "{row:?}");
             let error = answer.expect_err("the root refused");
             assert!(matches!(error, Error::Containment { .. }), "{row:?}: {error:?}");
             assert_eq!(first_os_code(&error), Some(libc::EPERM), "{row:?}: {error:?}");
@@ -346,7 +346,12 @@ fn a_root_that_refuses_its_kill_is_in_the_answer_unless_it_has_left_the_group() 
         assert_eq!(sends.killed_pids(), [pid], "{then:?}");
         drop(sends);
         assert!(kernel.all_rows_taken(), "{then:?}");
-        assert_eq!(reach, RootReach::NotReached, "{then:?}");
+        let left = if then == Then::Elsewhere {
+            RootReach::NotReached
+        } else {
+            RootReach::SendFailed
+        };
+        assert_eq!(reach, left, "{then:?}");
         match answer {
             Ok(()) => assert_eq!(then, Then::Elsewhere),
             Err(error) => {
@@ -444,7 +449,7 @@ fn a_root_that_refuses_its_resend_and_cannot_be_looked_at_is_refused_alone_and_t
     let (reach, answer) = pass(&kernel(Listed::Nothing, pid as i32), pid as i32, &child.proc.hold(pid));
 
     let error = answer.expect_err("the root refused");
-    assert_eq!(reach, RootReach::NotReached, "{error:?}");
+    assert_eq!(reach, RootReach::SendFailed, "{error:?}");
     assert_eq!(first_os_code(&error), Some(libc::EPERM), "{error:?}");
     assert!(
         !format!("{error:?}").contains("Several"),
@@ -601,12 +606,12 @@ fn a_pass_that_finds_the_root_elsewhere_leaves_what_an_earlier_pass_found_of_it(
     for (earlier, expected, errno) in [
         (
             MemberOutcome::Refused(cause(libc::EPERM)),
-            RootReach::NotReached,
+            RootReach::SendFailed,
             libc::EPERM,
         ),
         (
             MemberOutcome::NotAssessed(cause(libc::EIO)),
-            RootReach::Unknown,
+            RootReach::SendFailed,
             libc::EIO,
         ),
     ] {
