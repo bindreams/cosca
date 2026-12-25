@@ -962,10 +962,18 @@ fn root_unobserved(cause: Error) -> Error {
 }
 
 /// What a wait for a tree's edge with no deadline comes to: `MembersRemain` is a verdict only of a
-/// deadline's expiry, so one here says the edge did not hold, and the tree is not drained.
+/// deadline's expiry, so one here says the edge did not hold, and the tree is not drained. A kill waits only
+/// for an edge that proves the tree empty ([`DrainEdge::proves_empty`]), which a marker's does not.
 fn drained(verdict: EdgeVerdict) -> Result<(), Error> {
     match verdict {
-        EdgeVerdict::AllMembersExited | EdgeVerdict::AllMarkersClosed => Ok(()),
+        EdgeVerdict::AllMembersExited => Ok(()),
+        EdgeVerdict::AllMarkersClosed => {
+            debug_assert!(false, "a kill waited for a marker's edge");
+            Err(Error::Unassessable {
+                detail: "the tree's marker closed, which does not prove that its members exited".to_owned(),
+                source: None,
+            })
+        }
         EdgeVerdict::MembersRemain => Err(Error::Unassessable {
             detail: "the tree's drain edge reported members remaining from a wait with no deadline".to_owned(),
             source: None,

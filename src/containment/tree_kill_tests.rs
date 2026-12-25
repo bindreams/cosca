@@ -303,7 +303,7 @@ fn the_roots_state_is_set_by_root_reach_and_kept_by_with_root() {
 }
 
 /// An edge that says members remain, from a wait with no deadline, has not drained the tree: it is an
-/// error, where an edge that says all members exited, or all markers closed, is none.
+/// error, where an edge that says all members exited is none.
 ///
 /// Mutant: `drained` takes `MembersRemain` as a drain. The row tests `drained` alone; that
 /// `wait` and `wait_async` pass the edge's verdict through it is not shown here.
@@ -313,9 +313,20 @@ fn an_edge_that_says_members_remain_is_no_drain() {
     use crate::containment::drain_edge::EdgeVerdict;
 
     drained(EdgeVerdict::AllMembersExited).expect("the edge says every member exited");
-    drained(EdgeVerdict::AllMarkersClosed).expect("the edge says every marker closed");
     let err = drained(EdgeVerdict::MembersRemain).expect_err("a deadline's verdict from a wait with none is no drain");
     assert!(err.to_string().contains("members remaining"), "{err}");
+}
+
+/// A closed marker is advisory, so it is no proof of a drain: a kill that is handed one breaks its contract, and
+/// where that is not asserted the kill answers an error.
+///
+/// Mutant: `drained` takes a closed marker as a drain.
+#[skuld::test]
+#[cfg_attr(debug_assertions, should_panic(expected = "a kill waited for a marker's edge"))]
+fn a_closed_marker_is_no_drain_of_a_kill() {
+    let err = super::drained(crate::containment::drain_edge::EdgeVerdict::AllMarkersClosed)
+        .expect_err("a closed marker proves no drain");
+    assert!(err.to_string().contains("marker"), "{err}");
 }
 
 /// A root whose look fails is named as the root, not as a member: its exit cannot be observed though its
