@@ -270,38 +270,53 @@ fn cause(code: i32) -> crate::error::Error {
     crate::error::Error::Io(std::io::Error::from_raw_os_error(code))
 }
 
-/// `reconfirm_refusal`'s pure re-check, isolated from any real signal delivery: a refusal is
-/// downgraded only by a second look that finds the member exited (it has ended) or outside the group (it has no outcome).
+/// [`second_look`](super::second_look) alone, isolated from any real signal delivery: a process that refused its signal, or
+/// whose `SIGKILL` was not tried, is looked at again. That failure goes only where the look finds the process exited (it
+/// has ended) or outside the group (it has no outcome). No other outcome is looked at.
+///
+/// Mutants: a `SIGKILL` that was not tried is not followed by a look; any look clears the failure; an unread group does.
 #[skuld::test]
-fn reconfirm_refusal_downgrades_only_on_dead_or_outside() {
-    use super::{reconfirm_refusal, MemberOutcome, Place};
+fn a_second_look_downgrades_only_on_dead_or_outside() {
+    use super::{second_look, MemberOutcome, Place};
 
-    let refusal = || Some(MemberOutcome::refused(cause(libc::EPERM)));
-    for place in [Place::Inside, Place::Unread(cause(libc::EACCES))] {
-        let said = format!("{place:?}");
-        let outcome = reconfirm_refusal(1, refusal(), || place);
+    let failures: [fn() -> MemberOutcome; 2] = [
+        || MemberOutcome::refused(cause(libc::EPERM)),
+        || MemberOutcome::not_tried(cause(libc::EPERM)),
+    ];
+    for failure in failures {
+        for place in [Place::Inside, Place::Unread(cause(libc::EACCES))] {
+            let said = format!("{:?}, {place:?}", failure());
+            let outcome = second_look(1, Some(failure()), || place).expect(&said);
+            assert_eq!(
+                std::mem::discriminant(&outcome),
+                std::mem::discriminant(&failure()),
+                "{said}: {outcome:?}"
+            );
+            let kept = outcome.into_failure().expect(&said);
+            assert_eq!(first_os_code(&kept), Some(libc::EPERM), "{said}: {kept:?}");
+        }
+        let outcome = second_look(1, Some(failure()), || Place::Exited);
         assert!(
-            matches!(&outcome, Some(MemberOutcome::Refused(why)) if first_os_code(why) == Some(libc::EPERM)),
-            "{said}: {outcome:?}"
+            matches!(outcome, Some(MemberOutcome::Ended)),
+            "{:?}: {outcome:?}",
+            failure()
         );
+        let outcome = second_look(1, Some(failure()), || Place::Outside);
+        assert!(outcome.is_none(), "{:?}: {outcome:?}", failure());
     }
-    let outcome = reconfirm_refusal(1, refusal(), || Place::Exited);
-    assert!(matches!(outcome, Some(MemberOutcome::Ended)), "{outcome:?}");
-    let outcome = reconfirm_refusal(1, refusal(), || Place::Outside);
-    assert!(outcome.is_none(), "{outcome:?}");
 
-    let no_recheck = || -> Place { panic!("only a refusal is looked at again") };
-    assert!(reconfirm_refusal(1, None, no_recheck).is_none());
+    let no_recheck = || -> Place { panic!("only a refusal, or a kill that was not tried, is looked at again") };
+    assert!(second_look(1, None, no_recheck).is_none());
     assert!(matches!(
-        reconfirm_refusal(1, Some(MemberOutcome::Delivered), no_recheck),
+        second_look(1, Some(MemberOutcome::Delivered), no_recheck),
         Some(MemberOutcome::Delivered)
     ));
     assert!(matches!(
-        reconfirm_refusal(1, Some(MemberOutcome::Ended), no_recheck),
+        second_look(1, Some(MemberOutcome::Ended), no_recheck),
         Some(MemberOutcome::Ended)
     ));
     assert!(matches!(
-        reconfirm_refusal(1, Some(MemberOutcome::not_assessed(cause(libc::EIO))), no_recheck),
+        second_look(1, Some(MemberOutcome::not_assessed(cause(libc::EIO))), no_recheck),
         Some(MemberOutcome::NotAssessed(_))
     ));
 }
@@ -716,7 +731,7 @@ fn converge_looks_at_a_members_liveness_through_its_kernel() {
 /// A member that refused the probe (`EPERM`) is looked at once more before it counts as a survivor,
 /// through the kernel the pass reads through. Its `stat` is read by the listing, the member's
 /// identity, the first look, the re-verify before the probe and then the second look, which finds
-/// its pid's new owner: the member is gone. Mutant: "`reconfirm_refusal`'s look reads through
+/// its pid's new owner: the member is gone. Mutant: "`second_look`'s look reads through
 /// `HostKernel`": the member is still alive and the group is `Refused`.
 #[cfg(target_os = "linux")]
 #[skuld::test]
@@ -889,7 +904,7 @@ fn second_look_tells_a_new_owner_of_the_pid_from_a_dead_member() {
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_member_whose_pid_is_taken_during_the_second_looks_stat_read_is_no_survivor() {
-    use super::{member_place, reconfirm_refusal, MemberOutcome};
+    use super::{member_place, second_look, MemberOutcome};
     use rustix::io::Errno;
     use rustix::process::{Pid, PidfdFlags};
 
@@ -918,7 +933,7 @@ fn a_member_whose_pid_is_taken_during_the_second_looks_stat_read_is_no_survivor(
             .on_process_group(PID, Ok(PID as i32));
 
         let refusal = MemberOutcome::Refused(cause(libc::EPERM).into());
-        let outcome = reconfirm_refusal(PID, Some(refusal), || member_place(&kernel, id, PID as i32));
+        let outcome = second_look(PID, Some(refusal), || member_place(&kernel, id, PID as i32));
 
         assert!(outcome.is_none(), "{read:?}: {outcome:?}");
     }

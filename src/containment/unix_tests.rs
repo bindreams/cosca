@@ -1223,6 +1223,49 @@ fn a_member_that_refuses_and_exits_after_the_pass_of_a_groups_kill_is_still_its_
     assert_eq!(said.matches(&format!("pid {}:", member.id())).count(), 1, "{said}");
 }
 
+/// A plain group's kill answers `Ok` where other code reaps the root between the group's listing and the resend to a
+/// member that the group's own `SIGKILL` ended: that resend cannot be made, and a look at the member finds it dead.
+///
+/// Mutant: a resend that the root's check stopped is not followed by a look at the member (`Unassessable`).
+#[skuld::test]
+fn a_groups_kill_is_ok_where_its_root_is_reaped_before_the_resend_to_a_dead_member() {
+    use crate::signal::RootState;
+    use crate::test_child::{await_member_ready, member_command, StdChild};
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let mut leader = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut leader);
+    let pgid = leader.id() as i32;
+    let mut member = StdChild::spawn(&mut member_command(pgid));
+    await_member_ready(&mut member);
+    let pid = member.id();
+    let reaped = std::rc::Rc::new(std::cell::Cell::new(false));
+    let now = std::rc::Rc::clone(&reaped);
+    let root = StatedRoot::with_state(leader.id(), move || {
+        if now.get() {
+            RootState::Reaped
+        } else {
+            RootState::Unreaped
+        }
+    });
+    let armed = super::fault::set_after_listing(move || {
+        await_zombie(pid);
+        reaped.set(true);
+    });
+    let sends = crate::send_log::Capture::start();
+
+    let answer = super::kill_group_tree(&HostKernel, pgid, Some(&root))
+        .outcome()
+        .into_result();
+
+    armed.assert_fired();
+    assert_eq!(sends.killed_pids(), [0; 0], "the root's check stopped the resend");
+    assert!(answer.is_ok(), "the member is dead: {answer:?}");
+    let status = member.wait().expect("reap the member");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+    leader.wait().expect("reap the leader");
+}
+
 /// A process that the kill had met and sent nothing, because its send could not be tried or found it outside the tree,
 /// and that a pass over the group sends its `SIGKILL`, is new to that pass, so that another listing follows it: it may
 /// have forked meanwhile. One that was sent its kill before is not new, and none is new to the pass after.
@@ -1384,18 +1427,18 @@ fn a_refuser_is_sent_one_kill_over_three_passes_and_named_once_unless_it_exits()
 
 /// A later pass whose root's check fails does not list the group, whose number may name another. Where the pass before it
 /// met a new member, in a listing after the kill's first, that member may have forked since: that is an error, once. So
-/// is one that the kill had met and sent nothing before that pass. The members of the first listing were sent the
-/// group's `SIGKILL` before it, so after that one there is no error, unless one of them refused: it ran on, and
-/// may have forked until it exited. After a later listing any member that the kill had not reached may have.
+/// is one that the kill had met and sent nothing before that pass. The members of the first listing are not new: the
+/// group was sent its `SIGKILL` before it. Whichever listing met a member, one that the kill had not reached ran on, and
+/// may have forked until it exited: its exit since the last listing is an error too.
 ///
-/// Mutants: an exit since the last listing is no error; one before it is; one whose send failed otherwise counts after
-/// the first listing, or does not after a later one; that pass lists the group; it is no error, or always one; every
-/// member of the record is new to each listing; the first listing counts as any other; every listing is a first one.
+/// Mutants: an exit since the last listing is no error, or none after the kill's first listing, for every failure or for
+/// each but a refusal; one before it is an error; that pass lists the group; it is no error, or always one; every member
+/// of the record is new to each listing; the first listing counts as any other; every listing is a first one.
 #[skuld::test]
 fn a_later_pass_whose_roots_check_fails_is_an_error_only_after_a_new_member() {
     use super::MemberOutcome::{self, NotTried};
     use crate::test_child::{await_member_ready, member_command, StdChild};
-    use Step::{Exit, Fail, Join, List, Meet, Unchecked};
+    use Step::{Exit, Fail, Join, List, Meet, Unchecked, Untried};
 
     enum Step {
         /// A new process joins the group.
@@ -1407,13 +1450,15 @@ fn a_later_pass_whose_roots_check_fails_is_an_error_only_after_a_new_member() {
         /// A new process joins the group, and a pass lists it, whose kill of it fails with this errno. The group's own
         /// kill, if this pass makes it, is refused.
         Fail(i32),
-        /// The process of the last `Fail` exits, and the pass ends with its look.
+        /// As `Fail`, but the root's check fails right after the listing, so the process is sent nothing.
+        Untried,
+        /// The process of the last `Fail` or `Untried` exits, and the pass ends with its look.
         Exit,
         /// A first pass whose root's check fails: an error, and nothing is sent or listed.
         Unchecked,
     }
     // What comes before the pass whose check fails, and whether that pass is an error.
-    let rows: [(&str, &[Step], bool); 10] = [
+    let rows: [(&str, &[Step], bool); 11] = [
         ("nobody joins", &[List, List], false),
         ("a member of the first listing", &[Join, List], false),
         (
@@ -1440,7 +1485,12 @@ fn a_later_pass_whose_roots_check_fails_is_an_error_only_after_a_new_member() {
         (
             "a member of the first listing whose send failed otherwise exits after it",
             &[Fail(libc::EIO), Exit],
-            false,
+            true,
+        ),
+        (
+            "a member of the first listing whose send was not tried exits after it",
+            &[Untried, Exit],
+            true,
         ),
         (
             "a member whose send failed exits after a later listing, which met nobody",
@@ -1459,6 +1509,14 @@ fn a_later_pass_whose_roots_check_fails_is_an_error_only_after_a_new_member() {
         let pgid = leader.id() as i32;
         let unreaped = StatedRoot::unreaped_leading(leader.id());
         let reaped = StatedRoot::with_state(leader.id(), || crate::signal::RootState::Reaped);
+        let gone = std::rc::Rc::new(std::cell::Cell::new(false));
+        let reaped_later = StatedRoot::with_state(leader.id(), || {
+            if gone.get() {
+                crate::signal::RootState::Reaped
+            } else {
+                crate::signal::RootState::Unreaped
+            }
+        });
         let mut killed = super::KillReach::default();
         let pass = |root: &StatedRoot<'_>, killed: &mut super::KillReach| {
             let answer = kill_group(&HostKernel, pgid, Some(root), killed);
@@ -1491,18 +1549,27 @@ fn a_later_pass_whose_roots_check_fails_is_an_error_only_after_a_new_member() {
                     // Unreaped, the leader keeps its group's number.
                     await_zombie(leader.id());
                 }
-                Fail(errno) => {
+                Fail(_) | Untried => {
+                    let errno = if let Fail(errno) = step { Some(*errno) } else { None };
                     let member = join();
                     let id = crate::identity::ProcessId::of(member.id()).found();
                     members.push(member);
                     let refused = (
                         super::fault::refuse_group_sends(),
-                        crate::signal::seams::fail_kills_with(*errno),
+                        errno.map(crate::signal::seams::fail_kills_with),
                     );
-                    let (answer, listed) = pass(&unreaped, &mut killed);
+                    let (answer, listed) = if errno.is_some() {
+                        pass(&unreaped, &mut killed)
+                    } else {
+                        let now = std::rc::Rc::clone(&gone);
+                        let armed = super::fault::set_after_listing(move || now.set(true));
+                        let passed = pass(&reaped_later, &mut killed);
+                        armed.assert_fired();
+                        passed
+                    };
                     drop(refused);
                     answer.expect(row);
-                    assert_eq!(listed, [(id.expect("it resolves"), true)], "{row}");
+                    assert_eq!(listed, [(id.expect("it resolves"), errno.is_some())], "{row}");
                     leader.kill().expect("end the leader, which this pass did not");
                     await_zombie(leader.id());
                 }

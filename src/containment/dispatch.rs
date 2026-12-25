@@ -1129,8 +1129,8 @@ pub(crate) enum SettleOutcome {
     Skipped { over_killed: bool },
     /// The state left is [`Unvouched`](Vouching::Unvouched), whatever the call did: a skipped kill
     /// over a tree a skip moved there from held members (refused ones, or ones a `SIGTERM` walk
-    /// reached) that are gone, or a walk that left only the root, whose own end then made the answer
-    /// `Ok`. `kind` says what was found.
+    /// reached) that are gone, or a kill that left only the root, where its report says that the root
+    /// ended ([`root_ended`](KillReport::root_ended)). `kind` says what was found.
     Unvouched { kind: UnvouchedKind },
 }
 

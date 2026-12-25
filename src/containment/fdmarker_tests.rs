@@ -994,9 +994,9 @@ fn kill_tree_kills_an_unmarked_process_that_joins_the_group_after_its_first_list
 }
 
 /// `kill_tree` answers `Ok` where other code reaps the root between the group's listing and the resend to a member that
-/// the group's own `SIGKILL` ended: that resend cannot be made, and the member is dead by the end of the kill.
+/// the group's own `SIGKILL` ended: that resend cannot be made, and a look at the member finds it dead.
 ///
-/// Mutants: a pass does not end with a look at its failures; a pass's own verdict has the member too.
+/// Mutants: a failed root check is not followed by a look at the member; a pass's own verdict has the member too.
 #[skuld::test]
 fn kill_tree_is_ok_where_the_root_is_reaped_before_the_resend_to_a_dead_member() {
     use std::os::unix::process::ExitStatusExt as _;

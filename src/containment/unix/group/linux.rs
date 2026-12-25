@@ -4,9 +4,8 @@ use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 
 use super::{
-    failed_listing, member_place, probed, reach, reconfirm_refusal, resend_sigkill, resend_through,
-    root_check_before_send, unread, GroupState, Listing, ListingFailure, Member, MemberOutcome, Pass, Place,
-    RefusedListing, RootLook,
+    failed_listing, member_place, probed, reach, resend_sigkill, resend_through, root_check_before_send, second_look,
+    unread, GroupState, Listing, ListingFailure, Member, MemberOutcome, Pass, Place, RefusedListing, RootLook,
 };
 use crate::containment::{unix, MemberName, Root};
 use crate::error::Error;
@@ -365,7 +364,7 @@ pub(super) fn judge_root(pass: &Pass<'_>, root: &dyn Root) -> RootLook {
         Place::Exited => Some(MemberOutcome::Ended),
         Place::Inside | Place::Unread(_) => match probed(pass, pid, unix::Sys::Pidfd(own.fd, 0)) {
             MemberOutcome::NotAssessed(_) if matches!(place(), Place::Outside) => None,
-            outcome => reconfirm_refusal(pid, Some(outcome), place),
+            outcome => second_look(pid, Some(outcome), place),
         },
     })
 }

@@ -177,9 +177,9 @@ pub(crate) fn set_session(steps: &mut crate::child::spawn::in_child::InChild) {
 /// The kill's error for these processes is built from the entries alone, once, after the last pass
 /// ([`tree_kill`](Self::tree_kill)). A pass's own error is of what has no entry.
 ///
-/// A process that the kill did not reach ran on until it exited, and may have forked. So its failure becomes
-/// [`MemberOutcome::Ended`] only where the tree is listed again after the exit was seen: in the passes of a marker's
-/// sweep ([`settle_exits`](Self::settle_exits)). A plain group is listed once, and its failures stand.
+/// A process that the kill did not reach, for whatever cause, ran on until it exited, and may have forked. So a failure
+/// that has an entry becomes [`MemberOutcome::Ended`] only where the tree is listed again after the exit was seen: in the
+/// passes of a marker's sweep ([`settle_exits`](Self::settle_exits)). A plain group is listed once, and its entries stand.
 #[derive(Debug, Default)]
 pub(crate) struct KillReach {
     /// What the group's own `SIGKILL` reached. `None`: it was not made.
@@ -195,13 +195,12 @@ pub(crate) struct KillReach {
     /// The root's pid and its entry. Apart from `outcomes`: its owner waits for it, not the kill's wait. `None`:
     /// outside the group, or not looked at.
     pub(crate) root: Option<(RawPid, MemberOutcome)>,
-    /// Each process, the root among them, whose failure became [`MemberOutcome::Ended`], with that failure, in the
-    /// order the kill saw it.
+    /// Each process, the root among them, whose failure became [`MemberOutcome::Ended`], in the order the kill saw it.
     #[cfg_attr(
         not(any(test, target_os = "macos")),
         allow(dead_code, reason = "only a marker's sweep has a later pass to tell")
     )]
-    exits: Vec<(RawPid, MemberOutcome)>,
+    exits: Vec<RawPid>,
 }
 
 /// What one listing of a group met ([`kill_group`]).
@@ -220,18 +219,14 @@ struct GroupListing {
 
 #[cfg(any(test, target_os = "macos"))]
 impl GroupListing {
-    /// Why a process that this listing did not find may be in the group, forked by a member of it since. `exits` are
-    /// the [`KillReach::exits`]. `None`: every member was sent a `SIGKILL` before the listing, and none of them that
-    /// has exited since had refused it.
-    fn outdated(&self, exits: &[(RawPid, MemberOutcome)]) -> Option<&'static str> {
+    /// Why a process that this listing did not find may be in the group, forked by a member of it since. `exits` is how
+    /// many [`KillReach::exits`] the kill has seen by now. `None`: the listing met nobody new after the group's
+    /// `SIGKILL`, and no process that the kill had not reached has exited since.
+    fn outdated(&self, exits: usize) -> Option<&'static str> {
         if !self.first && !self.new.is_empty() {
             return Some("met a new member");
         }
-        let ran_on = |failure: &MemberOutcome| !self.first || matches!(failure, MemberOutcome::Refused(_));
-        let mut since = exits[self.exits..].iter();
-        since
-            .any(|(_, failure)| ran_on(failure))
-            .then_some("was before the exit of a process that the kill had not reached")
+        (exits > self.exits).then_some("was before the exit of a process that the kill had not reached")
     }
 }
 
@@ -270,15 +265,15 @@ impl KillReach {
     /// Adds the process `pid` to [`exits`](Self::exits) if its entry was a failure, `before`, and is `Ended`, `after`.
     fn note_exit(&mut self, pid: RawPid, before: Option<MemberOutcome>, after: Option<&MemberOutcome>) {
         use MemberOutcome::{Ended, NotAssessed, NotTried, Refused};
-        if let (Some(failure @ (Refused(_) | NotAssessed(_) | NotTried(_))), Some(Ended)) = (before, after) {
-            self.exits.push((pid, failure));
+        if let (Some(Refused(_) | NotAssessed(_) | NotTried(_)), Some(Ended)) = (before, after) {
+            self.exits.push(pid);
         }
     }
 
     /// The processes that the kill had not reached and has seen exited since, in that order. Each is in it once.
     #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn exits(&self) -> impl ExactSizeIterator<Item = RawPid> + '_ {
-        self.exits.iter().map(|(pid, _)| *pid)
+        self.exits.iter().copied()
     }
 
     fn entry(&mut self, name: MemberName) -> &mut Option<MemberOutcome> {
@@ -447,12 +442,12 @@ fn refusal_first(failures: impl Iterator<Item = Error>) -> Option<Error> {
 /// child ([`GroupListing::outdated`]):
 /// - a later listing than the kill's first met a member that the kill had not: it was sent its `SIGKILL` only after
 ///   that listing. The members of the first listing were sent the group's before it;
-/// - a process that the kill had not reached has exited since: one that refused, or, after a later listing than the
-///   first, one whose kill failed in any way.
+/// - a process that the kill had not reached, for whatever cause, has exited since, whichever listing met it.
 ///
 /// **Limit:** in a program that reaps its own children, the root can be reaped right after the group's `SIGKILL`, and
 /// then no pass lists it again. Two kinds of process may then be left running under an `Ok`: one that joins the group
-/// after the first listing, and one forked by a member that joined between the send and that listing.
+/// after the first listing, and one forked by a member that the group's `SIGKILL` did not reach, and that had exited
+/// by the time of its own.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn kill_group(
     kernel: &dyn Kernel,
@@ -474,7 +469,7 @@ pub(crate) fn kill_group(
         }
         (Err(why), None) => Err(unchecked(pgid, Signal::SIGKILL, &why)),
         (Err(why), Some(last)) => {
-            let outdated = last.outdated(&killed.exits);
+            let outdated = last.outdated(exits);
             // What it met, and the exits so far, are said now.
             killed.last_listing = Some(GroupListing {
                 new: Vec::new(),

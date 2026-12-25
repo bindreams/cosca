@@ -236,9 +236,9 @@ impl MemberOutcome {
 ///   process, and one that has exited is [`Ended`](MemberOutcome::Ended);
 /// - [`Delivered`](MemberOutcome::Delivered) or [`Ended`](MemberOutcome::Ended): neither.
 ///
-/// `send` covers the send and the second look at a refusal. Its `None` is a process outside the tree, such as a refuser
-/// that left the group: it leaves the entry as it was, and another route that proves the process a member may then
-/// send to it once.
+/// `send` covers the send and, after one that was refused or not made, the [`second_look`]. Its `None` is a process
+/// outside the tree, such as a refuser that left the group: it leaves the entry as it was, and another route that proves
+/// the process a member may then send to it once.
 pub(super) fn send_once(
     entry: &mut Option<MemberOutcome>,
     pid: RawPid,
@@ -353,8 +353,8 @@ fn judge(pass: &Pass<'_>, member: &Handle) -> Option<MemberOutcome> {
     classify_member(member.liveness(pass), || attempt(pass, member))
 }
 
-/// The `SIGKILL` resend to `member`, or the probe that stands for any other signal, and a second look at one that
-/// refused ([`reconfirm_refusal`]). `None`: it is outside the group.
+/// The `SIGKILL` resend to `member`, or the probe that stands for any other signal, and the [`second_look`] at one that
+/// refused, or whose resend the root's check stopped. `None`: it is outside the group.
 fn attempt(pass: &Pass<'_>, member: &Handle) -> Option<MemberOutcome> {
     let pid = member.pid();
     let outcome = if pass.signal != Signal::SIGKILL {
@@ -365,7 +365,7 @@ fn attempt(pass: &Pass<'_>, member: &Handle) -> Option<MemberOutcome> {
     } else {
         member.resend(pass)
     };
-    reconfirm_refusal(pid, outcome, || member.place(pass))
+    second_look(pid, outcome, || member.place(pass))
 }
 
 /// What the pass's own verdict has of the process `member` holds. A `SIGKILL` goes to it by the kill's record `killed`
@@ -641,14 +641,14 @@ fn root_place(kernel: &dyn Kernel, pgid: i32, root: &dyn Root) -> Place {
 /// reached it.
 ///
 /// Its place is read before the send. One that has exited was reached. One in another group is outside the tree: not
-/// reached, and sent nothing. The place of one that refuses is read again ([`reconfirm_refusal`]).
+/// reached, and sent nothing. The place of one that refuses is read again ([`second_look`]).
 fn settle_root(kernel: &dyn Kernel, pgid: i32, root: &dyn Root, killed: &mut super::KillReach) {
     let pid = root.pid();
     let place = || root_place(kernel, pgid, root);
     let send = || match place() {
         Place::Inside => {
             let sent = crate::containment::root::kill_root(root, false);
-            reconfirm_refusal(pid, Some(MemberOutcome::of_kill(pid, KillOutcome::of(sent))), place)
+            second_look(pid, Some(MemberOutcome::of_kill(pid, KillOutcome::of(sent))), place)
         }
         Place::Exited => Some(MemberOutcome::Ended),
         Place::Unread(cause) => Some(MemberOutcome::not_tried(cause)),
@@ -674,44 +674,44 @@ fn member_place(kernel: &dyn Kernel, id: ProcessId, pgid: i32) -> Place {
     Place::of(group, || id.is_alive_with(kernel))
 }
 
-/// Re-confirms a refusal by the member's [`Place`] before it is final: a foreign-uid member that exited just before
-/// the send or probe still answers `EPERM` (measured: a foreign-uid zombie answers as a live refuser does), so without
-/// this re-check a member that finished dying mid-teardown would be misreported as a survivor. A member that has left
-/// the group is outside the tree, and is no survivor either. Only a refusal is re-checked.
+/// Looks at a process's [`Place`] once more before its failure is final, where it refused its signal or its `SIGKILL` was
+/// not tried. One that has exited has ended, and one outside the group is outside the tree: neither is a survivor.
+/// Any other outcome is not looked at.
+///
+/// - A foreign-uid member that exited just before the send or probe still answers `EPERM` (measured: a foreign-uid
+///   zombie answers as a live refuser does).
+/// - A send that the root's check stopped did not ask the member anything, and the group's own `SIGKILL` may have ended
+///   it.
 ///
 /// The group is read after the probe's session read. A group lies inside one session, so a member still
 /// in it then was in the group's session at that read.
 ///
-/// **`Liveness::Unknown` and an unread group keep the refusal:** a failed read does not outweigh the
-/// `EPERM` the kernel answered first-hand. A definite `Dead` still downgrades, the group read or not.
-fn reconfirm_refusal(
-    pid: RawPid,
-    outcome: Option<MemberOutcome>,
-    recheck: impl FnOnce() -> Place,
-) -> Option<MemberOutcome> {
-    let Some(MemberOutcome::Refused(_)) = outcome else {
+/// **`Liveness::Unknown` and an unread group keep the failure:** a failed read is no evidence of an exit. A definite
+/// `Dead` still downgrades, the group read or not.
+fn second_look(pid: RawPid, outcome: Option<MemberOutcome>, look: impl FnOnce() -> Place) -> Option<MemberOutcome> {
+    let Some(MemberOutcome::Refused(_) | MemberOutcome::NotTried(_)) = outcome else {
         return outcome;
     };
-    match recheck() {
+    match look() {
         Place::Exited => {
             log::debug!(
-                "containment::unix::group: pid {pid} answered EPERM but has since gone (exited \
-                 mid-teardown); downgraded from a confirmed refusal to not-a-survivor"
+                "containment::unix::group: pid {pid}, which refused its signal or was not sent it, has exited, so it \
+                 is no survivor"
             );
             Some(MemberOutcome::Ended)
         }
         Place::Outside => {
             log::debug!(
-                "containment::unix::group: pid {pid} answered EPERM but is not in the group any more, so it \
-                 is outside the tree; downgraded from a confirmed refusal to not-a-survivor"
+                "containment::unix::group: pid {pid}, which refused its signal or was not sent it, is not in the \
+                 group any more, so it is outside the tree, and no survivor"
             );
             None
         }
         Place::Inside => outcome,
         Place::Unread(cause) => {
             log::debug!(
-                "containment::unix::group: pid {pid} answered EPERM and its group could not be read again, so the \
-                 refusal stands: {report}",
+                "containment::unix::group: pid {pid} refused its signal or was not sent it, and its group could not \
+                 be read again, so that stands: {report}",
                 report = crate::error::Report(&cause)
             );
             outcome
@@ -734,10 +734,10 @@ fn reconfirm_refusal(
 /// that exactly, and elsewhere the root's state stands in for it (unreaped). Each `SIGKILL` resend
 /// and each probe checks the root ([`check_number`]) first. A `SIGKILL` resend opens the
 /// member by its identity before that check (see `containment::unix`'s module doc); a member that cannot be opened
-/// is unassessable and not signalled. A member whose root check fails is unassessable and not signalled; on
-/// 6.9+, once the group has no member left, it is in another group that took the number, and is not
-/// a survivor. A change between a check and the send is not seen: the window `Child::kill_tree`
-/// documents.
+/// is unassessable and not signalled. A member whose root check fails is not signalled, and is unassessable unless a
+/// `SIGKILL`'s [`second_look`] finds that it has exited; on 6.9+, once the group has no member left, it is in another
+/// group that took the number, and is not a survivor. A change between a check and the send is not seen: the window
+/// `Child::kill_tree` documents.
 ///
 /// A [`numbered`](Listing::numbered) member is reached after the others, by its number ([`os::reach_numbered`]).
 ///
