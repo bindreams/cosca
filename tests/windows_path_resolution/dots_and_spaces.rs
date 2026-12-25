@@ -366,7 +366,7 @@ fn a_trailing_dot_or_space_reaches_the_batch_file_only_when_plain(#[fixture(path
 /// A trailing run of two or more periods is kept, and so are trailing spaces: interior `...`, `" "`
 /// and `x ` are names, `x.` becomes `x`, `.. .` becomes `.. `. Being names, a following `..` pops
 /// them: `y\x.bat\...\..` is `y\x.bat`. Every dots-and-spaces segment but `.` and `..` is such a
-/// name, ending in a period or a space alike, which is the reading the batch gate takes. Both spellings, at one and two segments from the end,
+/// name, ending in a period or a space alike. Both spellings, at one and two segments from the end,
 /// behave alike. This differs from the FINAL-component rule
 /// ([`a_final_dots_and_spaces_component_drops_out_and_pops_nothing`]), so a model of path
 /// normalisation needs both.

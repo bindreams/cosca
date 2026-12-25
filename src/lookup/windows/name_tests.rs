@@ -87,11 +87,7 @@ fn a_com_extension_is_in_the_allowlist() {
 }
 
 #[skuld::test]
-fn a_bat_extension_is_not_yet_in_the_allowlist() {
-    // Batch resolution is a separate, not-yet-implemented feature (planned as its own follow-up),
-    // not a statement that scripts are unsafe — see `located_filenames`'s doc. Until it lands,
-    // `.bat` is treated like any other non-`.exe`/`.com` dotted name: `.exe` is appended, which
-    // will simply miss.
+fn a_bat_extension_is_not_in_the_allowlist() {
     let got = candidate("tool.bat");
     assert_eq!(got, vec!["tool.bat.exe"], "{got:?}");
 }

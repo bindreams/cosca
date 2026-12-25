@@ -1,9 +1,8 @@
 //! Windows path-resolution canary: how Windows and `std::process` normalise path strings, checked
 //! on a real Windows runner.
 //!
-//! cosca's `.bat`/`.cmd` gate (CVE-2024-24576) rests on a model of how Windows normalises path
-//! strings, and that model depends on platform facts like these: how trailing dots and spaces,
-//! `.`/`..`, verbatim `\\?\` prefixes, UNC and device roots and stream suffixes resolve.
+//! cosca's program lookup rests on facts like these: how trailing dots and spaces, `.`/`..`, verbatim
+//! `\\?\` prefixes, UNC and device roots and stream suffixes resolve.
 //! `windows-latest` is a floating label: a Windows build can change those facts with no commit
 //! here, so the `Test (windows/...)` jobs of `ci.yaml` run this file on every pull request, and the
 //! `windows-probes` workflow runs it weekly and on demand.
