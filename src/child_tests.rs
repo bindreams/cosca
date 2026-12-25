@@ -4,8 +4,7 @@
 use crate::test_child::Console;
 
 /// Regression test: the group-signal step's ordinary refusal outcomes (`Error::Containment` /
-/// `Error::Unassessable { source: None, .. }`, distinguished from a failed listing since #61) were
-/// being stringified into an opaque `Error::Io` on the way out of `Marker::sweep`.
+/// `Error::Unassessable`) were being stringified into an opaque `Error::Io` on the way out of `Marker::sweep`.
 ///
 /// `fdmarker_tests.rs` calls `Marker::hard_kill`/`terminate` DIRECTLY, bypassing
 /// the tree's dispatch to its marker mechanism where the laundering sat, so none of those tests
@@ -33,7 +32,8 @@ fn kill_tree_reports_an_ordinary_group_refusal_through_the_real_dispatch_path() 
         .kill_tree()
         .expect_err("an unsignallable (pgid 0) group channel must report Err, not silently succeed");
     assert!(
-        matches!(err, crate::error::Error::Unassessable { source: None, .. }),
+        matches!(err, crate::error::Error::Unassessable { .. })
+            && crate::error::said(&err).contains("not a valid group id"),
         "an invalid-pgid refusal is the ORDINARY, expected outcome unix::signal_group's own \
          guard documents — got {err:?} instead"
     );

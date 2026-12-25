@@ -429,6 +429,14 @@ impl FakeContains {
         self
     }
 
+    /// A mechanism whose kill states that its own send to the root failed, as a macOS marker's does for a holder
+    /// that refuses it.
+    #[cfg(unix)]
+    pub(crate) fn failing_the_roots_send(mut self) -> FakeContains {
+        self.root_reach = Some(crate::containment::RootReach::SendFailed);
+        self
+    }
+
     /// Windows: a mechanism that states it names `members`.
     #[cfg(windows)]
     pub(crate) fn naming(mut self, members: impl IntoIterator<Item = ProcessId>) -> FakeContains {
@@ -481,8 +489,8 @@ impl Contains for FakeContains {
     /// The next answer [`answering_kills`](FakeContains::answering_kills) stated, which reached no root,
     /// else a kill that leaves nothing running, the root included; either reaches the root as a row
     /// states it ([`reaching_the_root`](FakeContains::reaching_the_root),
-    /// [`missing_the_root`](FakeContains::missing_the_root), `unsure_of_the_root`). Either states the
-    /// members it reached.
+    /// [`missing_the_root`](FakeContains::missing_the_root), `unsure_of_the_root`,
+    /// `failing_the_roots_send`). Either states the members it reached.
     fn kill(&self, _root: Option<&dyn Root>) -> TreeKill<'_> {
         self.record("kill");
         let stated = self

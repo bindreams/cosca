@@ -165,7 +165,8 @@ pub(crate) enum MemberOutcome {
     /// The OS refused the signal, or the probe that stands for it, with this error.
     Refused(Arc<Error>),
     /// It could not be looked at, opened or probed, or its send failed with an error that is no refusal: this error.
-    /// Also a process that the `SIGKILL` resend leaves out ([`excluded_from_sigkill_resend`]).
+    /// Also a process that the `SIGKILL` resend leaves out ([`excluded_from_sigkill_resend`]). A failed open is final
+    /// as a failed send is: every route opens the process by the same identity, so another would meet the same answer.
     NotAssessed(Arc<Error>),
     /// It was sent no `SIGKILL`, for a cause that says nothing of the process itself: the root's check failed, the
     /// root's place could not be read, or a marker holder could not be asked again whether it holds the marker. Another
