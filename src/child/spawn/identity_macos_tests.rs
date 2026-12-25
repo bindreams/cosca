@@ -706,10 +706,30 @@ fn a_contained_child_whose_identity_is_refused_has_its_markers_holders_killed() 
     );
 }
 
-/// The marker's holders are signalled before the root is ended through its box. The root holds the marker
-/// too, so the sweep signals it as one of them.
+/// A failed spawn's child is sent one kill: the one of its tree's kill, which reaches it as a holder of its marker, or
+/// as the root of a tree walk. Its teardown then only reaps it.
 ///
-/// Mutant: the root is ended before the sweep.
+/// Mutants: the teardown kills it through its box too; it does for a tree walk's root alone.
+#[skuld::test]
+fn a_child_that_failed_its_identity_check_is_sent_one_kill() {
+    type Contain = fn(&mut crate::Command);
+
+    let contains: [(&str, Contain); 2] = [("a marker's holder", marked), ("a walk's root", unmarked_tree_walk)];
+    for (row, contain) in contains {
+        let sent = crate::send_log::Capture::start();
+        let (error, pid, tree, _) = fail_a_tree_at_its_identity_check(contain, refuse_the_check);
+        assert!(!tree.grandchild_survived(), "{row}: the rest of the tree is killed");
+        let to_the_child: Vec<_> = sent.killed_pids().into_iter().filter(|&to| to == pid).collect();
+        assert_eq!(to_the_child, [pid], "{row}: {:?}", sent.entries());
+        let (_, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
+        assert_eq!(fate, crate::error::ChildFate::Reaped, "{row}");
+    }
+}
+
+/// The marker's holders are signalled before the root is ended. The root holds the marker too, so the sweep signals it as
+/// one of them.
+///
+/// Mutant: the root is ended through its box before the sweep.
 #[skuld::test]
 fn the_holders_of_a_child_that_failed_its_identity_check_are_signalled_before_its_end() {
     use crate::send_log::Via;

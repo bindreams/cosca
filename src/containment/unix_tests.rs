@@ -599,7 +599,7 @@ fn a_group_with_refusers_answers_containment_with_every_members_cause() {
             ],
             unassessable: vec![(9, member_cause(libc::EIO).into())],
         },
-        42,
+        "process group 42",
         nix::sys::signal::Signal::SIGKILL,
         super::Reach::Group,
     )
@@ -633,7 +633,7 @@ fn a_group_with_one_refuser_has_that_member_as_its_cause() {
             refused: vec![(7, member_cause(libc::EPERM).into())],
             unassessable: vec![],
         },
-        42,
+        "process group 42",
         nix::sys::signal::Signal::SIGTERM,
         super::Reach::Group,
     )
@@ -660,7 +660,7 @@ fn a_group_with_only_unassessable_members_answers_unassessable_with_every_cause(
                 (6, member_cause(libc::EACCES).into()),
             ],
         },
-        42,
+        "process group 42",
         nix::sys::signal::Signal::SIGKILL,
         super::Reach::Group,
     )
@@ -717,7 +717,7 @@ fn a_group_whose_listing_is_refused_says_what_the_send_reached() {
                     source: Some(std::sync::Arc::new(refusal.cause())),
                 }),
             },
-            42,
+            "process group 42",
             nix::sys::signal::Signal::SIGKILL,
             reach,
         )
@@ -753,7 +753,7 @@ fn a_group_whose_listing_failed_says_what_the_send_reached() {
                 detail: "process group 42 could not be listed".to_owned(),
                 source: ListingFailure::Failed(std::io::Error::from_raw_os_error(libc::EIO)),
             },
-            42,
+            "process group 42",
             nix::sys::signal::Signal::SIGKILL,
             reach,
         )
@@ -804,7 +804,7 @@ fn a_group_with_a_hidden_refuser_or_not_asked_for_one_says_so_and_what_the_send_
                 libc::EIO,
             ),
         ] {
-            let answer = super::answer_of(state, 42, nix::sys::signal::Signal::SIGKILL, reach)
+            let answer = super::answer_of(state, "process group 42", nix::sys::signal::Signal::SIGKILL, reach)
                 .expect_err("the group was not cleared");
             let Error::Unassessable { detail, .. } = &answer else {
                 panic!("{reach:?}: {answer:?}");
@@ -834,7 +834,7 @@ fn a_group_whose_listing_failed_with_an_enosys_of_its_own_answers_unassessable()
             detail: "process group 42 could not be listed".to_owned(),
             source: ListingFailure::Failed(source),
         },
-        42,
+        "process group 42",
         nix::sys::signal::Signal::SIGKILL,
         super::Reach::Group,
     )
@@ -867,7 +867,7 @@ fn a_listing_that_fails_after_its_open_with_enosys_answers_unassessable() {
             None,
             &mut super::KillReach::default(),
         ),
-        42,
+        "process group 42",
         signal,
         super::Reach::Group,
     )
@@ -901,7 +901,7 @@ fn a_refused_macos_group_listing_says_what_the_send_reached() {
                 None,
                 &mut super::KillReach::default(),
             ),
-            42,
+            "process group 42",
             signal,
             reach,
         )
@@ -1073,6 +1073,218 @@ fn two_members_of_two_passes_keep_an_entry_each() {
     }
 
     assert_eq!(killed.members(), [first, second], "{killed:?}");
+}
+
+/// The error of a kill whose mechanism found no failure of its own, or of its holders' sweep where the kill was skipped.
+fn error_of_the_record(
+    killed: super::KillReach,
+    skipped: bool,
+    root: Option<&dyn crate::containment::Root>,
+) -> (Option<crate::error::Error>, crate::containment::RootReach) {
+    use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
+    use crate::containment::{Skip, Why};
+
+    let outcome = if skipped {
+        TreeKillOutcome::Skipped(Skip {
+            action: "kill its process group (pgid 42)".to_owned(),
+            why: Why::untrusted(&crate::signal::RootState::Unpinned),
+            root_alone: false,
+            holders: Some(Ok(())),
+            no_holder_reached: false,
+        })
+    } else {
+        TreeKillOutcome::Ran(Ok(()))
+    };
+    let (report, wait) = killed.tree_kill(outcome, "process group 42", root, &HostKernel).split();
+    let error = match report.outcome {
+        TreeKillOutcome::Ran(ran) => ran.err().map(Unkilled::into_error),
+        TreeKillOutcome::Skipped(Skip {
+            holders: Some(swept), ..
+        }) => swept.err(),
+        other => panic!("{other:?}"),
+    };
+    (error, wait.root_reach())
+}
+
+/// The error of a kill, or of a skipped kill's holders' sweep, has every process that the kill left, a member and the
+/// root alike, once each though two passes found it, below one heading that counts them and names the group. It is
+/// `Containment` where any refused, else `Unassessable`. A process that was reached is not in it.
+///
+/// Mutants: the members' entries are left out, for either kind of kill (`Ok`); the root's is; a process that was not
+/// tried is no failure.
+#[skuld::test]
+fn a_kills_error_has_each_process_that_it_left_once() {
+    use super::MemberOutcome::{self, Delivered, Ended, NotAssessed, NotTried, Refused};
+    use crate::test_child::{member_command, StdChild};
+    use libc::{EIO, EMFILE, EPERM};
+
+    const ROOT: u32 = 7;
+    const REFUSED: &str = "SIGKILL did not clear 1 member(s) of process group 42; the tree is still up";
+    let children = [0; 2].map(|_| StdChild::spawn(&mut member_command(0)));
+    let ids = children
+        .each_ref()
+        .map(|child| crate::identity::ProcessId::of(child.id()).found().expect("it resolves"));
+    let refused = || Refused(member_cause(EPERM).into());
+    let unassessed = || NotAssessed(member_cause(EMFILE).into());
+    let untried = || NotTried(member_cause(EIO).into());
+    // The two members' entries, the root's, and the error's heading with the errors below it, in order.
+    type Expected = Option<(&'static str, Vec<(u32, i32)>)>;
+    type Row = ([MemberOutcome; 2], MemberOutcome, Expected);
+    let [first, second] = ids.map(|id| id.pid());
+    let rows: [Row; 5] = [
+        ([Delivered, Ended], Delivered, None),
+        (
+            [untried(), refused()],
+            Ended,
+            Some((REFUSED, vec![(second, EPERM), (first, EIO)])),
+        ),
+        (
+            [unassessed(), untried()],
+            Delivered,
+            Some((
+                "2 member(s) of process group 42 could not be assessed after SIGKILL",
+                vec![(first, EMFILE), (second, EIO)],
+            )),
+        ),
+        (
+            [Delivered, unassessed()],
+            refused(),
+            Some((REFUSED, vec![(ROOT, EPERM), (second, EMFILE)])),
+        ),
+        (
+            [Ended, untried()],
+            untried(),
+            Some((
+                "2 member(s) of process group 42 could not be assessed after SIGKILL",
+                vec![(second, EIO), (ROOT, EIO)],
+            )),
+        ),
+    ];
+    for ((members, root, expected), skipped) in rows.iter().flat_map(|row| [(row, false), (row, true)]) {
+        let row = format!("{members:?}, the root: {root:?}, skipped: {skipped}");
+        let mut killed = super::KillReach::default();
+        for _pass in 0..2 {
+            for (id, outcome) in ids.iter().zip(members) {
+                killed.send_to((*id).into(), || false, || Some(outcome.clone()));
+            }
+            killed.send_to_root(ROOT, || false, || Some(root.clone()));
+        }
+
+        let (error, _) = error_of_the_record(killed, skipped, None);
+
+        let Some((heading, below)) = expected else {
+            assert!(error.is_none(), "{row}: {error:?}");
+            continue;
+        };
+        let error = error.unwrap_or_else(|| panic!("{row}: no error"));
+        assert_eq!(
+            matches!(error, crate::error::Error::Containment { .. }),
+            *heading == REFUSED,
+            "{row}: {error:?}"
+        );
+        assert!(error.to_string().contains(heading), "{row}: {error}");
+        let named = members_below(&error);
+        assert_eq!(named.len(), below.len(), "{row}: {named:?}");
+        for ((said, code), (pid, expected)) in named.iter().zip(below) {
+            assert!(said.contains(&format!("pid {pid}:")), "{row}: {named:?}");
+            assert_eq!(*code, Some(*expected), "{row}: {named:?}");
+        }
+    }
+}
+
+/// A process that the kill failed to reach, and that has exited by the end of the kill, is no survivor: its failure is
+/// in no error. One that still runs keeps it, as does a root that cannot be looked at. It holds for a member and for the
+/// root, whose own handle is asked.
+///
+/// Mutants: there is no look at the end; one kind of failure is not looked at; the root is not looked at, or is taken to
+/// have exited when it cannot be.
+#[skuld::test]
+fn a_process_that_has_exited_by_the_end_of_the_kill_is_not_in_its_error() {
+    use super::MemberOutcome::{NotAssessed, NotTried, Refused};
+    use crate::containment::RootReach;
+    use crate::test_child::{member_command, StdChild};
+
+    type Failure = fn(std::sync::Arc<crate::error::Error>) -> super::MemberOutcome;
+    type Look = fn() -> Result<bool, crate::error::Error>;
+
+    let kinds: [(&str, Failure); 3] = [
+        ("refused", Refused),
+        ("not assessed", NotAssessed),
+        ("not tried", NotTried),
+    ];
+    for (row, failure) in kinds {
+        let failed = || Some(failure(member_cause(libc::EPERM).into()));
+        for exits in [false, true] {
+            let mut member = StdChild::spawn(&mut member_command(0));
+            let id = crate::identity::ProcessId::of(member.id()).found();
+            let mut killed = super::KillReach::default();
+            killed.send_to(id.expect("it resolves").into(), || false, failed);
+            if exits {
+                member.kill().expect("end the member");
+                await_zombie(member.id());
+            }
+
+            let (error, _) = error_of_the_record(killed, false, None);
+
+            assert_eq!(error.is_none(), exits, "{row}, it exits: {exits}: {error:?}");
+        }
+        let looks: [(&str, Look, bool); 3] = [
+            ("it runs", || Ok(false), false),
+            ("it has exited", || Ok(true), true),
+            ("it cannot be looked at", || Err(member_cause(libc::EIO)), false),
+        ];
+        for (look, exited, clears) in looks {
+            let root = StatedRoot::unreaped().exiting(exited);
+            let mut killed = super::KillReach::default();
+            killed.send_to_root(std::process::id(), || false, failed);
+
+            let (error, reach) = error_of_the_record(killed, false, Some(&root));
+
+            assert_eq!(error.is_none(), clears, "the root: {row}, {look}: {error:?}");
+            assert_eq!(
+                reach == RootReach::Reached,
+                clears,
+                "the root: {row}, {look}: {reach:?}"
+            );
+        }
+    }
+}
+
+/// A process that the kill had met and sent nothing, and that a pass over the group sends its `SIGKILL`, is new to that
+/// pass, so that another listing follows it: it may have forked meanwhile. One that was sent its kill before is not
+/// new, and neither is new to the pass after.
+///
+/// Mutants: a member counts as new only where the pass met it first; every member of the record is new to each pass.
+#[skuld::test]
+fn a_member_met_before_is_new_to_the_pass_that_first_sends_to_it() {
+    use super::MemberOutcome::{Delivered, NotTried};
+    use crate::test_child::{await_member_ready, member_command, StdChild};
+
+    let mut leader = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut leader);
+    let pgid = leader.id() as i32;
+    let root = StatedRoot::unreaped_leading(leader.id());
+    let members = [0; 2].map(|_| {
+        let mut member = StdChild::spawn(&mut member_command(pgid));
+        await_member_ready(&mut member);
+        member
+    });
+    let [unsent, sent] = members.each_ref().map(|member| {
+        crate::identity::ProcessId::of(member.id())
+            .found()
+            .expect("it resolves")
+    });
+    let mut killed = super::KillReach::default();
+    for (id, outcome) in [(unsent, NotTried(member_cause(libc::EIO).into())), (sent, Delivered)] {
+        killed.send_to(id.into(), || false, || Some(outcome));
+    }
+
+    for (pass, new) in [("the first pass", vec![(unsent, true)]), ("the second pass", vec![])] {
+        kill_group(&HostKernel, pgid, Some(&root), &mut killed).expect(pass);
+        assert_eq!(killed.newly_listed().collect::<Vec<_>>(), new, "{pass}");
+        // Unreaped, the leader keeps its group's number.
+        await_zombie(leader.id());
+    }
 }
 
 /// A later pass of a kill sends the group no second signal: it sends one `SIGKILL` by identity to a member that joined
@@ -1280,7 +1492,9 @@ fn what_a_kill_left_of_its_root_is_in_its_answer_once() {
         } else {
             Ok(())
         };
-        let (report, wait) = killed.tree_kill(TreeKillOutcome::Ran(ran), &HostKernel).split();
+        let (report, wait) = killed
+            .tree_kill(TreeKillOutcome::Ran(ran), "process group 7", None, &HostKernel)
+            .split();
 
         assert_eq!(wait.root_reach(), reach, "{row}");
         let TreeKillOutcome::Ran(answer) = report.outcome else {
@@ -1341,7 +1555,9 @@ fn a_root_that_a_holders_sweep_left_is_in_the_sweeps_error() {
             no_holder_reached: false,
         };
 
-        let (report, _) = killed.tree_kill(TreeKillOutcome::Skipped(skip), &HostKernel).split();
+        let (report, _) = killed
+            .tree_kill(TreeKillOutcome::Skipped(skip), "process group 7", None, &HostKernel)
+            .split();
 
         let TreeKillOutcome::Skipped(Skip {
             holders: Some(Err(error)),

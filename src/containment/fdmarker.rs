@@ -695,16 +695,17 @@ struct SweepState<'k> {
     /// the count that ends the sweep ([`run_passes`]) depends on it. A listed member of the group that was sent
     /// nothing is left out, so that a later pass may still find it by another channel.
     seen: std::collections::HashSet<ProcessId>,
-    /// The group signals' result across passes: a later pass's success does not erase an earlier
-    /// failure, and two failures fold together (`combine_group_errors`).
-    group_result: Result<(), Error>,
-    /// Whether a cooperative group signal went unsent: its failure is in `group_result`, and the pass went
+    /// The failures of the group's step across passes ([`note_group_failure`](Self::note_group_failure)): a later
+    /// pass's success does not erase one.
+    group_failures: Vec<Error>,
+    /// Whether a cooperative group signal went unsent: its failure is in `group_failures`, and the pass went
     /// on through the other channels.
     group_unsent: bool,
     /// Whether a cooperative signal reached a member by identity, a marker holder, or the group.
     delivered: bool,
-    /// Whether any pass was blind, any holder could not be resolved, or any signal was refused: checked
-    /// once, by `finish_sweep`, whichever pass it happened on.
+    /// Whether the sweep may have missed a process that it cannot name: a pass was blind, a holder could not be
+    /// resolved, a parent was denied, or the walk was cut short. A cooperative signal sets it for a member not reached
+    /// too; what a `SIGKILL` left of one is in `killed`. Checked once, by `finish_sweep`, whichever pass set it.
     incomplete: bool,
     /// The record of the kill: who may still be sent a `SIGKILL`, and whom the wait after it waits for.
     killed: &'k mut KillReach,
@@ -714,7 +715,7 @@ impl<'k> SweepState<'k> {
     fn new(killed: &'k mut KillReach) -> SweepState<'k> {
         SweepState {
             seen: std::collections::HashSet::new(),
-            group_result: Ok(()),
+            group_failures: Vec::new(),
             group_unsent: false,
             delivered: false,
             incomplete: false,
@@ -722,16 +723,32 @@ impl<'k> SweepState<'k> {
         }
     }
 
+    /// Keeps `failure`, of one pass's step for the group. One that lasts is met again by each later pass, so a failure
+    /// that reads the same as one kept already is that one.
+    fn note_group_failure(&mut self, failure: Error) {
+        let said = |error: &Error| crate::error::Report(error).to_string();
+        let latest = said(&failure);
+        if !self.group_failures.iter().any(|kept| said(kept) == latest) {
+            self.group_failures.push(failure);
+        }
+    }
+
+    /// The group's step over the whole sweep: its failures as one error.
+    fn group_result(&mut self) -> Result<(), Error> {
+        let failures = std::mem::take(&mut self.group_failures);
+        failures.into_iter().reduce(combine_group_errors).map_or(Ok(()), Err)
+    }
+
     /// Signals the member `id` through `attempt`, for a walk member and a marker holder alike, and folds what came of it
-    /// into the sweep. `attempt` is `None` for a process that is no member any more, and `Err`, which it has warned of,
+    /// into the sweep. `attempt` is `None` for a process that is no member any more, and `Err`, which it has logged,
     /// for one that it could not prove to be a member.
     ///
     /// A `SIGKILL` goes by the kill's record ([`KillReach::send_to`]), so a member that the group's step
     /// reached, or that refused it, is sent nothing here; `exited` is the look at one that refused. The `root` has its
-    /// own entry: its owner waits for it.
+    /// own entry: its owner waits for it. What the kill leaves of a process is in its entry alone, and so in the call's
+    /// error ([`KillReach::tree_kill`]).
     ///
-    /// A process that refused the signal, or could not be opened, is a known member left running, not a gap in
-    /// discovery, so the sweep is `incomplete`, and it is not retried (see [`Marker::sweep_pass`]).
+    /// A process that did not take a cooperative signal is warned of, and leaves the sweep `incomplete`.
     fn reach(
         &mut self,
         id: ProcessId,
@@ -759,18 +776,10 @@ impl<'k> SweepState<'k> {
                 Err(unproved) => MemberOutcome::not_tried(unproved),
             })
         };
-        let found = if root {
-            self.killed.send_to_root(id.pid(), exited, send)
+        if root {
+            self.killed.send_to_root(id.pid(), exited, send);
         } else {
-            self.killed.send_to(id.into(), exited, send)
-        };
-        match found {
-            Some(MemberOutcome::Delivered | MemberOutcome::Ended) | None => {}
-            Some(MemberOutcome::Refused(why) | MemberOutcome::NotAssessed(why)) => {
-                warn_not_sent(id, signal, &why);
-                self.incomplete = true;
-            }
-            Some(MemberOutcome::NotTried(_)) => self.incomplete = true,
+            self.killed.send_to(id.into(), exited, send);
         }
     }
 }
@@ -978,9 +987,9 @@ impl Marker {
         crate::containment::marker_eof::block_until_drained(self.read_end(), deadline)
     }
 
-    /// `Err` is [`Error::Containment`] when a live member refused the signal, and
-    /// [`Error::Unassessable`] when a member could not be fully assessed or reached. Same distinction as
-    /// `ProcessGroup`/`Session` `verify`.
+    /// `Err` is of what the sweep cannot name a process for: a group send or listing that failed, a sweep that may have
+    /// missed a process, a tree still forking. A process that refused its `SIGKILL`, or could not be assessed, is in
+    /// `killed`, which adds it to the call's error ([`KillReach::tree_kill`]).
     fn hard_kill(&self, root: Option<&dyn Root>, killed: &mut KillReach) -> Result<(), Error> {
         self.hard_kill_impl(Scope::Full(root), killed)
     }
@@ -1067,18 +1076,22 @@ impl Marker {
                 }
             }
         };
-        killed.tree_kill(outcome, &*self.kernel)
+        killed.tree_kill(outcome, &self.tree_named(), root, &*self.kernel)
+    }
+
+    /// This marker's tree, as an error names it.
+    fn tree_named(&self) -> String {
+        let group = self.pgid.map(|pgid| format!(" (process group {pgid})"));
+        format!("the tree of fd marker {:#x}{}", self.handle, group.unwrap_or_default())
     }
 
     fn hard_kill_impl(&self, scope: Scope<'_>, killed: &mut KillReach) -> Result<(), Error> {
-        // Carries across every pass: an earlier pass's group failure is kept, and `incomplete`
-        // stays set whichever pass set it.
         let mut state = SweepState::new(killed);
         // Re-snapshots and re-computes after every pass, repeating while `run_passes` says another
         // pass is needed — no numeric cap (forbidden by this crate's no-arbitrary-loop-limit
         // rule).
         let still_forking = run_passes(|_| self.sweep_pass(Sig::Kill, &mut state, scope));
-        Self::finish_sweep(self.handle, state.group_result, state.incomplete, still_forking)
+        Self::finish_sweep(self.handle, state.group_result(), state.incomplete, still_forking)
     }
 
     /// See [`hard_kill`](Self::hard_kill)'s doc for what `Err` does and does not mean here, and
@@ -1152,7 +1165,7 @@ impl Marker {
         let mut reached = KillReach::default();
         let mut state = SweepState::new(&mut reached);
         self.sweep_pass(how.sig(), &mut state, scope);
-        let swept = Self::finish_sweep(self.handle, state.group_result, state.incomplete, false);
+        let swept = Self::finish_sweep(self.handle, state.group_result(), state.incomplete, false);
         match swept {
             // Nothing was sent: the group's failure and the members that refused or could not be assessed
             // are all `finish_sweep` found.
@@ -1172,10 +1185,10 @@ impl Marker {
     /// discovery, not deferred to `kill_holder` — `kill_holder` still re-verifies at signal time
     /// (the window between discovery and signal, not between passes).
     ///
-    /// Returns how many identities this pass found that no earlier pass of the sweep had seen
-    /// (`new_walk`, `new_holders`, and the group's listed members that neither has; on pass 1 that
-    /// includes the root and the members still visible). `hard_kill` loops on it through
-    /// [`run_passes`], which is pure.
+    /// Returns how many identities this pass found that no earlier pass of the sweep had seen, or that one had seen and
+    /// sent nothing, and the group's step now has: `new_walk`, `new_holders`, and the members new to the group's step
+    /// ([`KillReach::newly_listed`]) that neither has. On pass 1 that includes the root and the members still visible.
+    /// `hard_kill` loops on it through [`run_passes`], which is pure.
     ///
     /// **Termination.** The sweep stops on a count that does not fall; the rule and why are in
     /// [`after_pass`](crate::containment::sweep_passes::after_pass). Processes forked during the
@@ -1190,25 +1203,20 @@ impl Marker {
     /// re-snapshot loop is what closes it, over repeated passes; a single `terminate` pass
     /// accepts this gap, matching `term_group`'s own cooperative, non-chasing contract.
     ///
-    /// **A blind pass, an unresolvable holder, and a refused signal are all real teardown gaps
-    /// — none of them is convergence, and NONE of them may be reported as `Ok(())`.**
+    /// **A blind pass and an unresolvable holder are real teardown gaps: neither is convergence, and
+    /// neither may be reported as `Ok(())`.**
     /// `enumerate::snapshot()` returns an empty pid list when the kernel's pid listing fails (logged
     /// there) — never on a genuinely converged pass (there is always at least launchd and this
     /// process on a real host). Neither the root (`self.root`, already a resolved `ProcessId`)
     /// nor the process group (`self.pgid`, a plain integer) needs a snapshot, so a blind pass
-    /// still takes the group's step, and pass 1 the root's kill. "Not observed" is not "observed absent":
-    /// `*incomplete = true` is what keeps `finish_sweep` from reporting `Ok(())` regardless.
-    /// A marker-holder pid that resolves `Resolved::Unknown` (access denied), a `MarkerQuery::Denied` re-check, and a member that could not be opened or
-    /// refused its signal (the OS refused to query or signal an identity that WAS resolved), are
-    /// each a known member this pass could not verify or reach; [`SweepState::reach`] folds
-    /// every one of them into the same `incomplete` flag, checked exactly once by `finish_sweep`.
+    /// still takes the group's step, and pass 1 the root's kill, if that step left the root's to send. "Not observed"
+    /// is not "observed absent": `*incomplete = true` is what keeps `finish_sweep` from reporting `Ok(())` regardless.
+    /// A marker-holder pid that resolves `Resolved::Unknown` (access denied) sets it too: no identity names it.
     ///
-    /// Such an identity is NOT retried on a later pass — retrying would hit the same OS
-    /// refusal again — but it IS already in `seen`, so it does not re-enter `new_walk`/
-    /// `new_holders` either; it is simply left running, logged, and folded into `incomplete`,
-    /// the same disposition `treewalk::hard_kill`'s single pass already gives it. The same
-    /// `seen` membership is why the root itself is never retried on any later pass, blind or
-    /// not: pass 1 already inserted it.
+    /// A process with an identity that the kill could not verify or reach (a `MarkerQuery::Denied` re-check, a failed
+    /// open, a refused `SIGKILL`) is in the kill's record instead ([`SweepState::reach`]), and so in the call's error.
+    /// It is in `seen`, so the walk and the marker do not find it again. The group's step may still send to one
+    /// whose send was not tried.
     ///
     /// A pid `snapshot()` was denied a ppid read for is in `incomplete` too: the ppid is read through
     /// flavors that answer for any user's process, so a denial is a refusal, and that pid's subtree is
@@ -1233,7 +1241,7 @@ impl Marker {
     fn sweep_pass(&self, signal: Sig, state: &mut SweepState<'_>, scope: Scope<'_>) -> usize {
         let SweepState {
             seen,
-            group_result,
+            group_failures: _,
             group_unsent,
             delivered,
             incomplete,
@@ -1258,8 +1266,8 @@ impl Marker {
             *incomplete = true;
             let still = match scope {
                 Scope::Full(_) => {
-                    "the group's step still runs, and on the first pass the root's kill, since neither needs the \
-                     process table"
+                    "the group's step still runs, and on the first pass the root's kill, if that step left it to \
+                     send; neither needs the process table"
                 }
                 Scope::HoldersOnly { .. } => "nothing else runs, so nothing is signalled this pass",
             };
@@ -1376,21 +1384,19 @@ impl Marker {
         // the channel that pass reads (an intermediate in the group whose child lost the marker
         // below a scrubbing spawn path but still chains by ppid would be killed, reparenting
         // that child to launchd before the snapshot sees it — reachable by no channel at all).
-        // `group_result` folds together across passes (a later pass's success does not erase an
-        // earlier failure, and vice versa) so a transient failure on one pass is not silently
-        // dropped by the next pass's success.
-        // The members of the group that no other channel has found.
+        // The members new to the group's step that no other channel of this pass has found.
         let mut joined = 0;
         if walk {
             // `kill_group`/`term_group` already return `crate::error::Error`, carrying
             // #61's own `Error::Containment`/`Error::Unassessable` distinction for an
             // ordinary refusal — preserved as-is here, NOT collapsed into a stringified
-            // `io::Error` (see this fn's doc, and `combine_group_errors`).
+            // `io::Error` (see this fn's doc, and `SweepState::note_group_failure`).
             let this_pass_group_result: Result<(), Error> = match (self.pgid, signal) {
                 (Some(pgid), Sig::Kill) => {
                     let answer = crate::containment::unix::kill_group(&*self.kernel, pgid, group_root, killed);
+                    let found: std::collections::HashSet<_> = new_walk.iter().chain(&new_holders).copied().collect();
                     for (id, tried) in killed.newly_listed() {
-                        joined += usize::from(!seen.contains(&id));
+                        joined += usize::from(!found.contains(&id));
                         if tried {
                             seen.insert(id);
                         }
@@ -1421,11 +1427,9 @@ impl Marker {
                 }
                 (None, _) => Ok(()),
             };
-            *group_result = match (std::mem::replace(group_result, Ok(())), this_pass_group_result) {
-                (Ok(()), r) => r,
-                (e @ Err(_), Ok(())) => e,
-                (Err(first), Err(latest)) => Err(combine_group_errors(first, latest)),
-            };
+            if let Err(failure) = this_pass_group_result {
+                state.note_group_failure(failure);
+            }
         }
 
         let found = new_walk.len() + new_holders.len() + joined;
@@ -1467,7 +1471,8 @@ impl Marker {
 
     /// Fold `incomplete` and `still_forking` (the sweep ended on a count that did not fall) into
     /// the final `Result` — see `sweep_pass`'s doc for why a blind pass or an unresolved member is
-    /// a real gap, never silently `Ok(())`. A failed `group_result` stays the error, with the
+    /// a real gap, never silently `Ok(())`. What a `SIGKILL` left of a process it names is not here
+    /// ([`KillReach::tree_kill`]). A failed `group_result` stays the error, with the
     /// incomplete summary as its peer, so the group's OS code is the first one found.
     fn finish_sweep(
         handle: u64,
@@ -1529,7 +1534,8 @@ impl Marker {
     /// signal (almost always the credential-changing `exec` the module docs name), not the
     /// documented `close(fd)` escape. `holders()`'s own aggregate-only denial logging does not
     /// apply here for exactly that reason: this pid is not an arbitrary host process, it is a
-    /// confirmed candidate, so a denial here is the `Err`, warned of here: nothing was sent.
+    /// confirmed candidate, so a denial here is the `Err`: nothing was sent. It is warned of for a cooperative
+    /// signal alone, since a kill's is in the call's error.
     ///
     /// Returns the outcome of the kill for the caller to fold ([`SweepState::reach`]), or `None` for a
     /// confirmed non-holder (nothing to fold: not incomplete, just resolved).
@@ -1550,7 +1556,11 @@ impl Marker {
                     self.handle,
                     id.pid()
                 );
-                log::warn!("{detail} - not signalled, left running");
+                let level = match signal {
+                    Sig::Kill => log::Level::Debug,
+                    Sig::Graceful(_) => log::Level::Warn,
+                };
+                log::log!(level, "{detail} - not signalled, left running");
                 Some(Err(Error::Unassessable { detail, source: None }))
             }
             MarkerQuery::Held => {

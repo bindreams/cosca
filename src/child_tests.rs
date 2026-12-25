@@ -32,10 +32,10 @@ fn kill_tree_reports_an_ordinary_group_refusal_through_the_real_dispatch_path() 
         .kill_tree()
         .expect_err("an unsignallable (pgid 0) group channel must report Err, not silently succeed");
     assert!(
-        matches!(err, crate::error::Error::Unassessable { .. })
+        matches!(err, crate::error::Error::Unassessable { source: None, .. })
             && crate::error::said(&err).contains("not a valid group id"),
         "an invalid-pgid refusal is the ORDINARY, expected outcome unix::signal_group's own \
-         guard documents — got {err:?} instead"
+         guard documents, said once though each pass meets it — got {err:?} instead"
     );
 
     // `Drop` (`kill_on_drop` defaults to true) re-runs the teardown with the forced pgid: it must
