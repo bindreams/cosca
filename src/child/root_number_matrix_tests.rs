@@ -521,8 +521,9 @@ fn expected(mechanism: Mechanism, reap: Reap, op: Op) -> Expected {
     };
     // A root kill through the pidfd; after a reap it has nothing to reach. A root whose
     // handle cannot answer is signalled through it by every entry point: it names the root exactly.
-    // A walk sends its root's `SIGTERM` and its kill through the root's handle too. A group's or a
-    // cgroup's kill reaches the root itself, so a tree call or a drop sends the root nothing after it.
+    // A walk sends its root's `SIGTERM` and its kill through the root's handle too. A group's kill sends
+    // the root its own through it, after the group's. A cgroup's kill reaches the root itself, so a tree
+    // call or a drop sends the root nothing after it.
     let pidfd = match (cfg!(target_os = "linux"), reaped, op) {
         (false, _, _) => Want::No,
         (true, true, _) => Want::Any,
@@ -530,6 +531,7 @@ fn expected(mechanism: Mechanism, reap: Reap, op: Op) -> Expected {
         (true, false, _) if reap == Reap::Waited => Want::No,
         (true, false, _) if reap != Reap::None => Want::Yes,
         (true, false, _) if mechanism.walks() => Want::Yes,
+        (true, false, _) if mechanism.has_group() && op != Op::Terminate => Want::Yes,
         (
             true,
             false,
@@ -541,7 +543,7 @@ fn expected(mechanism: Mechanism, reap: Reap, op: Op) -> Expected {
             | Op::FinishElevated,
         ) => Want::No,
     };
-    // A tree's kill is its mechanism's alone: `kill_tree` sends the root nothing after it.
+    // A tree's kill is its mechanism's alone: `kill_tree` sends the root no kill after it.
     let second_root_kill = if op == Op::Kill {
         Want::No
     } else if reap == Reap::Waited {
@@ -974,7 +976,7 @@ fn check_matrix(mechanisms: &[Mechanism], without_group_signal: bool) {
 /// `root_number` answers `Trusted` for a foreign reap, or (macOS) for a root that is
 /// `Unpinned` or `Unknown`; the holders sweep skipped after a reap or for an untrusted root; an
 /// `Unpinned` root signalled as a holder; `treewalk::hard_kill` or `treewalk::terminate` walks
-/// without `anchor`; (Linux) a root kill through the handle after the group's kill, which macOS
+/// without `anchor`; (Linux) a second root kill through the handle after the group's step, which macOS
 /// logs as a send by pid, a column these cells leave open. The recorders stop a `killpg`, not a walk
 /// from the reaped root's pid, so a mutant that walks may signal an unrelated process's children.
 #[skuld::test]

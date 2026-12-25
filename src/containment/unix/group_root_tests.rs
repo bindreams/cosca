@@ -370,6 +370,64 @@ fn a_root_that_refuses_its_kill_is_in_the_answer_unless_it_has_left_the_group() 
     }
 }
 
+/// A root that refuses its kill is sent no second one by the later passes of the kill, and is named once. One that has
+/// exited by a later pass had ended, and the kill is clean.
+///
+/// Mutants: a later pass sends the root its kill again; it does not look at the root for an exit.
+#[skuld::test]
+fn a_root_that_refuses_is_sent_one_kill_over_three_passes_and_named_once_unless_it_exits() {
+    for exits in [false, true] {
+        let (child, stdin) = held_root(None);
+        let mut stdin = Some(stdin);
+        let pid = child.pid();
+        let pgid = pid as i32;
+        let root = child.proc.hold(pid);
+        let kernel = kernel(Listed::TheRoot, pgid);
+        let mut killed = KillReach::default();
+        let sends = Capture::start();
+        let refusing = crate::signal::seams::refuse_kills();
+
+        for number in 0..3 {
+            let state = state(
+                &kernel,
+                pgid,
+                Signal::SIGKILL,
+                super::group_tests::TO_THE_GROUP,
+                Some(&root),
+                &mut killed,
+            );
+            assert!(matches!(state, GroupState::Cleared), "pass {number}: {state:?}");
+            let ended = matches!(killed.root, Some((_, MemberOutcome::Ended)));
+            assert_eq!(
+                ended,
+                exits && number > 0,
+                "pass {number}, it exits: {exits}: {killed:?}"
+            );
+            if exits {
+                drop(stdin.take());
+                crate::test_child::wait_until_zombie(pid);
+            }
+        }
+
+        drop(refusing);
+        assert_eq!(sends.killed_pids(), [pid], "it exits: {exits}");
+        drop(sends);
+        let (report, _) = killed
+            .tree_kill(TreeKillOutcome::Ran(Ok(())), "the group", Some(&root), &HostKernel)
+            .split();
+        let TreeKillOutcome::Ran(answer) = report.outcome else {
+            panic!("the kill ran: {report:?}");
+        };
+        assert_eq!(answer.is_ok(), exits, "it exits: {exits}: {answer:?}");
+        if let Err(left) = answer {
+            let said = crate::error::Report(&left.into_error()).to_string();
+            assert_eq!(said.matches(&format!("pid {pid}:")).count(), 1, "{said}");
+        }
+        drop(stdin);
+        child.wait().expect("the root exits on EOF");
+    }
+}
+
 /// A root that has exited and is unreaped, so it is still in its group, is sent nothing and had ended, whatever
 /// the listing found.
 ///

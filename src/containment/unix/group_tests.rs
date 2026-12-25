@@ -1146,6 +1146,27 @@ fn a_resends_answer_is_the_members_outcome() {
     );
 }
 
+/// A member that could not be opened was sent nothing, and its debug line says so. Mutant: "it shares the line of a send
+/// that was answered".
+#[skuld::test]
+fn the_line_of_a_member_that_could_not_be_opened_says_it_was_sent_nothing() {
+    use super::MemberOutcome;
+    use crate::containment::treewalk::KillOutcome;
+
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
+
+    MemberOutcome::of_kill(7, KillOutcome::NotOpened(cause(libc::EMFILE)));
+
+    let lines = crate::log_capture::records_since_on_current_thread(mark, "");
+    let why = std::io::Error::from_raw_os_error(libc::EMFILE).to_string();
+    assert!(
+        matches!(lines.as_slice(), [(log::Level::Debug, line)]
+            if line.contains("pid 7 could not be opened, and was sent nothing") && line.contains(&why)),
+        "{lines:?}"
+    );
+}
+
 /// A probe's answer is the member's: one that takes signal 0 is delivered, and one that has gone (`ESRCH`) has ended.
 /// The second look would find a gone member ended too, so only the probe's own answer tells the two apart. Mutant:
 /// "`ESRCH` is `Refused`".
@@ -1949,8 +1970,20 @@ fn a_member_with_no_identity_is_sent_the_kill_through_its_pidfd_and_named_for_th
     );
 }
 
-/// A live member with no identity that refuses the kill is a refuser, and not one the kill reached. Mutant: "a refusal
-/// is unassessable".
+/// The one entry of `killed`, as the name of its member and its outcome.
+#[cfg(target_os = "linux")]
+#[track_caller]
+pub(super) fn only_entry(
+    killed: &crate::containment::unix::KillReach,
+) -> (crate::containment::MemberName, Option<super::MemberOutcome>) {
+    let [entry] = killed.outcomes.as_slice() else {
+        panic!("one entry: {killed:?}");
+    };
+    entry.clone()
+}
+
+/// A live member with no identity that refuses the kill is a refuser in the kill's record, by its number, and not one
+/// the kill reached. Mutant: "a refusal is unassessable".
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_member_with_no_identity_that_refuses_the_kill_is_a_refuser() {
@@ -1961,12 +1994,18 @@ fn a_member_with_no_identity_that_refuses_the_kill_is_a_refuser() {
 
     let (state, killed) = sigkill_pass(&hidden_child(&child, None), pid);
 
-    assert_refused_by(&state, pid, "a refused kill");
+    assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
+    let (name, outcome) = only_entry(&killed);
+    assert_eq!(name, crate::containment::MemberName::InGroup { pid, pgid: pid as i32 });
+    assert!(
+        matches!(outcome, Some(super::MemberOutcome::Refused(_))),
+        "got {outcome:?}"
+    );
     assert!(killed.members().is_empty(), "nothing was delivered: {killed:?}");
 }
 
-/// A member with no identity that has exited and is not reaped is no survivor, and is sent nothing. Its kill would be
-/// refused. Mutant: "its exit is not looked at" (a refuser).
+/// A member with no identity that has exited and is not reaped is no survivor: its one kill is refused, and the look
+/// after that finds its exit. Mutant: "a refusal gets no second look" (a refuser).
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_member_with_no_identity_that_has_exited_is_no_survivor() {
@@ -1981,8 +2020,9 @@ fn a_member_with_no_identity_that_has_exited_is_no_survivor() {
     let (state, killed) = sigkill_pass(&hidden_child(&child, None), pid);
 
     assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
-    assert_eq!(sends.entries(), []);
-    assert!(killed.members().is_empty(), "nothing was sent: {killed:?}");
+    assert_eq!(sends.killed_pids(), [pid]);
+    let (_, outcome) = only_entry(&killed);
+    assert!(matches!(outcome, Some(super::MemberOutcome::Ended)), "got {outcome:?}");
 }
 
 /// A cooperative signal's probe of a member with no identity goes through its pidfd, and one that takes it is no

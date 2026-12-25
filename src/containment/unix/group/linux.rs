@@ -3,10 +3,8 @@
 use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 
-use nix::sys::signal::Signal;
-
 use super::{
-    failed_listing, judge, member_place, probed, reconfirm_refusal, resend_sigkill, resend_through,
+    failed_listing, member_place, probed, reach, reconfirm_refusal, resend_sigkill, resend_through,
     root_check_before_send, unread, GroupState, Listing, ListingFailure, Member, MemberOutcome, Pass, Place,
     RefusedListing, RootLook,
 };
@@ -45,6 +43,14 @@ impl Handle<'_> {
         match self {
             Handle::Listed(id) => id.pid(),
             Handle::Numbered { pid, .. } => *pid,
+        }
+    }
+
+    /// The name of the member in the kill's record, by which the kill's wait finds it.
+    pub(super) fn name(&self, pass: &Pass<'_>) -> MemberName {
+        match self {
+            Handle::Listed(id) => (*id).into(),
+            Handle::Numbered { pid, os } => numbered_name(pass, *pid, *os),
         }
     }
 
@@ -100,8 +106,8 @@ impl Handle<'_> {
     }
 }
 
-/// The name by which the kill's wait finds the numbered member `pid`, killed through its pidfd `os`: the identity the
-/// pidfd tells, or, where that tells none (before Linux 6.9, or its inode cannot be read), its number in the group.
+/// The name of the numbered member `pid`, open as its pidfd `os`: the identity the pidfd tells, or, where that tells
+/// none (before Linux 6.9, or its inode cannot be read), its number in the group.
 fn numbered_name(pass: &Pass<'_>, pid: RawPid, os: &dyn OsProcess) -> MemberName {
     let pgid = pass.pgid;
     match ProcessId::of_pidfd(pass.kernel, pid, os.os_handle()) {
@@ -343,9 +349,8 @@ pub(super) fn number_left_group(kernel: &dyn Kernel, pgid: i32, pid: RawPid) -> 
     matches!(number_in_group(kernel, pgid, pid), Ok(false))
 }
 
-/// What the pass's cooperative signal left of `root`: its place is read, it is probed through its own pidfd, and its
-/// place is read again where it did not take the probe. The pidfd names the root exactly, so the probe needs no check of
-/// the root's number. A root in another group is outside the tree, and is not judged.
+/// What the pass's cooperative signal left of `root`, probed through its own pidfd, which names it exactly, so the probe
+/// needs no check of the root's number. A root in another group is outside the tree, and is not judged.
 pub(super) fn judge_root(pass: &Pass<'_>, root: &dyn Root) -> RootLook {
     let Some(own) = root.pidfd() else {
         return RootLook::AsListed;
@@ -365,8 +370,8 @@ pub(super) fn judge_root(pass: &Pass<'_>, root: &dyn Root) -> RootLook {
     })
 }
 
-/// Reaches each [`numbered`](Listing::numbered) member, opened by its number
-/// ([`open_in_group`](crate::os_process::open_in_group)), and gives what the pass finds of each.
+/// [`reach`]es each [`numbered`](Listing::numbered) member, opened by its number
+/// ([`open_in_group`](crate::os_process::open_in_group)), and gives what the pass's own verdict has of each.
 ///
 /// A member that is gone or in another group by the open has no outcome. One that cannot be opened, or whose group
 /// is refused, was in the group when it was listed: unassessable, and the pass sends it nothing.
@@ -384,13 +389,7 @@ pub(super) fn reach_numbered(
             report = crate::error::Report(&why)
         );
         let outcome = match crate::os_process::open_in_group(pass.kernel, pid, pgid) {
-            Ok(Some(os)) => {
-                let outcome = judge(pass, &Handle::Numbered { pid, os: &*os });
-                if let (Signal::SIGKILL, Some(MemberOutcome::Delivered)) = (pass.signal, &outcome) {
-                    killed.record_sent(numbered_name(pass, pid, &*os));
-                }
-                outcome
-            }
+            Ok(Some(os)) => reach(pass, &Handle::Numbered { pid, os: &*os }, killed),
             Ok(None) => {
                 log::debug!("containment::unix::group: pid {pid} is gone or no longer in pgid {pgid}: not a survivor");
                 None

@@ -846,7 +846,7 @@ fn assert_a_child_its_trees_kill_cannot_open_is_handed_back(contain: fn(&mut cra
         .iter()
         .filter(|failure| crate::error::first_os_code(&***failure) == Some(libc::EPERM));
     assert_eq!(refusals.count(), 1, "the child's refusal is there once: {said:?}");
-    let unvouched = "found the root running, and what the root forked meanwhile was never looked for";
+    let unvouched = "did not reach the root, and what the root forked meanwhile was never looked for";
     assert_eq!(
         said.iter().filter(|text| text.contains(unvouched)).count(),
         1,
@@ -884,6 +884,67 @@ fn a_tree_walk_root_whose_kill_is_refused_is_handed_back_and_leaves_its_tree_unv
 #[skuld::test]
 fn a_marked_child_whose_kill_is_refused_is_handed_back_and_leaves_its_tree_unvouched() {
     assert_a_child_its_trees_kill_cannot_open_is_handed_back(marked, 2 * 2);
+}
+
+/// Fails a spawn's child, contained as `contain` sets, at its identity check, and refuses the open that its tree's kill
+/// makes of it, after `before` reads of its unique id. The child is killed by another party at that open, and is a
+/// zombie from then on. Asserts that it is reaped, that the rest of its tree is killed, and that nothing is left to say
+/// in the error's `cleanup`: the kill given no handle on the child looks at it by its identity once more.
+#[track_caller]
+fn assert_a_child_that_exits_as_its_trees_kill_cannot_open_it_is_reaped(
+    contain: fn(&mut crate::Command),
+    before: usize,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (error, _, tree, _) = fail_a_tree_at_its_identity_check(contain, {
+        let reads = Arc::clone(&reads);
+        move |pid, kernel| {
+            refuse_the_check(pid, kernel);
+            kernel.state_every_unique_info(pid, move || {
+                if reads.fetch_add(1, Ordering::Relaxed) != before {
+                    return HostKernel.unique_info(pid);
+                }
+                // SAFETY: `pid` is this test's own unreaped child.
+                assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+                crate::test_child::wait_until_zombie(pid);
+                REFUSED_KILL_READ
+            });
+        }
+    });
+    assert!(reads.load(Ordering::Relaxed) > before, "the open was refused");
+    assert!(!tree.grandchild_survived(), "the rest of the tree is killed");
+    let Error::MayHaveStarted { cleanup, .. } = &error else {
+        panic!("expected MayHaveStarted, got {error:?}");
+    };
+    let said: Vec<String> = cleanup
+        .iter()
+        .flat_map(|failures| failures.iter())
+        .map(|failure| crate::error::said(&**failure))
+        .collect();
+    assert_eq!(said, Vec::<String>::new(), "the child has exited, so nothing is left");
+    let (_, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
+    assert_eq!(fate, crate::error::ChildFate::Reaped);
+}
+
+/// A tree walk's root that could not be opened for its kill, and has exited by the end of the walk's kill, is no failure
+/// of the spawn's cleanup. The open is the read that
+/// [`a_tree_walk_root_whose_kill_is_refused_is_handed_back_and_leaves_its_tree_unvouched`] counts to.
+///
+/// Mutant: the walk's kill does not look at its root once more.
+#[skuld::test]
+fn a_tree_walk_root_that_exits_as_its_kill_is_refused_is_reaped_with_nothing_left() {
+    assert_a_child_that_exits_as_its_trees_kill_cannot_open_it_is_reaped(unmarked_tree_walk, 4 * 2);
+}
+
+/// [`a_tree_walk_root_that_exits_as_its_kill_is_refused_is_reaped_with_nothing_left`] for a marker's child, whose open is
+/// the read that [`a_marked_child_whose_kill_is_refused_is_handed_back_and_leaves_its_tree_unvouched`] counts to.
+///
+/// Mutant: a kill given no handle on its root does not look at it by its identity.
+#[skuld::test]
+fn a_marked_child_that_exits_as_its_kill_is_refused_is_reaped_with_nothing_left() {
+    assert_a_child_that_exits_as_its_trees_kill_cannot_open_it_is_reaped(marked, 2 * 2);
 }
 
 /// The marker's child was reaped by another party, and another process that holds the marker has its number by now: the
@@ -1045,7 +1106,7 @@ fn a_marked_child_that_the_sweep_could_not_ask_again_is_killed_once_through_its_
         .collect();
     assert!(
         cleanup.len() == 1
-            && cleanup[0].contains("found the root running")
+            && cleanup[0].contains("did not reach the root")
             && !cleanup[0].contains("could not be re-queried"),
         "the tree alone is told of: {cleanup:?}"
     );

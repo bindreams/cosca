@@ -3,8 +3,8 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::test_child::Console;
 
-/// Regression test: the group-signal step's ordinary refusal outcomes (`Error::Containment` /
-/// `Error::Unassessable`) were being stringified into an opaque `Error::Io` on the way out of `Marker::sweep`.
+/// The group-signal step's ordinary refusals (`Error::Containment` / `Error::Unassessable`) leave `Marker::sweep`
+/// as they are, not stringified into an `Error::Io`.
 ///
 /// `fdmarker_tests.rs` calls `Marker::hard_kill`/`terminate` DIRECTLY, bypassing
 /// the tree's dispatch to its marker mechanism where the laundering sat, so none of those tests

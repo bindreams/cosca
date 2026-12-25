@@ -171,10 +171,8 @@ pub(crate) fn set_session(steps: &mut crate::child::spawn::in_child::InChild) {
 /// The record of one kill of a process group: what its `SIGKILL`s did.
 ///
 /// The group is sent one `SIGKILL` in the whole kill, and each process of it at most one more by its identity, by
-/// whichever route finds it first: the group's listing after the send, or a macOS marker's walk or its holders. An entry
-/// is a send that was tried ([`group::send_once`]). A member listed with no identity (Linux) gets its send outside that
-/// rule: only a pass of its own finds it, and it is recorded where that send was delivered
-/// ([`record_sent`](Self::record_sent)).
+/// whichever route finds it first: the group's listing after the send, or a macOS marker's walk or its holders. A member
+/// with no identity (Linux) goes by its number, which names it within one pass; a kill on Linux makes one.
 ///
 /// The kill's error for these processes is built from the entries alone, once, after the last pass
 /// ([`tree_kill`](Self::tree_kill)). A pass's own error is of what has no entry.
@@ -193,6 +191,9 @@ pub(crate) struct KillReach {
     /// The root's pid and its entry. Apart from `outcomes`: its owner waits for it, not the kill's wait. `None`:
     /// outside the group, or not looked at.
     pub(crate) root: Option<(RawPid, MemberOutcome)>,
+    /// The root's identity, where the mechanism knows it: a kill given no handle on the root looks at it by this
+    /// ([`settle_exits`](Self::settle_exits)).
+    pub(crate) root_id: Option<crate::identity::ProcessId>,
 }
 
 /// The new members of one pass over a group ([`kill_group`]).
@@ -232,12 +233,6 @@ impl KillReach {
         found
     }
 
-    /// Records the `SIGKILL` delivered to a member that was listed with no identity, by the name its wait finds it by.
-    #[cfg(target_os = "linux")]
-    fn record_sent(&mut self, name: MemberName) {
-        *self.entry(name) = Some(MemberOutcome::Delivered);
-    }
-
     fn entry(&mut self, name: MemberName) -> &mut Option<MemberOutcome> {
         let place = *self.places.entry(name).or_insert(self.outcomes.len());
         if place == self.outcomes.len() {
@@ -269,11 +264,10 @@ impl KillReach {
         self.outcomes.iter().filter_map(delivered).collect()
     }
 
-    /// The [`TreeKill`] of the mechanism's `outcome`, whose own failures name no process with an entry here. What the
-    /// kill left of those processes, the `root` among them, is one more error, built here alone from the entries as
-    /// they are after the last pass, and headed by `tree`, what was killed. It joins the call's error, or, of a kill
-    /// that skipped what the root's number names, the error of its holders' sweep. A refusal goes before any other
-    /// failure.
+    /// The [`TreeKill`] of the mechanism's `outcome`, whose own failures name no process with an entry here. Only here
+    /// does what the kill left of those processes, the `root` among them, join an error: the call's, or, where the kill
+    /// skipped what the root's number names, its holders' sweep's. It is one error, headed by `tree`, what was killed.
+    /// A refusal goes before any other failure.
     ///
     /// With no `root` the caller ends the root itself, so what the kill left of it is apart ([`Unkilled::root`]).
     pub(crate) fn tree_kill<'k>(
@@ -337,29 +331,30 @@ impl KillReach {
     }
 
     /// The last look, once no pass is left: a process whose entry is a failure and that has exited by now is no
-    /// survivor, so its entry becomes [`MemberOutcome::Ended`] and its error goes. No other entry is looked at.
+    /// survivor, so its entry becomes [`MemberOutcome::Ended`] and its error goes. No other entry is looked at. The
+    /// root is looked at through its handle, `root`; with none, by its identity, as a member is.
     fn settle_exits(&mut self, root: Option<&dyn Root>, kernel: &dyn Kernel) {
+        let dead = |id: Option<crate::identity::ProcessId>| {
+            id.is_some_and(|id| id.is_alive_with(kernel) == crate::identity::Liveness::Dead)
+        };
         for (name, entry) in &mut self.outcomes {
-            let exited = || {
-                let id = name.identity();
-                id.is_some_and(|id| id.is_alive_with(kernel) == crate::identity::Liveness::Dead)
-            };
-            group::settle_exit(entry, name.pid(), exited);
+            group::settle_exit(entry, name.pid(), || dead(name.identity()));
         }
         let Some((pid, outcome)) = self.root.take() else {
             return;
         };
         let mut entry = Some(outcome);
         group::settle_exit(&mut entry, pid, || {
-            root.is_some_and(|root| {
-                root.exited().unwrap_or_else(|look| {
-                    log::debug!(
-                        "containment::unix: the root (pid {pid}) could not be looked at after the kill, so what the \
-                         kill found of it stands: {report}",
-                        report = crate::error::Report(&look)
-                    );
-                    false
-                })
+            let Some(root) = root else {
+                return dead(self.root_id);
+            };
+            root.exited().unwrap_or_else(|look| {
+                log::debug!(
+                    "containment::unix: the root (pid {pid}) could not be looked at after the kill, so what the \
+                     kill found of it stands: {report}",
+                    report = crate::error::Report(&look)
+                );
+                false
             })
         });
         self.root = entry.map(|outcome| (pid, outcome));
@@ -437,10 +432,6 @@ fn kill_group_checked(
     root: Option<&dyn Root>,
     killed: &mut KillReach,
 ) -> Result<Result<(), Error>, NotItsGroup> {
-    #[cfg(test)]
-    if let Some(outcome) = fault::intercept_kill_group(pgid, &mut killed.group) {
-        return Ok(outcome);
-    }
     signal_group(kernel, pgid, Signal::SIGKILL, root, killed).map(SendAnswer::into_tree_result)
 }
 
@@ -466,8 +457,6 @@ pub(crate) mod fault {
     thread_local! {
         static TERMED: RefCell<Option<Vec<i32>>> = const { RefCell::new(None) };
         static KILLED: RefCell<Option<Vec<i32>>> = const { RefCell::new(None) };
-        #[cfg(target_os = "macos")]
-        static FAIL: Cell<bool> = const { Cell::new(false) };
         static REFUSE_GROUP: Cell<bool> = const { Cell::new(false) };
         static GROUP_PROBE_ERRNO: Cell<Option<i32>> = const { Cell::new(None) };
         static PROBES_REFUSED: Cell<bool> = const { Cell::new(false) };
@@ -536,8 +525,9 @@ pub(crate) mod fault {
         GROUP_PROBE_ERRNO.with(Cell::get)
     }
 
-    /// From now on `kill_group` on THIS thread records its group, once per kill, and sends nothing. Only that `killpg` is
-    /// stopped, not a `term_group`, a send by pid or a walk.
+    /// From now on each `SIGKILL` to a whole group on THIS thread (the `killpg`, or the group send through the root's
+    /// pidfd) records its group and is not sent, though it answers as sent. What follows it is real: the listing, the
+    /// members' and the root's own kills. So are a `term_group`, a send by pid and a walk.
     pub(crate) fn record_kill_group() -> KillGroupRecorder {
         KILLED.with(|k| *k.borrow_mut() = Some(Vec::new()));
         KillGroupRecorder(())
@@ -574,14 +564,7 @@ pub(crate) mod fault {
     pub(crate) struct KillGroupRecorder(());
 
     impl KillGroupRecorder {
-        /// From now on the intercepted `kill_group` reports the ordinary `Unassessable` refusal of a
-        /// group it could not fully assess, as a live member that refuses the signal would cause.
-        #[cfg(target_os = "macos")]
-        pub(crate) fn fail_with_unassessable(&self) {
-            FAIL.with(|f| f.set(true));
-        }
-
-        /// The groups `kill_group` was asked to kill since the recorder was made.
+        /// The group of each `SIGKILL` to a whole group since the recorder was made.
         pub(crate) fn killed(&self) -> Vec<i32> {
             KILLED.with(|k| k.borrow().clone().expect("the recorder is live"))
         }
@@ -596,33 +579,12 @@ pub(crate) mod fault {
     impl Drop for KillGroupRecorder {
         fn drop(&mut self) {
             KILLED.with(|k| *k.borrow_mut() = None);
-            #[cfg(target_os = "macos")]
-            FAIL.with(|f| f.set(false));
         }
     }
 
-    /// Answers in place of a kill of the group `pgid` whose record says that `group` was sent, and records the send of
-    /// a kill that has made none.
-    pub(super) fn intercept_kill_group(
-        pgid: i32,
-        group: &mut Option<super::Reach>,
-    ) -> Option<Result<(), crate::error::Error>> {
-        KILLED.with(|k| {
-            let mut recorder = k.borrow_mut();
-            let killed = recorder.as_mut()?;
-            if group.replace(super::Reach::Group).is_none() {
-                killed.push(pgid);
-            }
-            Some(())
-        })?;
-        #[cfg(target_os = "macos")]
-        if FAIL.with(|f| f.get()) {
-            return Some(Err(crate::error::Error::Unassessable {
-                detail: "forced by a test".into(),
-                source: None,
-            }));
-        }
-        Some(Ok(()))
+    /// Whether a recorder stands in for the group `pgid`'s `SIGKILL`, each of which it records.
+    pub(super) fn intercept_kill_group(pgid: i32) -> bool {
+        KILLED.with(|k| k.borrow_mut().as_mut().map(|killed| killed.push(pgid)).is_some())
     }
 }
 
@@ -877,6 +839,10 @@ impl Reach {
 /// process-group containment without the flag; a program with such a reaper should use cgroup
 /// containment, whose kill names no pid.
 fn send_to_group(pgid: i32, signal: Option<Signal>, root: Option<&dyn Root>) -> Result<nix::Result<()>, NotItsGroup> {
+    #[cfg(test)]
+    if signal == Some(Signal::SIGKILL) && fault::intercept_kill_group(pgid) {
+        return Ok(Ok(()));
+    }
     #[cfg(target_os = "linux")]
     if let Some(sent) = root.and_then(Root::pidfd).and_then(|pidfd| group_send(pidfd, signal)) {
         return Ok(sent);

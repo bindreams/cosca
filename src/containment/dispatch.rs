@@ -1142,8 +1142,9 @@ pub(crate) enum UnvouchedKind {
     /// `SIGTERM` walk reached that no sweep of the call that walked has vouched for. What they forked
     /// was never looked for.
     HeldMembersGone,
-    /// A walk, or a failed macOS spawn's sweep of its marker's holders, saw the root running and left it. If the root's
-    /// own kill then ended it, the call was `Ok`. What the root forked meanwhile was never looked for.
+    /// A walk, or a failed macOS spawn's sweep of its marker's holders, left the root: it refused its kill, or could not
+    /// be opened, signalled or asked again. If the root's own kill then ended it, the call was `Ok`. What the root forked
+    /// meanwhile was never looked for.
     RootSeenRunning,
     /// A kill, this settlement's own or an earlier one, left something running that it could not name
     /// (members the handle holds no identity for, or members since gone), and the settlement
@@ -1168,7 +1169,7 @@ impl UnvouchedKind {
                  checked what they forked"
             }
             UnvouchedKind::RootSeenRunning => {
-                "the kill found the root running, and what the root forked meanwhile was never looked for"
+                "the kill did not reach the root, and what the root forked meanwhile was never looked for"
             }
             UnvouchedKind::Earlier => {
                 "a kill left something running that it could not name, and no later walk has checked what it forked"
@@ -1219,7 +1220,7 @@ impl UnvouchedKind {
                  from its exited root, so what they forked is unknown"
             }
             UnvouchedKind::RootSeenRunning => {
-                "the root an earlier walk found running is gone; the tree could not be walked from it, so what it \
+                "the root an earlier walk did not reach is gone; the tree could not be walked from it, so what it \
                  forked is unknown"
             }
             UnvouchedKind::Earlier => {

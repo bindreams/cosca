@@ -208,7 +208,14 @@ impl MemberOutcome {
                 log::debug!("containment::unix::group: SIGKILL to pid {pid} refused: EPERM");
                 MemberOutcome::refused(refused)
             }
-            KillOutcome::NotOpened(e) | KillOutcome::Refused(e) => {
+            KillOutcome::NotOpened(e) => {
+                log::debug!(
+                    "containment::unix::group: pid {pid} could not be opened, and was sent nothing: {report}",
+                    report = crate::error::Report(&e)
+                );
+                MemberOutcome::not_assessed(e)
+            }
+            KillOutcome::Refused(e) => {
                 log::debug!(
                     "containment::unix::group: SIGKILL to pid {pid} answered {report}, neither EPERM nor ESRCH",
                     report = crate::error::Report(&e)
@@ -222,7 +229,7 @@ impl MemberOutcome {
 /// The one `SIGKILL` by identity that a kill makes to the process `pid`, whose entry in the kill's record is `entry`,
 /// and what the kill knows of the process after it.
 ///
-/// An entry is a send that was tried, and is final but for an exit seen later:
+/// A send that was tried is final but for an exit seen later:
 ///
 /// - none, or [`NotTried`](MemberOutcome::NotTried): `send` runs, with no look before it;
 /// - [`Refused`](MemberOutcome::Refused) or [`NotAssessed`](MemberOutcome::NotAssessed): `exited` looks at the
@@ -361,18 +368,19 @@ fn attempt(pass: &Pass<'_>, member: &Handle) -> Option<MemberOutcome> {
     reconfirm_refusal(pid, outcome, || member.place(pass))
 }
 
-/// What the pass finds of the listed `member`. A `SIGKILL` goes to it by the kill's record `killed`
-/// ([`KillReach::send_to`](super::KillReach::send_to)); any other signal is [`judge`]d.
-fn reach(pass: &Pass<'_>, member: Member, killed: &mut super::KillReach) -> Option<MemberOutcome> {
-    let handle = Handle::listed(member);
+/// What the pass's own verdict has of the process `member` holds. A `SIGKILL` goes to it by the kill's record `killed`
+/// ([`KillReach::send_to`](super::KillReach::send_to)), where what came of it is, so the verdict has nothing (`None`).
+/// Any other signal is [`judge`]d.
+fn reach(pass: &Pass<'_>, member: &Handle, killed: &mut super::KillReach) -> Option<MemberOutcome> {
     if pass.signal != Signal::SIGKILL {
-        return judge(pass, &handle);
+        return judge(pass, member);
     }
     killed.send_to(
-        member.id.into(),
-        || handle.liveness(pass) == Liveness::Dead,
-        || attempt(pass, &handle),
-    )
+        member.name(pass),
+        || member.liveness(pass) == Liveness::Dead,
+        || attempt(pass, member),
+    );
+    None
 }
 
 /// One process's outcome, decided from its already-read `Liveness` plus (whenever an
@@ -666,12 +674,10 @@ fn member_place(kernel: &dyn Kernel, id: ProcessId, pgid: i32) -> Place {
     Place::of(group, || id.is_alive_with(kernel))
 }
 
-/// "Ask forgiveness, one more time": re-confirm a refusal with a second look, at the member's
-/// [`Place`], before it is finalized. A look before the signal/probe goes stale in the gap before
-/// it, and a `SIGKILL` has none: a foreign-uid member that exits to a zombie just before it still answers `EPERM` (measured — a foreign-uid zombie answers identically to a
-/// foreign-uid live refuser), so without this re-check a member that finished dying mid-teardown would
-/// be misreported as a survivor. A member that has left the group is outside the tree, and is no
-/// survivor either. Only a refusal is re-checked.
+/// Re-confirms a refusal by the member's [`Place`] before it is final: a foreign-uid member that exited just before
+/// the send or probe still answers `EPERM` (measured: a foreign-uid zombie answers as a live refuser does), so without
+/// this re-check a member that finished dying mid-teardown would be misreported as a survivor. A member that has left
+/// the group is outside the tree, and is no survivor either. Only a refusal is re-checked.
 ///
 /// The group is read after the probe's session read. A group lies inside one session, so a member still
 /// in it then was in the group's session at that read.
@@ -735,10 +741,10 @@ fn reconfirm_refusal(
 ///
 /// A [`numbered`](Listing::numbered) member is reached after the others, by its number ([`os::reach_numbered`]).
 ///
-/// A `SIGKILL` pass sends by the kill's record `killed` ([`KillReach`](super::KillReach)): a listed member that an
-/// earlier pass settled is sent nothing. What the pass finds of a listed member goes to that record, whose kill makes one
-/// error of all its passes ([`KillReach::tree_kill`](super::KillReach::tree_kill)). So its verdict has only what has no
-/// entry there: a numbered member not reached, and a pid whose read failed.
+/// A `SIGKILL` pass sends by the kill's record `killed` ([`KillReach`](super::KillReach)): a member that an earlier pass
+/// settled is sent nothing. What the pass finds of a member goes to that record, whose kill makes one error of all its
+/// passes ([`KillReach::tree_kill`](super::KillReach::tree_kill)). So its verdict has only what has no entry there: a
+/// numbered member that could not be opened, which has no name, and a pid whose read failed.
 ///
 /// **The root** is judged by its own handle. For a `SIGKILL` it is passed
 /// over here: [`settle_root`] reads its group and resends to it. The window above covers it too: a root that moves
@@ -789,10 +795,7 @@ pub(crate) fn converge(
     }
     let pass = pass(listing_pgid);
     for member in listed {
-        let found = reach(&pass, member, killed);
-        if signal != Signal::SIGKILL {
-            outcomes.push((member.id.pid(), found));
-        }
+        outcomes.push((member.id.pid(), reach(&pass, &Handle::listed(member), killed)));
     }
     outcomes.extend(os::reach_numbered(&pass, numbered, killed));
     let unreadable = unreadable.into_iter().map(|(pid, why)| (pid, Arc::new(why))).collect();
