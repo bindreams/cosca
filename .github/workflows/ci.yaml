@@ -42,7 +42,7 @@ jobs:
 
       # prek.toml is the single source of truth for lint — the same checks run
       # locally as git hooks. prek-action runs `prek run --all-files`.
-      - uses: j178/prek-action@1382ad72dea72f9d53832f2bcb65b3e87a947204 # v3.0.1
+      - uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
         with:
           prek-version: 0.5.10
         # Platform hooks run in the Test job (see prek.toml).
@@ -73,7 +73,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
           # No cargo-binstall fallback: a pin whose manifest lacks NEXTEST_VERSION fails here, saying so.
@@ -167,14 +167,14 @@ jobs:
           components: ${{ matrix.lint && 'clippy' || '' }}
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
           # No cargo-binstall fallback: a pin whose manifest lacks NEXTEST_VERSION fails here, saying so.
           fallback: none
 
       # The "Platform hooks" steps run prek hooks; the version is the Lint job's.
-      - uses: j178/prek-action@1382ad72dea72f9d53832f2bcb65b3e87a947204 # v3.0.1
+      - uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
         with:
           prek-version: 0.5.10
           install-only: true
