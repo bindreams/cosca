@@ -24,7 +24,7 @@ mod platform;
 
 /// What a command's caller wrote of the program and its arguments, read once. It alone says which word is the
 /// program and which position an argument has: the spawn's check
-/// ([`ensure_deliverable`](super::ensure_deliverable)) and its launch ([`find`](Invocation::find)) take the same
+/// ([`ensure_deliverable`](super::unix::ensure_deliverable)) and its launch ([`find`](Invocation::find)) take the same
 /// reading.
 pub(crate) struct Invocation<'a> {
     executable: Option<&'a ExecutableSpec>,
@@ -203,7 +203,7 @@ impl Program {
 /// # Panics
 ///
 /// Panics if `s` holds a NUL: a spawn refuses one in what its caller wrote before it reads the command
-/// ([`ensure_deliverable`](super::ensure_deliverable)), and the elevation shim in what it is sent
+/// ([`ensure_deliverable`](super::unix::ensure_deliverable)), and the elevation shim in what it is sent
 /// (`ShimArgs::parse`).
 pub(super) fn cstring(s: &OsStr) -> CString {
     // Without the value: an environment entry may be a secret, and `NulError` prints its bytes.

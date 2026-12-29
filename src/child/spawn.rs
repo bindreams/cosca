@@ -1,6 +1,7 @@
 //! The spawn: resolve the crate's `Stdio` model, wire the program and arguments, and adopt the child into
 //! an `OwnedChild`. On Linux and macOS the child is made by the fork-exec core (`child::spawn::fork_exec`,
-//! through `fork_spawn`); on Windows by `CreateProcessW` (`windows_raw`).
+//! through `fork_spawn`); on Windows by `CreateProcessW`. Each platform's spawn is one module, `unix` or
+//! `windows_raw`, with one entry, `spawn`.
 
 use std::collections::BTreeMap;
 
@@ -22,10 +23,16 @@ use crate::stdio::{Direction, Fd, ResolvedStdio};
 #[cfg(unix)]
 pub(crate) type ChildEnd = std::os::unix::io::OwnedFd;
 use crate::child::owned::teardown::joined;
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 use program::Invocation;
 #[cfg(windows)]
 pub(crate) use windows_child_end::ChildEnd;
+
+// The spawn of the host's platform.
+#[cfg(unix)]
+use unix as platform;
+#[cfg(windows)]
+use windows_raw as platform;
 
 // What the rest of the crate and the spawn's other modules reach of the Unix spawn.
 #[cfg(unix)]
@@ -36,8 +43,6 @@ pub(crate) use unix::spawn_held;
 use unix::wait_for_killed_members;
 #[cfg(all(test, unix))]
 pub(crate) use unix::{derived_tests, finish_elevated};
-#[cfg(unix)]
-use unix::{ensure_deliverable, spawn_derived, spawn_unelevated, with_invocation};
 #[cfg(target_os = "linux")]
 use unix::{front_subtree, owe_failed_kills, Start};
 #[cfg(target_os = "macos")]
@@ -103,48 +108,7 @@ fn spawn_over(
     kernel: crate::identity::SpawnKernel,
 ) -> Result<Child, SpawnFailure> {
     assert_spawn_lock_not_held();
-    // Once, before the routes split (elevated or not).
-    #[cfg(windows)]
-    ensure_env_deliverable(cmd).not_started()?;
-    // One reading before the routes split; see `windows_raw::SpawnEnv`.
-    #[cfg(windows)]
-    let env = windows_raw::spawn_env(cmd).not_started()?;
-    // A Unix spawn reads this process's environment once, on the route it takes: the elevation backend's
-    // `PATH`, the nesting marker, the `PATH` searched and the child's environment are all made from this
-    // reading, so another thread's `set_var` is either wholly in it or wholly absent.
-    #[cfg(unix)]
-    let read_env = || crate::Env::from_process().not_started();
-    // Elevation runs BEFORE the unelevated spawn's std::mem::take(cmd.fds_mut()), so the
-    // effect layers see/modify cmd's descriptors while they are still there (the honest Windows
-    // reject gate and the POSIX derived-command build both depend on it).
-    if cmd.get_elevate() {
-        #[cfg(windows)]
-        {
-            return crate::elevation::windows::spawn_elevated(cmd, &env, policy, kernel);
-        }
-        #[cfg(unix)]
-        {
-            ensure_deliverable(cmd, &Invocation::of(cmd)).not_started()?;
-            let inherited = read_env()?;
-            let rewrite = crate::elevation::posix::rewrite(cmd, inherited.get("PATH"), policy).not_started()?;
-            return spawn_derived(rewrite, policy, kernel, inherited);
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            return Err(SpawnFailure::NotStarted(Error::Unsupported {
-                op: "elevation".into(),
-                platform: std::env::consts::OS,
-                detail: "no elevation backend on this platform".into(),
-                source: None,
-            }));
-        }
-    }
-    #[cfg(unix)]
-    return with_invocation(cmd, |cmd, fds, invocation| {
-        spawn_unelevated(cmd, fds, invocation, policy, kernel, read_env()?)
-    });
-    #[cfg(windows)]
-    windows_raw::spawn_raw(cmd, &env, policy, kernel)
+    platform::spawn(cmd, policy, kernel)
 }
 
 /// The one `warn` of a spawn teardown whose wait for the child it killed has passed `after`; the

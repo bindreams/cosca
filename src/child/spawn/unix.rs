@@ -30,6 +30,29 @@ use crate::pipe::ParentEnd;
 use crate::stdio::{Fd, ResolvedStdio};
 use program::Invocation;
 
+/// The Unix spawn of `cmd`, elevated or not.
+pub(super) fn spawn(
+    cmd: &mut Command,
+    policy: SpawnPolicy,
+    kernel: crate::identity::SpawnKernel,
+) -> Result<Child, SpawnFailure> {
+    // A Unix spawn reads this process's environment once, on the route it takes: the elevation backend's
+    // `PATH`, the nesting marker, the `PATH` searched and the child's environment are all made from this
+    // reading, so another thread's `set_var` is either wholly in it or wholly absent.
+    let read_env = || crate::Env::from_process().not_started();
+    // Elevation runs BEFORE the unelevated spawn's std::mem::take(cmd.fds_mut()), so the derived-command
+    // build sees cmd's descriptors while they are still there.
+    if cmd.get_elevate() {
+        ensure_deliverable(cmd, &Invocation::of(cmd)).not_started()?;
+        let inherited = read_env()?;
+        let rewrite = crate::elevation::posix::rewrite(cmd, inherited.get("PATH"), policy).not_started()?;
+        return spawn_derived(rewrite, policy, kernel, inherited);
+    }
+    with_invocation(cmd, |cmd, fds, invocation| {
+        spawn_unelevated(cmd, fds, invocation, policy, kernel, read_env()?)
+    })
+}
+
 /// Refuses `cmd` if a field its caller wrote cannot be handed to a child, before anything is opened, searched
 /// or prepared: its environment calls and a NUL in any other field, by the caller's own name for it (an
 /// elevation tool's command line shifts the arguments). In order: the program, the arguments, the environment,
@@ -70,7 +93,7 @@ fn ensure_no_nul(what: impl std::fmt::Display, value: &std::ffi::OsStr) -> Resul
 ///
 /// `spawn` gets the descriptors apart, so that it can take them while the reading borrows the command. What it
 /// leaves of them stays `cmd`'s.
-pub(super) fn with_invocation<T>(
+fn with_invocation<T>(
     cmd: &mut Command,
     spawn: impl FnOnce(&Command, &mut BTreeMap<Fd, ResolvedStdio>, Invocation<'_>) -> Result<T, SpawnFailure>,
 ) -> Result<T, SpawnFailure> {
