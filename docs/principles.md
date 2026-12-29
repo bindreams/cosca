@@ -34,6 +34,10 @@ root's reap and its leaf's drain, and dropped mid-wait it finishes as the `Drop`
 whose drain cannot be watched (the reactor refuses the registration, or the handle reports an
 error) is left to the leaf's `Drop`, which waits for it in place instead of giving up a leaf that
 is ours. Both warn past 1 s, as principle 3 says.
+So is the drop of a future that starts a child on the caller's pseudoconsole (Windows): the caller may
+close the pseudoconsole once the future is gone. The drop takes back a start that has not begun, and
+otherwise blocks until the start has ended, which waits for no exit but that of a child a failed start
+killed. It warns past 1 s too (`withdrawable` in [`windows.rs`](../src/tokio/spawn/windows.rs)).
 So is the console-event proxy's `tokio::Child` inside `terminate` and `graceful_shutdown*` (Windows):
 when the wait for it fails, the call's timeout (`terminate_timeout`, `graceful_shutdown_timeout`) runs out,
 or the call's future is dropped while it holds the proxy, its armed drop kills it and blocks until it is
@@ -41,9 +45,9 @@ reaped, which the timeout does not bound.
 
 The async `spawn` and `spawn_suspended` are `async fn`s that run the whole sync spawn on tokio's
 blocking pool: the elevation setup, the wait for `exec`, and a failed spawn's teardown all wait
-there, on a pool thread, not on a runtime thread. The spawn is not cancelled by dropping its
-future: it runs to its end on the pool, and a child that exists is dropped there, also one made
-before the future was dropped. The one hop (`Hop::run` in [`wait.rs`](../src/tokio/wait.rs)) hands
+there, on a pool thread, not on a runtime thread. Except for a start on a pseudoconsole (above),
+the spawn is not cancelled by dropping its future: it runs to its end on the pool. A child that exists
+is dropped there, also one made before the future was dropped. The one hop (`Hop::run` in [`wait.rs`](../src/tokio/wait.rs)) hands
 its value over a channel: a future dropped inside a running runtime gives a finished value to the
 pool, and one dropped outside a runtime, or once the runtime's shutdown began, drops it on the
 dropping thread. Exactly these of the failed spawn's blocking waits for

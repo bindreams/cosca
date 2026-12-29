@@ -197,10 +197,13 @@ impl Command {
     ///
     /// # Safety
     ///
-    /// `console` is open until every spawn of this command has ended.
+    /// `console` is open until every future of this command that starts a child ([`spawn`](Self::spawn),
+    /// [`spawn_suspended`](Self::spawn_suspended), [`status`](Self::status), [`output`](Self::output),
+    /// [`read`](Self::read)) has completed or been dropped. A future that is leaked (`mem::forget`) has done neither.
     ///
-    /// A spawn whose future is dropped has not ended: it goes on on the blocking pool, and nothing reports its end.
-    /// Await each spawn before closing the console.
+    /// Dropping such a future takes back a start that has not begun, and otherwise blocks the thread until the start
+    /// has ended. Do not drop one while this thread holds the guard of [`spawn_lock`](crate::spawn_lock): the start
+    /// may be waiting for it.
     #[cfg(windows)]
     pub unsafe fn pseudoconsole(&mut self, console: crate::RawPseudoConsole) -> &mut Command {
         // SAFETY: the caller's promise, which is the same one.
@@ -317,7 +320,11 @@ impl Command {
     /// moving the command back: one that panics (the panic is resumed) and one the runtime's
     /// shutdown cancels. Called with no runtime, `spawn` leaves the command as it was.
     ///
-    /// The spawn is not cancelled by the drop: it runs to its end on the pool, and a child it made
+    /// On Windows, the drop of a future whose command has a `pseudoconsole` takes the spawn back if it has not
+    /// begun: no child is started. If it has begun, the drop blocks the thread until the start has ended, and warns
+    /// once past 1 s; what becomes of the child is as below.
+    ///
+    /// Any other spawn is not cancelled by the drop: it runs to its end on the pool, and a child it made
     /// (also one finished before the drop, or started by a UAC yes) is dropped there as a dropped
     /// [`Child`] is: killed and reaped with [`kill_on_drop`](Self::kill_on_drop) (the default), left
     /// running without. An elevated child the drop cannot kill is warned about and left. A failed

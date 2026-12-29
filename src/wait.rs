@@ -610,7 +610,7 @@ pub(crate) mod block_probe {
         Freeze,
         /// A task awaiting a cgroup leaf's `frozen 1`: nothing blocks, as [`DrainAwait`](Self::DrainAwait).
         FreezeAwait,
-        /// Another thread's reap of a child, or its sends to a tree: nothing to look at.
+        /// Another thread's reap of a child, its sends to a tree, or its start of one: nothing to look at.
         Condvar,
     }
 

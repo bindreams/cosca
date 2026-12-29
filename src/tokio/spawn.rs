@@ -10,6 +10,10 @@ use crate::error::ChildFate;
 use super::child::{async_policy, Child};
 use super::wait::{Hop, HopValue, Unjoined};
 
+#[cfg_attr(windows, path = "spawn/windows.rs")]
+#[cfg_attr(unix, path = "spawn/unix.rs")]
+mod platform;
+
 /// Spawn `cmd` and apply its `kill_on_drop`: the sync spawn, on the pool. The child's last step
 /// happens there too, so a future dropped before it ends leaves a child that is dropped as
 /// `kill_on_drop` says.
@@ -33,12 +37,14 @@ pub(crate) async fn spawn_with<K: crate::identity::Kernel + Send + 'static>(
     .map(Child::from_sync)
 }
 
-/// The command, and what the work that took it made.
-impl<R: HopValue> HopValue for (Command, R) {
+/// The command, and what the work that took it made. `None` for work that was taken back before it began.
+impl<R: HopValue> HopValue for Option<(Command, R)> {
     fn into_failure(self) -> (Option<String>, impl Send + 'static) {
-        let (cmd, made) = self;
+        let Some((cmd, made)) = self else {
+            return (None, None);
+        };
         let (failure, rest) = made.into_failure();
-        (failure, (cmd, rest))
+        (failure, Some((cmd, rest)))
     }
 }
 
@@ -65,8 +71,10 @@ pub(super) fn spawn_failure(unjoined: Unjoined) -> SpawnFailure {
 /// The command is moved into the task when the future is first polled, and moved back when the task
 /// ends. A future dropped before that, a panic, and a task the runtime's shutdown cancels all leave
 /// `cmd` as [`Command::new`] makes it; a dropped future's task still runs to its end, dropping what
-/// it made. With no runtime nothing is moved and `cmd` is as it was; when the runtime's shutdown
-/// cancels the task before it ran, `run` did not run: the error says so (see [`Hop`]).
+/// it made. For a command with a pseudoconsole the drop instead takes a queued task back, and waits
+/// until a running `run` has ended (`platform::withdrawable`). With no runtime nothing is moved and
+/// `cmd` is as it was; when the runtime's shutdown cancels the task before it ran, `run` did not run:
+/// the error says so (see [`Hop`]).
 pub(super) async fn on_pool<R: HopValue>(
     cmd: &mut Command,
     what: &'static str,
@@ -74,13 +82,13 @@ pub(super) async fn on_pool<R: HopValue>(
 ) -> Result<R, Unjoined> {
     crate::child::spawn::assert_spawn_lock_not_held();
     let hop = Hop::enter(what)?;
+    // Held until the value is here: its drop ends or takes back what `run` does.
+    let (_start, run) = platform::withdrawable(cmd, what, run);
     let mut moved = std::mem::take(cmd);
     let (moved, made) = hop
-        .run(move || {
-            let made = run(&mut moved);
-            (moved, made)
-        })
-        .await?;
+        .run(move || run(&mut moved).map(|made| (moved, made)))
+        .await?
+        .expect("only the drop of this future takes its start back");
     *cmd = moved;
     Ok(made)
 }

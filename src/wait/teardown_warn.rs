@@ -1,11 +1,11 @@
 //! A teardown that blocks a runtime thread on what it killed (principle 2): a failed async spawn's,
-//! or the armed drop's. Each of those waits runs through [`wait_warning`], which warns once if the
-//! wait passes a threshold.
+//! or the armed drop's; or on a start that uses the caller's pseudoconsole. Each of those waits runs
+//! through [`wait_warning`], which warns once if the wait passes a threshold.
 
 use std::time::{Duration, Instant};
 
-/// How long a blocking wait on what a teardown killed (a failed spawn's, the armed drop's), or on the
-/// helper a stop starts (the console-event proxy), runs before it warns that it is still waiting.
+/// How long a blocking wait on what a teardown killed (a failed spawn's, the armed drop's), on the
+/// helper a stop starts (the console-event proxy), or on a start whose future was dropped, runs before it warns that it is still waiting.
 /// Messaging only: no wait ends on it. A tokio test opts in with its own threshold, never this one.
 #[cfg_attr(
     not(windows),
@@ -33,7 +33,8 @@ impl Due {
     }
 }
 
-/// Runs `wait` on `state`: a teardown's blocking wait for something it killed.
+/// Runs `wait` on `state`: a teardown's blocking wait for something it killed, or the wait
+/// of a dropped future for its start, which uses the caller's pseudoconsole.
 ///
 /// With `due`, `ended_by(state, due.until)` first watches for what `wait` waits for, blocking no
 /// later than `due.until`, and `warn(due.after)` runs once if it answers `false`. `ended_by` answers

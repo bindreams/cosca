@@ -25,6 +25,11 @@ pub(crate) struct Pseudoconsole {
 
 impl Pseudoconsole {
     pub(crate) fn open() -> Pseudoconsole {
+        Pseudoconsole::open_unread_until(channel().1)
+    }
+
+    /// [`open`](Self::open), with nobody reading the output until `reading` gets a message or loses its sender.
+    pub(crate) fn open_unread_until(reading: Receiver<()>) -> Pseudoconsole {
         let (host_input, input) = std::io::pipe().expect("the input pipe");
         let (mut host_output, output) = std::io::pipe().expect("the output pipe");
         // SAFETY: both ends are open for the call, which duplicates them for the host.
@@ -41,6 +46,7 @@ impl Pseudoconsole {
         drop((host_input, output));
         let (send, output) = channel();
         let reader = std::thread::spawn(move || {
+            _ = reading.recv();
             let mut chunk = [0u8; 4096];
             loop {
                 match host_output.read(&mut chunk) {
