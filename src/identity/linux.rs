@@ -737,12 +737,7 @@ pub(super) fn exists_in_explained(
 /// still holds `pid`.
 fn ticks_existence(read: StatOutcome, pid: RawPid, ticks: u64) -> (Existence, UnknownCause) {
     let (held, cause) = held_stat(read, pid, ticks);
-    let existence = match held {
-        Resolved::Found(_) => Existence::Present,
-        Resolved::Gone => Existence::Gone,
-        Resolved::Unknown => Existence::Unknown,
-    };
-    (existence, cause)
+    (Existence::of_read(held), cause)
 }
 
 /// What holds a pid that the process with `Ticks` key `ticks` held, from one read of the pid's `stat`.

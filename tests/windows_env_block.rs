@@ -168,7 +168,7 @@ fn block_of_a_child_of(entries: &[&str], ops: &str) -> Vec<OsString> {
 /// is first, under its spelling there, and its later entries go; a removed one goes whole. The block is not
 /// sorted.
 ///
-/// The inherited marker makes the contained spawn nested, so it adds none.
+/// The inherited marker makes the contained spawn nested, so it sets the marker where it already is.
 ///
 /// Mutants: a change merges every duplicated name; the block is sorted; a set keeps the later entries; a
 /// removal takes the first entry only.

@@ -425,7 +425,7 @@ fn a_file_removed_after_the_search_fails_the_spawn_with_enoent() {
     let mut cmd = command();
     cmd.args(["tool"])
         .env("PATH", [first.as_os_str(), second.as_os_str()].join(OsStr::new(":")));
-    let (env, _) = child_env::child_env_of(&cmd, crate::Env::from_process().expect("read the environment"));
+    let env = child_env::child_env_of(&cmd, crate::Env::from_process().expect("read the environment")).env;
     let exec = super::super::program::Invocation::of(&cmd)
         .find(&env, cmd.get_on_lookup_error())
         .expect("the search finds the file");

@@ -372,7 +372,9 @@ fn spawn_reported<S: Start>(
     let fds = std::mem::take(fds);
 
     let mut steps = in_child::InChild::default();
-    let (env, marker_present) = child_env::child_env_of(cmd, inherited);
+    let child_env::ChildEnvironment {
+        env, marker_present, ..
+    } = child_env::child_env_of(cmd, inherited);
     let exec = {
         // Before anything is made (stdio, a cgroup leaf), so a bare name that is nowhere fails the spawn
         // with nothing to tear down.

@@ -328,7 +328,14 @@ impl ContainMode {
     }
 }
 
-/// Whether a kill-group root marks its descendants as already-contained.
+/// Whether a contained spawn, a root or one nested below it, marks its descendants as already contained.
+///
+/// The mark is an environment variable. A contained spawn sets or removes it after its own environment calls,
+/// so [`env_clear`](crate::Command::env_clear) and [`env_remove`](crate::Command::env_remove) do not change
+/// what this setting says. An uncontained spawn passes on what its environment calls leave: after an
+/// `env_clear`, a contained spawn below it is a root of its own, and the teardown of a process group or a
+/// session above does not reach it. A spawn elevated through `sudo`, `doas` or `pkexec` does not pass the mark
+/// on, because these set up the program's environment themselves: contained spawns below it are roots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Nesting {
     /// Mark descendants (default): a contained spawn below this root is
@@ -337,9 +344,10 @@ pub enum Nesting {
     /// spawn.
     #[default]
     Mark,
-    /// Leave descendants unmarked: a contained child's own contained spawns
+    /// Leave descendants unmarked, also below a root that marks: a contained child's own contained spawns
     /// create their own groups (which nest inside this one on Windows). Where the host's containment
-    /// does not nest (a process group), this root's teardown does not reach what is in the inner group.
+    /// does not nest (a process group), the teardown of this root, or of the root this spawn is nested in,
+    /// does not reach what is in the inner group.
     Opaque,
 }
 
@@ -362,8 +370,9 @@ impl Default for ContainRequest {
 
 /// The reserved, inherited env marker for kill-group root detection. Windows jobs nest but Unix process
 /// groups do not, so descendants of a marking root inherit this marker and join its group instead of
-/// creating one, except a `Session` spawn on Unix, which is a root of its own. **Reserved and
-/// load-bearing: nothing outside this crate may set it.**
+/// creating one, except a `Session` spawn on Unix, which is a root of its own. What each spawn does to it is
+/// decided in `dispatch::child_marker_op`. **Reserved and load-bearing: nothing outside this crate may set
+/// it.**
 pub(crate) const NESTED_ENV: &str = "__COSCA_GROUP_ROOT";
 
 #[cfg(unix)]
@@ -436,7 +445,6 @@ pub(crate) use dispatch::ChildHandle;
     reason = "not every re-exported name here is consumed on every target/feature combination; re-exporting uniformly beats per-item cfg_attr gating"
 )]
 pub(crate) use dispatch::{attach, Attachment, Prepared, TreeKilled};
-#[cfg(unix)]
 pub(crate) use dispatch::{child_marker_op, MarkerOp};
 #[cfg(unix)]
 pub(crate) use dispatch::{prepare, DropView};

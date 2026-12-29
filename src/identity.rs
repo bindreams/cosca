@@ -274,20 +274,6 @@ impl OrderedRead {
         }
     }
 
-    /// The read, as the answer about the process `expected` names (`None`: any): a key that is
-    /// another's is `Gone`, with the parent number it found left for [`judged`](Self::judged).
-    #[cfg(target_os = "macos")]
-    fn against(self, expected: Option<Key>) -> OrderedRead {
-        match (&self.read, expected) {
-            (Resolved::Found((key, _)), Some(expected)) if *key != expected => OrderedRead {
-                read: Resolved::Gone,
-                parent: self.parent,
-                cause: UnknownCause::default(),
-            },
-            _ => self,
-        }
-    }
-
     /// The read with no parent named: the id and order key of `pid`.
     fn unclaimed(self, pid: RawPid) -> Ordered {
         (
@@ -340,6 +326,13 @@ fn read_ordered(kernel: &dyn Kernel, pid: RawPid, expected: Option<Key>, ask_par
             _ => true,
         },
         "a backend reads an order key exactly where ORDER_AFTER_PARENT"
+    );
+    debug_assert!(
+        match (&read.read, expected) {
+            (Resolved::Found((key, _)), Some(expected)) => *key == expected,
+            _ => true,
+        },
+        "a read given a key never finds another process"
     );
     read
 }
@@ -409,16 +402,8 @@ impl ProcessId {
     /// It answers who has the number. A caller that holds a `ProcessId` and asks whether that process still has
     /// it calls [`exists_with`](Self::exists_with).
     pub(crate) fn of_with(kernel: &dyn Kernel, pid: RawPid) -> NumberRead {
-        #[cfg(target_os = "linux")]
-        {
-            let (read, cause) = backend::of(kernel, pid);
-            (read.map(|key| ProcessId { pid, key }), cause)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let (read, cause) = backend::start_token(kernel, pid);
-            (read.map(|key| ProcessId { pid, key }), cause)
-        }
+        let (read, cause) = backend::of(kernel, pid);
+        (read.map(|key| ProcessId { pid, key }), cause)
     }
 
     /// `Err(Gone)` if another process now holds `self`'s pid, `Err(Unknown)` (blaming the parent) if
@@ -436,7 +421,7 @@ impl ProcessId {
     /// [`parent`](Self::parent)'s second read of its own process.
     ///
     /// `expected`: the key of the process the caller means, when it has one. A pid whose key is read
-    /// and is another's is [`Resolved::Gone`], whatever else its read says, and so, on Linux, is one that
+    /// and is another's is [`Resolved::Gone`], whatever else its read says, and so is one that
     /// changed holder during the read. One whose key cannot be read is [`Resolved::Unknown`], as its
     /// holder may be the process meant.
     ///
@@ -607,25 +592,7 @@ impl ProcessId {
     /// [`exists`](Self::exists) through `kernel`, and why it was [`Existence::Unknown`] when the
     /// read itself knows; see [`of_with`](Self::of_with).
     pub(crate) fn exists_with(&self, kernel: &dyn Kernel) -> (Existence, UnknownCause) {
-        #[cfg(target_os = "linux")]
-        {
-            backend::exists(kernel, self.pid, self.key)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let (read, cause) = backend::start_token(kernel, self.pid);
-            (self.existence_from(read), cause)
-        }
-    }
-
-    /// What `read`, the key now at this pid, says about this process.
-    #[cfg(not(target_os = "linux"))]
-    fn existence_from(&self, read: Resolved<Key>) -> Existence {
-        match read {
-            Resolved::Found(t) if t == self.key => Existence::Present,
-            Resolved::Found(_) | Resolved::Gone => Existence::Gone,
-            Resolved::Unknown => Existence::Unknown,
-        }
+        backend::exists(kernel, self.pid, self.key)
     }
 
     /// Whether the process is currently *running* (has not exited). Answers out of the OS's own
