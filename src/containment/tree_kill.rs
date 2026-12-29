@@ -301,18 +301,30 @@ impl Settled {
 /// Whether a mechanism's kill reached the root, as what the kill sent shows it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RootReach {
-    /// Something the kill found shows it did not: the root refused it, or was not in the tree.
+    /// Nothing the kill did shows that it reached the root, and it tried no send of the root's own.
     #[default]
     NotReached,
-    /// A send that names the root, or one the root was found to have taken, reached it; or it had exited.
+    /// A send that names the root, or one the root was found to have taken, reached it.
     Reached,
-    /// Nothing shows it either way: the root's state or its place could not be read after the kill, or its own
-    /// send failed with an error that is no refusal.
+    /// The kill delivered nothing to the root, which had ended: it was seen exited, or its own send found it gone.
+    Ended,
+    /// The kill tried the root's own send, and it failed: the root refused it, or could not be opened, looked at or
+    /// signalled. A kill tries that send once.
+    SendFailed,
+    /// Nothing shows it either way: the root's state or its place could not be read, and no send of its own was
+    /// tried.
     #[cfg_attr(
         not(unix),
         allow(dead_code, reason = "only a Unix kill reads the root after its send")
     )]
     Unknown,
+}
+
+impl RootReach {
+    /// Whether the kill leaves no root running: it reached it, or found it ended.
+    pub(crate) fn landed(self) -> bool {
+        matches!(self, RootReach::Reached | RootReach::Ended)
+    }
 }
 
 /// What a [`KillWait`] does about the root, which its owner holds.

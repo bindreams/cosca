@@ -17,6 +17,8 @@ use crate::child::spawn::policy::SpawnPolicy;
 use crate::containment::mechanism::FrontReach;
 use crate::elevation::front::KillNeed;
 use crate::identity::ProcessId;
+#[cfg(any(windows, target_os = "macos"))]
+use crate::signal::Sent;
 use crate::Unreaped;
 
 /// What a held child's teardown is told.
@@ -170,9 +172,7 @@ pub(crate) fn tear_down_after_failed_windows_attach(
         let disposition = Disposition::HandBack;
         let outcome = match job_end {
             JobEnd::NoJob => return tear_down_failed_spawn(child, id, disposition, policy, why),
-            JobEnd::Killed => child
-                .begin_reap_after_tree_kill(id, child.teardown_subject(), disposition, policy.teardown_warn_after)
-                .settle(&child),
+            JobEnd::Killed => return settle_after_tree_kill(child, id, Ok(Sent::Delivered), disposition, policy, why),
             JobEnd::Closed => TeardownOutcome::ended_by_job_close(child.pid()),
         };
         let torn = HandleTeardown::new(outcome, Expect::of(&child));
@@ -196,6 +196,34 @@ pub(crate) fn tear_down_failed_spawn(
         need: KillNeed::ThenRoot,
     };
     let outcome = child.tear_down(id, kill, policy.teardown_warn_after);
+    let torn = HandleTeardown::new(outcome, Expect::of(&child));
+    returned_torn(child, id, torn, disposition, policy.unreaped_drop, why)
+}
+
+/// Settles `child`, which a failed spawn holds and the kill of its tree sent its one kill, answered as `sent`: it is sent
+/// nothing more. One that the kill reached, or that was gone, is reaped. One whose send failed is looked at once: reaped
+/// if it has exited, else left running. The rest is as for [`tear_down_failed_spawn`].
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn settle_after_tree_kill(
+    child: OwnedChild,
+    id: Option<ProcessId>,
+    sent: Result<Sent, crate::error::Error>,
+    disposition: Disposition,
+    policy: SpawnPolicy,
+    why: &mut Diagnosis,
+) -> Torn {
+    let outcome = match sent {
+        Ok(sent) => child
+            .begin_reap_after_tree_kill(
+                id,
+                child.teardown_subject(),
+                sent,
+                disposition,
+                policy.teardown_warn_after,
+            )
+            .settle(&child),
+        Err(refused) => child.look_after_refused_kill(id, refused, disposition),
+    };
     let torn = HandleTeardown::new(outcome, Expect::of(&child));
     returned_torn(child, id, torn, disposition, policy.unreaped_drop, why)
 }

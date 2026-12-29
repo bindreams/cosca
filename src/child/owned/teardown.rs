@@ -712,7 +712,7 @@ impl OwnedChild {
                 let wait = TeardownWait::new(
                     self,
                     warn_after,
-                    matches!(sent, Sent::Delivered | Sent::Exited),
+                    sent.reached(),
                     id,
                     self.teardown_subject(),
                     disposition,
@@ -729,19 +729,20 @@ impl OwnedChild {
     }
 
     /// The wait of a child a tree kill has just ended, which is sent nothing: the kill bounds the
-    /// wait, so it is always pending. `subject` is what the clause calls the child:
+    /// wait, so it is always pending. `sent` is what the kill's send to it answered. `subject` is what the clause calls the child:
     /// [`teardown_subject`](Self::teardown_subject) for a plain child, and the elevation front's
     /// name for a front. `warn_after` is as for [`tear_down`](Self::tear_down).
     pub(crate) fn begin_reap_after_tree_kill(
         &self,
         id: Option<ProcessId>,
         subject: String,
+        sent: Sent,
         disposition: Disposition,
         warn_after: Option<Duration>,
     ) -> TeardownWait {
         #[cfg(test)]
         crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::BetweenKillAndWait);
-        TeardownWait::new(self, warn_after, true, id, subject, disposition)
+        TeardownWait::new(self, warn_after, sent.reached(), id, subject, disposition)
     }
 
     /// What the clause of a root teardown calls a plain child.

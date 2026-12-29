@@ -283,8 +283,7 @@ fn graceful_shutdown_tree_decides_its_signal_on_one_look_at_the_root() {
         move || *left.lock().expect("the hook's slot") = Some(fake.peeks_left())
     });
 
-    // The sweep and what follows are not under test. The recorder's kill reaches no root, so the call
-    // does not wait for it.
+    // The sweep and what follows are not under test.
     _ = child.graceful_shutdown_tree(Duration::ZERO);
     drop(writer);
 

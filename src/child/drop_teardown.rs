@@ -25,6 +25,7 @@ use crate::elevation::front::KillNeed;
 #[cfg(unix)]
 use crate::elevation::front::{AloneStep, Gated, KillRootOutcome, RootStep, CGROUP_NOT_KILLED};
 use crate::error::Error;
+use crate::signal::Sent;
 
 /// The drop's call to its tree's kill: nothing follows a drop, so a walk not made kills the root
 /// through its handle ([`Call::walk_follows`]).
@@ -242,9 +243,9 @@ impl Child {
             };
             if self.tree.root_ended() {
                 let subject = self.proc.teardown_subject();
-                let wait = self
-                    .proc
-                    .begin_reap_after_tree_kill(self.id, subject, disposition, warn_after);
+                let wait =
+                    self.proc
+                        .begin_reap_after_tree_kill(self.id, subject, Sent::Delivered, disposition, warn_after);
                 return BeginOutcome::Wait(DropWait {
                     parts,
                     wait: RootWait::Root(wait),
@@ -450,9 +451,13 @@ impl Child {
             LookedAt::Front(_) => (None, crate::elevation::front::front_named(Some(self.pid()))),
             LookedAt::Child => (self.id, self.proc.teardown_subject()),
         };
-        let wait =
-            self.proc
-                .begin_reap_after_tree_kill(id, subject, parts.disposition, self.policy.teardown_warn_after);
+        let wait = self.proc.begin_reap_after_tree_kill(
+            id,
+            subject,
+            Sent::Delivered,
+            parts.disposition,
+            self.policy.teardown_warn_after,
+        );
         BeginOutcome::Wait(DropWait {
             parts,
             wait: RootWait::Root(wait),

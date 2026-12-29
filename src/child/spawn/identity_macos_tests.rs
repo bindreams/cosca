@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 
 use crate::test_child::Console;
+use crate::test_groups::setuid;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -706,10 +707,30 @@ fn a_contained_child_whose_identity_is_refused_has_its_markers_holders_killed() 
     );
 }
 
-/// The marker's holders are signalled before the root is ended through its box. The root holds the marker
-/// too, so the sweep signals it as one of them.
+/// A failed spawn's child is sent one kill: the one of its tree's kill, which reaches it as a holder of its marker, or
+/// as the root of a tree walk. Its teardown then only reaps it.
 ///
-/// Mutant: the root is ended before the sweep.
+/// Mutants: the teardown kills it through its box too; it does for a tree walk's root alone.
+#[skuld::test]
+fn a_child_that_failed_its_identity_check_is_sent_one_kill() {
+    type Contain = fn(&mut crate::Command);
+
+    let contains: [(&str, Contain); 2] = [("a marker's holder", marked), ("a walk's root", unmarked_tree_walk)];
+    for (row, contain) in contains {
+        let sent = crate::send_log::Capture::start();
+        let (error, pid, tree, _) = fail_a_tree_at_its_identity_check(contain, refuse_the_check);
+        assert!(!tree.grandchild_survived(), "{row}: the rest of the tree is killed");
+        let to_the_child: Vec<_> = sent.killed_pids().into_iter().filter(|&to| to == pid).collect();
+        assert_eq!(to_the_child, [pid], "{row}: {:?}", sent.entries());
+        let (_, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
+        assert_eq!(fate, crate::error::ChildFate::Reaped, "{row}");
+    }
+}
+
+/// The marker's holders are signalled before the root is ended. The root holds the marker too, so the sweep signals it as
+/// one of them.
+///
+/// Mutant: the root is ended through its box before the sweep.
 #[skuld::test]
 fn the_holders_of_a_child_that_failed_its_identity_check_are_signalled_before_its_end() {
     use crate::send_log::Via;
@@ -783,43 +804,332 @@ fn a_tree_walk_root_with_no_marker_whose_identity_is_refused_is_reaped() {
     assert_eq!(fate, crate::error::ChildFate::Reaped);
 }
 
-/// The walk's own kill of the root is refused, and the box's, right after it, is not: the root is reaped, so the
-/// error does not name it as not killed. The root ran on after the walk had listed its tree, so the one failure of
-/// the `cleanup` says that what it forked since was not looked for. The walk still kills the grandchild.
+/// The next `before` reads of `pid`'s unique id answer what the host says, and the one after them, which a kill's open of
+/// the child makes, is refused.
+fn refuse_the_open_after(before: usize, pid: u32, kernel: &FakeKernel<'_>) {
+    for _ in 0..before {
+        kernel.state_unique_info(pid, HostKernel.unique_info(pid));
+    }
+    kernel.state_unique_info(pid, REFUSED_KILL_READ);
+}
+
+/// Fails a spawn's child, contained as `contain` sets, at its identity check, and refuses the open that its tree's kill
+/// makes of it, after `before` reads of its unique id. Asserts that this was the only try: the child is sent nothing and
+/// comes back running, the rest of its tree is killed, and the `cleanup` has two failures, that the tree cannot be
+/// vouched for and the child's refusal.
+#[track_caller]
+fn assert_a_child_its_trees_kill_cannot_open_is_handed_back(contain: fn(&mut crate::Command), before: usize) {
+    use std::os::unix::process::ExitStatusExt;
+
+    let kernel = Rc::new(RefCell::new(None));
+    let sent = crate::send_log::Capture::start();
+    let (error, pid, tree, _) = fail_a_tree_at_its_identity_check(contain, {
+        let shared = Rc::clone(&kernel);
+        move |pid, kernel| {
+            refuse_the_check(pid, kernel);
+            refuse_the_open_after(before, pid, kernel);
+            *shared.borrow_mut() = Some(Arc::clone(kernel));
+        }
+    });
+    // It releases the child too, which the spawn has looked at by now.
+    assert!(!tree.grandchild_survived(), "the rest of the tree is killed");
+    let kernel = kernel.borrow_mut().take().expect("the hook must have run");
+    assert!(kernel.all_rows_taken(), "the refusal was used");
+    assert!(
+        !sent.killed_pids().contains(&pid),
+        "the child was sent a kill: {:?}",
+        sent.entries()
+    );
+    let cleanup = crate::test_child::cleanup_of(&error);
+    let said: Vec<String> = cleanup.iter().map(|failure| crate::error::said(&**failure)).collect();
+    let refusals = cleanup
+        .iter()
+        .filter(|failure| crate::error::first_os_code(&***failure) == Some(libc::EPERM));
+    assert_eq!(refusals.count(), 1, "the child's refusal is there once: {said:?}");
+    let unvouched = "did not reach the root, and what the root forked meanwhile was never looked for";
+    assert_eq!(
+        said.iter().filter(|text| text.contains(unvouched)).count(),
+        1,
+        "the tree cannot be vouched for: {said:?}"
+    );
+    assert_eq!(said.len(), 2, "{said:?}");
+    let (_, fate, handed_back) = crate::test_child::expect_handed_back(error, ());
+    assert!(matches!(fate, crate::error::ChildFate::Running { .. }), "{fate:?}");
+    let status = handed_back.wait();
+    assert_eq!(status.signal(), None, "the child was signalled: {status:?}");
+}
+
+/// A tree walk's root whose kill is refused is not tried again through its box: it is sent nothing and handed back
+/// running. It ran on after the walk had listed its tree, so the error says that what it forked since was not looked
+/// for.
 ///
 /// The walk opens the root by one read of its unique id, which the test refuses. The reads before it are two
 /// for each look at the root: its row of the process table, the proof that it holds its pid, that proof again
 /// for its one child, and its exit flag.
 ///
-/// Mutants: the walk's root is settled as not ended; the root the walk left is not told of.
+/// Mutants: the box sends it a second kill, and it is reaped; the root the walk left is not told of; its refusal is
+/// dropped.
 #[skuld::test]
-fn a_tree_walk_root_whose_kill_only_the_walk_is_refused_leaves_its_tree_unvouched() {
-    use crate::send_log::Via;
+fn a_tree_walk_root_whose_kill_is_refused_is_handed_back_and_leaves_its_tree_unvouched() {
+    assert_a_child_its_trees_kill_cannot_open_is_handed_back(unmarked_tree_walk, 4 * 2);
+}
 
-    const READS_BEFORE_THE_KILL: usize = 4 * 2;
+/// A marker's child whose kill is refused in the holders' sweep is not tried again through its box either
+/// ([`a_tree_walk_root_whose_kill_is_refused_is_handed_back_and_leaves_its_tree_unvouched`]).
+///
+/// The reads before the sweep's open are two for each look at the child: its row of the process table, and its identity
+/// as a holder.
+///
+/// Mutants: the box sends it a second kill, and it is reaped; its refusal is in the sweep's error and beside it.
+#[skuld::test]
+fn a_marked_child_whose_kill_is_refused_is_handed_back_and_leaves_its_tree_unvouched() {
+    assert_a_child_its_trees_kill_cannot_open_is_handed_back(marked, 2 * 2);
+}
 
-    let kernel = Rc::new(RefCell::new(None));
+/// Fails a spawn's child, contained as `contain` sets, at its identity check, and refuses the open that its tree's kill
+/// makes of it, after `before` reads of its unique id. The child is killed by another party at that open, which reaps it
+/// too if `reaped`, and is a zombie from then on otherwise. Asserts that cosca sent the child no kill, that it is reaped,
+/// or `Gone` if `reaped`, that the rest of its tree is killed, and that the error's `cleanup` has nothing, or, where
+/// `unvouched`, only that the tree cannot be vouched for.
+#[track_caller]
+fn assert_a_child_that_exits_as_its_trees_kill_cannot_open_it_is_only_reaped(
+    contain: fn(&mut crate::Command),
+    before: usize,
+    reaped: bool,
+    unvouched: bool,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let sent = crate::send_log::Capture::start();
-    let (error, pid, tree, _) = fail_a_tree_at_its_identity_check(unmarked_tree_walk, {
-        let shared = Rc::clone(&kernel);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (error, pid, tree, _) = fail_a_tree_at_its_identity_check(contain, {
+        let reads = Arc::clone(&reads);
         move |pid, kernel| {
             refuse_the_check(pid, kernel);
-            for _ in 0..READS_BEFORE_THE_KILL {
-                kernel.state_unique_info(pid, HostKernel.unique_info(pid));
-            }
-            kernel.state_unique_info(pid, REFUSED_KILL_READ);
-            *shared.borrow_mut() = Some(Arc::clone(kernel));
+            kernel.state_every_unique_info(pid, move || {
+                if reads.fetch_add(1, Ordering::Relaxed) != before {
+                    return HostKernel.unique_info(pid);
+                }
+                // SAFETY: `pid` is this test's own unreaped child.
+                assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+                crate::test_child::wait_until_zombie(pid);
+                if reaped {
+                    reap_by_pid(pid);
+                }
+                REFUSED_KILL_READ
+            });
         }
     });
-    assert!(!tree.grandchild_survived(), "the walk kills the root's descendants");
-    let kernel = kernel.borrow_mut().take().expect("the hook must have run");
-    assert!(kernel.all_rows_taken(), "the refusal was used");
+    assert!(reads.load(Ordering::Relaxed) > before, "the open was refused");
     assert!(
+        !sent.killed_pids().contains(&pid),
+        "the child was sent a kill: {:?}",
         sent.entries()
-            .iter()
-            .all(|&(to, _, via)| to != pid || via == Via::Handle),
-        "the walk sent the root nothing: {:?}",
-        sent.entries()
+    );
+    assert!(!tree.grandchild_survived(), "the rest of the tree is killed");
+    let Error::MayHaveStarted { cleanup, .. } = &error else {
+        panic!("expected MayHaveStarted, got {error:?}");
+    };
+    let said: Vec<String> = cleanup
+        .iter()
+        .flat_map(|failures| failures.iter())
+        .map(|failure| crate::error::said(&**failure))
+        .collect();
+    let text = "did not reach the root, and what the root forked meanwhile was never looked for";
+    assert_eq!(said.len(), usize::from(unvouched), "{said:?}");
+    assert!(said.iter().all(|failure| failure.contains(text)), "{said:?}");
+    let (_, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
+    let expected = if reaped {
+        crate::error::ChildFate::Gone
+    } else {
+        crate::error::ChildFate::Reaped
+    };
+    assert_eq!(fate, expected);
+}
+
+/// A tree walk's root that could not be opened for its kill, and exits right then, is reaped, and its refusal goes. The
+/// walk does not list its tree again, so what the root forked after the listing was not looked for, and the error says
+/// so. The open is the read that
+/// [`a_tree_walk_root_whose_kill_is_refused_is_handed_back_and_leaves_its_tree_unvouched`] counts to.
+///
+/// Mutant: a root that the walk left and that has exited since is not left.
+#[skuld::test]
+fn a_tree_walk_root_that_exits_as_its_kill_is_refused_is_reaped_and_leaves_its_tree_unvouched() {
+    assert_a_child_that_exits_as_its_trees_kill_cannot_open_it_is_only_reaped(unmarked_tree_walk, 4 * 2, false, true);
+}
+
+/// A marker's child that could not be opened for its kill, and exits right then, is only reaped, with nothing left: the
+/// sweep's next pass lists the marker's holders after that exit. The open is the read that
+/// [`a_marked_child_whose_kill_is_refused_is_handed_back_and_leaves_its_tree_unvouched`] counts to.
+///
+/// Mutants: a sweep given no handle on its root does not look at it by its identity; a child that had ended is sent a
+/// kill through its box.
+#[skuld::test]
+fn a_marked_child_that_exits_as_its_kill_is_refused_is_reaped_with_nothing_left() {
+    assert_a_child_that_exits_as_its_trees_kill_cannot_open_it_is_only_reaped(marked, 2 * 2, false, false);
+}
+
+/// As [`a_marked_child_that_exits_as_its_kill_is_refused_is_reaped_with_nothing_left`], for a child that another party
+/// reaps too: cosca's kill did not reach it, so it is `Gone`.
+///
+/// Mutant: a child that had ended reads as one that the kill reached, so its fate is `Killed`.
+#[skuld::test]
+fn a_marked_child_reaped_elsewhere_as_its_kill_is_refused_is_gone() {
+    assert_a_child_that_exits_as_its_trees_kill_cannot_open_it_is_only_reaped(marked, 2 * 2, true, false);
+}
+
+/// The marker's child was reaped by another party, and another process that holds the marker has its number by now: the
+/// sweep kills that process, which says nothing of the child, and the child is `Gone`. Here the child is a box over a
+/// live holder's number, with an id that is not the holder's.
+///
+/// Mutant: a holder with the child's number is taken for the child, so its fate is `Killed`.
+#[skuld::test]
+fn a_marker_holder_with_the_number_of_a_child_found_gone_is_no_kill_of_the_child() {
+    use std::os::unix::process::ExitStatusExt;
+
+    use crate::send_log::Via;
+
+    let (holder, prepared) = marked_blocker(crate::identity::spawn_kernel(HostKernel));
+    let pid = holder.id();
+    let UniqRead::Found(another) = other_unique_id(pid) else {
+        unreachable!("it is made as found")
+    };
+    let child =
+        crate::os_process::macos::child::MacosChild::new(HostKernel, pid, another.unique_id).expect("make the box");
+    let sent = crate::send_log::Capture::start();
+
+    let failure = super::fork_spawn::keep_or_tear_down(
+        crate::child::owned::OwnedChild::new(Box::new(child), None),
+        pid,
+        another.unique_id,
+        prepared,
+        (
+            crate::identity::Resolved::Gone,
+            crate::identity::UnknownCause::default(),
+        ),
+        crate::containment::mechanism::FrontReach::none(),
+        false,
+        super::SpawnPolicy::SYNC,
+        &mut super::Diagnosis::default(),
+    )
+    .err()
+    .expect("a child found gone fails the spawn");
+
+    assert_eq!(
+        sent.entries(),
+        [(pid, crate::signal::Sig::Kill, Via::Identity)],
+        "the holder is swept, and its number is sent nothing more"
+    );
+    let (_, fate) = crate::child::spawn::failure::expect_may_have_started_with(failure.into());
+    assert_eq!(fate, crate::error::ChildFate::Gone);
+    let status = holder.into_inner().wait().expect("reap the holder");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+}
+
+/// A tree walk's root that another party ends and reaps after the walk listed its tree, and before the walk's own send:
+/// the send finds it gone, so cosca killed nothing of it, and it is `Gone`. The walk still kills the grandchild. The
+/// root is reaped at the read by which the walk opens it, the ninth
+/// ([`a_tree_walk_root_whose_kill_is_refused_is_handed_back_and_leaves_its_tree_unvouched`]).
+///
+/// Mutant: a root found gone at its send reads as one that the walk reached, so its fate is `Killed`.
+#[skuld::test]
+fn a_tree_walk_root_reaped_before_the_walks_send_is_gone() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const THE_OPEN: usize = 4 * 2 + 1;
+
+    let sent = crate::send_log::Capture::start();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (error, pid, tree, _) = fail_a_tree_at_its_identity_check(unmarked_tree_walk, {
+        let reads = Arc::clone(&reads);
+        move |pid, kernel| {
+            refuse_the_check(pid, kernel);
+            kernel.state_every_unique_info(pid, move || {
+                if reads.fetch_add(1, Ordering::Relaxed) + 1 == THE_OPEN {
+                    // SAFETY: `pid` is this test's own unreaped child.
+                    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+                    reap_by_pid(pid);
+                }
+                HostKernel.unique_info(pid)
+            });
+        }
+    });
+    assert!(!tree.grandchild_survived(), "the walk had listed the grandchild");
+    assert!(
+        reads.load(Ordering::Relaxed) >= THE_OPEN,
+        "the root was reaped in the walk"
+    );
+    assert!(!sent.killed_pids().contains(&pid), "{:?}", sent.entries());
+    let (_, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
+    assert_eq!(fate, crate::error::ChildFate::Gone);
+}
+
+/// A marker's child that the sweep finds as a holder and then cannot ask again is sent nothing by the sweep, so its box
+/// kills it: one kill in all, and it is reaped. The error says that its tree cannot be vouched for, as it ran on past
+/// the sweep, and nothing of the child, which is not left.
+///
+/// The child becomes a setuid-root program, whose descriptors this process may not list, at the third read of its unique
+/// id: the first two are its row of the process table, and the third is of its identity as a holder. Its real uid stays
+/// this process's, so this process may kill it.
+///
+/// Mutants: a child that was not tried is looked at and handed back; the sweep's failure to ask it again is in the
+/// error.
+#[skuld::test]
+fn a_marked_child_that_the_sweep_could_not_ask_again_is_killed_once_through_its_box(
+    #[fixture(setuid)] _group: &crate::test_groups::Group,
+) {
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::OwnedFd;
+    use std::sync::Mutex;
+
+    use crate::send_log::Via;
+
+    const AS_A_HOLDER: usize = 3;
+
+    crate::log_capture::install();
+    let stdio = |end: OwnedFd| crate::Stdio::from_file(std::fs::File::from(end));
+    let (stdin, writer) = std::io::pipe().expect("pipe");
+    let (echo, echo_w) = std::io::pipe().expect("pipe");
+    let mut cmd = crate::test_child::command(Console::Hidden);
+    // `read-fd 0` writes what it reads, so its first byte says that the program runs.
+    cmd.args(["/bin/sh", "-c", r#"read x; exec "$0" read-fd 0"#])
+        .arg(crate::test_privilege::setuid::setuid_helper())
+        .contain();
+    cmd.stdin(stdio(stdin.into())).expect("set stdin");
+    cmd.stdout(stdio(echo_w.into())).expect("set stdout");
+    let child = Rc::new(Cell::new(0));
+    let kernel = Arc::new(FakeKernel::over(&HostKernel));
+    let _hook = fault::set_at(SpawnPoint::AfterIdentityRead, {
+        let (child, kernel) = (Rc::clone(&child), Arc::clone(&kernel));
+        move || {
+            let pid = fault::spawn_pid();
+            child.set(pid);
+            refuse_the_check(pid, &kernel);
+            // The kernel holds the pipes' ends, so the child's stdin stays open for as long as its box does.
+            let state = Mutex::new((0, writer, echo));
+            kernel.state_every_unique_info(pid, move || {
+                let mut state = state.lock().expect("no read panics");
+                let (reads, writer, echo) = &mut *state;
+                *reads += 1;
+                if *reads == AS_A_HOLDER {
+                    writer.write_all(b"\n+").expect("release the child");
+                    echo.read_exact(&mut [0]).expect("the setuid program runs");
+                }
+                HostKernel.unique_info(pid)
+            });
+        }
+    });
+    let mark = crate::log_capture::mark();
+    let sent = crate::send_log::Capture::start();
+
+    let error = spawn_over(&mut cmd, kernel).expect_err("a refused check fails the spawn");
+
+    let denied = crate::log_capture::records_since_on_current_thread(mark, "could not be re-queried before signalling");
+    assert!(!denied.is_empty(), "the sweep could ask the child again");
+    assert_eq!(
+        sent.entries(),
+        [(child.get(), crate::signal::Sig::Kill, Via::Handle)],
+        "the box sends the one kill"
     );
     let cleanup: Vec<String> = crate::test_child::cleanup_of(&error)
         .iter()
@@ -827,9 +1137,9 @@ fn a_tree_walk_root_whose_kill_only_the_walk_is_refused_leaves_its_tree_unvouche
         .collect();
     assert!(
         cleanup.len() == 1
-            && cleanup[0]
-                .contains("the walk found the root running, and what the root forked meanwhile was never looked for"),
-        "the one failure is the tree's, and the reaped root is not named as left: {cleanup:?}"
+            && cleanup[0].contains("did not reach the root")
+            && !cleanup[0].contains("could not be re-queried"),
+        "the tree alone is told of: {cleanup:?}"
     );
     let (_, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
     assert_eq!(fate, crate::error::ChildFate::Reaped);
@@ -1004,7 +1314,8 @@ fn left_without_id(failure: super::SpawnFailure, pid: u32, mark: usize) -> Refus
 /// A contained child with no unique id, and a descendant, both holding its marker: the arm sweeps the
 /// marker's holders and waits for them, so neither runs once it returns, and the child, among them,
 /// is `Killed`. Every copy of the tree's `out` pipe is then closed, so its read end is readable at
-/// once; the root, unreaped, died of the sweep's `SIGKILL`.
+/// once; the root, unreaped, died of the sweep's `SIGKILL`. It outlives a grandchild that the sweep kills first
+/// ([`TREE_ARGV`](crate::test_support::marked_tree::TREE_ARGV)), so it cannot have exited by itself.
 ///
 /// Mutant: the holders are not swept.
 #[skuld::test]
@@ -1013,13 +1324,14 @@ fn a_contained_child_with_no_id_is_killed_with_its_markers_holders() {
     use std::os::fd::{AsFd, OwnedFd};
     use std::os::unix::process::ExitStatusExt;
 
+    use crate::test_support::marked_tree::TREE_ARGV;
+
     crate::log_capture::install();
     let (mut ready, ready_w) = std::io::pipe().expect("pipe");
     let (hold, hold_w) = std::io::pipe().expect("pipe");
     let (out, out_w) = std::io::pipe().expect("pipe");
-    let mut cmd = std::process::Command::new("/bin/sh");
-    cmd.args(["-c", "(printf r >&3; read x <&4) & wait"])
-        .stdin(std::process::Stdio::null());
+    let mut cmd = std::process::Command::new(TREE_ARGV[0]);
+    cmd.args(&TREE_ARGV[1..]).stdin(std::process::Stdio::null());
     let fds = std::collections::BTreeMap::from([
         (3, OwnedFd::from(ready_w)),
         (4, OwnedFd::from(hold)),

@@ -322,17 +322,15 @@ impl KillOutcome {
     }
 }
 
-/// Warn of a best-effort kill of `id` with `signal` that sent nothing to a process that may be
-/// running, for the fd marker's sweep, whose error does not name it.
+/// Warn that the cooperative `signal` did not go out to `id`, which may be running, for the cause `why`: for the fd
+/// marker's sweep, whose error does not name it.
 #[cfg(target_os = "macos")]
-pub(crate) fn warn_if_not_attempted(id: ProcessId, signal: Sig, outcome: &KillOutcome) {
-    if let KillOutcome::NotOpened(why) | KillOutcome::Refused(why) = outcome {
-        log::warn!(
-            "treewalk: pid {} was sent no {signal}: {report}",
-            id.pid(),
-            report = crate::error::Report(why)
-        );
-    }
+pub(crate) fn warn_not_sent(id: ProcessId, signal: Sig, why: &Error) {
+    log::warn!(
+        "treewalk: pid {} was sent no {signal}: {report}",
+        id.pid(),
+        report = crate::error::Report(why)
+    );
 }
 
 /// What a walk found: the genuine members, and the candidates it could not assess.
@@ -947,9 +945,10 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
         match outcome {
             KillOutcome::NotOpened(why) | KillOutcome::Refused(why) => {
                 root_left = Some(not_killed(root.pid(), why));
-                RootReach::NotReached
+                RootReach::SendFailed
             }
-            KillOutcome::Terminated | KillOutcome::Exited | KillOutcome::AlreadyGone => RootReach::Reached,
+            KillOutcome::Terminated | KillOutcome::Exited => RootReach::Reached,
+            KillOutcome::AlreadyGone => RootReach::Ended,
         }
     };
     #[cfg(any(unix, windows))]
@@ -1566,9 +1565,10 @@ fn skipped_walk(root: Option<&dyn crate::containment::Root>) -> Option<Skip> {
 /// one, else by its identity: skipped where the root's number cannot be trusted ([`skipped_walk`]),
 /// else walked.
 pub(crate) fn kill_tree<'a>(kernel: &'a dyn Kernel, root: ProcessId, owner: Option<&dyn Root>) -> TreeKill<'a> {
-    match skipped_walk(owner) {
-        Some(skip) => TreeKill::of(TreeKillOutcome::Skipped(skip), kernel),
-        None => hard_kill(kernel, root, owner.unwrap_or(&ByIdentity::new(kernel, root))),
+    match (skipped_walk(owner), owner) {
+        (Some(skip), _) => TreeKill::of(TreeKillOutcome::Skipped(skip), kernel),
+        (None, Some(owner)) => hard_kill(kernel, root, owner),
+        (None, None) => hard_kill(kernel, root, &ByIdentity::new(kernel, root)),
     }
 }
 

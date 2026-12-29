@@ -89,6 +89,16 @@ pub(crate) enum Sent {
     Gone,
 }
 
+impl Sent {
+    /// Whether the child was still there to take the signal.
+    pub(crate) fn reached(self) -> bool {
+        match self {
+            Sent::Delivered | Sent::Exited => true,
+            Sent::Gone => false,
+        }
+    }
+}
+
 /// Whether an owned child's root is still its own child to act on, as its own handle says.
 ///
 /// Unix only: a Windows process handle pins its process, so nothing there asks.

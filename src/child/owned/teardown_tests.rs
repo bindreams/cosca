@@ -29,7 +29,13 @@ impl OwnedChild {
         disposition: Disposition,
         warn_after: Option<Duration>,
     ) -> TeardownOutcome {
-        self.begin_reap_after_tree_kill(None, subject.to_owned(), disposition, warn_after)
-            .settle(self)
+        self.begin_reap_after_tree_kill(
+            None,
+            subject.to_owned(),
+            crate::signal::Sent::Delivered,
+            disposition,
+            warn_after,
+        )
+        .settle(self)
     }
 }

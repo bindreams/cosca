@@ -73,8 +73,11 @@ fn pass_after(
         &mut killed,
     );
     assert!(killed.members().is_empty(), "the root is no member: {killed:?}");
-    let ran = answer_of(state, pgid, Signal::SIGKILL, Reach::Group).map_err(Unkilled::from);
-    let (report, wait) = killed.tree_kill(TreeKillOutcome::Ran(ran), kernel).split();
+    let tree = format!("process group {pgid}");
+    let ran = answer_of(state, &tree, Signal::SIGKILL, Reach::Group).map_err(Unkilled::from);
+    let (report, wait) = killed
+        .tree_kill(TreeKillOutcome::Ran(ran), &tree, Some(root), kernel)
+        .split();
     let TreeKillOutcome::Ran(answer) = report.outcome else {
         panic!("the kill ran: {report:?}");
     };
@@ -198,7 +201,7 @@ fn a_root_in_another_group_is_sent_nothing_whatever_the_listing_found() {
 fn a_root_whose_pidfd_cannot_be_polled_is_in_the_group_and_the_poll_is_logged() {
     use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
 
-    use super::{root_place, RootPlace};
+    use super::{root_place, Place};
 
     if !crate::containment::cgroup::test_support::alone(crate::test_child::fixture_path!(
         a_root_whose_pidfd_cannot_be_polled_is_in_the_group_and_the_poll_is_logged
@@ -220,7 +223,7 @@ fn a_root_whose_pidfd_cannot_be_polled_is_in_the_group_and_the_poll_is_logged() 
     let place = root_place(&HostKernel, pid as i32, &root);
     setrlimit(Resource::Nofile, saved).expect("restore the limit");
 
-    assert!(matches!(place, RootPlace::Inside));
+    assert!(matches!(place, Place::Inside));
     let lines = crate::log_capture::records_since_on_current_thread(mark, "could not be polled for its exit");
     let refused = std::io::Error::from_raw_os_error(libc::EINVAL).to_string();
     assert!(
@@ -255,7 +258,7 @@ fn a_root_that_refuses_its_resend_is_in_the_kills_answer_whatever_the_listing_fo
 
             drop(refusing);
             let row = (elevation.is_some(), listed);
-            assert_eq!(reach, RootReach::NotReached, "{row:?}");
+            assert_eq!(reach, RootReach::SendFailed, "{row:?}");
             let error = answer.expect_err("the root refused");
             assert!(matches!(error, Error::Containment { .. }), "{row:?}: {error:?}");
             assert_eq!(first_os_code(&error), Some(libc::EPERM), "{row:?}: {error:?}");
@@ -275,12 +278,162 @@ fn a_root_that_refuses_its_resend_is_in_the_kills_answer_whatever_the_listing_fo
     }
 }
 
-/// A root that has exited and is unreaped, so it is still in its group, is sent nothing and was reached, whatever
+/// Where a root is by the time it has refused its kill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Then {
+    InTheGroup,
+    Elsewhere,
+    Unread,
+}
+
+/// A kernel that lists nothing, and tells the root `pid` in the group it leads until it is sent the kill, and `then`
+/// after.
+#[cfg(target_os = "linux")]
+fn kernel_then(pid: u32, then: Then) -> FakeKernel<'static> {
+    kernel(Listed::Nothing, pid as i32)
+        .on_process_group(pid, Ok(pid as i32))
+        .on_process_group_after(
+            pid,
+            1,
+            match then {
+                Then::InTheGroup => Ok(pid as i32),
+                Then::Elsewhere => Ok(ELSEWHERE),
+                Then::Unread => Err(rustix::io::Errno::ACCESS),
+            },
+        )
+}
+
+#[cfg(target_os = "macos")]
+fn kernel_then(pid: u32, then: Then) -> FakeKernel<'static> {
+    use crate::identity::UniqRead;
+
+    const UNIQUE: u64 = 9001;
+    let in_group = |pgid: i32| {
+        let mut info = crate::identity::short_info_with_exit(pid, false);
+        info.pbsi_pgid = pgid as u32;
+        info
+    };
+    let group = pid as i32;
+    // A place in the group is two reads: the group's and the exit's.
+    let before = kernel(Listed::Nothing, group)
+        .on_record(pid, UNIQUE, in_group(group))
+        .on_record(pid, UNIQUE, in_group(group));
+    match then {
+        Then::InTheGroup => before
+            .on_record(pid, UNIQUE, in_group(group))
+            .on_record(pid, UNIQUE, in_group(group)),
+        Then::Elsewhere => before.on_record(pid, UNIQUE, in_group(ELSEWHERE)),
+        Then::Unread => before.on_unique_info(pid, UniqRead::Refused(libc::EPERM)),
+    }
+}
+
+/// A root that refuses its kill is looked at again, as any refuser is: one that has left the group is outside the tree,
+/// so it is no error and is not reached; one still in the group, or whose group cannot be read, refused, and is named
+/// once. It is sent one kill in each case.
+///
+/// Mutants: a refusing root gets only the look at its exit (one that left is an error); any second look clears the
+/// refusal; an unread group clears it.
+#[skuld::test]
+fn a_root_that_refuses_its_kill_is_in_the_answer_unless_it_has_left_the_group() {
+    for then in [Then::Elsewhere, Then::InTheGroup, Then::Unread] {
+        let (child, stdin) = held_root(None);
+        let pid = child.pid();
+        let root = child.proc.hold(pid);
+        let kernel = kernel_then(pid, then);
+        let sends = Capture::start();
+        let refusing = crate::signal::seams::refuse_kills();
+
+        let (reach, answer) = pass(&kernel, pid as i32, &root);
+
+        drop(refusing);
+        assert_eq!(sends.killed_pids(), [pid], "{then:?}");
+        drop(sends);
+        assert!(kernel.all_rows_taken(), "{then:?}");
+        let left = if then == Then::Elsewhere {
+            RootReach::NotReached
+        } else {
+            RootReach::SendFailed
+        };
+        assert_eq!(reach, left, "{then:?}");
+        match answer {
+            Ok(()) => assert_eq!(then, Then::Elsewhere),
+            Err(error) => {
+                assert_ne!(then, Then::Elsewhere, "{error:?}");
+                assert!(matches!(error, Error::Containment { .. }), "{then:?}: {error:?}");
+                assert_eq!(first_os_code(&error), Some(libc::EPERM), "{then:?}: {error:?}");
+                let said = crate::error::Report(&error).to_string();
+                assert_eq!(said.matches(&format!("pid {pid}:")).count(), 1, "{then:?}: {said}");
+            }
+        }
+        drop(stdin);
+        child.wait().expect("the root exits on EOF");
+    }
+}
+
+/// A root that refuses its kill is sent no second one by the later passes of the kill, and is named once. One that has
+/// exited by a later pass had ended, and the kill is clean.
+///
+/// Mutants: a later pass sends the root its kill again; it does not look at the root for an exit.
+#[skuld::test]
+fn a_root_that_refuses_is_sent_one_kill_over_three_passes_and_named_once_unless_it_exits() {
+    for exits in [false, true] {
+        let (child, stdin) = held_root(None);
+        let mut stdin = Some(stdin);
+        let pid = child.pid();
+        let pgid = pid as i32;
+        let root = child.proc.hold(pid);
+        let kernel = kernel(Listed::TheRoot, pgid);
+        let mut killed = KillReach::default();
+        let sends = Capture::start();
+        let refusing = crate::signal::seams::refuse_kills();
+
+        for number in 0..3 {
+            let state = state(
+                &kernel,
+                pgid,
+                Signal::SIGKILL,
+                super::group_tests::TO_THE_GROUP,
+                Some(&root),
+                &mut killed,
+            );
+            assert!(matches!(state, GroupState::Cleared), "pass {number}: {state:?}");
+            let ended = matches!(killed.root, Some((_, MemberOutcome::Ended)));
+            assert_eq!(
+                ended,
+                exits && number > 0,
+                "pass {number}, it exits: {exits}: {killed:?}"
+            );
+            if exits {
+                drop(stdin.take());
+                crate::test_child::wait_until_zombie(pid);
+            }
+        }
+
+        drop(refusing);
+        assert_eq!(sends.killed_pids(), [pid], "it exits: {exits}");
+        drop(sends);
+        let (report, _) = killed
+            .tree_kill(TreeKillOutcome::Ran(Ok(())), "the group", Some(&root), &HostKernel)
+            .split();
+        let TreeKillOutcome::Ran(answer) = report.outcome else {
+            panic!("the kill ran: {report:?}");
+        };
+        assert_eq!(answer.is_ok(), exits, "it exits: {exits}: {answer:?}");
+        if let Err(left) = answer {
+            let said = crate::error::Report(&left.into_error()).to_string();
+            assert_eq!(said.matches(&format!("pid {pid}:")).count(), 1, "{said}");
+        }
+        drop(stdin);
+        child.wait().expect("the root exits on EOF");
+    }
+}
+
+/// A root that has exited and is unreaped, so it is still in its group, is sent nothing and had ended, whatever
 /// the listing found.
 ///
-/// Mutants: the resend goes to every root in the group; an exited root is not reached.
+/// Mutants: the resend goes to every root in the group; an exited root reads as not reached.
 #[skuld::test]
-fn an_exited_root_is_sent_nothing_and_is_reached() {
+fn an_exited_root_is_sent_nothing_and_had_ended() {
     for listed in LISTINGS {
         let (child, stdin) = held_root(None);
         let pid = child.pid();
@@ -293,7 +446,7 @@ fn an_exited_root_is_sent_nothing_and_is_reached() {
 
         assert_eq!(sends.entries(), [], "{listed:?}");
         drop(sends);
-        assert_eq!(reach, RootReach::Reached, "{listed:?}");
+        assert_eq!(reach, RootReach::Ended, "{listed:?}");
         assert_eq!(answer.is_err(), listed == Listed::Failed, "{listed:?}: {answer:?}");
     }
 }
@@ -315,12 +468,12 @@ fn a_root_that_exits_as_it_refuses_its_resend_is_reached() {
     assert!(answer.is_ok(), "{answer:?}");
 }
 
-/// A root the rule saw exited was reached by the group's kill: it is sent nothing, and where it is is not read, so a
+/// A root the rule saw exited had ended for the group's kill: it is sent nothing, and where it is is not read, so a
 /// read that would say otherwise changes nothing (here the real root, which runs).
 ///
 /// Mutant: the root's place is read again, though the rule saw the exit.
 #[skuld::test]
-fn a_root_the_rule_saw_exited_is_reached_with_no_further_read() {
+fn a_root_the_rule_saw_exited_had_ended_with_no_further_read() {
     for listed in LISTINGS {
         let (mut child, stdin) = held_root(None);
         let pid = child.pid();
@@ -329,7 +482,7 @@ fn a_root_the_rule_saw_exited_is_reached_with_no_further_read() {
 
         let (reach, _) = pass(&kernel(listed, pid as i32), pid as i32, &root);
 
-        assert_eq!(reach, RootReach::Reached, "{listed:?}");
+        assert_eq!(reach, RootReach::Ended, "{listed:?}");
         assert_eq!(fake.signal_calls(), [], "{listed:?}: the root was sent nothing");
         drop(stdin);
         child.wait().expect("the root exits on EOF");
@@ -357,7 +510,7 @@ fn a_root_that_refuses_its_resend_and_cannot_be_looked_at_is_refused_alone_and_t
     let (reach, answer) = pass(&kernel(Listed::Nothing, pid as i32), pid as i32, &child.proc.hold(pid));
 
     let error = answer.expect_err("the root refused");
-    assert_eq!(reach, RootReach::NotReached, "{error:?}");
+    assert_eq!(reach, RootReach::SendFailed, "{error:?}");
     assert_eq!(first_os_code(&error), Some(libc::EPERM), "{error:?}");
     assert!(
         !format!("{error:?}").contains("Several"),
@@ -374,15 +527,15 @@ fn a_root_that_refuses_its_resend_and_cannot_be_looked_at_is_refused_alone_and_t
     child.wait().expect("the root exits on EOF");
 }
 
-/// A root that was reaped has exited, so it was reached: by its own state, or, where that cannot be read, by its
+/// A root that was reaped has exited, so it had ended: by its own state, or, where that cannot be read, by its
 /// pidfd, which shows the reap. Its number, which another process holds by now, is not believed, whether that
 /// process is in the group or not.
 ///
-/// Mutants: a reaped root is not reached; the number's group is believed without the pidfd's proof (a process in
+/// Mutants: a reaped root reads as not reached; the number's group is believed without the pidfd's proof (a process in
 /// the group is sent the kill through the root's handle; one in another group leaves the root not reached).
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn a_reaped_root_is_reached_and_its_reused_number_is_not_believed() {
+fn a_reaped_root_had_ended_and_its_reused_number_is_not_believed() {
     use std::os::fd::AsFd as _;
 
     let mut gone = crate::test_spawn::spawn(&mut std::process::Command::new("true")).expect("spawn");
@@ -403,7 +556,7 @@ fn a_reaped_root_is_reached_and_its_reused_number_is_not_believed() {
             let (reach, answer) = pass(&kernel(Listed::Nothing, group), group, &root);
 
             assert_eq!(root.signal_calls(), [], "{state}, group {group}");
-            assert_eq!(reach, RootReach::Reached, "{state}, group {group}");
+            assert_eq!(reach, RootReach::Ended, "{state}, group {group}");
             assert!(answer.is_ok(), "{state}, group {group}: {answer:?}");
         }
     }
@@ -458,7 +611,7 @@ fn a_roots_group_is_asked_of_the_kills_kernel() {
     for (group, sent, expected) in [
         (Ok(GROUP), &[Sig::Kill][..], RootReach::Reached),
         (Ok(GROUP + 1), &[], RootReach::NotReached),
-        (Err(Errno::SRCH), &[], RootReach::Reached),
+        (Err(Errno::SRCH), &[], RootReach::Ended),
         (Err(Errno::ACCESS), &[], RootReach::Unknown),
     ] {
         let kernel = kernel(Listed::Nothing, GROUP).on_process_group(pid, group);
@@ -514,12 +667,12 @@ fn a_pass_that_finds_the_root_elsewhere_leaves_what_an_earlier_pass_found_of_it(
     for (earlier, expected, errno) in [
         (
             MemberOutcome::Refused(cause(libc::EPERM)),
-            RootReach::NotReached,
+            RootReach::SendFailed,
             libc::EPERM,
         ),
         (
             MemberOutcome::NotAssessed(cause(libc::EIO)),
-            RootReach::Unknown,
+            RootReach::SendFailed,
             libc::EIO,
         ),
     ] {

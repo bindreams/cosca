@@ -691,21 +691,23 @@ enum Scope<'r> {
 /// What a sweep carries from one pass to the next ([`Marker::sweep_pass`]).
 struct SweepState<'k> {
     /// The identities passes have found and resolved (an `except` holder and an unresolvable one are
-    /// looked at again each pass), so no later pass counts or signals one again:
-    /// the count that ends the sweep ([`run_passes`]) depends on it.
+    /// looked at again each pass), so no later pass counts one again, or signals one by the walk or its marker:
+    /// the count that ends the sweep ([`run_passes`]) depends on it. A listed member of the group that was sent
+    /// nothing is left out, so that a later pass may still find it by another channel.
     seen: std::collections::HashSet<ProcessId>,
-    /// The group signals' result across passes: a later pass's success does not erase an earlier
-    /// failure, and two failures fold together (`combine_group_errors`).
-    group_result: Result<(), Error>,
-    /// Whether a cooperative group signal went unsent: its failure is in `group_result`, and the pass went
+    /// The failure of a cooperative signal's group step, which has one pass. A kill's is in `killed`
+    /// ([`KillReach::step`]).
+    group_failure: Option<Error>,
+    /// Whether a cooperative group signal went unsent: its failure is in `group_failure`, and the pass went
     /// on through the other channels.
     group_unsent: bool,
-    /// Whether any signal reached a member by identity, a marker holder, or the group.
+    /// Whether a cooperative signal reached a member by identity, a marker holder, or the group.
     delivered: bool,
-    /// Whether any pass was blind, any holder could not be resolved, or any signal was refused: checked
-    /// once, by `finish_sweep`, whichever pass it happened on.
+    /// Whether the sweep may have missed a process that it cannot name: a pass was blind, a holder could not be
+    /// resolved, a parent was denied, or the walk was cut short. A cooperative signal sets it for a member not reached
+    /// too; what a `SIGKILL` left of one is in `killed`. Checked once, by `finish_sweep`, whichever pass set it.
     incomplete: bool,
-    /// What a `SIGKILL` reached, for the wait after the kill.
+    /// The record of the kill: who may still be sent a `SIGKILL`, and whom the wait after it waits for.
     killed: &'k mut KillReach,
 }
 
@@ -713,7 +715,7 @@ impl<'k> SweepState<'k> {
     fn new(killed: &'k mut KillReach) -> SweepState<'k> {
         SweepState {
             seen: std::collections::HashSet::new(),
-            group_result: Ok(()),
+            group_failure: None,
             group_unsent: false,
             delivered: false,
             incomplete: false,
@@ -721,30 +723,47 @@ impl<'k> SweepState<'k> {
         }
     }
 
-    /// Folds the outcome of a kill of `id` by identity into the sweep, for a walk member and a marker
-    /// holder alike. `NotOpened` or `Refused` means the OS refused to query or signal an identity
-    /// that was resolved: a known member left running, not a gap in discovery, so the sweep is
-    /// `incomplete`, and it is not retried (see [`Marker::sweep_pass`]). Any delivered signal is
-    /// `delivered`; only a `SIGKILL` that was delivered or found the exit begun adds `id` to `killed`: to
-    /// the members the kill's wait waits for, or, for the `root`'s own kill, as the root reached, which its
-    /// owner waits for. A root whose `SIGKILL` found it gone was reaped elsewhere, so it counts as reached
-    /// too, and its owner's wait ends.
-    fn record(&mut self, id: ProcessId, signal: Sig, outcome: &KillOutcome, root: bool) {
-        match outcome {
-            KillOutcome::Terminated | KillOutcome::Exited => {
-                // A member whose exit had begun took no signal, but a kill waits for its exit.
-                self.delivered |= matches!(outcome, KillOutcome::Terminated);
-                match (signal == Sig::Kill, root) {
-                    (true, true) => self.killed.record_root(id.pid(), MemberOutcome::Delivered),
-                    (true, false) => self.killed.record(id.into(), MemberOutcome::Delivered),
-                    (false, _) => {}
+    /// Signals the member `id` through `attempt`, for a walk member and a marker holder alike, and folds what came of it
+    /// into the sweep. `attempt` is `None` for a process that is no member any more, and `Err`, which it has logged,
+    /// for one that it could not prove to be a member.
+    ///
+    /// A `SIGKILL` goes by the kill's record ([`KillReach::send_to`]), so a member that the group's step
+    /// reached, or that refused it, is sent nothing here; `exited` is the look at one that refused. The `root` has its
+    /// own entry: its owner waits for it. What the kill leaves of a process is in its entry alone, and so in the call's
+    /// error ([`KillReach::tree_kill`]).
+    ///
+    /// A process that did not take a cooperative signal is warned of, and leaves the sweep `incomplete`.
+    fn reach(
+        &mut self,
+        id: ProcessId,
+        signal: Sig,
+        root: bool,
+        exited: impl FnOnce() -> bool,
+        attempt: impl FnOnce() -> Option<Result<KillOutcome, Error>>,
+    ) {
+        use crate::containment::treewalk::warn_not_sent;
+        if signal != Sig::Kill {
+            match attempt() {
+                Some(Ok(KillOutcome::Terminated)) => self.delivered = true,
+                Some(Ok(KillOutcome::Exited | KillOutcome::AlreadyGone)) | None => {}
+                Some(Ok(KillOutcome::NotOpened(why) | KillOutcome::Refused(why))) => {
+                    warn_not_sent(id, signal, &why);
+                    self.incomplete = true;
                 }
+                Some(Err(_)) => self.incomplete = true,
             }
-            KillOutcome::NotOpened(_) | KillOutcome::Refused(_) => self.incomplete = true,
-            KillOutcome::AlreadyGone if root && signal == Sig::Kill => {
-                self.killed.record_root(id.pid(), MemberOutcome::Ended);
-            }
-            KillOutcome::AlreadyGone => {}
+            return;
+        }
+        let send = || {
+            Some(match attempt()? {
+                Ok(outcome) => MemberOutcome::of_kill(id.pid(), outcome),
+                Err(unproved) => MemberOutcome::not_tried(unproved),
+            })
+        };
+        if root {
+            self.killed.send_to_root(id.pid(), exited, send);
+        } else {
+            self.killed.send_to(id.into(), exited, send);
         }
     }
 }
@@ -757,8 +776,8 @@ pub(crate) struct Marker {
     /// See `PreparedMarker::kernel`.
     kernel: crate::identity::SpawnKernel,
     handle: u64,
-    /// The root's identity, for the ppid-walk channel: the one the spawn verified against the
-    /// child's handle, never a read by pid at attach. `None` only for a marker made by
+    /// The root's identity, for the ppid-walk channel and to know the root among the holders: the one the spawn took
+    /// from the child, never a read by pid at attach. `None` only for a marker made by
     /// [`without_root`](Marker::without_root), which sweeps its holders alone.
     root: Option<ProcessId>,
     /// The root's process group, when the requested mode created one. `None` for TreeWalk.
@@ -833,37 +852,6 @@ pub(crate) fn is_signalable(pid: RawPid) -> bool {
     pid > 1 && pid != std::process::id()
 }
 
-/// Whether `pid`, right now, is a live member of process group `pgid` — the group-signal
-/// re-fire gate's anchor (see `Marker::sweep_pass`'s doc for the full argument for why this,
-/// and not the root's own identity, is what a later pass checks). `getpgid` fails (`ESRCH`) for
-/// a pid that no longer exists, so a successful, matching call is itself the liveness proof; no
-/// separate `is_alive()` check is needed or wanted.
-fn pid_is_live_group_member(pid: RawPid, pgid: i32) -> bool {
-    debug_assert!(
-        pid <= i32::MAX as u32,
-        "pid {pid} exceeds i32::MAX; pgid comparison would truncate"
-    );
-    nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid as i32)))
-        .map(|g| g.as_raw() == pgid)
-        .unwrap_or(false)
-}
-
-/// Fold two `Error`s (the `incomplete` summary and a group signal's failure) into one: both are kept
-/// whole as an [`Error::Several`], the `source` of the merged error. [`Error::Containment`] when
-/// either side is one (the mechanism could not tear the tree down, as its doc says), else
-/// [`Error::Unassessable`].
-fn combine_group_errors(first: Error, latest: Error) -> Error {
-    let containment = matches!(first, Error::Containment { .. }) || matches!(latest, Error::Containment { .. });
-    let detail = "the teardown failed in more than one way".to_owned();
-    let source =
-        Some(crate::error::Failures::new(std::sync::Arc::new(first), [std::sync::Arc::new(latest)]).into_cause());
-    if containment {
-        Error::Containment { detail, source }
-    } else {
-        Error::Unassessable { detail, source }
-    }
-}
-
 impl Marker {
     pub(crate) fn new(prepared: PreparedMarker, root: ProcessId, pgid: Option<i32>) -> Marker {
         Marker {
@@ -876,9 +864,9 @@ impl Marker {
         }
     }
 
-    /// The marker of a root that is not shown to be this process's child: no channel that names the
-    /// tree by the root's number may run, so its kill sweeps its holders alone
-    /// ([`kill_tree`](Self::kill_tree)).
+    /// The marker of a root that is not shown to be this process's child, and has no identity: no channel that names
+    /// the tree by the root's number may run, so its kill sweeps its holders alone
+    /// ([`kill_tree`](Self::kill_tree)), and tells the root from no other holder.
     pub(crate) fn without_root(prepared: PreparedMarker) -> Marker {
         Marker {
             read: prepared.read,
@@ -967,16 +955,16 @@ impl Marker {
         crate::containment::marker_eof::block_until_drained(self.read_end(), deadline)
     }
 
-    /// `Err` is [`Error::Containment`] when a live member refused the signal, and
-    /// [`Error::Unassessable`] when a member could not be fully assessed or reached. Same distinction as
-    /// `ProcessGroup`/`Session` `verify`.
+    /// `Err` is of what the sweep cannot name a process for: a group send or listing that failed, a sweep that may have
+    /// missed a process, a tree still changing. A process that refused its `SIGKILL`, or could not be assessed, is in
+    /// `killed`, which adds it to the call's error ([`KillReach::tree_kill`]).
     fn hard_kill(&self, root: Option<&dyn Root>, killed: &mut KillReach) -> Result<(), Error> {
         self.hard_kill_impl(Scope::Full(root), killed)
     }
 
-    /// What `look` at `root` (`None` for a marker made [`without_root`](Self::without_root), whose
-    /// tree is its holders alone) lets this marker send by the root's number. The `killpg` on
-    /// `self.pgid`, the root's identity kill and the ppid walk from the root's pid all name their
+    /// What `look` at `root` lets this marker send by the root's number. `None`: there is no look, for a marker made
+    /// [`without_root`](Self::without_root) or a call given no `root` to ask, so its tree is its holders alone. The
+    /// `killpg` on `self.pgid`, the root's identity kill and the ppid walk from the root's pid all name their
     /// target by that number, which may belong to an unrelated process once the root is reaped or
     /// not pinned, so then none runs: only the marker holders, which the kernel names by the pipe
     /// they hold, are signalled. `except` is a holder to leave alone: the root, when this process
@@ -1027,21 +1015,23 @@ impl Marker {
     /// The marker's kill, decided on one look at `root` (see [`look_at`](Self::look_at)): every channel
     /// while the root's number names the root; the holders alone, with the rest skipped
     /// ([`TreeKillOutcome::Skipped`]), when the number may name another process or the root is
-    /// `Unpinned` or `Unknown`.
+    /// `Unpinned` or `Unknown`. A call given no `root` sweeps the holders alone too, and skips nothing: the caller, a
+    /// failed spawn, ends the root itself. A holder that is this marker's root still has the root's entry in the
+    /// kill's record.
     pub(crate) fn kill_tree(&self, root: Option<&dyn Root>) -> TreeKill<'_> {
         let ran = |sent: Result<(), Error>| sent.map_err(Unkilled::from);
         let mut killed = KillReach::default();
         let outcome = match self.look_at(root) {
-            // No look to take: without its root only the holders are the tree.
-            None => match self.root {
-                None => TreeKillOutcome::Ran(ran(
+            // Nothing shows whom the root's number names, so only the holders are the tree.
+            None => {
+                debug_assert!(
+                    self.root.is_none() || self.pgid.is_none(),
+                    "a marker with a root and a group was given no root to look at"
+                );
+                TreeKillOutcome::Ran(ran(
                     self.hard_kill_impl(Scope::HoldersOnly { except: None }, &mut killed)
-                )),
-                Some(_) => {
-                    debug_assert!(false, "a marker with a root was given no root to look at");
-                    TreeKillOutcome::Ran(ran(self.hard_kill(root, &mut killed)))
-                }
-            },
+                ))
+            }
             Some((look, except)) => {
                 let root_pid = root.map_or(0, Root::pid);
                 match look {
@@ -1056,18 +1046,23 @@ impl Marker {
                 }
             }
         };
-        killed.tree_kill(outcome, &*self.kernel)
+        killed.tree_kill(outcome, &self.tree_named(), root, &*self.kernel)
+    }
+
+    /// This marker's tree, as an error names it.
+    fn tree_named(&self) -> String {
+        let group = self.pgid.map(|pgid| format!(" (process group {pgid})"));
+        format!("the tree of fd marker {:#x}{}", self.handle, group.unwrap_or_default())
     }
 
     fn hard_kill_impl(&self, scope: Scope<'_>, killed: &mut KillReach) -> Result<(), Error> {
-        // Carries across every pass: an earlier pass's group failure is kept, and `incomplete`
-        // stays set whichever pass set it.
         let mut state = SweepState::new(killed);
         // Re-snapshots and re-computes after every pass, repeating while `run_passes` says another
         // pass is needed — no numeric cap (forbidden by this crate's no-arbitrary-loop-limit
         // rule).
-        let still_forking = run_passes(|pass| self.sweep_pass(Sig::Kill, &mut state, pass == 1, scope));
-        Self::finish_sweep(self.handle, state.group_result, state.incomplete, still_forking)
+        let still_forking = run_passes(|_| self.sweep_pass(Sig::Kill, &mut state, scope));
+        let group_result = state.killed.step.take().map_or(Ok(()), Err);
+        Self::finish_sweep(self.handle, group_result, state.incomplete, still_forking)
     }
 
     /// See [`hard_kill`](Self::hard_kill)'s doc for what `Err` does and does not mean here, and
@@ -1140,8 +1135,9 @@ impl Marker {
         // A cooperative signal is not a kill: nothing it reaches is waited for.
         let mut reached = KillReach::default();
         let mut state = SweepState::new(&mut reached);
-        self.sweep_pass(how.sig(), &mut state, true, scope);
-        let swept = Self::finish_sweep(self.handle, state.group_result, state.incomplete, false);
+        self.sweep_pass(how.sig(), &mut state, scope);
+        let group_result = state.group_failure.take().map_or(Ok(()), Err);
+        let swept = Self::finish_sweep(self.handle, group_result, state.incomplete, false);
         match swept {
             // Nothing was sent: the group's failure and the members that refused or could not be assessed
             // are all `finish_sweep` found.
@@ -1161,10 +1157,15 @@ impl Marker {
     /// discovery, not deferred to `kill_holder` — `kill_holder` still re-verifies at signal time
     /// (the window between discovery and signal, not between passes).
     ///
-    /// Returns how many identities this pass found that no earlier pass of the sweep had seen
-    /// (`new_walk` and `new_holders`; on pass 1 that includes the root and the members still
-    /// visible). `hard_kill` loops on it through
-    /// [`run_passes`], which is pure.
+    /// Returns how many processes another pass must follow for, each counted once:
+    /// - those the walk or the holders found that no earlier pass had seen, and those new to the group's step
+    ///   ([`KillReach::newly_listed`]). On pass 1 that includes the root and the members still visible;
+    /// - those that the kill had not reached, and that this pass saw exited ([`KillReach::exits`]).
+    ///
+    /// It is one more where the group's step cleared the failure of an earlier pass
+    /// ([`kill_group`](crate::containment::unix::kill_group)).
+    ///
+    /// `hard_kill` loops on it through [`run_passes`], which is pure.
     ///
     /// **Termination.** The sweep stops on a count that does not fall; the rule and why are in
     /// [`after_pass`](crate::containment::sweep_passes::after_pass). Processes forked during the
@@ -1179,31 +1180,20 @@ impl Marker {
     /// re-snapshot loop is what closes it, over repeated passes; a single `terminate` pass
     /// accepts this gap, matching `term_group`'s own cooperative, non-chasing contract.
     ///
-    /// **A blind pass, an unresolvable holder, and a refused signal are all real teardown gaps
-    /// — none of them is convergence, and NONE of them may be reported as `Ok(())`.**
+    /// **A blind pass and an unresolvable holder are real teardown gaps: neither is convergence, and
+    /// neither may be reported as `Ok(())`.**
     /// `enumerate::snapshot()` returns an empty pid list when the kernel's pid listing fails (logged
     /// there) — never on a genuinely converged pass (there is always at least launchd and this
     /// process on a real host). Neither the root (`self.root`, already a resolved `ProcessId`)
-    /// nor the process group (`self.pgid`, a plain integer) needs a snapshot, so a blind FIRST
-    /// pass still attempts both: the root is not yet in `seen`, and pass 1's group signal fires
-    /// unconditionally. A blind LATER pass attempts NEITHER: the root is already in `seen` (see
-    /// below), and the group signal's re-fire gate needs THIS pass's own holder scan to confirm
-    /// a live member — a scan a blind pass never ran. "Not observed" is not "observed absent",
-    /// and this function's log messages say so explicitly rather than crediting a channel with
-    /// running when it could not have; `*incomplete = true` is what keeps `finish_sweep` from
-    /// reporting `Ok(())` regardless. A marker-holder pid that resolves `Resolved::Unknown`
-    /// (access denied), a `MarkerQuery::Denied` re-check, and a `kill_by_identity`/`kill_holder`
-    /// outcome of `NotOpened` or `Refused` (the OS refused to query or signal an identity
-    /// that WAS resolved), are each a known member this pass could not verify or reach; the
-    /// caller folds every one of them into the same `incomplete` flag, checked exactly once by
-    /// `finish_sweep`.
+    /// nor the process group (`self.pgid`, a plain integer) needs a snapshot, so a blind pass
+    /// still takes the group's step, and pass 1 the root's kill, if that step left the root's to send. "Not observed"
+    /// is not "observed absent": `*incomplete = true` is what keeps `finish_sweep` from reporting `Ok(())` regardless.
+    /// A marker-holder pid that resolves `Resolved::Unknown` (access denied) sets it too: no identity names it.
     ///
-    /// Such an identity is NOT retried on a later pass — retrying would hit the same OS
-    /// refusal again — but it IS already in `seen`, so it does not re-enter `new_walk`/
-    /// `new_holders` either; it is simply left running, logged, and folded into `incomplete`,
-    /// the same disposition `treewalk::hard_kill`'s single pass already gives it. The same
-    /// `seen` membership is why the root itself is never retried on any later pass, blind or
-    /// not: pass 1 already inserted it.
+    /// A process with an identity that the kill could not verify or reach (a `MarkerQuery::Denied` re-check, a failed
+    /// open, a refused `SIGKILL`) is in the kill's record instead ([`SweepState::reach`]), and so in the call's error.
+    /// It is in `seen`, so the walk and the marker do not find it again. The group's step may still send to one
+    /// whose send was not tried.
     ///
     /// A pid `snapshot()` was denied a ppid read for is in `incomplete` too: the ppid is read through
     /// flavors that answer for any user's process, so a denial is a refusal, and that pid's subtree is
@@ -1214,52 +1204,19 @@ impl Marker {
     /// caught only by the marker; a member that lost the marker AND was reparented but stayed in
     /// the group is caught only by `killpg`.
     ///
-    /// **The group signal's re-fire gate.** Pass 1 fires unconditionally, carrying exactly
-    /// today's baseline `killpg`/`ProcessGroup` pgid-reuse risk (`src/containment/unix.rs`) — a
-    /// resolve-then-signal window this design does not try to close further. A LATER pass
-    /// re-fires only when THIS pass's own marker-holder scan (`this_pass_holders`, computed
-    /// above, before this block runs) contains a pid that is BOTH signalable and, queried via
-    /// `getpgid` right here, reports membership in `self.pgid`. `getpgid` on a gone pid fails
-    /// (`ESRCH`), so a successful, matching call is itself live-membership proof — no separate
-    /// liveness check is needed, and no zombie can satisfy it: `holders()` only reports pids the
-    /// fd-table scan found with an OPEN descriptor, which a zombie cannot hold (every fd closes
-    /// before a process becomes a zombie), so this candidate set is narrower than `self.root`'s
-    /// own `is_alive()` in exactly the way that matters — this design tried `self.root`'s
-    /// identity as the anchor first, and it does not work: pass 1's `killpg` signals the WHOLE
-    /// group, including the root itself (the root is always a member of its own `self.pgid`, by
-    /// this crate's process-group convention), so `self.root` is already a SIGKILL target the
-    /// instant pass 1's group signal is sent — deferring only the walk channel's OWN
-    /// `kill_by_identity(root)` call changes nothing, because the root dies from the group
-    /// signal regardless of what the walk channel does. And once signalled, a root that has not
-    /// yet been reaped reads `Liveness::Dead` (`identity/macos.rs` reports `Dead` for a zombie),
-    /// not merely "eventually recycled" — so `root.is_alive()` is false on every later pass of
-    /// an ORDINARY teardown, not just an unlucky one, and the group signal would never re-fire
-    /// at all. A live, marker-confirmed member has no such flaw: it is not the process pass 1's
-    /// own signal necessarily kills, so when the scan finds one, it is real, current evidence,
-    /// not a proxy this design's own prior action already invalidated.
-    ///
-    /// **What this gate proves, and what it does not — stated precisely, not overclaimed.** A
-    /// successful, matching `getpgid` call is a real, positive fact: AT THAT INSTANT, a live
-    /// process was a confirmed member of `self.pgid`'s group, which — because a process group's
-    /// numeric id cannot be freed for reuse while any process remains a member of it — proves
-    /// `self.pgid` had not yet been recycled onto an unrelated group at that instant. It does
-    /// NOT prove `self.pgid` is still valid microseconds later when `killpg` actually runs: the
-    /// `getpgid` check and the `killpg` call are two separate syscalls, and the checked member
-    /// could exit (releasing the last hold on `self.pgid`) in the gap between them. This is the
-    /// same class of check-then-act window `src/containment/unix.rs` already documents for
-    /// `ProcessGroup`'s own one-shot `killpg` — narrowed here to "immediately after a live
-    /// member was freshly confirmed," not eliminated, and this module makes no claim beyond
-    /// that. Each pass's `killpg` is preceded by its own root check
-    /// ([`check_number`](crate::containment::check_number)).
-    fn sweep_pass(&self, signal: Sig, state: &mut SweepState<'_>, first_pass: bool, scope: Scope<'_>) -> usize {
+    /// **The group on a later pass.** Every later pass, a blind one too, lists the group again
+    /// ([`kill_group`](crate::containment::unix::kill_group)): no other channel finds a process that joined between
+    /// passes with no marker and no parent in the tree.
+    fn sweep_pass(&self, signal: Sig, state: &mut SweepState<'_>, scope: Scope<'_>) -> usize {
         let SweepState {
             seen,
-            group_result,
+            group_failure,
             group_unsent,
             delivered,
             incomplete,
             killed,
         } = state;
+        let exits_before = killed.exits().len();
         let walk = matches!(scope, Scope::Full(_));
         let group_root = match scope {
             Scope::Full(root) => root,
@@ -1277,29 +1234,18 @@ impl Marker {
         let blind = pids.is_empty();
         if blind {
             *incomplete = true;
-            if first_pass {
-                let still = match scope {
-                    Scope::Full(_) => {
-                        "the group signal and root kill below still run, since neither needs the process table"
-                    }
-                    Scope::HoldersOnly { .. } => "nothing else runs, so nothing is signalled this pass",
-                };
-                log::warn!(
-                    "fd marker {:#x}: the host process table could not be read on the first \
-                     pass; the ppid-walk and marker channels are blind ({still})",
-                    self.handle
-                );
-            } else {
-                log::warn!(
-                    "fd marker {:#x}: the host process table could not be read this pass; \
-                     every channel is blind this pass — the root was already handled on an \
-                     earlier pass and is not retried, and the group signal does not re-fire \
-                     without a live member freshly confirmed THIS pass (not observed this \
-                     pass is not the same as observed absent). This pass performs no teardown \
-                     on any channel",
-                    self.handle
-                );
-            }
+            let still = match scope {
+                Scope::Full(_) => {
+                    "the group's step still runs, and on the first pass the root's kill, if that step left it to \
+                     send; neither needs the process table"
+                }
+                Scope::HoldersOnly { .. } => "nothing else runs, so nothing is signalled this pass",
+            };
+            log::warn!(
+                "fd marker {:#x}: the host process table could not be read this pass; the ppid-walk and \
+                 marker channels are blind ({still})",
+                self.handle
+            );
         }
 
         // Channel 1+2: the root (needs no snapshot — already a resolved `ProcessId`) plus its
@@ -1352,12 +1298,10 @@ impl Marker {
             }
         }
 
-        // Channel 3: every marker holder found THIS pass, captured once in full (not just
-        // newly-discovered ones) — the group-signal gate below needs to check EVERY confirmed
-        // holder this pass, not only the ones this sweep has not already dealt with.
-        let this_pass_holders: Vec<Holder> = if blind { Vec::new() } else { holders(self.handle, &pids) };
+        // Channel 3: the marker's holders.
+        let holding: Vec<Holder> = if blind { Vec::new() } else { holders(self.handle, &pids) };
         let mut new_holders: Vec<ProcessId> = Vec::new();
-        for h in &this_pass_holders {
+        for h in &holding {
             if !is_signalable(h.pid) {
                 // Reaching this branch at all means `h.pid` is the supervisor, pid 0, or pid 1
                 // — every one of which is a defect in this process's own marker plumbing (the
@@ -1404,111 +1348,93 @@ impl Marker {
             }
         }
 
-        // Group signal: pass 1 unconditionally; a later pass only when this pass's own holder
-        // scan just confirmed a live member of `self.pgid` — see this fn's doc for what that
-        // does and does not prove. Always after THIS pass's other channels are computed:
+        // The group: its signal on pass 1; a later pass of a kill lists it again (see this fn's doc).
+        // Always after THIS pass's other channels are computed:
         // signalling the process group before a pass's own channels are computed would destroy
         // the channel that pass reads (an intermediate in the group whose child lost the marker
         // below a scrubbing spawn path but still chains by ppid would be killed, reparenting
         // that child to launchd before the snapshot sees it — reachable by no channel at all).
-        // `group_result` folds together across passes (a later pass's success does not erase an
-        // earlier failure, and vice versa) so a transient failure on one pass is not silently
-        // dropped by the next pass's success.
-        {
-            // `!blind &&`, not merely an empty `this_pass_holders`: a blind pass never ran the
-            // scan at all ("not observed"), which must not read the same as a genuine scan that
-            // found nobody ("observed absent") — both happen to produce an empty `Vec`, but only
-            // the second is evidence the pgid was not confirmed live this pass.
-            let live_holder_confirms_pgid = !blind
-                && self.pgid.is_some_and(|pgid| {
-                    this_pass_holders
-                        .iter()
-                        .any(|h| is_signalable(h.pid) && pid_is_live_group_member(h.pid, pgid))
-                });
-            let should_fire = first_pass || live_holder_confirms_pgid;
-            if !walk {
-            } else if should_fire {
-                // `kill_group`/`term_group` already return `crate::error::Error`, carrying
-                // #61's own `Error::Containment`/`Error::Unassessable` distinction for an
-                // ordinary refusal — preserved as-is here, NOT collapsed into a stringified
-                // `io::Error` (see this fn's doc, and `combine_group_errors`).
-                let this_pass_group_result: Result<(), Error> = match (self.pgid, signal) {
-                    (Some(pgid), Sig::Kill) => crate::containment::unix::kill_group(pgid, group_root, killed),
-                    (Some(pgid), Sig::Graceful(signal)) => {
-                        let answer = crate::containment::unix::term_group_sent(pgid, group_root, signal);
-                        // Only the Windows console-event proxy's answer is unknown.
-                        debug_assert!(
-                            !matches!(answer, SendAnswer::Unknown(_)),
-                            "a marker's group send is never unknown: {answer:?}"
-                        );
-                        match answer {
-                            SendAnswer::Sent(checked) => {
-                                *delivered = true;
-                                checked
-                            }
-                            SendAnswer::NoneReached(checked) => checked,
-                            // `term_group_sent` yields no `RootExited`, and no unknown answer.
-                            SendAnswer::NotSent(unsent, _)
-                            | SendAnswer::RootExited(unsent)
-                            | SendAnswer::Unknown(unsent) => {
-                                *group_unsent = true;
-                                Err(unsent)
-                            }
+        let mut found: std::collections::HashSet<ProcessId> = new_walk.iter().chain(&new_holders).copied().collect();
+        let mut cleared = false;
+        if let Some(pgid) = self.pgid.filter(|_| walk) {
+            match signal {
+                Sig::Kill => {
+                    cleared = crate::containment::unix::kill_group(&*self.kernel, pgid, group_root, killed);
+                    for (id, tried) in killed.newly_listed() {
+                        found.insert(id);
+                        if tried {
+                            seen.insert(id);
                         }
                     }
-                    (None, _) => Ok(()),
-                };
-                *group_result = match (std::mem::replace(group_result, Ok(())), this_pass_group_result) {
-                    (Ok(()), r) => r,
-                    (e @ Err(_), Ok(())) => e,
-                    (Err(first), Err(latest)) => Err(combine_group_errors(first, latest)),
-                };
-            } else if self.pgid.is_some() {
-                if blind {
-                    log::debug!(
-                        "fd marker {:#x}: skipping this pass's group signal — the process \
-                         table could not be read this pass, so no live member of this pass's \
-                         pgid was observed (not: none was found)",
-                        self.handle
+                }
+                Sig::Graceful(signal) => {
+                    let answer = crate::containment::unix::term_group_sent(pgid, group_root, signal);
+                    // Only the Windows console-event proxy's answer is unknown.
+                    debug_assert!(
+                        !matches!(answer, SendAnswer::Unknown(_)),
+                        "a marker's group send is never unknown: {answer:?}"
                     );
-                } else {
-                    log::debug!(
-                        "fd marker {:#x}: skipping this pass's group signal — no live member \
-                         confirmed this pass's pgid, so it may have been recycled",
-                        self.handle
-                    );
+                    let checked = match answer {
+                        SendAnswer::Sent(checked) => {
+                            *delivered = true;
+                            checked
+                        }
+                        SendAnswer::NoneReached(checked) => checked,
+                        // `term_group_sent` yields no `RootExited`, and no unknown answer.
+                        SendAnswer::NotSent(unsent, _)
+                        | SendAnswer::RootExited(unsent)
+                        | SendAnswer::Unknown(unsent) => {
+                            *group_unsent = true;
+                            Err(unsent)
+                        }
+                    };
+                    *group_failure = checked.err();
                 }
             }
         }
 
-        let found = new_walk.len() + new_holders.len();
-        if found == 0 {
-            return 0;
-        }
+        use crate::containment::treewalk::kill_by_identity;
+        use crate::identity::Liveness;
         for id in new_walk {
             let is_root = Some(id) == self.root;
             // A root whose exit was seen is sent nothing: judging the send's answer could ask for that exit again.
-            let outcome = if is_root && group_root.is_some_and(Root::exit_seen) {
-                KillOutcome::Exited
-            } else {
-                crate::containment::treewalk::kill_by_identity(&*self.kernel, id, signal)
-            };
-            crate::containment::treewalk::warn_if_not_attempted(id, signal, &outcome);
-            // The root's owner waits for the root.
-            state.record(id, signal, &outcome, is_root);
+            let exit_seen = is_root && group_root.is_some_and(Root::exit_seen);
+            state.reach(
+                id,
+                signal,
+                is_root,
+                || exit_seen || id.is_alive_with(&*self.kernel) == Liveness::Dead,
+                || {
+                    Some(Ok(if exit_seen {
+                        KillOutcome::Exited
+                    } else {
+                        kill_by_identity(&*self.kernel, id, signal)
+                    }))
+                },
+            );
         }
         for id in new_holders {
-            if let Some(outcome) = self.kill_holder(id, signal) {
-                // Outside `Scope::Full` no walk named the root first, so its marker finds it as a holder.
-                state.record(id, signal, &outcome, Some(id) == self.root);
-            }
+            // Outside `Scope::Full` no walk named the root first, so its marker finds it as a holder.
+            state.reach(
+                id,
+                signal,
+                Some(id) == self.root,
+                || id.is_alive_with(&*self.kernel) == Liveness::Dead,
+                || self.kill_holder(id, signal),
+            );
         }
-        found
+        // A process that the kill did not reach may have forked until it exited, after this pass's listings. So its
+        // exit counts, for another pass to look.
+        state.killed.settle_exits(group_root, self.root, &*self.kernel);
+        let exited = state.killed.exits().skip(exits_before);
+        let exited = exited.filter(|pid| !found.iter().any(|id| id.pid() == *pid)).count();
+        found.len() + exited + usize::from(cleared)
     }
 
     /// Fold `incomplete` and `still_forking` (the sweep ended on a count that did not fall) into
     /// the final `Result` — see `sweep_pass`'s doc for why a blind pass or an unresolved member is
-    /// a real gap, never silently `Ok(())`. A failed `group_result` stays the error, with the
+    /// a real gap, never silently `Ok(())`. What a `SIGKILL` left of a process it names is not here
+    /// ([`KillReach::tree_kill`]). A failed `group_result` stays the error, with the
     /// incomplete summary as its peer, so the group's OS code is the first one found.
     fn finish_sweep(
         handle: u64,
@@ -1526,8 +1452,8 @@ impl Marker {
             }
             if still_forking {
                 causes.push(
-                    "the tree was still forking when the sweep stopped, so a process it forked \
-                     during the last pass may be left running, unnamed",
+                    "the tree was still changing when the sweep stopped, so a process forked during the last pass \
+                     may be left running, unnamed",
                 );
             }
             let msg = format!(
@@ -1570,11 +1496,12 @@ impl Marker {
     /// signal (almost always the credential-changing `exec` the module docs name), not the
     /// documented `close(fd)` escape. `holders()`'s own aggregate-only denial logging does not
     /// apply here for exactly that reason: this pid is not an arbitrary host process, it is a
-    /// confirmed candidate, so a denial here is a [`KillOutcome::NotOpened`], warned of here.
+    /// confirmed candidate, so a denial here is the `Err`: nothing was sent. It is warned of for a cooperative
+    /// signal alone, since a kill's is in the call's error.
     ///
-    /// Returns the outcome of the kill for the caller to fold ([`SweepState::record`]), or `None` for a
+    /// Returns the outcome of the kill for the caller to fold ([`SweepState::reach`]), or `None` for a
     /// confirmed non-holder (nothing to fold: not incomplete, just resolved).
-    fn kill_holder(&self, id: ProcessId, signal: Sig) -> Option<KillOutcome> {
+    fn kill_holder(&self, id: ProcessId, signal: Sig) -> Option<Result<KillOutcome, Error>> {
         match holds_marker_query(id.pid(), self.handle) {
             MarkerQuery::NotHeld => {
                 log::debug!(
@@ -1591,19 +1518,22 @@ impl Marker {
                     self.handle,
                     id.pid()
                 );
-                log::warn!("{detail} - not signalled, left running");
-                Some(KillOutcome::NotOpened(Error::Unassessable { detail, source: None }))
+                let level = match signal {
+                    Sig::Kill => log::Level::Debug,
+                    Sig::Graceful(_) => log::Level::Warn,
+                };
+                log::log!(level, "{detail} - not signalled, left running");
+                Some(Err(Error::Unassessable { detail, source: None }))
             }
             MarkerQuery::Held => {
                 let outcome = crate::containment::treewalk::kill_by_identity(&*self.kernel, id, signal);
-                crate::containment::treewalk::warn_if_not_attempted(id, signal, &outcome);
                 // From the outcome, after the call: a kill that re-verified a different process, or
                 // sent nothing, leaves no record of a holder killed.
                 #[cfg(test)]
                 if matches!(outcome, KillOutcome::Terminated | KillOutcome::Exited) {
                     fault::note_holder_kill(id.pid(), signal.as_nix());
                 }
-                Some(outcome)
+                Some(Ok(outcome))
             }
         }
     }

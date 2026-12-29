@@ -32,7 +32,7 @@ use crate::child::spawn::failure::failed_after_steps;
 use crate::child::spawn::fork_exec::{
     CloneOptions, Handlers, MoveFailure, Progress, Reporter, SpawnError, Spawned, StepFailure,
 };
-use crate::child::spawn::held_teardown::{tear_down_held, HeldTeardown};
+use crate::child::spawn::held_teardown::{settle_after_tree_kill, tear_down_held, HeldTeardown};
 use crate::child::spawn::in_child::{InChild, Step};
 use crate::child::spawn::moved_channel::{
     await_move, gate_pair, send_part, ArmedEdge, ExecWait, Execed, GateReader, MoveFailed, MoveOutcome,
@@ -41,7 +41,7 @@ use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
 use crate::child::spawn::{
     identity_check_error, kept_without_identity, leave_child_without_id, note_group_left_running, sweep_tree,
-    Diagnosis, NotStartedCause, SpawnFailure, SpawnLockGuard, TreeSweep, Unidentified,
+    Diagnosis, NotStartedCause, SpawnFailure, SpawnLockGuard, SweptChild, TreeSweep, Unidentified,
 };
 use crate::containment::mechanism::FrontReach;
 use crate::containment::Prepared;
@@ -52,6 +52,7 @@ use crate::identity::{Kernel, ProcessId, RawPid, Resolved, SpawnKernel, UnknownC
 use crate::os_process::fork::{CloneKind, ForkFn};
 use crate::os_process::macos::child::{ArmedChild, ChildKqueues};
 use crate::os_process::macos::fork::fork_libc;
+use crate::signal::Sent;
 
 /// A call of the child's first step ([`MoveStep`]) that failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,8 +348,12 @@ pub(in crate::child::spawn) fn keep_or_tear_down(
 
 /// The failed spawn, for `cause`, of the child `pid`, in `owned`, whose unique id is `unique` and whose program
 /// may have started: its tree, if it has one that can be named ([`Prepared::tree_to_kill`]), is killed, the
-/// child is ended through its box, and then the killed are waited for ([`sweep_tree`]). What failed of the
-/// sweep is in the failure's `cleanup`, before what failed of the child's teardown. `why` leads its `detail`.
+/// child is settled, and then the killed are waited for ([`sweep_tree`]). What failed of the sweep is in the failure's
+/// `cleanup`, before what failed of the child's own kill. `why` leads its `detail`.
+///
+/// The child is sent one kill in all, by its tree's kill or through its box, as both open it by the same unique id and
+/// send by the same token. One that its tree's kill reached, or found ended, is only reaped. One whose send failed there
+/// is looked at once, and handed back if it still runs. One that it sent nothing is ended through its box.
 ///
 /// A walk from a root that is gone kills nothing, as its descendants were reparented: that is its failure.
 ///
@@ -370,17 +375,26 @@ fn swept_and_torn_down(
         note_group_left_running(prepared.group_is_containment().then_some(pid), why);
         prepared.tree_to_kill(pid, unique)
     };
-    let end = || {
-        let how = HeldTeardown {
-            id: None,
-            reach: FrontReach::none(),
-            disposition: Disposition::HandBack,
-            policy,
+    let end = |child| {
+        let disposition = Disposition::HandBack;
+        let sent = match child {
+            SweptChild::Reached => Ok(Sent::Delivered),
+            SweptChild::Ended => Ok(Sent::Gone),
+            SweptChild::Refused(refused) => Err(refused),
+            SweptChild::NotTried => {
+                let how = HeldTeardown {
+                    id: None,
+                    reach: FrontReach::none(),
+                    disposition,
+                    policy,
+                };
+                return tear_down_held(owned, how, why);
+            }
         };
-        tear_down_held(owned, how, why)
+        settle_after_tree_kill(owned, None, sent, disposition, policy, why)
     };
     let Some(tree) = tree else {
-        return failed_after_steps(cause, None, end());
+        return failed_after_steps(cause, None, end(SweptChild::NotTried));
     };
     let TreeSweep {
         answer,

@@ -133,11 +133,11 @@ fn kill_tree_of_a_root_its_handle_cannot_read_kills_it_through_its_pidfd_alone()
 
 /// A drop ends and reaps a root whose handle cannot say whether it was reaped, whichever of the drop's reads of it
 /// failed. Before the group's send, in the look or in the check right before it, nothing goes by the group's
-/// number before the root's own kill, and the one warn says what was not sent. After it, the root is settled by its
-/// group, and there is nothing to warn of.
+/// number before the root's own kill. After it, the root is settled by its group.
 ///
-/// Linux skips the whole kill for either read, and words both alike. A macOS marker that fails the look skips its walk
-/// from the root's pid too; one that fails the check has walked already, so it is the group's kill alone that failed.
+/// The one warn says what was not sent. Linux skips the whole kill for either read, and words both alike. A macOS
+/// marker that fails the look skips its walk from the root's pid too. One that fails the check has walked already, and
+/// its next pass checks the root again and kills the group, so there is nothing to warn of.
 ///
 /// Mutants: a failed check is a failed kill, so the root is left running; the drop's warn is worded from its look
 /// alone; a state that cannot be read after the send leaves the root's reach not known, so the drop warns.
@@ -163,22 +163,11 @@ fn a_drop_reaps_a_root_its_handle_cannot_read_whichever_read_failed() {
         )]
     };
     let unsent = |pid: u32| {
-        if !cfg!(target_os = "macos") {
-            return skipped(pid);
+        if cfg!(target_os = "macos") {
+            Vec::new()
+        } else {
+            skipped(pid)
         }
-        let failed = crate::error::Error::Unassessable {
-            detail: format!(
-                "process group {pid}: the root's own handle could not say whether it (pid {pid}) was reaped, so its \
-                 number may name another group, and SIGKILL was not sent by it"
-            ),
-            source: Some(crate::error::shared_io_cause(&std::sync::Arc::new(
-                std::io::Error::other("forced peek failure"),
-            ))),
-        };
-        vec![format!(
-            "Child::drop: contained-tree teardown did not fully succeed: {}",
-            crate::error::Report(&failed)
-        )]
     };
     let nothing = |_: u32| Vec::new();
     type Row<'a> = (&'a str, Vec<PeekAnswer>, bool, &'a dyn Fn(u32) -> Vec<String>);
@@ -207,8 +196,8 @@ fn a_drop_reaps_a_root_its_handle_cannot_read_whichever_read_failed() {
             "{row}: the drop reaped the root"
         );
         fake.assert_peeks_exhausted();
-        // A macOS marker's later pass kills the group again, and the root through it, while the dying root still
-        // holds the marker, so only the sends up to the root's first kill are the same on every run there.
+        // A macOS marker's later pass may send what a failed first pass did not, so on macOS only the sends up to the
+        // root's first kill are the same on every run.
         let steps = sends.ordered_steps();
         let to_group = steps
             .iter()

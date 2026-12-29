@@ -9,6 +9,8 @@ pub(crate) struct StatedRoot<'a> {
     state: Box<dyn Fn() -> RootState + 'a>,
     /// What a signal through the handle answers.
     answer: crate::signal::Sent,
+    /// What a look at its exit through the handle answers.
+    exited: Box<dyn Fn() -> Result<bool, crate::error::Error> + 'a>,
     /// The signals sent through the handle.
     signals: std::cell::RefCell<Vec<crate::signal::Sig>>,
     #[cfg(target_os = "linux")]
@@ -43,6 +45,7 @@ impl<'a> StatedRoot<'a> {
             pid,
             state: Box::new(state),
             answer: crate::signal::Sent::Gone,
+            exited: Box::new(|| Ok(false)),
             signals: std::cell::RefCell::default(),
             #[cfg(target_os = "linux")]
             pidfd: None,
@@ -54,6 +57,12 @@ impl<'a> StatedRoot<'a> {
     /// Its handle answers a signal with `answer`; unstated, that it is gone.
     pub(crate) fn answering(mut self, answer: crate::signal::Sent) -> StatedRoot<'a> {
         self.answer = answer;
+        self
+    }
+
+    /// A look at its exit answers `exited`; unstated, that it still runs.
+    pub(crate) fn exiting(mut self, exited: impl Fn() -> Result<bool, crate::error::Error> + 'a) -> StatedRoot<'a> {
+        self.exited = Box::new(exited);
         self
     }
 
@@ -86,7 +95,7 @@ impl Root for StatedRoot<'_> {
     }
 
     fn exited(&self) -> Result<bool, crate::error::Error> {
-        unreachable!("asked of a root that refused its kill, and a stated root refuses none")
+        (self.exited)()
     }
 
     fn state(&self) -> RootState {

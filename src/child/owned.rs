@@ -457,7 +457,7 @@ impl OwnedChild {
             }
             sent => sent?,
         };
-        if sig == Sig::Kill && matches!(sent, Sent::Delivered | Sent::Exited) {
+        if sig == Sig::Kill && sent.reached() {
             if let Some(record) = &self.root_ended {
                 record.record();
             }

@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use nix::sys::signal::Signal;
 
+use crate::containment::treewalk::KillOutcome;
 use crate::containment::{check_number, Root};
 use crate::error::Error;
 use crate::identity::{Kernel, Liveness, ProcessId, RawPid};
@@ -163,8 +164,15 @@ pub(crate) enum MemberOutcome {
     Ended,
     /// The OS refused the signal, or the probe that stands for it, with this error.
     Refused(Arc<Error>),
-    /// It could not be looked at, or sent anything, for this error.
+    /// It could not be looked at, opened or probed, or its send failed with an error that is no refusal: this error.
+    /// Also a process that the `SIGKILL` resend leaves out ([`excluded_from_sigkill_resend`]). A failed open is final
+    /// as a failed send is: every route opens the process by the same identity, so another would meet the same answer.
     NotAssessed(Arc<Error>),
+    /// It was sent no `SIGKILL`, for a cause that says nothing of the process itself: the root's check failed, the
+    /// root's place could not be read, or a marker holder could not be asked again whether it holds the marker. Another
+    /// route may still send to it. Not a [`KillOutcome::NotOpened`](crate::containment::treewalk::KillOutcome::NotOpened),
+    /// a process whose own open failed: that is [`NotAssessed`](Self::NotAssessed).
+    NotTried(Arc<Error>),
 }
 
 impl MemberOutcome {
@@ -176,21 +184,93 @@ impl MemberOutcome {
         MemberOutcome::NotAssessed(Arc::new(cause))
     }
 
-    /// Takes in what a later look at the same process, `pid`, found. A delivered `SIGKILL` and an exit are final. A look
-    /// that could not assess the process says nothing against an earlier refusal. The error of the look that gives way
-    /// is logged here: the kill's record does not keep it.
-    pub(super) fn update(&mut self, pid: RawPid, later: MemberOutcome) {
-        use MemberOutcome::{Delivered, Ended, NotAssessed, Refused};
-        let dropped = match (&*self, &later) {
-            (Delivered | Ended, _) | (Refused(_), NotAssessed(_)) => later,
-            _ => std::mem::replace(self, later),
-        };
-        if let Refused(cause) | NotAssessed(cause) = dropped {
-            log::debug!(
-                "containment::unix::group: another look at pid {pid} outweighs one that failed: {report}",
-                report = crate::error::Report(&*cause)
-            );
+    pub(crate) fn not_tried(cause: Error) -> MemberOutcome {
+        MemberOutcome::NotTried(Arc::new(cause))
+    }
+
+    /// Why the process may still run. `None`: it was reached, or had ended.
+    pub(crate) fn into_failure(self) -> Option<Arc<Error>> {
+        match self {
+            MemberOutcome::Delivered | MemberOutcome::Ended => None,
+            MemberOutcome::Refused(cause) | MemberOutcome::NotAssessed(cause) | MemberOutcome::NotTried(cause) => {
+                Some(cause)
+            }
         }
+    }
+
+    /// What `outcome`, that of the one `SIGKILL` to `pid` through a handle, says of it.
+    pub(crate) fn of_kill(pid: RawPid, outcome: KillOutcome) -> MemberOutcome {
+        match outcome {
+            KillOutcome::Terminated | KillOutcome::Exited => MemberOutcome::Delivered,
+            // Reaped before the send, or its pid names another process.
+            KillOutcome::AlreadyGone => MemberOutcome::Ended,
+            KillOutcome::Refused(refused) if crate::containment::root::is_refusal(&refused) => {
+                log::debug!("containment::unix::group: SIGKILL to pid {pid} refused: EPERM");
+                MemberOutcome::refused(refused)
+            }
+            KillOutcome::NotOpened(e) => {
+                log::debug!(
+                    "containment::unix::group: pid {pid} could not be opened, and was sent nothing: {report}",
+                    report = crate::error::Report(&e)
+                );
+                MemberOutcome::not_assessed(e)
+            }
+            KillOutcome::Refused(e) => {
+                log::debug!(
+                    "containment::unix::group: SIGKILL to pid {pid} answered {report}, neither EPERM nor ESRCH",
+                    report = crate::error::Report(&e)
+                );
+                MemberOutcome::not_assessed(e)
+            }
+        }
+    }
+}
+
+/// The one `SIGKILL` by identity that a kill makes to the process `pid`, whose entry in the kill's record is `entry`,
+/// and what the kill knows of the process after it.
+///
+/// A send that was tried is final but for an exit seen later:
+///
+/// - none, or [`NotTried`](MemberOutcome::NotTried): `send` runs, with no look before it;
+/// - [`Refused`](MemberOutcome::Refused) or [`NotAssessed`](MemberOutcome::NotAssessed): `exited` looks at the
+///   process, and one that has exited is [`Ended`](MemberOutcome::Ended);
+/// - [`Delivered`](MemberOutcome::Delivered) or [`Ended`](MemberOutcome::Ended): neither.
+///
+/// `send` covers the send and, after one that was refused or not made, the [`second_look`]. Its `None` is a process
+/// outside the tree, such as a refuser that left the group: it leaves the entry as it was, and another route that proves
+/// the process a member may then send to it once.
+pub(super) fn send_once(
+    entry: &mut Option<MemberOutcome>,
+    pid: RawPid,
+    exited: impl FnOnce() -> bool,
+    send: impl FnOnce() -> Option<MemberOutcome>,
+) -> Option<MemberOutcome> {
+    use MemberOutcome::{Delivered, Ended, NotAssessed, NotTried, Refused};
+    match entry {
+        None | Some(NotTried(_)) => replace(entry, pid, send()?),
+        Some(Delivered | Ended) => {}
+        Some(Refused(_) | NotAssessed(_)) => settle_exit(entry, pid, exited),
+    }
+    entry.clone()
+}
+
+/// Makes `entry`, of the process `pid`, [`Ended`](MemberOutcome::Ended) if it is a failure and `exited` says that the
+/// process has exited. Any other entry is not looked at.
+pub(super) fn settle_exit(entry: &mut Option<MemberOutcome>, pid: RawPid, exited: impl FnOnce() -> bool) {
+    use MemberOutcome::{Ended, NotAssessed, NotTried, Refused};
+    if matches!(entry, Some(Refused(_) | NotAssessed(_) | NotTried(_))) && exited() {
+        replace(entry, pid, Ended);
+    }
+}
+
+/// Puts `found` in `entry`, of the process `pid`. A failure it replaces is in no error, so it is logged.
+fn replace(entry: &mut Option<MemberOutcome>, pid: RawPid, found: MemberOutcome) {
+    use MemberOutcome::{NotAssessed, NotTried, Refused};
+    if let Some(Refused(cause) | NotAssessed(cause) | NotTried(cause)) = entry.replace(found) {
+        log::debug!(
+            "containment::unix::group: what the kill found of pid {pid} replaces an earlier failure: {report}",
+            report = crate::error::Report(&*cause)
+        );
     }
 }
 
@@ -268,32 +348,39 @@ enum RootLook {
     ByItsHandle(Option<MemberOutcome>),
 }
 
-/// Judges the process `member` holds: a look at whether it runs, the `SIGKILL` resend, or the probe that stands for any
-/// other signal, and a second look at one that refused ([`reconfirm_refusal`]). `None`: it is outside the group.
+/// Judges the process `member` holds: a look at whether it runs, then [`attempt`]. `None`: it is outside the group.
 fn judge(pass: &Pass<'_>, member: &Handle) -> Option<MemberOutcome> {
-    let pid = member.pid();
-    let outcome = classify_member(member.liveness(pass), || {
-        if pass.signal != Signal::SIGKILL {
-            // A cooperative signal is never resent: it is only probed (see `converge`).
-            member.probe(pass)
-        } else if excluded_from_sigkill_resend(pid, member.system()) {
-            Some(never_resent())
-        } else {
-            member.resend(pass)
-        }
-    });
-    reconfirm_refusal(pid, outcome, || member.second_look(pass))
+    classify_member(member.liveness(pass), || attempt(pass, member))
 }
 
-/// [`judge`]s `member`, and records in `killed` what a `SIGKILL` pass finds of it.
+/// The `SIGKILL` resend to `member`, or the probe that stands for any other signal, and the [`second_look`] at one that
+/// refused, or whose resend the root's check stopped. `None`: it is outside the group.
+fn attempt(pass: &Pass<'_>, member: &Handle) -> Option<MemberOutcome> {
+    let pid = member.pid();
+    let outcome = if pass.signal != Signal::SIGKILL {
+        // A cooperative signal is never resent: it is only probed (see `converge`).
+        member.probe(pass)
+    } else if excluded_from_sigkill_resend(pid, member.system()) {
+        Some(never_resent())
+    } else {
+        member.resend(pass)
+    };
+    second_look(pid, outcome, || member.place(pass))
+}
+
+/// What the pass's own verdict has of the process `member` holds. A `SIGKILL` goes to it by the kill's record `killed`
+/// ([`KillReach::send_to`](super::KillReach::send_to)), where what came of it is, so the verdict has nothing (`None`).
+/// Any other signal is [`judge`]d.
 fn reach(pass: &Pass<'_>, member: &Handle, killed: &mut super::KillReach) -> Option<MemberOutcome> {
-    let outcome = judge(pass, member)?;
-    if pass.signal == Signal::SIGKILL {
-        if let Some(name) = member.name(pass, &outcome) {
-            killed.record(name, outcome.clone());
-        }
+    if pass.signal != Signal::SIGKILL {
+        return judge(pass, member);
     }
-    Some(outcome)
+    killed.send_to(
+        member.name(pass),
+        || member.liveness(pass) == Liveness::Dead,
+        || attempt(pass, member),
+    );
+    None
 }
 
 /// One process's outcome, decided from its already-read `Liveness` plus (whenever an
@@ -405,7 +492,7 @@ fn took_sigcont(pid: RawPid, pgid: i32, delivery: Delivery) -> bool {
 /// The root's check before the resend of `signal` (`None`: the probe) to the listed `pid`
 /// ([`check_number`]). `Err` is what the pass finds of the member when nothing may go out: a group with no
 /// member left holds no listed process, so that process is outside it; any other failed check
-/// leaves it unassessable.
+/// leaves it unassessable, and its `SIGKILL` not tried.
 fn root_check_before_send(
     root: Option<&dyn Root>,
     pid: RawPid,
@@ -422,14 +509,21 @@ fn root_check_before_send(
             Err(None)
         }
         Err(why) => {
-            log::warn!(
+            // A `SIGKILL`'s failure is in the kill's error.
+            let level = signal.map_or(log::Level::Warn, |_| log::Level::Debug);
+            log::log!(
+                level,
                 "containment::unix::group: {why}, so pid {pid} is not {send}; it is unassessable",
                 why = crate::error::Report(&why)
             );
-            Err(Some(MemberOutcome::not_assessed(Error::Unassessable {
+            let cause = Error::Unassessable {
                 detail: format!("{why}, so it is not {send}"),
                 source: why.cause(),
-            })))
+            };
+            Err(Some(match signal {
+                Some(_) => MemberOutcome::not_tried(cause),
+                None => MemberOutcome::not_assessed(cause),
+            }))
         }
     }
 }
@@ -466,7 +560,7 @@ fn resend_sigkill(kernel: &dyn Kernel, id: ProcessId, root: Option<&dyn Root>) -
         Ok(None) => Some(MemberOutcome::Ended),
         Ok(Some(os)) => resend_through(&*os, id.pid(), root),
         Err(e @ Error::NotThreadGroupLeader { .. }) => {
-            log::warn!(
+            log::debug!(
                 "containment::unix::group: pid {} is a live thread, not a thread-group leader, so it \
                  is not signalled: {report}",
                 id.pid(),
@@ -477,7 +571,7 @@ fn resend_sigkill(kernel: &dyn Kernel, id: ProcessId, root: Option<&dyn Root>) -
         // `Error::Unassessable`, or a variant added later: a statement about the PID itself, which
         // no kill(2) fallback resolves. Conservative, not a guess.
         Err(e) => {
-            log::warn!(
+            log::debug!(
                 "containment::unix::group: pid {} could not be opened by identity: {report}",
                 id.pid(),
                 report = crate::error::Report(&e)
@@ -495,154 +589,130 @@ fn resend_through(
 ) -> Option<MemberOutcome> {
     match root_check_before_send(root, pid, Some(Signal::SIGKILL)) {
         Err(stopped) => stopped,
-        Ok(()) => Some(resent(pid, os.signal(crate::signal::Sig::Kill))),
-    }
-}
-
-/// What `sent`, the answer of the `SIGKILL` resend to `pid` through a handle, says of it.
-fn resent(pid: RawPid, sent: Result<crate::signal::Sent, Error>) -> MemberOutcome {
-    use crate::containment::treewalk::KillOutcome;
-    match KillOutcome::of(sent) {
-        KillOutcome::Terminated | KillOutcome::Exited => MemberOutcome::Delivered,
-        // Reaped before the send, or its pid names another process.
-        KillOutcome::AlreadyGone => MemberOutcome::Ended,
-        KillOutcome::Refused(refused) if crate::containment::root::is_refusal(&refused) => {
-            log::debug!("containment::unix::group: SIGKILL to pid {pid} refused: EPERM");
-            MemberOutcome::refused(refused)
-        }
-        KillOutcome::NotOpened(e) | KillOutcome::Refused(e) => {
-            log::warn!(
-                "containment::unix::group: SIGKILL to pid {pid} answered {report}, neither EPERM nor ESRCH",
-                report = crate::error::Report(&e)
-            );
-            MemberOutcome::not_assessed(e)
+        Ok(()) => {
+            let sent = os.signal(crate::signal::Sig::Kill);
+            Some(MemberOutcome::of_kill(pid, KillOutcome::of(sent)))
         }
     }
 }
 
-/// Where the root of a `SIGKILL` to a group is after the group's send.
-enum RootPlace {
-    /// Not seen to have exited, and in the group.
+/// Where a process of the tree is now, for one group.
+#[derive(Debug)]
+enum Place {
+    /// In the group, and not seen to have exited.
     Inside,
-    /// In another group.
-    Elsewhere,
+    /// Not in the group: in another one, or its pid holds another process.
+    Outside,
     Exited,
-    /// Its group could not be read, or not be proved to be the root's, for this cause.
-    Unreadable(Error),
+    /// Not seen to have exited, and its group could not be read, or not be proved to be its own, for this cause.
+    Unread(Error),
+}
+
+impl Place {
+    /// From `group`, whether the process is in the group, and whether it runs, which is asked of one not known to be
+    /// outside.
+    fn of(group: Result<bool, Error>, liveness: impl FnOnce() -> Liveness) -> Place {
+        if let Ok(false) = group {
+            return Place::Outside;
+        }
+        match (liveness(), group) {
+            (Liveness::Dead, _) => Place::Exited,
+            (Liveness::Alive | Liveness::Unknown, Ok(_)) => Place::Inside,
+            (Liveness::Alive | Liveness::Unknown, Err(cause)) => Place::Unread(cause),
+        }
+    }
 }
 
 /// Where `root` is, for a kill of group `pgid`. A root whose exit was seen is not read.
-fn root_place(kernel: &dyn Kernel, pgid: i32, root: &dyn Root) -> RootPlace {
+fn root_place(kernel: &dyn Kernel, pgid: i32, root: &dyn Root) -> Place {
     use crate::signal::RootState;
     if root.exit_seen() {
-        return RootPlace::Exited;
+        return Place::Exited;
     }
     match root.state() {
-        RootState::Reaped | RootState::Unpinned => RootPlace::Exited,
+        RootState::Reaped | RootState::Unpinned => Place::Exited,
         RootState::Unreaped | RootState::Unknown(_) => os::root_group(kernel, pgid, root),
     }
 }
 
 /// Settles the root of a `SIGKILL` to group `pgid` into `killed`, by the handle that holds it and never by the
-/// group's listing, which can fail, or leave the root out (`hidepid`). Its place is read once, after the group's
-/// send. One still in the group is sent the one resend every member gets, and that send's answer says whether the
-/// kill reached it. One that has exited was reached. One in another group is outside the tree: not reached, and
-/// sent nothing. A root already reached is not read again.
+/// group's listing, which can fail, or leave the root out (`hidepid`). It gets the one send every member gets
+/// ([`KillReach::send_to_root`](super::KillReach::send_to_root)), and that send's answer says whether the kill
+/// reached it.
+///
+/// Its place is read before the send. One that has exited was reached. One in another group is outside the tree: not
+/// reached, and sent nothing. The place of one that refuses is read again ([`second_look`]).
 fn settle_root(kernel: &dyn Kernel, pgid: i32, root: &dyn Root, killed: &mut super::KillReach) {
-    if let Some((_, MemberOutcome::Delivered | MemberOutcome::Ended)) = killed.root {
-        return;
-    }
     let pid = root.pid();
-    let outcome = match root_place(kernel, pgid, root) {
-        RootPlace::Inside => resent(pid, crate::containment::root::kill_root(root, false)),
-        RootPlace::Exited => MemberOutcome::Ended,
-        RootPlace::Unreadable(cause) => MemberOutcome::not_assessed(cause),
-        RootPlace::Elsewhere => {
+    let place = || root_place(kernel, pgid, root);
+    let send = || match place() {
+        Place::Inside => {
+            let sent = crate::containment::root::kill_root(root, false);
+            second_look(pid, Some(MemberOutcome::of_kill(pid, KillOutcome::of(sent))), place)
+        }
+        Place::Exited => Some(MemberOutcome::Ended),
+        Place::Unread(cause) => Some(MemberOutcome::not_tried(cause)),
+        Place::Outside => {
             log::debug!("containment::unix::group: the root (pid {pid}) is not in pgid {pgid}; it is sent nothing");
-            return;
+            None
         }
     };
-    killed.record_root(pid, outcome);
+    killed.send_to_root(pid, || matches!(place(), Place::Exited), send);
 }
 
-/// What the second look at a named refuser found.
-#[derive(Debug)]
-enum SecondLook {
-    /// Still in the group under its listed identity; whether it runs.
-    Member(Liveness),
-    /// Not in the group: in another group or session, gone, or its pid holds another process.
-    Outside,
-    /// The group read failed; whether it runs.
-    Unread(Liveness),
-}
-
-/// The second look at the member listed as `id` in group `pgid`: its group, then whether it runs. On Linux a member
+/// Where the member listed as `id` is, for group `pgid`: its group, then whether it runs. On Linux a member
 /// whose `stat` cannot be read is asked for its group by its number.
-fn second_look(kernel: &dyn Kernel, id: ProcessId, pgid: i32) -> SecondLook {
+fn member_place(kernel: &dyn Kernel, id: ProcessId, pgid: i32) -> Place {
     use crate::identity::{Candidate, GroupRead};
     let pid = id.pid();
-    match crate::identity::group_member(kernel, Candidate::Process(id), pgid as RawPid) {
-        GroupRead::Member { .. } => SecondLook::Member(id.is_alive_with(kernel)),
-        GroupRead::Elsewhere | GroupRead::Gone => SecondLook::Outside,
-        GroupRead::Unknown(cause) => {
-            let why = cause.into_error(&format!("pid {pid}"));
-            log::debug!(
-                "containment::unix::group: the group of pid {pid} (pgid {pgid}) could not be read again: {why}",
-                why = why.as_ref().map_or_else(
-                    || "no cause known".to_owned(),
-                    |why| crate::error::Report(why).to_string()
-                )
-            );
-            if os::number_left_group(kernel, pgid, pid) {
-                return SecondLook::Outside;
-            }
-            SecondLook::Unread(id.is_alive_with(kernel))
-        }
-    }
+    let group = match crate::identity::group_member(kernel, Candidate::Process(id), pgid as RawPid) {
+        GroupRead::Member { .. } => Ok(true),
+        GroupRead::Elsewhere | GroupRead::Gone => Ok(false),
+        GroupRead::Unknown(_) if os::number_left_group(kernel, pgid, pid) => Ok(false),
+        GroupRead::Unknown(cause) => Err(unread(pid, cause)),
+    };
+    Place::of(group, || id.is_alive_with(kernel))
 }
 
-/// "Ask forgiveness, one more time": re-confirm a refusal with a SECOND look before it is
-/// finalized, at the member's group and then at whether it runs. The FIRST `Liveness`
-/// check (fed into `classify_member`, before the signal/probe ran at all) can go stale in the gap before
-/// the signal/probe actually ran: a foreign-uid member that was alive at that check and exits to a zombie
-/// microseconds later still answers `EPERM` (measured — a foreign-uid zombie answers identically to a
-/// foreign-uid live refuser), so without this re-check a member that finished dying mid-teardown would
-/// be misreported as a survivor. A member that has left the group is outside the tree, and is no
-/// survivor either. Only a refusal is re-checked.
+/// Looks at a process's [`Place`] once more before its failure is final, where it refused its signal or its `SIGKILL` was
+/// not tried. One that has exited has ended, and one outside the group is outside the tree: neither is a survivor.
+/// Any other outcome is not looked at.
+///
+/// - A foreign-uid member that exited just before the send or probe still answers `EPERM` (measured: a foreign-uid
+///   zombie answers as a live refuser does).
+/// - A send that the root's check stopped did not ask the member anything, and the group's own `SIGKILL` may have ended
+///   it.
 ///
 /// The group is read after the probe's session read. A group lies inside one session, so a member still
 /// in it then was in the group's session at that read.
 ///
-/// **`Liveness::Unknown` and an unread group keep the refusal:** a failed read does not outweigh the
-/// `EPERM` the kernel answered first-hand. A definite `Dead` still downgrades, the group read or not.
-fn reconfirm_refusal(
-    pid: RawPid,
-    outcome: Option<MemberOutcome>,
-    recheck: impl FnOnce() -> SecondLook,
-) -> Option<MemberOutcome> {
-    let Some(MemberOutcome::Refused(_)) = outcome else {
+/// **`Liveness::Unknown` and an unread group keep the failure:** a failed read is no evidence of an exit. A definite
+/// `Dead` still downgrades, the group read or not.
+fn second_look(pid: RawPid, outcome: Option<MemberOutcome>, look: impl FnOnce() -> Place) -> Option<MemberOutcome> {
+    let Some(MemberOutcome::Refused(_) | MemberOutcome::NotTried(_)) = outcome else {
         return outcome;
     };
-    match recheck() {
-        SecondLook::Member(Liveness::Dead) | SecondLook::Unread(Liveness::Dead) => {
+    match look() {
+        Place::Exited => {
             log::debug!(
-                "containment::unix::group: pid {pid} answered EPERM but has since gone (exited \
-                 mid-teardown); downgraded from a confirmed refusal to not-a-survivor"
+                "containment::unix::group: pid {pid}, which refused its signal or was not sent it, has exited, so it \
+                 is no survivor"
             );
             Some(MemberOutcome::Ended)
         }
-        SecondLook::Outside => {
+        Place::Outside => {
             log::debug!(
-                "containment::unix::group: pid {pid} answered EPERM but is not in the group any more, so it \
-                 is outside the tree; downgraded from a confirmed refusal to not-a-survivor"
+                "containment::unix::group: pid {pid}, which refused its signal or was not sent it, is not in the \
+                 group any more, so it is outside the tree, and no survivor"
             );
             None
         }
-        SecondLook::Member(Liveness::Alive | Liveness::Unknown) => outcome,
-        SecondLook::Unread(Liveness::Alive | Liveness::Unknown) => {
+        Place::Inside => outcome,
+        Place::Unread(cause) => {
             log::debug!(
-                "containment::unix::group: pid {pid} answered EPERM and its group could not be read again; the \
-                 refusal stands"
+                "containment::unix::group: pid {pid} refused its signal or was not sent it, and its group could not \
+                 be read again, so that stands: {report}",
+                report = crate::error::Report(&cause)
             );
             outcome
         }
@@ -664,15 +734,17 @@ fn reconfirm_refusal(
 /// that exactly, and elsewhere the root's state stands in for it (unreaped). Each `SIGKILL` resend
 /// and each probe checks the root ([`check_number`]) first. A `SIGKILL` resend opens the
 /// member by its identity before that check (see `containment::unix`'s module doc); a member that cannot be opened
-/// is unassessable and not signalled. A member whose root check fails is unassessable and not signalled; on
-/// 6.9+, once the group has no member left, it is in another group that took the number, and is not
-/// a survivor. A change between a check and the send is not seen: the window `Child::kill_tree`
-/// documents.
+/// is unassessable and not signalled. A member whose root check fails is not signalled, and is unassessable unless a
+/// `SIGKILL`'s [`second_look`] finds that it has exited; on 6.9+, once the group has no member left, it is in another
+/// group that took the number, and is not a survivor. A change between a check and the send is not seen: the window
+/// `Child::kill_tree` documents.
 ///
 /// A [`numbered`](Listing::numbered) member is reached after the others, by its number ([`os::reach_numbered`]).
 ///
-/// A `SIGKILL` pass records its outcomes in `killed` ([`KillReach`](super::KillReach)). The verdict is of this pass
-/// alone.
+/// A `SIGKILL` pass sends by the kill's record `killed` ([`KillReach`](super::KillReach)): a member that an earlier pass
+/// settled is sent nothing. What the pass finds of a member goes to that record, whose kill makes one error of all its
+/// passes ([`KillReach::tree_kill`](super::KillReach::tree_kill)). So does a pid whose read failed. The pass's verdict
+/// has only a numbered member that could not be opened, which has no name there.
 ///
 /// **The root** is judged by its own handle. For a `SIGKILL` it is passed
 /// over here: [`settle_root`] reads its group and resends to it. The window above covers it too: a root that moves
@@ -721,21 +793,21 @@ pub(crate) fn converge(
             outcomes.push((root, outcome));
         }
     }
+    let unassessable = if signal == Signal::SIGKILL {
+        let read = |pid| {
+            listed.iter().any(|member| member.id.pid() == pid) || numbered.iter().any(|member| member.pid() == pid)
+        };
+        killed.note_unread(read, unreadable);
+        Vec::new()
+    } else {
+        unreadable.into_iter().map(|(pid, why)| (pid, Arc::new(why))).collect()
+    };
     let pass = pass(listing_pgid);
     for member in listed {
         outcomes.push((member.id.pid(), reach(&pass, &Handle::listed(member), killed)));
     }
     outcomes.extend(os::reach_numbered(&pass, numbered, killed));
-    let mut refused = Vec::new();
-    let mut unassessable: Vec<_> = unreadable.into_iter().map(|(pid, why)| (pid, Arc::new(why))).collect();
-    for (pid, outcome) in outcomes {
-        match outcome {
-            None | Some(MemberOutcome::Delivered | MemberOutcome::Ended) => {}
-            Some(MemberOutcome::Refused(cause)) => refused.push((pid, cause)),
-            Some(MemberOutcome::NotAssessed(cause)) => unassessable.push((pid, cause)),
-        }
-    }
-    let state = decide(refused, unassessable);
+    let state = verdict(outcomes, unassessable);
     if let (true, GroupState::Cleared, Some(root)) = (none_listed, &state, root) {
         if delivery.reach != super::Reach::Group {
             return Ok(os::unlisted_refuser(kernel, pgid, root).unwrap_or(state));
@@ -768,6 +840,25 @@ fn never_resent() -> MemberOutcome {
     })
 }
 
+/// The verdict over `outcomes`, what was found of each process, and `unassessable`, others that could not be assessed
+/// ([`decide`]).
+pub(super) fn verdict(
+    outcomes: impl IntoIterator<Item = (RawPid, Option<MemberOutcome>)>,
+    mut unassessable: Vec<(RawPid, Arc<Error>)>,
+) -> GroupState {
+    let mut refused = Vec::new();
+    for (pid, outcome) in outcomes {
+        match outcome {
+            None | Some(MemberOutcome::Delivered | MemberOutcome::Ended) => {}
+            Some(MemberOutcome::Refused(cause)) => refused.push((pid, cause)),
+            Some(MemberOutcome::NotAssessed(cause) | MemberOutcome::NotTried(cause)) => {
+                unassessable.push((pid, cause));
+            }
+        }
+    }
+    decide(refused, unassessable)
+}
+
 /// Turn an accumulated pass into one verdict. Pure — a unit test drives all three shapes
 /// without a real listing. A known refusal always wins over unresolved members elsewhere in
 /// the same group (`Refused` is strictly more informative than a bare `Unlistable`), but the
@@ -786,7 +877,8 @@ fn decide(refused: Vec<(RawPid, Arc<Error>)>, unassessable: Vec<(RawPid, Arc<Err
 
 /// The friendly wrapper `unix.rs` calls: list `pgid`, converge on delivering `signal`, settle the
 /// root of a `SIGKILL` into `killed` ([`settle_root`]), and turn a listing failure into
-/// the same `Unlistable` shape a per-member `Unknown` produces. The verdict says nothing of that root.
+/// the same `Unlistable` shape a per-member `Unknown` produces. The verdict of a `SIGKILL` says nothing of the root, nor
+/// of any other process that `killed` has.
 ///
 /// `pgid <= 0` is a `debug_assert!`, not a runtime guard, here: it documents this module's own
 /// contract (never called with an unaddressable group id) rather than pretending to be a

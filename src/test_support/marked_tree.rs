@@ -4,18 +4,19 @@
 pub(crate) struct Tree {
     /// Gives one byte once the grandchild runs.
     ready: std::io::PipeReader,
-    /// The grandchild blocks reading this pipe until the writer is dropped.
+    /// The grandchild, and after it the root, blocks reading this pipe until the writer is dropped.
     hold: Option<std::io::PipeWriter>,
     /// What the grandchild writes if it outlives the teardown, then EOF.
     out: std::io::PipeReader,
 }
 
 /// A root `sh` with a grandchild that says it runs on fd 3, blocks reading fd 4, and once that
-/// returns writes `survived` to fd 5.
+/// returns writes `survived` to fd 5. The root outlives a killed grandchild: it then reads fd 4 itself, so only the
+/// test's writer, or a kill of its own, ends it.
 pub(crate) const TREE_ARGV: [&str; 3] = [
     "/bin/sh",
     "-c",
-    "(printf r >&3; read x <&4; printf survived >&5) & wait",
+    "(printf r >&3; read x <&4; printf survived >&5) & wait; read x <&4",
 ];
 
 /// The pipes of a [`TREE_ARGV`] spawn: the child's ends for fds 3, 4 and 5, and the test's.

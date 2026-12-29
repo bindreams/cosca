@@ -1016,7 +1016,13 @@ fn a_child_given_up_says_why_it_was_not_killed() {
     let refused = NotKilled::by(refusal());
     let missed = NotKilled::in_words("missed 7c2e");
     let child = OwnedChild::new(Box::new(fake()), None);
-    let killed = child.begin_reap_after_tree_kill(None, "the child".to_owned(), Disposition::Leave, None);
+    let killed = child.begin_reap_after_tree_kill(
+        None,
+        "the child".to_owned(),
+        crate::signal::Sent::Delivered,
+        Disposition::Leave,
+        None,
+    );
     let gone = OwnedChild::new(Box::new(fake().signals([Ok(crate::signal::Sent::Gone)])), None);
     let kill = Kill {
         disposition: Disposition::Leave,

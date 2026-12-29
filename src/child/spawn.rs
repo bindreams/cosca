@@ -691,7 +691,7 @@ fn leave_child_without_id(pid: u32, error: Error, left: Unidentified, policy: Sp
     };
     #[cfg(test)]
     fault::capture(ProcessId::of(pid));
-    let swept = holders.as_ref().map(|holders| sweep_tree(holders, pid, policy, || ()));
+    let swept = holders.as_ref().map(|holders| sweep_tree(holders, pid, policy, |_| ()));
     let (fate, tree, left) = match swept {
         None => (
             ChildFate::Running { id: None },
@@ -739,16 +739,30 @@ fn leave_child_without_id(pid: u32, error: Error, left: Unidentified, policy: Sp
 /// macOS: what [`sweep_tree`] did.
 #[cfg(target_os = "macos")]
 struct TreeSweep<R> {
-    /// The kill's answer. In place of a walk's root whose kill failed it has an [`Error::Unassessable`], for
-    /// what the root may have forked since the walk listed its tree.
+    /// The kill's answer. In place of a root that the kill left it has an [`Error::Unassessable`], for what the root may
+    /// have forked since the kill listed its tree: the root's own failure is `between`'s.
     answer: Result<(), Error>,
     /// The wait's, for the members it killed.
     waited: Result<(), Error>,
-    /// Whether the child was among the members the kill reached. Meaningful only for an unreaped child and its
-    /// marker's holders: a reaped one's pid can name another holder, and a walk does not list its root.
+    /// Whether a holder with the child's pid was among those the kill reached, for a child whose identity is not known.
+    /// Meaningful only for an unreaped one: a reaped one's pid can name another holder. A tree that knows its root has
+    /// what became of it in the [`SweptChild`] that `between` is given.
     among: bool,
     /// What the caller's step between the two returned.
     between: R,
+}
+
+/// macOS: what a kill of its tree did to a child ([`sweep_tree`]), which its owner then ends.
+#[cfg(target_os = "macos")]
+enum SweptChild {
+    /// The kill reached it.
+    Reached,
+    /// The kill sent it nothing, or found it gone at its send: it had ended.
+    Ended,
+    /// Its one send was tried, and failed: the OS's own error.
+    Refused(Error),
+    /// It was sent nothing: the kill did not meet it, or, as it has logged, could not try its send.
+    NotTried,
 }
 
 /// macOS: kills `tree`, the marker's holders or the walk of the child `pid`, reaped or not
@@ -757,26 +771,45 @@ struct TreeSweep<R> {
 /// the members it killed to exit, with `policy`'s threshold for the wait's warn.
 ///
 /// A caller that ends the child itself does so in `between`: the wait makes a kqueue per member still there,
-/// and a reaped child needs none.
+/// and a reaped child needs none. `between` is given what the kill did to the child, which is the tree's root: one whose
+/// send was tried is sent no second one. A tree that does not know its root
+/// ([`marker_holders`](crate::containment::Prepared::marker_holders)) says [`NotTried`](SweptChild::NotTried).
 #[cfg(target_os = "macos")]
 fn sweep_tree<R>(
     tree: &crate::containment::Tree,
     pid: u32,
     policy: SpawnPolicy,
-    between: impl FnOnce() -> R,
+    between: impl FnOnce(SweptChild) -> R,
 ) -> TreeSweep<R> {
     use crate::containment::dispatch::TreeKillOutcome;
+    use crate::containment::RootReach;
 
     let (report, wait) = tree.kill_unsettled(None).split_unrooted();
     debug_assert!(
         !matches!(report.outcome, TreeKillOutcome::Skipped(_)),
         "a kill given no root skips none"
     );
-    // The caller's teardown of the child ends a walk's root, or reports why it could not.
-    let answer = report.outcome.into_result().or_else(|left| left.beside_the_roots_end());
-    // Before `between`, which may reap the child.
+    let (root_left, answer) = match report.outcome.into_result() {
+        Ok(()) => (None, Ok(())),
+        Err(left) => left.beside_the_roots_end(),
+    };
     let among = wait.members().iter().any(|id| id.pid() == pid);
-    let between = between();
+    let child = match (wait.root_reach(), root_left) {
+        (RootReach::Reached, None) => SweptChild::Reached,
+        (RootReach::Ended, None) => SweptChild::Ended,
+        (RootReach::SendFailed, Some(Error::MemberNotKilled { source, .. })) => SweptChild::Refused(
+            Arc::into_inner(source).expect("the kill's record is gone, so the root's failure has one owner"),
+        ),
+        (RootReach::NotReached, None) | (RootReach::Unknown, Some(_)) => SweptChild::NotTried,
+        (reach @ (RootReach::Reached | RootReach::Ended | RootReach::NotReached), Some(left)) => {
+            unreachable!("the kill left a root that is {reach:?}: {left:?}")
+        }
+        (RootReach::SendFailed, Some(left)) => unreachable!("a failed send that names no process: {left:?}"),
+        (reach @ (RootReach::SendFailed | RootReach::Unknown), None) => {
+            unreachable!("the kill told no failure of a root that is {reach:?}")
+        }
+    };
+    let between = between(child);
     TreeSweep {
         answer,
         waited: wait_for_killed_members(wait.without_root(), pid, policy),

@@ -643,7 +643,13 @@ fn a_wait_left_by_a_delivered_kill_warns_past_the_threshold_it_was_begun_with() 
 fn a_wait_settled_on_another_child_is_a_breach_even_for_children_without_a_pid() {
     let pidless = || OwnedChild::new(Box::new(FakeProcess::new([]).reaps([ReapAnswer::Exited(exit())])), None);
     let (began_on, other) = (pidless(), pidless());
-    let wait = began_on.begin_reap_after_tree_kill(None, "the child".to_owned(), Disposition::Leave, None);
+    let wait = began_on.begin_reap_after_tree_kill(
+        None,
+        "the child".to_owned(),
+        crate::signal::Sent::Delivered,
+        Disposition::Leave,
+        None,
+    );
 
     _ = wait.settle(&other);
 }

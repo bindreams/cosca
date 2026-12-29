@@ -184,20 +184,22 @@ impl Prepared {
 
     /// macOS: the tree a failed spawn kills of the child `pid`, whose unique id is `unique`, before it ends
     /// the child itself: the marker's holders if there is a marker, else a tree walk's root and its
-    /// descendants, by identity. `None` for any other child: a group has no exact kill, and a child that is no
-    /// root has no tree of its own. An elevation front is the caller's to leave out.
+    /// descendants, by identity. The child is the root of either, so the kill tells what it did to it
+    /// ([`RootReach`](crate::containment::RootReach)). `None` for any other child: a group has no exact kill, and a
+    /// child that is no root has no tree of its own. An elevation front is the caller's to leave out.
     #[cfg(target_os = "macos")]
     pub(crate) fn tree_to_kill(self, pid: u32, unique: u64) -> Option<Tree> {
+        use crate::containment::fdmarker::Marker;
         use crate::containment::treewalk::Walker;
 
-        match self.tree_name() {
-            TreeName::Marker => self.marker_holders(),
-            TreeName::Walk => {
-                let root = crate::identity::ProcessId::from_parts(pid, unique);
-                Some(Tree::contained(Mechanism::Walk(Walker::new(root, self.kernel))))
-            }
-            TreeName::Group | TreeName::NotItsOwn => None,
-        }
+        let root = crate::identity::ProcessId::from_parts(pid, unique);
+        let mechanism = match self.tree_name() {
+            // Its group is not named, as a group has no exact kill.
+            TreeName::Marker => Mechanism::Marker(Marker::new(self.marker?, root, None)),
+            TreeName::Walk => Mechanism::Walk(Walker::new(root, self.kernel)),
+            TreeName::Group | TreeName::NotItsOwn => return None,
+        };
+        Some(Tree::contained(mechanism))
     }
 
     /// macOS: how the attach names the child's tree.
@@ -536,7 +538,7 @@ impl RootEnded {
 /// settlement, from any state:
 ///
 /// - leaves members with identities (held ones still left, or new ones): holds them, and keeps an
-///   `Unvouched` tree's kind, unless this settlement saw the root running (the latest fact below); a
+///   `Unvouched` tree's kind, unless this settlement left the root (the latest fact below); a
 ///   `Killed` tree is `Never`, since it was seen running on;
 /// - is a walk (`Ran`) that leaves nothing, held members included: `Killed`;
 /// - is a walk that killed all it found but could not read the root's exit flag
@@ -551,7 +553,7 @@ impl RootEnded {
 ///
 /// The kind of an `Unvouched` state is the latest fact:
 ///
-/// - a walk that saw the root running names [`RootSeenRunning`](UnvouchedKind::RootSeenRunning),
+/// - a walk that left the root names [`RootSeenRunning`](UnvouchedKind::RootSeenRunning),
 ///   whether or not the root had ended, and whether or not it left members to hold;
 /// - held members that all dropped out of a `Never` tree name
 ///   [`HeldMembersGone`](UnvouchedKind::HeldMembersGone);
@@ -675,8 +677,8 @@ enum Vouching {
 
 impl Vouching {
     /// The vouching of a tree that holds members: a killed tree was seen to run on, so it is `Never`;
-    /// `Never` stays; an unvouched tree keeps its kind, unless the settlement saw the root running,
-    /// which is the latest fact.
+    /// `Never` stays; an unvouched tree keeps its kind, unless the settlement left the root, which is
+    /// the latest fact.
     fn under_held(self, root_seen_running: bool) -> Vouching {
         match self {
             Vouching::Killed => Vouching::Never,
@@ -1008,8 +1010,8 @@ pub(crate) struct Unkilled {
     /// Every member left but the root. For a walk, in the order it found them; for a mechanism that
     /// is not a walk, its one error.
     pub(crate) members: Vec<MemberLeft>,
-    /// The root, when a walk left it. Only a `TreeWalk` walk can: the root's own death then settles it.
-    /// Boxed so that a `Result` of an `Unkilled` stays small.
+    /// The root, when a `TreeWalk` walk left it, or any kill whose caller gave it no root to ask and so ends the root
+    /// itself. The root's own death then settles it. Boxed so that a `Result` of an `Unkilled` stays small.
     pub(crate) root: Option<Box<Error>>,
 }
 
@@ -1112,14 +1114,15 @@ impl Unkilled {
 
 #[cfg(target_os = "macos")]
 impl Unkilled {
-    /// What is left for a caller that ends the root right after the walk, and reports it if it cannot: the
-    /// members, and in place of a root the walk left, that the tree cannot be vouched for
-    /// ([`UnvouchedKind::RootSeenRunning`]).
-    pub(crate) fn beside_the_roots_end(self) -> Result<(), Error> {
-        let root = self
-            .root
-            .map(|_| Box::new(UnvouchedKind::RootSeenRunning.unvouched_error()));
-        Unkilled { root, ..self }.unsettled(false)
+    /// What is left for a caller that ends the root right after the kill: the root's own failure, for that end to
+    /// report or settle, and the rest. The rest is the members, and in place of a root the kill left, that the tree
+    /// cannot be vouched for ([`UnvouchedKind::RootSeenRunning`]).
+    pub(crate) fn beside_the_roots_end(mut self) -> (Option<Error>, Result<(), Error>) {
+        let left = self.root.take().map(|root| *root);
+        self.root = left
+            .is_some()
+            .then(|| Box::new(UnvouchedKind::RootSeenRunning.unvouched_error()));
+        (left, self.unsettled(false))
     }
 }
 
@@ -1158,8 +1161,8 @@ pub(crate) enum SettleOutcome {
     Skipped { over_killed: bool },
     /// The state left is [`Unvouched`](Vouching::Unvouched), whatever the call did: a skipped kill
     /// over a tree a skip moved there from held members (refused ones, or ones a `SIGTERM` walk
-    /// reached) that are gone, or a walk that left only the root, whose own end then made the answer
-    /// `Ok`. `kind` says what was found.
+    /// reached) that are gone, or a kill that left only the root, where its report says that the root
+    /// ended ([`root_ended`](KillReport::root_ended)). `kind` says what was found.
     Unvouched { kind: UnvouchedKind },
 }
 
@@ -1171,8 +1174,8 @@ pub(crate) enum UnvouchedKind {
     /// `SIGTERM` walk reached that no sweep of the call that walked has vouched for. What they forked
     /// was never looked for.
     HeldMembersGone,
-    /// A walk saw the root running and left it. If the root's own kill then ended it, the call was
-    /// `Ok`. What the root forked meanwhile was never looked for.
+    /// A walk, or a failed macOS spawn's sweep of its marker's holders, left the root: it refused its kill, or could not
+    /// be opened, signalled or asked again. What the root forked meanwhile was never looked for.
     RootSeenRunning,
     /// A kill, this settlement's own or an earlier one, left something running that it could not name
     /// (members the handle holds no identity for, or members since gone), and the settlement
@@ -1197,7 +1200,7 @@ impl UnvouchedKind {
                  checked what they forked"
             }
             UnvouchedKind::RootSeenRunning => {
-                "the walk found the root running, and what the root forked meanwhile was never looked for"
+                "the kill did not reach the root, and what the root forked meanwhile was never looked for"
             }
             UnvouchedKind::Earlier => {
                 "a kill left something running that it could not name, and no later walk has checked what it forked"
@@ -1248,7 +1251,7 @@ impl UnvouchedKind {
                  from its exited root, so what they forked is unknown"
             }
             UnvouchedKind::RootSeenRunning => {
-                "the root an earlier walk found running is gone; the tree could not be walked from it, so what it \
+                "the root an earlier walk did not reach is gone; the tree could not be walked from it, so what it \
                  forked is unknown"
             }
             UnvouchedKind::Earlier => {

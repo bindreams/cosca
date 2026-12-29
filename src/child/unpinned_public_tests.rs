@@ -634,7 +634,8 @@ fn terminate_tree_decides_on_one_look_at_the_root() {
 }
 
 /// `kill_tree`'s twin of [`terminate_tree_decides_on_one_look_at_the_root`]: one look decides the
-/// sweep. The recorder sends nothing and reaches no root, so nothing waits for the root.
+/// sweep. The hook right after it counts the looks left, and takes back the one left over: each send checks the root
+/// again.
 ///
 /// Mutant: as there.
 #[skuld::test]
@@ -645,11 +646,19 @@ fn kill_tree_decides_on_one_look_at_the_root() {
     let fake = child
         .proc
         .script_over(|f| f.peeks([Ok(PeekOutcome::Running), Ok(PeekOutcome::Foreign(Foreign::Orphaned))]));
+    let left = std::rc::Rc::new(std::cell::Cell::new(None));
+    let _hook = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::AfterRootLook, {
+        let left = std::rc::Rc::clone(&left);
+        let fake = fake.clone();
+        move || {
+            left.set(Some(fake.peeks_left()));
+            drop(fake.peeks([]));
+        }
+    });
 
     child.kill_tree().expect("a running root's group is killed");
 
-    assert_eq!(fake.peeks_left(), 1, "the decision looked at the root twice");
-    drop(fake.peeks([]));
+    assert_eq!(left.get(), Some(1), "the decision looked at the root twice");
     assert_eq!(groups.killed(), vec![pid as i32]);
     drop(writer);
 }
