@@ -731,7 +731,7 @@ impl Child {
     }
 
     /// Records what a drain of the tree showed of the root: a root that was in the tree that drained has exited too, so
-    /// its exit is certain ([`RootExit`](crate::containment::RootExit)). The drain edge reads whether it was
+    /// its exit is certain ([`ExitFacts`](crate::os_process::ExitFacts)). The drain edge reads whether it was
     /// ([`DrainEdge::showed_root`](crate::containment::drain_edge::DrainEdge::showed_root)), which holds while no other
     /// process moves the root across the leaf around that read (a stated limit: see [`wait_tree`](Child::wait_tree)). A
     /// root not shown is outside the tree now, but an earlier kill may have reached it, so one left to place stays
@@ -764,7 +764,7 @@ impl Child {
 
     /// The sweep behind both: the rule, then the tree's one kill ([`Tree::kill`](crate::containment::Tree::kill)),
     /// which ends the root with the rest. The root is waited for through this handle when its exit is
-    /// certain ([`RootExit`](crate::containment::RootExit)), unless the root was seen exited
+    /// certain ([`ExitFacts`](crate::os_process::ExitFacts)), unless the root was seen exited
     /// before the kill, or launchd adopted it during the sweep: that zombie is not this process's to wait on.
     #[cfg_attr(not(unix), allow(unused_variables, reason = "only a Unix skip words its call"))]
     fn sweep(

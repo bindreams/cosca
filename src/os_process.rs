@@ -17,6 +17,7 @@ pub(crate) mod drive;
 pub(crate) mod fake;
 #[cfg(unix)]
 pub(crate) mod fork;
+mod handle;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 #[cfg(target_os = "macos")]
@@ -26,6 +27,8 @@ pub(crate) mod poll;
 #[cfg(windows)]
 pub(crate) mod windows;
 
+pub(crate) use handle::{ExitFacts, ProcessHandle};
+
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
 #[cfg(windows)]
@@ -34,7 +37,8 @@ use std::os::windows::io::BorrowedHandle;
 /// One process, as the OS names it. `Send` so a driver may move it to a blocking thread, and
 /// `Sync` so one open serves a signal and a wait from different threads.
 pub(crate) trait OsProcess: Send + Sync + fmt::Debug {
-    /// Send `sig`. [`Sent::Gone`] when the process is no longer the one opened.
+    /// Send `sig`. [`Sent::Gone`] when the process is no longer the one opened. A [`ProcessHandle`] that has seen
+    /// the exit sends nothing and answers [`Sent::Exited`], reaped since or not.
     fn signal(&self, sig: Sig) -> Result<Sent, Error>;
 
     /// Look at the process once, without blocking. To wait for the exit, use

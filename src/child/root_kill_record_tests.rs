@@ -1,5 +1,5 @@
 //! The handle's one send of the root's `SIGKILL` records that the root's exit is certain
-//! ([`RootExit`](crate::containment::RootExit)), so every caller that kills the root through it is covered:
+//! ([`ExitFacts`](crate::os_process::ExitFacts)), so every caller that kills the root through it is covered:
 //! a root-only `kill`, a graceful shutdown's escalation, a kill sent through the handle by any other route.
 //! So does a tree's kill that reached the root, for a holders-only shutdown's last kill too.
 //! Each row drives a `Child` over a root of stated answers.

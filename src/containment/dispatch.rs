@@ -2,9 +2,10 @@
 
 use crate::containment::kill_remainder::KillRemainder;
 use crate::containment::mechanism::{Contains, Mechanism};
-use crate::containment::{ContainMode, ContainRequest, Nesting, RootExit, Skip, Tree};
+use crate::containment::{ContainMode, ContainRequest, Nesting, Skip, Tree};
 use crate::error::{Error, Failures};
 use crate::identity::RawPid;
+use crate::os_process::ExitFacts;
 #[cfg(unix)]
 use crate::signal::RootState;
 use std::sync::Arc;
@@ -1087,7 +1088,7 @@ impl From<Error> for Unkilled {
 pub(crate) enum TreeStatus {
     /// Not killed by this handle, or killed and seen running on. A tree that drained with no kill is
     /// here too: a drain kills nothing, and what it showed of the root is in the root's record
-    /// ([`RootExit`]).
+    /// ([`ExitFacts`]).
     NotKilled,
     /// Killed by this handle: a later kill sends nothing.
     Killed,
@@ -1448,7 +1449,7 @@ impl<A> Settled<A> {
 
 /// A `kill_tree` sweep's answer, with the wait for what it killed: a caller that returns once the
 /// members have exited [`wait`](Self::wait)s, and one that sends alone takes the [`answer`](Self::answer).
-/// Whether the kill made the root's exit certain is in the root's record ([`RootExit`]), not the sweep's.
+/// Whether the kill made the root's exit certain is in the root's record ([`ExitFacts`]), not the sweep's.
 pub(crate) struct Swept<'a> {
     /// The call the sweep is a step of, which a warn about its wait names.
     op: &'static str,
@@ -1556,7 +1557,7 @@ impl TreeKilled {
         &self,
         mechanism: Option<&Mechanism>,
         report: impl Into<KillReport>,
-        exit: Option<&RootExit>,
+        exit: Option<&ExitFacts>,
     ) -> Settled {
         self.settle_with_root(mechanism, report.into(), None, exit)
     }
@@ -1577,7 +1578,7 @@ impl TreeKilled {
         mechanism: Option<&Mechanism>,
         report: KillReport,
         root_left: Option<Error>,
-        exit: Option<&RootExit>,
+        exit: Option<&ExitFacts>,
     ) -> Settled {
         let KillReport {
             outcome,
@@ -1611,7 +1612,7 @@ impl TreeKilled {
         });
         // The walk found the root gone, this kill's answer says it ended, or an earlier kill's record does. Read
         // before the held members are killed: a root that ends only later may have outlived them.
-        let root_known_ended = gone_root || root_ended || exit.is_some_and(RootExit::is_certain);
+        let root_known_ended = gone_root || root_ended || exit.is_some_and(ExitFacts::is_certain);
         let ran = matches!(
             outcome,
             TreeKillOutcome::Ran(_) | TreeKillOutcome::Answered(_) | TreeKillOutcome::ExitUnread(_)
@@ -1734,7 +1735,7 @@ impl TreeKilled {
         report: impl Into<KillReport>,
         keeping: Keeping,
         root_left: Option<Error>,
-        exit: Option<&RootExit>,
+        exit: Option<&ExitFacts>,
     ) -> Settled<Result<(), Error>> {
         match (report.into(), keeping) {
             (

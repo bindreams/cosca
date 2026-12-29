@@ -16,8 +16,9 @@ use crate::containment::mechanism::{Contains, KillLeftOutcome};
 use crate::containment::tree_kill::refused_unobserved;
 use crate::containment::tree_kill::{Listed, Placing, Unnamed};
 use crate::containment::treewalk::{Left, Sighting};
-use crate::containment::{Containment, MemberName, Root, RootExit, TerminateOutcome, TreeKill, TreeStop};
+use crate::containment::{Containment, MemberName, Root, TerminateOutcome, TreeKill, TreeStop};
 use crate::identity::{spawn_kernel, HostKernel, ProcessId, SpawnKernel};
+use crate::os_process::ExitFacts;
 #[cfg(windows)]
 use crate::test_child::over_fake::live_member;
 
@@ -69,7 +70,7 @@ pub(crate) struct FakeContains {
     sends: Sends,
     /// The root's record its [`kill_left`](Contains::kill_left) writes
     /// ([`ending_the_root_at_kill_left`](FakeContains::ending_the_root_at_kill_left)).
-    root_ends_at_kill_left: Option<Arc<RootExit>>,
+    root_ends_at_kill_left: Option<Arc<ExitFacts>>,
     /// The kernel its kill's wait re-opens the members through. The members it states are host
     /// processes that a test ends.
     kernel: SpawnKernel,
@@ -363,7 +364,7 @@ impl FakeContains {
     }
 
     /// A mechanism whose root's exit is recorded in `record` as certain while a settlement kills the held members.
-    pub(crate) fn ending_the_root_at_kill_left(mut self, record: Arc<RootExit>) -> FakeContains {
+    pub(crate) fn ending_the_root_at_kill_left(mut self, record: Arc<ExitFacts>) -> FakeContains {
         self.root_ends_at_kill_left = Some(record);
         self
     }

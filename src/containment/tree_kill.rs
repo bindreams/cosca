@@ -16,10 +16,9 @@ use crate::child::owned::RootHandle;
 use crate::containment::dispatch::{KillReport, TreeKillOutcome, UnidentifiedKill};
 use crate::containment::drain_edge::{DrainEdge, EdgeVerdict};
 use crate::containment::kill_remainder::KillRemainder;
-use crate::containment::RootExit;
 use crate::error::Error;
 use crate::identity::{Kernel, ProcessId};
-use crate::os_process::{OpenFailure, OsProcess};
+use crate::os_process::{ExitFacts, OpenFailure, OsProcess};
 use crate::stop::{ClockKind, Deadline};
 
 /// What a tree kill did ([`Contains::kill`](crate::containment::Contains::kill)) and what
@@ -415,7 +414,7 @@ impl<'a> TreeKill<'a> {
     /// Records in `remainder` what the kill left, for a later call that waits. The kill's own wait takes out what it
     /// settles. Records in `exit`, the root's record, that the root's exit is certain if the kill reached the root or
     /// found it ended.
-    pub(crate) fn recorded_in(mut self, remainder: &'a KillRemainder, exit: Option<&RootExit>) -> TreeKill<'a> {
+    pub(crate) fn recorded_in(mut self, remainder: &'a KillRemainder, exit: Option<&ExitFacts>) -> TreeKill<'a> {
         if let Some(exit) = exit.filter(|_| self.wait.root_reach().landed()) {
             exit.record_certain();
         }
@@ -601,8 +600,7 @@ impl<'a> KillWait<'a> {
     }
 
     /// Whether the mechanism's kill reached the root, as the mechanism reported it
-    /// ([`TreeKill::root_reach`]). Read by the code that records it ([`TreeKill::recorded_in`]),
-    /// and by a foreign `Process`'s walk, which has no record of its own.
+    /// ([`TreeKill::root_reach`]).
     pub(crate) fn root_reach(&self) -> RootReach {
         match self.root {
             RootEnd::NotWaited(reach) => reach,
