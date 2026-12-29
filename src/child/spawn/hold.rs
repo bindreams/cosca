@@ -172,14 +172,11 @@ impl Hold {
     /// or has ended.
     pub(crate) fn release(self) -> io::Result<ExecWait> {
         let Hold { gate, status, pid } = self;
-        loop {
-            match rustix::net::send(&gate, &[RELEASE], SEND_FLAGS) {
-                Ok(1) | Err(Errno::PIPE | Errno::CONNRESET | Errno::CONNREFUSED) => break,
-                // A one-byte message is whole or not sent.
-                Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
-                Err(Errno::INTR) => {}
-                Err(e) => return Err(e.into()),
-            }
+        match rustix::io::retry_on_intr(|| rustix::net::send(&gate, &[RELEASE], SEND_FLAGS)) {
+            Ok(1) | Err(Errno::PIPE | Errno::CONNRESET | Errno::CONNREFUSED) => {}
+            // A one-byte message is whole or not sent.
+            Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
+            Err(e) => return Err(e.into()),
         }
         drop(gate);
         Ok(ExecWait::new(status, pid))

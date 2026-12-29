@@ -79,14 +79,13 @@ pub(crate) unsafe fn send_part(gate: RawFd, data: &[u8], channel: Option<RawFd>)
             return Err(libc::EINVAL);
         }
     }
-    loop {
-        match sendmsg(gate, &[io::IoSlice::new(data)], &mut control, platform::SEND_FLAGS) {
-            Ok(sent) if sent == data.len() => return Ok(()),
-            // The gate holds a few bytes at most, so a part is whole or not sent.
-            Ok(_) => return Err(libc::EIO),
-            Err(Errno::INTR) => {}
-            Err(e) => return Err(e.raw_os_error()),
-        }
+    let sent =
+        rustix::io::retry_on_intr(|| sendmsg(gate, &[io::IoSlice::new(data)], &mut control, platform::SEND_FLAGS));
+    match sent {
+        Ok(sent) if sent == data.len() => Ok(()),
+        // The gate holds a few bytes at most, so a part is whole or not sent.
+        Ok(_) => Err(libc::EIO),
+        Err(e) => Err(e.raw_os_error()),
     }
 }
 

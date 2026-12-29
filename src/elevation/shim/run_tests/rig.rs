@@ -364,7 +364,7 @@ impl LogTail {
             if !crate::wait::any_ready_now(&mut fds).expect("poll the log") {
                 return;
             }
-            match rustix::io::read(&self.fifo, &mut buf) {
+            match rustix::io::retry_on_intr(|| rustix::io::read(&self.fifo, &mut buf)) {
                 Ok(0) => {
                     self.eof = true;
                     return;
@@ -377,7 +377,7 @@ impl LogTail {
                             .push(String::from_utf8_lossy(&line[..line.len() - 1]).into_owned());
                     }
                 }
-                Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => {}
+                Err(rustix::io::Errno::AGAIN) => {}
                 Err(e) => panic!("read of the log: {e}"),
             }
         }
