@@ -8,7 +8,7 @@
 //!    exec before it: until the id has come, the parent tells the child from a
 //!    stranger with its pid by the id of the process that forked it, which an exec takes again;
 //! 2. the `dup2`s of stdio (0 to 2);
-//! 3. enter the child's directory (`child::spawn::enter_in_child`);
+//! 3. enter the child's directory (`child::spawn::unix::enter_in_child`);
 //! 4. the new process group (`setpgid`), then `SIGPIPE` back to its default, in std's order;
 //! 5. `setsid` (session containment);
 //! 6. cgroup self-placement (Linux), whose `cgroup.procs` descriptor a later `dup2` could replace: the
