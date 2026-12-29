@@ -4583,11 +4583,8 @@ fn a_write_that_wrote_nothing_is_reported_as_failed() {
 /// A child whose placement report cannot be written ends before its program, whatever the slot: a
 /// missing report is the parent's proof that the program never ran, so a report lost alone must not be
 /// followed by an `exec`. The report fails here (the channel's write end is closed) while the ready record
-/// the core writes next would succeed (a spare pipe is put on the channel's number once the step returns
+/// the core writes next would succeed (a spare socket is put on the channel's number once the step returns
 /// `Ok`), so the child's end is the step's alone.
-///
-/// The channel's write end is the second lowest free number, as `pipe2` makes it: probed in the parent and
-/// checked in the child.
 ///
 /// Mutant: `placement_step` ignores a failed report (the program runs).
 #[cfg(target_os = "linux")]
@@ -4598,7 +4595,7 @@ fn a_placement_whose_report_cannot_be_written_ends_the_child() {
     use std::os::fd::AsRawFd;
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let spare = std::io::pipe().expect("spare pipe");
+    let spare = std::os::unix::net::UnixStream::pair().expect("a spare socket pair");
     let spare_write = spare.1.as_raw_fd();
     let procs = std::fs::OpenOptions::new()
         .write(true)
@@ -4613,15 +4610,6 @@ fn a_placement_whose_report_cannot_be_written_ends_the_child() {
     let ran = crate::test_support::program(&cmd, &crate::Env::new());
     for refusing in [false, true] {
         let _lock = crate::child::spawn::spawn_lock();
-        // The two lowest free numbers, which the core's `pipe2` takes next: the write end gets the second.
-        // SAFETY: `fcntl` of a descriptor number the process owns; the two probes are closed right away.
-        let channel_fd = unsafe {
-            let first = libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 3);
-            let second = libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 3);
-            libc::close(first);
-            libc::close(second);
-            second
-        };
         // SAFETY: this thread holds `spawn_lock`; the step makes raw system calls only.
         let mut spawned = unsafe {
             spawn(
@@ -4635,18 +4623,12 @@ fn a_placement_whose_report_cannot_be_written_ends_the_child() {
                 &[],
                 None,
                 &mut |reporter| {
-                    // A guess that is not the channel's write end ends the child with 99, not the step's code.
-                    if libc::fcntl(channel_fd, libc::F_GETPIPE_SZ) < 0
-                        || libc::fcntl(channel_fd, libc::F_GETFL) & libc::O_ACCMODE != libc::O_WRONLY
-                    {
-                        libc::_exit(99);
-                    }
                     // The report's write fails: the channel's write end is closed.
-                    libc::close(channel_fd);
+                    libc::close(reporter.fd());
                     let placed = crate::containment::cgroup::placement_step(procs_fd, refusing, reporter);
                     // A step that went on gets a channel to write its ready record to, and the program runs.
                     if placed.is_ok() {
-                        libc::dup2(spare_write, channel_fd);
+                        libc::dup2(spare_write, reporter.fd());
                     }
                     placed.map_err(|_| crate::child::spawn::fork_exec::StepFailure { kind: 1, value: 0 })
                 },

@@ -228,10 +228,13 @@ pub(super) fn fork_error(errno: i32) -> SpawnError {
     SpawnError::Fork(errno)
 }
 
-/// Makes the channel's write end raise no `SIGPIPE`.
-pub(super) fn prepare_write_end(write: &OwnedFd) -> io::Result<()> {
+/// The status channel's read and write ends: a close-on-exec pipe whose write end raises no `SIGPIPE`. The caller
+/// holds `spawn_lock`, as for [`pipe::pair`](crate::pipe::pair).
+pub(super) fn channel_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+    let (read, write) = crate::pipe::pair()?;
     // SAFETY: `write` is open for the call.
-    unsafe { set_no_sigpipe(write.as_raw_fd()) }.map_err(io::Error::from_raw_os_error)
+    unsafe { set_no_sigpipe(write.as_raw_fd()) }.map_err(io::Error::from_raw_os_error)?;
+    Ok((read.into(), write.into()))
 }
 
 /// # Safety
@@ -260,13 +263,13 @@ unsafe fn set_cloexec(fd: RawFd) -> Result<(), i32> {
     }
 }
 
-/// A new pipe, `[read, write]`, both close-on-exec, whose write end raises no `SIGPIPE`. `Err` is the errno
-/// of the call that failed, with nothing left open.
+/// The moved channel's ends, `[read, write]`: a close-on-exec pipe whose write end raises no `SIGPIPE`. `Err` is the
+/// errno of the call that failed, with nothing left open.
 ///
 /// # Safety
 ///
 /// Called only in the child of the fork.
-pub(super) unsafe fn moved_pipe() -> Result<[RawFd; 2], i32> {
+pub(super) unsafe fn moved_pair() -> Result<[RawFd; 2], i32> {
     let mut ends = [0 as RawFd; 2];
     // SAFETY: a valid pointer to two descriptors; the calls after it are on the descriptors it made.
     unsafe {

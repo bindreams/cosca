@@ -1,10 +1,10 @@
 //! Linux's half of the spawn core: the calls of the child and of the clone that differ from macOS's.
 
 use std::io;
-use std::os::fd::{OwnedFd, RawFd};
+use std::os::fd::{BorrowedFd, IntoRawFd as _, OwnedFd, RawFd};
 
 use rustix::io::Errno;
-use rustix::net::{AddressFamily, SocketFlags, SocketType};
+use rustix::net::{AddressFamily, SendFlags, SocketFlags, SocketType};
 
 use super::{nobody_reads, reset_handlers, Handlers, Record, SpawnError};
 use crate::os_process::linux::fork::CloneKind;
@@ -51,33 +51,25 @@ pub(super) fn fork_error(errno: i32) -> SpawnError {
     }
 }
 
-/// A close-on-exec stream socket pair: the gate. This process's end is first.
+/// A close-on-exec stream socket pair: the gate, the status channel and the moved channel. The end this process
+/// reads is first.
 ///
 /// A stream, because a non-blocking read of a `SOCK_SEQPACKET` socket can answer the end while a message is
-/// still queued.
+/// still queued. A child's send never blocks, which would hold a `CLONE_VFORK` parent: only the send buffer
+/// limits it, and the smallest one holds every record a child writes.
 pub(in crate::child::spawn) fn socket_pair() -> Result<(OwnedFd, OwnedFd), Errno> {
     rustix::net::socketpair(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None)
 }
 
-/// Nothing: [`write_record`] keeps `SIGPIPE` from the child.
-pub(super) fn prepare_write_end(_write: &OwnedFd) -> io::Result<()> {
-    Ok(())
+/// The status channel's read and write ends.
+pub(super) fn channel_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+    Ok(socket_pair()?)
 }
 
-/// A new pipe, `[read, write]`, both close-on-exec. `Err` is the errno.
-///
-/// # Safety
-///
-/// Called only in the child of the clone.
-pub(super) unsafe fn moved_pipe() -> Result<[RawFd; 2], i32> {
-    let mut ends = [0 as RawFd; 2];
-    // SAFETY: a valid pointer to two descriptors; the calling thread's errno.
-    unsafe {
-        if libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) == -1 {
-            return Err(errno());
-        }
-    }
-    Ok(ends)
+/// The moved channel's ends, `[read, write]`, for the child of the clone to make. `Err` is the errno.
+pub(super) fn moved_pair() -> Result<[RawFd; 2], i32> {
+    let (read, write) = socket_pair().map_err(|e| e.raw_os_error())?;
+    Ok([read.into_raw_fd(), write.into_raw_fd()])
 }
 
 /// Puts `write` on the number `fd`, close-on-exec. `Err` is the errno.
@@ -164,53 +156,22 @@ pub(super) fn set_thread_mask(how: libc::c_int, set: KernelSigSet) -> Result<Ker
 /// Eight bytes on every architecture the raw clone supports.
 type KernelSigSet = u64;
 const KERNEL_SIGSET_BYTES: usize = std::mem::size_of::<KernelSigSet>();
-const SIGPIPE_SET: KernelSigSet = 1 << (libc::SIGPIPE - 1);
 
-/// One `write` of `record`, retried on `EINTR`, that never kills the child with `SIGPIPE` and leaves
-/// the child's signal state as it found it: `SIGPIPE` is blocked for the write, and the one a broken
-/// pipe raised is taken off the queue before the mask is put back. The disposition is never touched:
-/// the program inherits it. A `SIGPIPE` that was already pending is the program's and stays. A record nobody
-/// reads is `Ok`. `Err` is the errno, or `EIO` for a write that took less than the whole record (a pipe's four-byte write is
-/// whole or fails).
+/// One `send` of `record`, retried on `EINTR`, which raises no `SIGPIPE`. A record nobody reads is `Ok`. `Err` is the
+/// errno, or `EIO` for a send that took less than the whole record (the kernel queues four bytes whole or fails).
 ///
 /// # Safety
 ///
 /// Called only in the child of the clone, with a valid `fd`.
 pub(super) unsafe fn write_record(fd: RawFd, record: Record) -> Result<(), i32> {
+    // SAFETY: open for the call, by the caller's contract.
+    let channel = unsafe { BorrowedFd::borrow_raw(fd) };
     let bytes = record.encode();
-    // SAFETY: the calling thread's errno.
-    let errno = || unsafe { *libc::__errno_location() };
-    // SAFETY: raw system calls on valid pointers to sets of the kernel's size, and `write` of `bytes`
-    // for its length. The mask is the child's own: it has no `CLONE_THREAD`.
-    unsafe {
-        let mask = set_thread_mask(libc::SIG_BLOCK, SIGPIPE_SET)?;
-        let mut pending: KernelSigSet = 0;
-        libc::syscall(libc::SYS_rt_sigpending, &mut pending, KERNEL_SIGSET_BYTES);
-        let written = loop {
-            let n = libc::write(fd, bytes.as_ptr().cast(), bytes.len());
-            match n {
-                4 => break Ok(()),
-                -1 if errno() == libc::EINTR => {}
-                -1 => break Err(errno()),
-                _ => break Err(libc::EIO),
-            }
-        };
-        if written == Err(libc::EPIPE) && pending & SIGPIPE_SET == 0 {
-            // A dequeue, not a wait: the broken pipe queued its `SIGPIPE` before `write` returned.
-            let none = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-            libc::syscall(
-                libc::SYS_rt_sigtimedwait,
-                &SIGPIPE_SET,
-                std::ptr::null_mut::<libc::c_void>(),
-                &none,
-                KERNEL_SIGSET_BYTES,
-            );
-        }
-        _ = set_thread_mask(libc::SIG_SETMASK, mask);
-        match written {
-            Err(errno) if nobody_reads(errno) => Ok(()),
-            written => written,
-        }
+    match rustix::io::retry_on_intr(|| rustix::net::send(channel, &bytes, SendFlags::NOSIGNAL)) {
+        Ok(4) => Ok(()),
+        Ok(_) => Err(libc::EIO),
+        Err(e) if nobody_reads(e.raw_os_error()) => Ok(()),
+        Err(e) => Err(e.raw_os_error()),
     }
 }
 

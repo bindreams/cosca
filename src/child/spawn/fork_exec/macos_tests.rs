@@ -133,7 +133,7 @@ fn the_child_gets_exactly_the_env_block_built_in_the_parent() {
 /// A parent that dropped the read end does not cost the child its exec, in a host that leaves `SIGPIPE` at
 /// its default.
 ///
-/// Mutant: `prepare_write_end` does nothing (the ready record's write kills the child with `SIGPIPE`).
+/// Mutant: `channel_pair` does not set `F_SETNOSIGPIPE` (the ready record's write kills the child with `SIGPIPE`).
 #[skuld::test]
 fn a_record_write_to_a_gone_reader_leaves_the_child_alive() {
     let (release_read, mut release_write) = std::io::pipe().unwrap();
@@ -226,7 +226,7 @@ fn write_decimal_line(to: RawFd, number: RawFd) -> Result<(), StepFailure> {
 /// [`a_record_write_to_a_gone_reader_leaves_the_child_alive`] for the moved pipe. The send keeps no copy of
 /// the new read end, so it is gone before the first record.
 ///
-/// Mutant: `moved_pipe` does not set `F_SETNOSIGPIPE`.
+/// Mutant: `moved_pair` does not set `F_SETNOSIGPIPE`.
 #[skuld::test]
 fn a_record_write_to_a_gone_moved_reader_leaves_the_child_alive() {
     let spawned = started(fork_libc, &tool("/usr/bin/true"), &|reporter| {

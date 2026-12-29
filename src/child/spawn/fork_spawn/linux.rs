@@ -69,7 +69,7 @@ pub(crate) const fn hold_kind(call: hold::Call) -> u8 {
         hold::Call::Ready(hold::platform::Call::Getdents64) => 4,
         hold::Call::Ready(hold::platform::Call::Lseek) => 5,
         hold::Call::Ready(hold::platform::Call::Fcntl) => 6,
-        hold::Call::Ready(hold::platform::Call::Pipe2) => 7,
+        hold::Call::Ready(hold::platform::Call::Socketpair) => 7,
         hold::Call::Ready(hold::platform::Call::Sendmsg) => 8,
         hold::Call::Ready(hold::platform::Call::Dup3) => 9,
         hold::Call::Poll => 10,
@@ -266,7 +266,11 @@ pub(super) fn not_spawned(error: SpawnError) -> Error {
             )))),
         },
         SpawnError::Mask(errno) => mask_not_blocked(errno),
-        SpawnError::Fork(errno) | SpawnError::Channel(errno) => Error::Io(io::Error::from_raw_os_error(errno)),
+        SpawnError::Channel(errno) => Error::Io(io_context(
+            "making the child's status channel (a socketpair)",
+            io::Error::from_raw_os_error(errno),
+        )),
+        SpawnError::Fork(errno) => Error::Io(io::Error::from_raw_os_error(errno)),
     }
 }
 

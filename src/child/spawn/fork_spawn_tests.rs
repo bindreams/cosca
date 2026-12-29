@@ -517,17 +517,47 @@ fn an_unreadable_status_channel_is_a_started_spawn_with_a_warning() {
     drop(child);
 }
 
-/// A spawn that cannot make its status channel (no descriptor to spare) makes no clone and no child, and
-/// says the errno of the pipe: `NotStarted`.
+/// A clone that must not run.
 ///
-/// Mutants: the pipe's failure is mapped to a failure that may have started; the clone runs before the
+/// # Safety
+///
+/// None to keep: it panics.
+unsafe fn no_clone(_: CloneKind) -> Result<Fork, i32> {
+    panic!("a clone ran although the status channel was not made")
+}
+
+/// The failure of a spawn whose status channel cannot be made says so, and is `errno`'s.
+fn assert_no_status_channel(failure: SpawnFailure, errno: i32) {
+    let error = failure.expect_not_started();
+    assert!(matches!(error, Error::Io(_)), "{error:?}");
+    let said = crate::error::Report(&error).to_string();
+    assert!(said.contains("status channel (a socketpair)"), "{said}");
+    assert_eq!(crate::error::first_os_code(&error), Some(errno), "{error:?}");
+}
+
+/// A spawn that is refused `socketpair` makes no clone and no child, and its error names the call.
+///
+/// Mutants: the error is the bare errno; a pipe is made instead.
+#[skuld::test]
+fn a_refused_socketpair_is_not_started_naming_it_and_no_child() {
+    // The filter is the thread's own: nothing else in this process is refused.
+    let spawning = std::thread::spawn(|| {
+        assert_eq!(refusing(libc::SYS_socketpair, &[]).install(), Ok(()), "the filter");
+        let refused = start_over(no_clone, &mut prepared(None, None)).err();
+        assert_no_status_channel(refused.expect("no channel, no spawn"), libc::EPERM);
+    });
+    if let Err(panic) = spawning.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// A spawn that cannot make its status channel (no descriptor to spare) makes no clone and no child, and
+/// says the errno: `NotStarted`.
+///
+/// Mutants: the channel's failure is mapped to a failure that may have started; the clone runs before the
 /// channel is made.
 #[skuld::test]
 fn a_status_channel_that_cannot_be_opened_is_not_started_with_emfile_and_no_child() {
-    unsafe fn no_clone(_: CloneKind) -> Result<Fork, i32> {
-        panic!("a clone ran although the status channel was not made")
-    }
-
     let Some(done) = own_process(
         test_path!(a_status_channel_that_cannot_be_opened_is_not_started_with_emfile_and_no_child),
         crate::test_spawn::spawn,
@@ -537,10 +567,7 @@ fn a_status_channel_that_cannot_be_opened_is_not_started_with_emfile_and_no_chil
     let restore = crate::test_child::exhaust_fds(&done);
     let failure = start_over(no_clone, &mut prepared(None, None));
     drop(restore);
-    match failure.err().expect("no descriptor, no spawn").expect_not_started() {
-        Error::Io(e) => assert_eq!(e.raw_os_error(), Some(libc::EMFILE), "{e:?}"),
-        other => panic!("expected Io(EMFILE), got {other:?}"),
-    }
+    assert_no_status_channel(failure.err().expect("no descriptor, no spawn"), libc::EMFILE);
 }
 
 thread_local! {
@@ -565,20 +592,18 @@ unsafe fn clone_then_refuse_new_descriptors(kind: CloneKind) -> Result<Fork, i32
         CLONED.set(Some(child.pid.unsigned_abs()));
         let stderr = rustix::stdio::stderr();
         let lowered = CHANNEL.get().map_or(3, |(read, write)| {
-            let [read_end, write_end] = [read, write].map(|fd| {
+            let blocks = [read, write].map(|fd| {
                 // SAFETY: the spawn holds both ends of its channel across the clone.
                 let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+                assert_eq!(
+                    rustix::net::sockopt::socket_type(fd),
+                    Ok(rustix::net::SocketType::STREAM),
+                    "both numbers are the channel's"
+                );
                 let flags = rustix::fs::fcntl_getfl(fd).expect("the channel is open");
-                (
-                    rustix::fs::fstat(fd).expect("the channel is open").st_ino,
-                    flags & rustix::fs::OFlags::ACCMODE,
-                )
+                !flags.contains(rustix::fs::OFlags::NONBLOCK)
             });
-            assert_eq!(read_end.0, write_end.0, "both numbers are of one pipe");
-            assert_eq!(
-                (read_end.1, write_end.1),
-                (rustix::fs::OFlags::RDONLY, rustix::fs::OFlags::WRONLY)
-            );
+            assert_eq!(blocks, [false, true], "the read end does not block, the write end does");
             assert!(read < write, "the channel's read end is under the limit");
             // The pidfd took slot 0. This takes slot 1, as the application may; `RestoreStdio` replaces it.
             let slot = rustix::io::fcntl_dupfd_cloexec(stderr, 0).expect("fill the other stdio slot");
@@ -1545,24 +1570,32 @@ fn a_held_childs_refused_openat2_is_unsupported_and_not_started() {
     assert_eq!(crate::error::first_os_code(&cause), Some(libc::EPERM), "{cause:?}");
 }
 
-/// A held child whose `sendmsg` of its channel is refused fails the spawn with `Io` naming the call, not
-/// started.
+/// A held child whose `socketpair` or `sendmsg`, which move its channel, is refused fails the spawn with `Io`
+/// naming the call, not started.
 ///
 /// Mutant: the hold's failures are written as any step's, so the spawn cannot name the call.
 #[skuld::test]
-fn a_held_childs_refused_sendmsg_is_io_naming_it_and_not_started() {
+fn a_held_childs_refused_move_is_io_naming_the_call_and_not_started() {
     // Its own process: the filter stays on the spawning thread.
     let Some(_done) = own_process(
-        test_path!(a_held_childs_refused_sendmsg_is_io_naming_it_and_not_started),
+        test_path!(a_held_childs_refused_move_is_io_naming_the_call_and_not_started),
         crate::test_spawn::spawn,
     ) else {
         return;
     };
-    let cause = held_with_refused(libc::SYS_sendmsg);
-    assert!(matches!(cause, Error::Io(_)), "{cause:?}");
-    let said = crate::error::Report(&cause).to_string();
-    assert!(said.contains("the held child's sendmsg"), "{said}");
-    assert_eq!(crate::error::first_os_code(&cause), Some(libc::EPERM), "{cause:?}");
+    // Each on a thread of its own, which the filter stays on.
+    for (call, name) in [(libc::SYS_socketpair, "socketpair"), (libc::SYS_sendmsg, "sendmsg")] {
+        let spawning = std::thread::spawn(move || {
+            let cause = held_with_refused(call);
+            assert!(matches!(cause, Error::Io(_)), "{cause:?}");
+            let said = crate::error::Report(&cause).to_string();
+            assert!(said.contains(&format!("the held child's {name}")), "{said}");
+            assert_eq!(crate::error::first_os_code(&cause), Some(libc::EPERM), "{cause:?}");
+        });
+        if let Err(panic) = spawning.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
 }
 
 /// A held spawn whose pidfd cannot be moved out of a stdio slot fails not started, naming the move: the

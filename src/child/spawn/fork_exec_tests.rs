@@ -1,10 +1,13 @@
 use std::ffi::{CStr, CString};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 
+use super::signal_tests::platform::{raise, refusing};
 use super::test_support::{held_until_released, nonblocking_pipe, reset, start_with, ReporterSteps, STEP_EXIT};
 use super::{
-    channel, nobody_reads, Failure, Progress, Record, RefusalKind, Reporter, SpawnError, Spawned, Status, StepFailure,
+    channel, nobody_reads, socket_pair, Failure, Progress, Record, RefusalKind, Reporter, SpawnError, Spawned, Status,
+    StepFailure,
 };
+use crate::child::spawn::moved_channel::{gate_pair, send_part, GateReader, Received};
 use crate::child::spawn::program::Program;
 use crate::os_process::linux::fork::{fails_with, fork_with_pidfd, CloneKind, ForkFn};
 pub(crate) use crate::test_child::signal_state::signal_mask;
@@ -47,7 +50,7 @@ fn write_record(writer: &OwnedFd, record: Record) {
     assert_eq!(written, 4);
 }
 
-/// The status read end must not block, so that a read of a pipe with nothing in it answers at once. A
+/// The status read end must not block, so that a read of a channel with nothing in it answers at once. A
 /// blocking one would wait for a record, or for the end, which another thread's fork-without-exec can
 /// keep from coming; this fails first, before any read can hang.
 fn assert_nonblocking(status: &Status) {
@@ -72,7 +75,7 @@ fn only_the_errnos_of_a_closed_end_say_that_nobody_reads() {
 }
 
 /// The records come out in the order they went in, a failure ends the reading and stays the answer,
-/// and the pipe's end says whether a ready record came first.
+/// and the channel's end says whether a ready record came first.
 ///
 /// Mutants: a record is decoded as another; a failure is forgotten by the next read; the end ignores
 /// the ready record; the read end blocks.
@@ -104,7 +107,7 @@ fn the_status_reads_records_in_order_and_a_failure_sticks() {
             kind: 3,
             value: libc::EACCES as u16
         })),
-        "both records are in the pipe: the failure is the answer"
+        "both records are in the channel: the failure is the answer"
     );
 
     let (mut status, writer) = channel(CloneKind::Plain, &[]).expect("a channel");
@@ -114,6 +117,39 @@ fn the_status_reads_records_in_order_and_a_failure_sticks() {
     write_record(&writer, Record::Ready);
     drop(writer);
     assert_eq!(status.progress().unwrap(), Progress::Ended { ready: true });
+}
+
+/// Two records and then the close read as two whole records and then the end, also from a read end that was passed
+/// over the gate with the first record in it.
+///
+/// Mutants: the channel is a datagram socket, whose closed end is not the end; a read takes more than one record.
+#[skuld::test]
+fn records_and_the_close_read_whole_and_in_order_also_from_a_passed_end() {
+    let assert_read = |status: &mut Status, how: &str| {
+        assert_eq!(status.progress().unwrap(), Progress::Ended { ready: true }, "{how}");
+        assert_eq!(status.reported(), Some(9), "{how}");
+    };
+    let (mut status, writer) = channel(CloneKind::Plain, &[]).expect("a channel");
+    write_record(&writer, Record::Reported(9));
+    write_record(&writer, Record::Ready);
+    drop(writer);
+    assert_read(&mut status, "a channel of this process");
+
+    let (mut status, _old_writer) = channel(CloneKind::Plain, &[]).expect("a channel");
+    let (read, writer) = socket_pair().expect("a moved channel");
+    let (gate, peer) = gate_pair().expect("a gate");
+    write_record(&writer, Record::Reported(9));
+    // SAFETY: both descriptors are open for the call.
+    let sent = unsafe { send_part(peer.as_raw_fd(), &[0], Some(read.as_raw_fd())) };
+    assert_eq!(sent, Ok(()), "pass the read end");
+    drop(read);
+    write_record(&writer, Record::Ready);
+    drop(writer);
+    match GateReader::new(gate.as_fd(), 1).read() {
+        Ok(Received::Channel(read)) => status.move_to(read).expect("the move"),
+        other => panic!("the read end was sent: {other:?}"),
+    }
+    assert_read(&mut status, "a passed end");
 }
 
 /// `garbage` written to a channel is a bug in debug builds and an error without them, and the channel
@@ -136,7 +172,7 @@ fn assert_garbage_ends_the_channel(garbage: &[u8]) {
     assert!(status.progress().is_err());
 }
 
-/// The child writes each record in one write of four bytes, which a pipe keeps whole, so a short read
+/// The child sends each record as four bytes, which the socket queues whole, so a short read
 /// means something else wrote to the channel, and the bytes after it cannot be told from a record.
 ///
 /// Mutant: a read after a short one decodes what follows it.
@@ -157,7 +193,7 @@ fn a_record_of_no_kind_ends_the_channel_as_an_error() {
 // Spawn ----------------------------------------------------------------------------------------
 
 /// A program that does not exist ends in an exec failure record carrying the errno, whichever the
-/// kind, and the child is gone with exit status 127. For the vfork kind the record is in the pipe when
+/// kind, and the child is gone with exit status 127. For the vfork kind the record is in the channel when
 /// the spawn returns.
 ///
 /// Mutants: the errno is not the exec's; the failure is not written; the record is read before the
@@ -244,7 +280,7 @@ fn a_step_that_fails_gives_its_record_and_the_program_never_runs() {
 }
 
 /// A child that ends before its ready record did not start the program. For the vfork kind the spawn
-/// has returned by then, and the pipe may or may not have closed yet: either way it is "not started".
+/// has returned by then, and the channel may or may not have closed yet: either way it is "not started".
 ///
 /// Mutant: the absence of a ready record reads as "started".
 #[skuld::test]
@@ -272,7 +308,7 @@ fn a_child_that_dies_before_ready_is_not_started() {
 }
 
 /// A child that wrote its ready record and execed is started, and the program ran: it exits with its
-/// own status, which the pipe's end does not carry.
+/// own status, which the channel's end does not carry.
 ///
 /// Mutants: the ready record is not written; the exec is not attempted.
 #[skuld::test]
@@ -342,12 +378,12 @@ fn the_vfork_kind_returns_only_after_the_child_ran_its_steps() {
     assert_eq!(rustix::io::read(&witness_read, &mut byte), Ok(1));
 }
 
-/// A copy of the status channel's write end in a process that never execs keeps the pipe from ending, so
+/// A copy of the status channel's write end in a process that never execs keeps the channel from ending, so
 /// the spawn does not wait for the end: it reads what is there, without blocking. The ready record is
 /// there, and that is "started".
 ///
 /// Mutants: the status read end is blocking (this fails by assertion before it can hang); the ready
-/// record is not written. A read that waits for the pipe's end would hang here, and no assertion can
+/// record is not written. A read that waits for the channel's end would hang here, and no assertion can
 /// say that: the non-blocking read end is what the test pins.
 #[skuld::test]
 fn a_fork_without_exec_holding_the_channel_does_not_hold_the_return() {
@@ -359,7 +395,7 @@ fn a_fork_without_exec_holding_the_channel_does_not_hold_the_return() {
     assert_eq!(
         progress,
         Progress::Ready,
-        "the pipe has a second writer, so it has not ended"
+        "the channel has a second writer, so it has not ended"
     );
     assert!(spawned
         .status
@@ -486,7 +522,7 @@ fn status_dump() -> Program {
 }
 
 /// Runs a plain-cloned child through `steps` and then the record writes with the status read end
-/// already dropped (the write of each record is a broken pipe), and returns the program's
+/// already dropped (nobody reads its records), and returns the program's
 /// `/proc/<pid>/status`. The child holds before its record writes until the read end is gone.
 fn status_of_a_program_whose_parent_stopped_reading(steps: impl Fn(Reporter) + 'static) -> String {
     let dir = tempfile::tempdir().unwrap();
@@ -518,13 +554,21 @@ fn redirect_stdout(path: &CStr) {
 }
 
 /// A child step that sets `SIGPIPE` to its default disposition, as a host that did not ignore it (Rust's
-/// runtime does) leaves it, and blocks it.
-fn block_sigpipe() {
-    // SAFETY: `sigaction` and `sigprocmask` on valid, zeroed records.
+/// runtime does) leaves it.
+fn default_sigpipe() {
+    // SAFETY: `sigaction` on a valid, zeroed record.
     unsafe {
         let mut default: libc::sigaction = std::mem::zeroed();
         default.sa_sigaction = libc::SIG_DFL;
         libc::sigaction(libc::SIGPIPE, &default, std::ptr::null_mut());
+    }
+}
+
+/// [`default_sigpipe`], and blocks it.
+fn block_sigpipe() {
+    default_sigpipe();
+    // SAFETY: `sigprocmask` on a valid, zeroed set.
+    unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigaddset(&mut set, libc::SIGPIPE);
         libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
@@ -535,30 +579,21 @@ fn block_sigpipe() {
 /// writes leave the program's signal state as the child inherited it: no `SIGPIPE` pending and none
 /// blocked that the child did not block.
 ///
-/// Mutants: the record writes run with `SIGPIPE` as inherited, and the child dies of it before its
-/// `execve`; the mask is not put back.
+/// Mutant: a record is sent without `MSG_NOSIGNAL`, and the child dies of `SIGPIPE` before its `execve`.
 #[skuld::test]
 fn a_child_whose_parent_stopped_reading_still_execs_with_its_signals_as_inherited() {
-    let dump = status_of_a_program_whose_parent_stopped_reading(|_| {
-        // SAFETY: `sigaction` on a valid, zeroed record.
-        unsafe {
-            let mut default: libc::sigaction = std::mem::zeroed();
-            default.sa_sigaction = libc::SIG_DFL;
-            libc::sigaction(libc::SIGPIPE, &default, std::ptr::null_mut());
-        }
-    });
+    let dump = status_of_a_program_whose_parent_stopped_reading(|_| default_sigpipe());
     assert_eq!(signal_mask(&dump, "SigPnd:") & SIGPIPE_BIT, 0, "{dump}");
     assert_eq!(signal_mask(&dump, "SigBlk:") & SIGPIPE_BIT, 0, "{dump}");
 }
 
-/// A child whose mask blocks `SIGPIPE` hands its program the same mask, and the `SIGPIPE` its record
-/// write raised is not left pending: the program that unblocks `SIGPIPE` is not killed by a write the
-/// child made.
+/// A child whose mask blocks `SIGPIPE` hands its program the same mask, and its record write leaves none
+/// pending: the program that unblocks `SIGPIPE` is not killed by a write the child made.
 ///
-/// Mutant: the record writes ignore `SIGPIPE` for their duration, which a blocked signal is not
-/// discarded by: it is queued, and survives the `execve`.
+/// Mutant: a record is sent without `MSG_NOSIGNAL`: the blocked signal is queued, and survives the
+/// `execve`.
 #[skuld::test]
-fn a_blocked_sigpipe_raised_by_a_record_write_is_not_left_pending_for_the_program() {
+fn a_record_write_leaves_no_blocked_sigpipe_pending_for_the_program() {
     let dump = status_of_a_program_whose_parent_stopped_reading(|_| block_sigpipe());
     assert_eq!(signal_mask(&dump, "SigPnd:") & SIGPIPE_BIT, 0, "{dump}");
     assert_ne!(
@@ -568,20 +603,14 @@ fn a_blocked_sigpipe_raised_by_a_record_write_is_not_left_pending_for_the_progra
     );
 }
 
-/// A `SIGPIPE` pending for the child before its record write is the program's to receive: the write's
-/// own is consumed, that one is not.
+/// A `SIGPIPE` pending for the child before its record write is the program's to receive.
 ///
-/// Mutant: a broken pipe consumes the `SIGPIPE` pending whether the write raised it or not.
+/// Mutant: a record's write takes a pending `SIGPIPE` off the queue.
 #[skuld::test]
 fn a_sigpipe_pending_before_the_record_writes_still_reaches_the_program() {
     let dump = status_of_a_program_whose_parent_stopped_reading(|_| {
         block_sigpipe();
-        // SAFETY: raw system calls: this thread's own `tgkill`.
-        unsafe {
-            let pid = libc::syscall(libc::SYS_getpid);
-            let tid = libc::syscall(libc::SYS_gettid);
-            libc::syscall(libc::SYS_tgkill, pid, tid, libc::SIGPIPE);
-        }
+        raise(libc::SIGPIPE);
     });
     assert_ne!(
         signal_mask(&dump, "SigPnd:") & SIGPIPE_BIT,
@@ -591,7 +620,70 @@ fn a_sigpipe_pending_before_the_record_writes_still_reaches_the_program() {
     assert_ne!(signal_mask(&dump, "SigBlk:") & SIGPIPE_BIT, 0, "{dump}");
 }
 
-/// A child whose ready record could not be written for a reason other than a broken pipe does not exec:
+/// A child whose seccomp filter refuses the call `nr`, installed after `prepare`: the signal state of its
+/// program, whose parent stopped reading.
+fn status_of_a_program_refused(nr: libc::c_long, prepare: fn()) -> String {
+    let refusal = refusing(nr, &[]);
+    status_of_a_program_whose_parent_stopped_reading(move |_| {
+        prepare();
+        if refusal.install().is_err() {
+            // SAFETY: the child ends here.
+            unsafe { libc::_exit(44) }
+        }
+    })
+}
+
+/// A child whose seccomp filter refuses `rt_sigtimedwait` still execs where nobody reads its records, with
+/// no `SIGPIPE` pending.
+///
+/// Mutant: a record's write lets `SIGPIPE` come and takes it off the queue with a call that can be refused.
+#[skuld::test]
+fn a_child_refused_rt_sigtimedwait_whose_parent_stopped_reading_still_execs() {
+    let dump = status_of_a_program_refused(libc::SYS_rt_sigtimedwait, default_sigpipe);
+    assert_eq!(signal_mask(&dump, "SigPnd:") & SIGPIPE_BIT, 0, "{dump}");
+    assert_eq!(signal_mask(&dump, "SigBlk:") & SIGPIPE_BIT, 0, "{dump}");
+}
+
+/// A `SIGPIPE` that was pending before the records of a child whose seccomp filter refuses `rt_sigpending`
+/// still reaches the program.
+///
+/// Mutant: a record's write takes a `SIGPIPE` off the queue unless a call that can be refused shows that it
+/// was there before.
+#[skuld::test]
+fn a_sigpipe_pending_in_a_child_refused_rt_sigpending_still_reaches_the_program() {
+    let dump = status_of_a_program_refused(libc::SYS_rt_sigpending, || {
+        block_sigpipe();
+        raise(libc::SIGPIPE);
+    });
+    assert_ne!(
+        signal_mask(&dump, "SigPnd:") & SIGPIPE_BIT,
+        0,
+        "the signal pending before the writes is gone: {dump}"
+    );
+}
+
+/// A parent that closes the channel with a report in it unread does not cost the child its `execve`.
+///
+/// Mutant: a record nobody reads is a failure of its write.
+#[skuld::test]
+fn a_child_whose_parent_closed_the_channel_with_a_report_unread_still_execs() {
+    let exits_3 = program("/bin/sh", &["sh", "-c", "exit 3"], &[]);
+    let (release_read, release_write) = std::io::pipe().unwrap();
+    let hold = held_until_released(&release_read, &release_write);
+    let Spawned { child, status } = started_reporting(CloneKind::Plain, &exits_3, &|reporter| {
+        // SAFETY: in the child, which is where steps run.
+        unsafe { reporter.report(1) }.map_err(report_failed)?;
+        hold()
+    });
+    let fd = status.as_fd();
+    crate::wait::poll_ready(&mut [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)])
+        .expect("wait for the report");
+    drop(status);
+    drop(release_write);
+    assert_eq!(exit_status(&child), 3);
+}
+
+/// A child whose ready record could not be written, though somebody reads, does not exec:
 /// with no ready record the program must not have started, and a program that ran would contradict it.
 /// The child ends with the caller's step code. (The steps here close every descriptor, the channel's
 /// write end among them, which the contract forbids a real caller; the write is then `EBADF`.)
@@ -707,7 +799,7 @@ fn a_report_before_a_failed_step_is_readable_beside_the_failure() {
     }
 }
 
-/// A report that cannot be written for a reason other than a broken pipe is that errno, for the step to
+/// A report that cannot be written, though somebody reads, is that errno, for the step to
 /// fail on: the program of a child whose report is lost must not start.
 ///
 /// Mutant: the errno is swallowed (`Ok`), or reported as another.
@@ -727,8 +819,8 @@ fn a_report_that_cannot_be_written_is_its_errno() {
 /// A report to a parent that stopped reading is not an error (nobody reads: the program runs, as with
 /// the ready record), and, like the ready record, raises no `SIGPIPE` the program is left with.
 ///
-/// Mutants: the broken pipe is the report's error and the child never execs; the `SIGPIPE` the write
-/// raised stays pending.
+/// Mutants: a report nobody reads is an error and the child never execs; a record is sent without
+/// `MSG_NOSIGNAL`.
 #[skuld::test]
 fn a_report_to_a_parent_that_stopped_reading_is_no_error_and_leaves_no_sigpipe() {
     let dump = status_of_a_program_whose_parent_stopped_reading(|reporter| {
@@ -747,26 +839,25 @@ fn a_report_to_a_parent_that_stopped_reading_is_no_error_and_leaves_no_sigpipe()
     );
 }
 
-/// A moved channel keeps what the old pipe said before the move, also what was still unread in it, and
-/// reads on from the new pipe without blocking: the old pipe's end is the move, not the channel's end.
+/// A moved channel keeps what the old one said before the move, also what was still unread in it, and
+/// reads on from the new one without blocking: the old one's end is the move, not the channel's end.
 ///
-/// Mutants: the move does not read the old pipe first (the report is lost); the old pipe's end stays the
+/// Mutants: the move does not read the old channel first (the report is lost); its end stays the
 /// answer; the new read end blocks.
 #[skuld::test]
-fn a_moved_channel_keeps_the_old_records_and_reads_on_from_the_new_pipe() {
+fn a_moved_channel_keeps_the_old_records_and_reads_on_from_the_new_one() {
     let (mut status, old) = channel(CloneKind::Plain, &[]).expect("a channel");
     write_record(&old, Record::Reported(7));
     drop(old);
-    let (new_read, new_write) = std::io::pipe().expect("a pipe");
-    status.move_to(OwnedFd::from(new_read)).expect("the move");
+    let (new_read, new_write) = socket_pair().expect("a channel");
+    status.move_to(new_read).expect("the move");
     assert_eq!(status.reported(), Some(7), "the report written before the move");
     assert_nonblocking(&status);
     assert_eq!(
         status.progress().unwrap(),
         Progress::Pending,
-        "the old pipe's end is the move"
+        "the old channel's end is the move"
     );
-    let new_write = OwnedFd::from(new_write);
     write_record(&new_write, Record::Ready);
     assert_eq!(status.progress().unwrap(), Progress::Ready);
     drop(new_write);

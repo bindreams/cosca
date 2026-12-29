@@ -6,7 +6,7 @@
 //! 1. closes every close-on-exec descriptor but its own and the one the program's path names, if any
 //!    ([`exec_through`]), which the `execve` would close: a held child would otherwise keep another
 //!    spawn's pipe ends, and that spawn's output, open;
-//! 2. moves the status channel onto a pipe it makes ([`Reporter::move_channel`]) and sends the read end
+//! 2. moves the status channel onto a new one ([`Reporter::move_channel`]) and sends the read end
 //!    over the gate: the message also says "held".
 //!
 //! This process waits for that message ([`await_move`](moved_channel::await_move)).
@@ -65,7 +65,7 @@ pub(crate) enum Call {
     Getdents64,
     Lseek,
     Fcntl,
-    Pipe2,
+    Socketpair,
     Sendmsg,
     Dup3,
 }
@@ -76,7 +76,7 @@ impl Call {
         Call::Getdents64,
         Call::Lseek,
         Call::Fcntl,
-        Call::Pipe2,
+        Call::Socketpair,
         Call::Sendmsg,
         Call::Dup3,
     ];
@@ -87,7 +87,7 @@ impl Call {
             Call::Getdents64 => "getdents64",
             Call::Lseek => "lseek",
             Call::Fcntl => "fcntl",
-            Call::Pipe2 => "pipe2",
+            Call::Socketpair => "socketpair",
             Call::Sendmsg => "sendmsg",
             Call::Dup3 => "dup3",
         }
@@ -102,7 +102,7 @@ impl Call {
     pub(super) fn unsupported(self, errno: i32) -> Option<Error> {
         match self {
             Call::Openat2 => FailedCall::openat2(Errno::from_raw_os_error(errno)).unsupported(OP),
-            Call::Getdents64 | Call::Lseek | Call::Fcntl | Call::Pipe2 | Call::Sendmsg | Call::Dup3 => None,
+            Call::Getdents64 | Call::Lseek | Call::Fcntl | Call::Socketpair | Call::Sendmsg | Call::Dup3 => None,
         }
     }
 }
@@ -222,7 +222,7 @@ pub(super) unsafe fn ready(step: &super::HoldStep, reporter: Reporter) -> Result
                 moved_channel::send_part(gate, &HELD, Some(read))
             })
             .map_err(|failed| match failed {
-                MoveFailure::Channel(errno) => Call::Pipe2.failed(errno),
+                MoveFailure::Channel(errno) => Call::Socketpair.failed(errno),
                 MoveFailure::Send(errno) => Call::Sendmsg.failed(errno),
             })?;
     }

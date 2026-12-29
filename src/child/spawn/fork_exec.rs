@@ -19,8 +19,8 @@
 //! - A failure record means the program did not start: the reset of [`Handlers::Reset`] failed, a step
 //!   failed, or the `execve` failed.
 //! - No ready record means the child ended before it got to the `execve`: not started. A child whose
-//!   ready record cannot be written ends too, with the step code, and does not exec; only a broken
-//!   pipe (nobody reads) lets it exec.
+//!   ready record cannot be written ends too, with the step code, and does not exec, unless nobody reads
+//!   ([`nobody_reads`]).
 //! - A ready record and no failure means the program started, or was killed between the ready record
 //!   and the `execve`. [`Progress::could_have_started`] says this much and no more: `true` means the
 //!   spawn could not prove the program did not start, and the child's wait reports the signal.
@@ -29,10 +29,10 @@
 //!   and gives it no meaning. A report is neither a failure nor the ready record; it comes before the
 //!   ready record, so it is in the channel whenever the ready record, a failure or the end is.
 //!
-//! The child's writes to the channel never kill it with `SIGPIPE` and leave its signal mask,
-//! disposition and pending signals as they were: a parent that dropped the read end costs the child
-//! its records, not its `execve`. On Linux each write blocks `SIGPIPE` and takes its own off the queue;
-//! on macOS the write ends have `F_SETNOSIGPIPE`, and no signal state is touched.
+//! The channel is a stream socket pair on Linux and a pipe on macOS. The child's writes to it never raise
+//! `SIGPIPE` and touch none of its signal state: a parent that dropped the read end costs the child its
+//! records, not its `execve`. Linux sends each record with `MSG_NOSIGNAL`; macOS's write ends have
+//! `F_SETNOSIGPIPE`.
 //!
 //! With Linux's `CloneKind::Vfork` the kernel holds the parent until the child's `execve` or exit, so every
 //! record the child writes is in the channel when [`spawn`] returns; with [`CloneKind::Plain`] the
@@ -41,12 +41,12 @@
 //! # The moved channel
 //!
 //! Two kinds of spawn clone with [`CloneKind::Plain`] and have a step move the channel
-//! ([`Reporter::move_channel`]) onto a pipe the child makes after the clone and sends to the parent,
+//! ([`Reporter::move_channel`]) onto one the child makes after the clone, whose read end it sends to the parent,
 //! which reads on from it ([`Status::move_to`]). Linux's held spawn does so in its last step, which holds
 //! the child before the `execve` until the parent releases it (`child::spawn::hold`). Every
 //! macOS spawn does so in its `first` step, which sends the child's unique id before it makes the
-//! pipe (`fork_spawn`'s `MoveStep`). The child is single-threaded and never forks, so its copy is the new
-//! pipe's only write end: the end means its exec happened or it ended, and the parent may wait for it.
+//! new channel (`fork_spawn`'s `MoveStep`). The child is single-threaded and never forks, so its copy is the new
+//! channel's only write end: the end means its exec happened or it ended, and the parent may wait for it.
 //!
 //! # Before the steps
 //!
@@ -88,9 +88,9 @@
 //! child makes raw system calls and async-signal-safe libc wrappers only: no allocation, no formatting,
 //! no panic and no `debug_assert!` (both format), no `getenv`, no std I/O, nothing that reads libc's
 //! cached thread id (`raise`, `abort`, `pthread_*`). `first` and `steps` are bound by this too, and so
-//! is every function they call. On Linux the core's own child code makes only `close`, `write`,
-//! `rt_sigprocmask`, `rt_sigpending`, `rt_sigtimedwait`, `rt_sigaction`, libc's `sigaction`, `execve`
-//! and `_exit`, and calls `steps`; [`Reporter::move_channel`], when a step calls it, adds `pipe2` and
+//! is every function they call. On Linux the core's own child code makes only `close`, `sendto`,
+//! `rt_sigprocmask`, `rt_sigaction`, libc's `sigaction`, `execve`
+//! and `_exit`, and calls `steps`; [`Reporter::move_channel`], when a step calls it, adds `socketpair` and
 //! `dup3`. On macOS it makes only `close`, `write`, `sigaction`, `sigprocmask`, `execve` or
 //! `posix_spawn`, and `_exit`; `move_channel` adds `pipe`, `fcntl` and `dup2`. The steps of a macOS
 //! child add `sendmsg`, `getpid`, `proc_pidinfo`, `signal`, `setpgid`, `setsid`, `chdir`, and the
@@ -106,8 +106,8 @@
 //!
 //! The vfork kind's child never waits on the parent: the parent is suspended until the child's `execve`
 //! or exit, so a wait on it never ends. The kernel releases the parent when the child's address space
-//! is released, at the `execve` or at the exit. The close-on-exec close of the pipe's write end is not
-//! ordered before the release, so the end of the pipe is never read as "the `execve` happened".
+//! is released, at the `execve` or at the exit. The close-on-exec close of the channel's write end is not
+//! ordered before the release, so the end of the channel is never read as "the `execve` happened".
 //!
 //! Neither the steps nor the program may close or replace the channel's write end before the `execve`.
 //! The write end is on none of the numbers the caller names in `keep_off`, which are the numbers its
@@ -189,7 +189,8 @@ impl Progress {
 }
 
 /// One record on the channel: a native-endian `u32`, `kind << 16 | value`. A write of four bytes to a
-/// pipe is atomic, and the reader reads four at a time, so records never split.
+/// pipe is atomic, and a stream socket queues them as one buffer. The reader reads four at a time, so records
+/// never split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Record {
     Ready,
@@ -282,7 +283,7 @@ impl Garbled {
 
 impl Status {
     /// What the channel says now, without blocking. Reads every record that is there: a failure is the
-    /// answer even when the ready record is in the pipe before it, and once it or the end has been
+    /// answer even when the ready record is in the channel before it, and once it or the end has been
     /// read it is the answer for good.
     ///
     /// A short read, or a record of a kind the child never writes, means something other than the
@@ -342,12 +343,12 @@ impl Status {
         self.read.as_fd()
     }
 
-    /// Reads on from `read`, the pipe the child moved the channel onto ([`Reporter::move_channel`]), once
-    /// the child has sent it. Reads what the old pipe holds first, without waiting for its end: the child
-    /// wrote its records there before the send. The old pipe's end, read now or before, means "moved", so
-    /// it is not kept as the channel's end. The ready record and the first report are kept. `Err` is a
-    /// garbled old pipe's ([`progress`](Self::progress)), or the failure to make `read` non-blocking; the
-    /// old pipe is kept then.
+    /// Reads on from `read`, which the child moved the channel onto ([`Reporter::move_channel`]), once
+    /// the child has sent it. Reads what the old channel holds first, without waiting for its end: the child
+    /// wrote its records there before the send. The old channel's end, read now or before, means "moved", so
+    /// it is not kept as this one's. The ready record and the first report are kept. `Err` is a
+    /// garbled old channel's ([`progress`](Self::progress)), or the failure to make `read` non-blocking; the
+    /// old one is kept then.
     pub(crate) fn move_to(&mut self, read: OwnedFd) -> io::Result<()> {
         let drained = self.progress()?;
         debug_assert!(
@@ -363,15 +364,14 @@ impl Status {
     }
 }
 
-/// The channel: a close-on-exec pipe, both ends moved out of the stdio slots, the read end
+/// The channel: [`platform::channel_pair`]'s ends, close-on-exec, both moved out of the stdio slots, the read end
 /// non-blocking, the write end on none of the numbers in `keep_off`, which a step may `dup2` onto.
 pub(super) fn channel(kind: CloneKind, keep_off: &[RawFd]) -> io::Result<(Status, OwnedFd)> {
-    let (read, write) = crate::pipe::pair()?;
-    let read = above_stdio(OwnedFd::from(read))?;
+    let (read, write) = platform::channel_pair()?;
+    let read = above_stdio(read)?;
     let mut keep_off = keep_off.to_vec();
     keep_off.sort_unstable();
-    let write = above_stdio_avoiding(OwnedFd::from(write), &keep_off)?;
-    platform::prepare_write_end(&write)?;
+    let write = above_stdio_avoiding(write, &keep_off)?;
     crate::pipe::set_nonblocking(&read)?;
     Ok((
         Status {
@@ -562,13 +562,13 @@ impl Reporter {
         }
     }
 
-    /// Moves the channel onto a pipe this child makes, so that this child's is the only write end and the
+    /// Moves the channel onto a new one this child makes, so that this child's is the only write end and the
     /// channel's end says exactly that its `execve` happened or it ended. `send` gets the new read end.
-    /// Every record written from then on, the ready record among them, goes to the new pipe.
+    /// Every record written from then on, the ready record among them, goes to the new channel.
     ///
-    /// `Err` is the pipe's failure or `send`'s, before anything was sent: the old channel is intact, and
-    /// the step fails on it. If the new pipe cannot be put on the channel's number after the send, the
-    /// child writes a step failure of `kind` on the new pipe, which the parent now reads, and exits with
+    /// `Err` is the new channel's failure or `send`'s, before anything was sent: the old channel is intact, and
+    /// the step fails on it. If the new write end cannot be put on the channel's number after the send, the
+    /// child writes a step failure of `kind` on the new channel, which the parent now reads, and exits with
     /// the core's step code.
     ///
     /// # Safety
@@ -581,7 +581,7 @@ impl Reporter {
     ) -> Result<(), MoveFailure> {
         // SAFETY: raw system calls on descriptors this child owns.
         unsafe {
-            let [read, write] = platform::moved_pipe().map_err(MoveFailure::Channel)?;
+            let [read, write] = platform::moved_pair().map_err(MoveFailure::Channel)?;
             let sent = send(read);
             libc::close(read);
             if let Err(e) = sent {
@@ -618,7 +618,7 @@ pub(crate) type ChildStep<'a> = &'a mut dyn FnMut(Reporter) -> Result<(), StepFa
 
 /// Forks a child by `fork` (the platform's, or a stand-in) as `options` say, which runs `first`, `steps`
 /// and then `program` (module docs, "Before the steps"). A child whose step fails, `first` among them,
-/// or whose ready record cannot be written (a broken pipe aside), exits with `step_exit`, distinct from
+/// or whose ready record cannot be written though somebody reads, exits with `step_exit`, distinct from
 /// the 127 of a failed `execve`. The channel's write end is on none of the numbers in `keep_off`: the
 /// descriptor numbers `steps` may `dup2` onto.
 ///

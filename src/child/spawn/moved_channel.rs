@@ -1,5 +1,5 @@
-//! The moved status channel, from both sides. A child that runs beside its parent moves the channel onto a
-//! pipe only it can write to ([`Reporter::move_channel`]) and sends the new read end over the *gate*, a
+//! The moved status channel, from both sides. A child that runs beside its parent moves the channel onto
+//! one only it can write to ([`Reporter::move_channel`]) and sends the new read end over the *gate*, a
 //! socket pair made before the fork ([`gate_pair`], [`send_part`]). The parent waits for that message
 //! ([`await_move`]), and then for the child's exec, which the moved channel's end shows (`ExecWait`): no
 //! other process can hold it open.
