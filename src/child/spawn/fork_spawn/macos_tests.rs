@@ -17,9 +17,10 @@ use super::failed;
 use super::platform::{ended, own_id, start_via, NoContext, OnFailure, StartCall, Started};
 use crate::child::front_kill_tests::sudo_report;
 use crate::child::spawn::fd_map::Plan;
+use crate::child::spawn::fork_exec::signal_tests::{catch, fork_raising, ran_in_a_child};
 use crate::child::spawn::fork_exec::{Failure, Progress, StepFailure};
 use crate::child::spawn::identity_macos_tests::{end_unsignalled_and_reap, is_reaped, reap_by_pid};
-use crate::child::spawn::in_child::InChild;
+use crate::child::spawn::in_child::{exit_code, InChild};
 use crate::child::spawn::moved_channel::send_part;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
@@ -30,6 +31,7 @@ use crate::elevation::ElevationReport;
 use crate::error::{ChildFate, Error};
 use crate::identity::{spawn_kernel, FakeKernel, HostKernel, Kernel as _, RawPid, SpawnKernel, UniqRead};
 use crate::os_process::fork::{CloneKind, Fork, ForkFn};
+use crate::os_process::macos::fork::fork_libc;
 use crate::os_process::macos::kqueue::Subscription;
 use crate::test_child::{has_not_exited, wait_until_zombie};
 use crate::test_own_process::{own_process, test_path};
@@ -89,7 +91,7 @@ unsafe fn forked(kind: CloneKind) -> Result<Fork, i32> {
 /// As [`ForkFn`]'s.
 unsafe fn forked_alone(kind: CloneKind) -> Result<Fork, i32> {
     // SAFETY: the caller's contract.
-    let fork = unsafe { crate::os_process::macos::fork::fork_libc(kind) }?;
+    let fork = unsafe { fork_libc(kind) }?;
     if let Fork::Parent(child) = &fork {
         CHILD.with(|c| c.set(Some(child.pid)));
     }
@@ -106,6 +108,11 @@ fn start(
     elevation: Option<ElevationReport>,
 ) -> Result<(Started, Prepared), SpawnFailure> {
     start_over(spawn_kernel(HostKernel), fork, program, steps, mode, elevation)
+}
+
+/// Starts `program` as an ordinary spawn does, through `fork`, with no containment.
+pub(super) fn start_ordinary(fork: ForkFn, program: &Program) -> Result<Started, SpawnFailure> {
+    start(fork, program, InChild::default(), None, None).map(|(started, _)| started)
 }
 
 /// [`start`], asking `kernel`.
@@ -274,6 +281,20 @@ unsafe fn send_from_child(data: &[u8]) {
     if unsafe { send_part(CHILDS_GATE.with(Cell::get), data, None) }.is_err() {
         // SAFETY: async-signal-safe.
         unsafe { libc::_exit(5) };
+    }
+}
+
+/// Lets every signal act on the child of a stand-in that never gets as far as the core's reset.
+///
+/// # Safety
+///
+/// Called only in the child of a stand-in's fork. Async-signal-safe.
+unsafe fn unblock_every_signal() {
+    // SAFETY: an all-zero set is valid, and `sigemptyset` empties it.
+    unsafe {
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
     }
 }
 
@@ -753,6 +774,35 @@ fn a_child_whose_own_step_fails_has_sent_its_id_first() {
     crate::test_child::assert_no_child_of_this_thread("the child whose step failed");
 }
 
+/// A signal this process catches that is pending in the child from the fork ends it only once its id has come: the
+/// child sends that with every signal still blocked. So the failed start reaps it through its box, and no handler of
+/// this process ran in it.
+///
+/// Mutant: the reset comes before the first step (the child dies with no id sent, and its zombie is left).
+#[skuld::test]
+fn a_caught_signal_pending_at_the_fork_ends_a_child_whose_id_has_come() {
+    let Some(_done) = own_process(
+        test_path!(a_caught_signal_pending_at_the_fork_ends_a_child_whose_id_has_come),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let caught = catch(libc::SIGINT);
+    let started = start_ordinary(
+        fork_raising::<{ libc::SIGINT }>,
+        &program_at("/usr/bin/true", &["true"], &[]),
+    );
+    assert!(!ran_in_a_child(&caught), "the child ran this process's handler");
+    crate::test_child::assert_no_child_of_this_thread("the child a signal ended");
+    let failure = match started {
+        Err(failure) => failure,
+        Ok(started) => panic!("the child {} started", started.pid),
+    };
+    let (error, fate) = failure.expect_not_started_with_child();
+    assert_died_before_exec(&error);
+    assert_eq!(fate, ChildFate::Reaped, "{error:?}");
+}
+
 /// A start whose own process is refused its unique id fails before the fork: a child that shares its
 /// credentials would be refused too, and could not be reaped.
 ///
@@ -909,6 +959,41 @@ fn a_start_whose_box_is_refused_its_kqueue_makes_no_child() {
     assert!(kernel.all_rows_taken(), "the start subscribed to SIGCHLD");
 }
 
+// A directory of the calling thread's own =====
+
+unsafe extern "C" {
+    /// libpthread's, which the libc crate lacks: makes `path` the calling thread's own directory.
+    fn pthread_chdir_np(path: *const libc::c_char) -> libc::c_int;
+}
+
+/// The child of a thread that has a directory of its own starts in it: it is a copy of that thread.
+///
+/// Mutant: the fork is made on another thread (the child starts in the process's directory).
+#[skuld::test]
+fn a_child_of_a_thread_with_its_own_directory_starts_in_it() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("here"), "").expect("make the file");
+    let path = std::ffi::CString::new(dir.path().as_os_str().as_bytes()).expect("a path has no NUL");
+    let program = program_at("/bin/test", &["test", "-e", "here"], &[]);
+    let code = std::thread::scope(|scope| {
+        let calling = scope.spawn(|| {
+            // SAFETY: a valid C string.
+            let entered = unsafe { pthread_chdir_np(path.as_ptr()) };
+            assert_eq!(entered, 0, "pthread_chdir_np: {}", std::io::Error::last_os_error());
+            let started = start_ordinary(fork_libc, &program);
+            exit_code(&started.unwrap_or_else(|failure| panic!("the start failed: {failure:?}")))
+        });
+        calling.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    });
+    assert_eq!(
+        code,
+        Some(0),
+        "the child did not start in the calling thread's directory"
+    );
+}
+
 // A full table, and a gate that cannot be read =====
 
 const FULL_TABLE_MARKER: &str = "COSCA_TESTCFG_START_FULL_TABLE";
@@ -1045,6 +1130,7 @@ unsafe fn sends_no_channel_then_waits(kind: CloneKind) -> Result<Fork, i32> {
                 send_from_child(&id.to_ne_bytes());
                 send_from_child(&[0]);
             }
+            unblock_every_signal();
             loop {
                 libc::pause();
             }

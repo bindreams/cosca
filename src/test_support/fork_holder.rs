@@ -5,9 +5,9 @@ use std::cell::RefCell;
 
 use crate::os_process::fork::{CloneKind, Fork, NewChild};
 #[cfg(target_os = "linux")]
-use crate::os_process::linux::fork::fork_with_pidfd as platform_fork;
+pub(crate) use crate::os_process::linux::fork::fork_with_pidfd as platform_fork;
 #[cfg(target_os = "macos")]
-use crate::os_process::macos::fork::fork_libc as platform_fork;
+pub(crate) use crate::os_process::macos::fork::fork_libc as platform_fork;
 
 thread_local! {
     static HOLDER: RefCell<Option<NewChild>> = const { RefCell::new(None) };

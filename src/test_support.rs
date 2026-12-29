@@ -158,13 +158,27 @@ pub(crate) fn tool(path: &str) -> crate::child::spawn::program::Program {
     program_at(path, &[path], &[])
 }
 
-/// The exit status of `child`, a fork the spawn core made, reaped by its pid.
+/// The wait status of `child`, a fork the spawn core made, reaped by its pid.
 #[cfg(target_os = "macos")]
-pub(crate) fn exit_status(child: &crate::os_process::macos::fork::NewChild) -> i32 {
+fn reaped_status(child: &crate::os_process::macos::fork::NewChild) -> libc::c_int {
     let mut status = 0;
     // SAFETY: `child` is this test's own unreaped child.
     let reaped = unsafe { libc::waitpid(child.pid, &mut status, 0) };
     assert_eq!(reaped, child.pid, "waitpid: {}", std::io::Error::last_os_error());
+    status
+}
+
+/// The signal `child`, a fork the spawn core made, died of, reaped by its pid.
+#[cfg(target_os = "macos")]
+pub(crate) fn terminating_signal(child: &crate::os_process::macos::fork::NewChild) -> Option<i32> {
+    let status = reaped_status(child);
+    libc::WIFSIGNALED(status).then(|| libc::WTERMSIG(status))
+}
+
+/// The exit status of `child`, a fork the spawn core made, reaped by its pid.
+#[cfg(target_os = "macos")]
+pub(crate) fn exit_status(child: &crate::os_process::macos::fork::NewChild) -> i32 {
+    let status = reaped_status(child);
     assert!(
         libc::WIFEXITED(status),
         "the child did not exit: it died of signal {}",
@@ -173,23 +187,35 @@ pub(crate) fn exit_status(child: &crate::os_process::macos::fork::NewChild) -> i
     libc::WEXITSTATUS(status)
 }
 
-/// The exit status of `child`, a clone the spawn core made, reaped through its pidfd.
+/// The wait status of `child`, a clone the spawn core made, reaped through its pidfd.
 #[cfg(target_os = "linux")]
-pub(crate) fn exit_status(child: &crate::os_process::linux::fork::NewChild) -> i32 {
+fn reaped_status(child: &crate::os_process::linux::fork::NewChild) -> rustix::process::WaitIdStatus {
     use std::os::fd::AsFd;
 
-    let done = rustix::process::waitid(
+    rustix::process::waitid(
         rustix::process::WaitId::PidFd(child.pidfd.as_fd()),
         rustix::process::WaitIdOptions::EXITED,
     )
     .expect("waitid on the pidfd")
-    .expect("a blocking wait returns a status");
+    .expect("a blocking wait returns a status")
+}
+
+/// The signal `child`, a clone the spawn core made, died of, reaped through its pidfd.
+#[cfg(target_os = "linux")]
+pub(crate) fn terminating_signal(child: &crate::os_process::linux::fork::NewChild) -> Option<i32> {
+    reaped_status(child).terminating_signal()
+}
+
+/// The exit status of `child`, a clone the spawn core made, reaped through its pidfd.
+#[cfg(target_os = "linux")]
+pub(crate) fn exit_status(child: &crate::os_process::linux::fork::NewChild) -> i32 {
+    let done = reaped_status(child);
     done.exit_status().unwrap_or_else(|| {
         panic!(
             "the child did not exit: it died of signal {:?}",
             done.terminating_signal()
         )
-    }) as i32
+    })
 }
 
 /// Whether the thread `task` (`/proc/<pid>/task/<tid>`, or `/proc/<pid>` for its main thread) is

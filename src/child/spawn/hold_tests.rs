@@ -9,8 +9,8 @@ use std::process::Stdio;
 use rustix::process::{pidfd_open, pidfd_send_signal, waitid, Pid, PidfdFlags, Signal, WaitId, WaitIdOptions};
 
 use super::{exec_through, hold, open, Call, Hold, HoldStep, PidfdEdge, HELD_LEN};
-use crate::child::spawn::fork_exec::fork_exec_tests::signals::{install, refusing};
 use crate::child::spawn::fork_exec::fork_exec_tests::{program, tool};
+use crate::child::spawn::fork_exec::signal_tests::platform::{install, refusing};
 use crate::child::spawn::fork_exec::{
     spawn, CloneOptions, Failure, Handlers, Progress, Reporter, Spawned, StepFailure,
 };
@@ -78,6 +78,7 @@ fn start_held_with(
             fork,
             program,
             &[],
+            None,
             &mut |reporter| {
                 before(reporter)?;
                 hold(&step, reporter).map_err(|failed| StepFailure {

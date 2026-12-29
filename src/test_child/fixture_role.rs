@@ -52,6 +52,8 @@ static ROLES: &[&FixtureRole] = &[
     #[cfg(unix)]
     &super::blocked_tree_root::ROLE,
     #[cfg(unix)]
+    &super::signal_state::ROLE,
+    #[cfg(unix)]
     &super::signal_tree::ROOT,
     #[cfg(unix)]
     &super::signal_tree::LEAF,
@@ -63,6 +65,14 @@ static ROLES: &[&FixtureRole] = &[
     &super::fuse_server::ROLE,
     #[cfg(target_os = "macos")]
     &super::traced_orphan::ROLE,
+    #[cfg(target_os = "macos")]
+    &crate::child::spawn::fork_exec::signal_tests::platform::BESIDE_MAIN,
+    #[cfg(target_os = "macos")]
+    &crate::child::spawn::fork_exec::signal_tests::platform::ON_MAIN,
+    #[cfg(target_os = "macos")]
+    &crate::child::spawn::fork_exec::signal_tests::platform::STORM,
+    #[cfg(target_os = "macos")]
+    &crate::child::spawn::fork_exec::signal_tests::platform::NO_THREADS,
     #[cfg(windows)]
     &super::wm_close_gui::ROLE,
     #[cfg(windows)]
