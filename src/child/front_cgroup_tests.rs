@@ -1037,7 +1037,7 @@ fn cgroup_drop_of_a_front_moved_out_during_its_kill_leaves_it_unreaped(#[fixture
 
 /// A front the rule reads running at every read, whatever the kill did to it: its answer to a kill
 /// is the rule's read of where it is, never of whether it exited.
-fn read_running_at_every_read(child: &mut crate::Child) {
+pub(crate) fn read_running_at_every_read(child: &mut crate::Child) {
     child
         .proc
         .script_over(|fake| fake.peeks_always(|| Ok(crate::os_process::child::PeekOutcome::Running)));

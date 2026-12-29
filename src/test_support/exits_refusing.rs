@@ -40,6 +40,11 @@ impl Root for ExitsRefusing<'_> {
         self.root.exited()
     }
 
+    #[cfg(target_os = "linux")]
+    fn is_front(&self) -> bool {
+        self.root.is_front()
+    }
+
     fn state(&self) -> RootState {
         self.root.state()
     }

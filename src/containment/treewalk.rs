@@ -1179,6 +1179,11 @@ impl Root for ByIdentity<'_> {
         open_by_identity(self.kernel, self.id)?.map_or(Ok(true), |os| crate::os_process::has_exited(&*os))
     }
 
+    #[cfg(target_os = "linux")]
+    fn is_front(&self) -> bool {
+        false
+    }
+
     /// No handle is held, so none says whether the root was reaped.
     #[cfg(unix)]
     fn state(&self) -> RootState {

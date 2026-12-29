@@ -1133,13 +1133,14 @@ impl CgroupLeaf {
     }
 
     /// How far the leaf's `cgroup.kill`, which landed, reached `root`, for the kill's own call, with the root where
-    /// [`root_reached_by_kill`](Self::root_reached_by_kill) cannot tell.
+    /// [`root_reached_by_kill`](Self::root_reached_by_kill) cannot tell. A live elevation front is not placed: the
+    /// elevation rule alone reads whether the kill reached it ([`Root::is_front`](crate::containment::Root::is_front)).
     pub(crate) fn root_reach(
         &self,
         root: Option<&dyn crate::containment::Root>,
     ) -> (crate::containment::RootReach, Option<UnplacedRoot>) {
         use crate::containment::RootReach;
-        let Some(root) = root else {
+        let Some(root) = root.filter(|root| root.exit_seen() || !root.is_front()) else {
             return (RootReach::NotReached, None);
         };
         match self.root_reached_by_kill(root) {
@@ -1157,6 +1158,10 @@ impl CgroupLeaf {
     /// ([`root_reached_by_kill`](Self::root_reached_by_kill)), or it is outside the leaf and has exited
     /// ([`exited_outside`]).
     pub(crate) fn place_root(&self, root: &dyn crate::containment::Root) -> Result<(), UnplacedRoot> {
+        debug_assert!(
+            root.exit_seen() || !root.is_front(),
+            "a live elevation front is never left to place"
+        );
         let pid = root.pid();
         match self.root_reached_by_kill(root) {
             Ok(true) => Ok(()),

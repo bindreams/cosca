@@ -86,9 +86,10 @@ impl Contains for CgroupLeaf {
     /// reached it ([`TreeKill::root_reach`]), as its place after the kill says
     /// ([`root_reached_by_kill`](CgroupLeaf::root_reached_by_kill)), not as the listing does. A root moved
     /// out of the leaf before the kill is not reached, and not waited for: its status is its handle's, so
-    /// it is no error here. A root whose place `/proc` hides is taken as reached and waited for. Whether
-    /// the kill reached one whose place otherwise cannot be read is not known, and the call is `Unassessable`
-    /// naming it.
+    /// it is no error here. A live elevation front is not placed here: it is answered as not reached, and the
+    /// elevation rule reads whether the kill reached it. Any other root whose place `/proc` hides is taken as
+    /// reached and waited for. Whether the kill reached one whose place otherwise cannot be read is not known, and
+    /// the call is `Unassessable` naming it.
     fn kill(&self, root: Option<&dyn Root>) -> TreeKill<'_> {
         let root_pid = root.map(Root::pid);
         let (mut listed, mut unobserved) = self.list_members();

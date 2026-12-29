@@ -1135,7 +1135,8 @@ fn assert_a_timed_tree_shutdown_names(
 }
 
 /// A `kill` reached an elevation front through its cgroup, and the front does not exit. A timed tree shutdown after it
-/// runs out waiting for the tree to drain, and names the front.
+/// runs out waiting for the tree to drain, and names the front. The tree's kill states that it did not reach the root,
+/// as a leaf's does of a live front, so the record is the elevation rule's alone.
 ///
 /// Mutant: the sweep leaves a front out of its wait.
 #[cfg(target_os = "linux")]
@@ -1148,14 +1149,15 @@ fn a_timed_tree_shutdown_after_a_kill_of_a_front_names_the_front() {
     let root = front_that_does_not_exit(1);
     let (_kept, edge, _empty) = undrained_edge();
     let (fake, sends) = FakeContains::new(EDGE_KIND, true);
-    let child = front_with(&root, fake.with_edge(edge));
+    let child = front_with(&root, fake.with_edge(edge).missing_the_root());
     child.kill().expect("the cgroup's kill reached the front");
 
     assert_a_timed_tree_shutdown_names(&child, &[], &sends);
 }
 
 /// A timed tree shutdown whose own sweep reaches an elevation front through its cgroup, and which runs out waiting for
-/// a member of the tree, names the front after the member.
+/// a member of the tree, names the front after the member. The tree's kill states of the root what it does in
+/// `a_timed_tree_shutdown_after_a_kill_of_a_front_names_the_front`.
 ///
 /// Mutant: the sweep leaves a front out of its wait.
 #[cfg(target_os = "linux")]
@@ -1168,7 +1170,7 @@ fn a_timed_tree_shutdown_that_kills_a_front_names_the_front() {
     // The grace, which has no drain edge to watch, and the sweep's wait for the front.
     let root = front_that_does_not_exit(1 + 1);
     let (fake, sends) = FakeContains::new(EDGE_KIND, true);
-    let child = front_with(&root, fake.reaching([id]));
+    let child = front_with(&root, fake.reaching([id]).missing_the_root());
 
     assert_a_timed_tree_shutdown_names(&child, &[id], &sends);
     drop(writer);

@@ -152,6 +152,10 @@ pub(crate) mod front_kill_tests;
 #[path = "child/front_cgroup_tests.rs"]
 pub(crate) mod front_cgroup_tests;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "child/front_left_leaf_tests.rs"]
+mod front_left_leaf_tests;
+
 /// What an operation saw of the root before the step that kills its tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RootSeen {

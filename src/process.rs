@@ -183,6 +183,11 @@ impl crate::containment::Root for Process {
         crate::signal::RootState::unheld()
     }
 
+    #[cfg(target_os = "linux")]
+    fn is_front(&self) -> bool {
+        false
+    }
+
     /// A walk's root: no group is signalled through it, so it lends no pidfd.
     #[cfg(target_os = "linux")]
     fn pidfd(&self) -> Option<crate::containment::RootPidfd<'_>> {

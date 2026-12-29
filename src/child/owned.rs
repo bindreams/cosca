@@ -602,6 +602,11 @@ impl crate::containment::Root for RootHandle<'_> {
         self.exit_seen
     }
 
+    #[cfg(target_os = "linux")]
+    fn is_front(&self) -> bool {
+        self.child.tracked_kind().front().is_some()
+    }
+
     /// [`OwnedChild::state`].
     #[cfg(unix)]
     fn state(&self) -> crate::signal::RootState {
@@ -646,6 +651,11 @@ impl crate::containment::Root for ForcedRoot<'_> {
     #[cfg(unix)]
     fn exit_seen(&self) -> bool {
         self.0.exit_seen
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_front(&self) -> bool {
+        crate::containment::Root::is_front(&self.0)
     }
 
     #[cfg(unix)]

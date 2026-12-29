@@ -54,6 +54,11 @@ pub(crate) trait Root {
         false
     }
 
+    /// Whether this is an elevation front. While it lives, the elevation rule alone reads whether a kill reached it
+    /// ([`OwnedChild::kill_contained`](crate::child::owned::OwnedChild::kill_contained)).
+    #[cfg(target_os = "linux")]
+    fn is_front(&self) -> bool;
+
     /// What the root's own handle shows now ([`RootState`]), read live: right before each send by
     /// the root's pid.
     #[cfg(unix)]
@@ -180,6 +185,11 @@ impl Root for Seen<'_> {
     /// A root the caller saw reaped, or saw as a zombie launchd holds, has exited.
     fn exit_seen(&self) -> bool {
         matches!(self.look, RootState::Reaped | RootState::Unpinned) || self.root.exit_seen()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_front(&self) -> bool {
+        self.root.is_front()
     }
 
     fn state(&self) -> RootState {

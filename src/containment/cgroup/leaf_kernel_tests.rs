@@ -172,28 +172,76 @@ fn the_leafs_kill_reached_a_hidden_root_and_names_a_root_it_cannot_place() {
     }
 }
 
-/// A root whose exit the call already saw was reached by a leaf kill that landed: its place, whose read would fail here,
-/// is not read, and nothing is unobserved.
+/// The leaf's kill says nothing of a live elevation front, whose reach is the elevation rule's to read: it is not
+/// reached, nothing is unobserved, and its place, which `/proc` hides or fails to read, is not read. The same for a
+/// waiting kill and a send-only one, and for a front its caller looked at (a drop's).
 ///
-/// Mutant: the place of a root whose exit was seen is read.
+/// Mutants: the leaf places a live front; `Seen` does not say that its root is a front.
+#[skuld::test]
+fn the_leafs_kill_does_not_place_a_live_front() {
+    use crate::containment::{Root, RootReach, Seen};
+    use crate::signal::RootState;
+    use crate::test_support::stated_root::StatedRoot;
+
+    let front = StatedRoot::with_state(STATED, || RootState::Unreaped).being_a_front();
+    let looked_at = Seen::new(&front, RootState::Unreaped);
+    let roots: [(&str, &dyn Root); 2] = [("the front", &front), ("the front looked at", &looked_at)];
+    let place = format!("{STATED}/cgroup");
+    for (name, root) in roots {
+        for errno in [libc::ENOENT, libc::EIO] {
+            for send_only in [false, true] {
+                let row = format!("{name}, errno {errno}, send only: {send_only}");
+                let dir = tempfile::tempdir().expect("tempdir");
+                std::fs::write(dir.path().join("cgroup.procs"), "").expect("state no member listed");
+                let kernel = std::sync::Arc::new(FakeKernel::over(&HostKernel).same_view().on_read(&place, Err(errno)));
+                let mut leaf = CgroupLeaf::for_test_at(dir.path().to_path_buf())
+                    .asking_for_test(spawn_kernel(std::sync::Arc::clone(&kernel)));
+                leaf.set_cgroup_path_for_test("/leaf".to_owned());
+
+                let kill = if send_only {
+                    Contains::send_kill(&leaf, Some(root))
+                } else {
+                    Contains::kill(&leaf, Some(root))
+                };
+                let (sent, wait) = kill.split();
+
+                assert!(
+                    matches!(sent.outcome, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(()))),
+                    "{row}: the kill landed: {sent:?}"
+                );
+                assert_eq!(wait.root_reach(), RootReach::NotReached, "{row}");
+                let named = wait.unobserved_for_test();
+                assert!(named.is_empty(), "{row}: nothing is unobserved: {named:?}");
+                assert_eq!(kernel.reads_of(&place), 0, "{row}: the front's place is not read");
+            }
+        }
+    }
+}
+
+/// A root whose exit the call already saw, an elevation front too, was reached by a leaf kill that landed: its place,
+/// whose read would fail here, is not read, and nothing is unobserved.
+///
+/// Mutants: the place of a root whose exit was seen is read; an exited front is not reached.
 #[skuld::test]
 fn the_leafs_kill_reached_a_root_whose_exit_was_seen_without_placing_it() {
     use crate::signal::RootState;
 
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(dir.path().join("cgroup.procs"), "").expect("state no member listed");
-    let kernel = FakeKernel::over(&HostKernel)
-        .same_view()
-        .on_read(&format!("{STATED}/cgroup"), Err(libc::EIO));
-    let leaf = leaf_over(kernel, dir.path());
-    let stated = crate::test_support::stated_root::StatedRoot::with_state(STATED, || RootState::Unreaped);
-    let seen = crate::containment::Seen::new(&stated, RootState::Reaped);
+    let stated = || crate::test_support::stated_root::StatedRoot::with_state(STATED, || RootState::Unreaped);
+    for (name, stated) in [("a root", stated()), ("a front", stated().being_a_front())] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("cgroup.procs"), "").expect("state no member listed");
+        let kernel = FakeKernel::over(&HostKernel)
+            .same_view()
+            .on_read(&format!("{STATED}/cgroup"), Err(libc::EIO));
+        let leaf = leaf_over(kernel, dir.path());
+        let seen = crate::containment::Seen::new(&stated, RootState::Reaped);
 
-    let (_, wait) = Contains::kill(&leaf, Some(&seen)).split();
+        let (_, wait) = Contains::kill(&leaf, Some(&seen)).split();
 
-    assert_eq!(wait.root_reach(), crate::containment::RootReach::Reached);
-    let named: Vec<Option<u32>> = wait.unobserved_for_test().iter().map(|unnamed| unnamed.pid()).collect();
-    assert!(named.is_empty(), "nothing is unobserved: {named:?}");
+        assert_eq!(wait.root_reach(), crate::containment::RootReach::Reached, "{name}");
+        let named: Vec<Option<u32>> = wait.unobserved_for_test().iter().map(|unnamed| unnamed.pid()).collect();
+        assert!(named.is_empty(), "{name}: nothing is unobserved: {named:?}");
+    }
 }
 
 /// The leaf's kill reached a root another reaper took: its place reads `ESRCH` (`PIDFD_GET_INFO`) or
