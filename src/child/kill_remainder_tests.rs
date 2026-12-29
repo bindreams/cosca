@@ -16,14 +16,15 @@ use crate::Child;
 /// The answers of two `kill_tree`s of `job`, which is seen to drain between them. `failing` is dropped after the first.
 #[cfg(windows)]
 fn killed_twice<F>(job: crate::containment::windows::JobHandle, failing: F) -> [Result<(), Error>; 2] {
-    use crate::containment::{Mechanism, TreeDrain};
+    use crate::containment::drain_edge::EdgeVerdict;
+    use crate::containment::Mechanism;
 
     let root = root_looking([Answer::Exited, Answer::Exited, Answer::Exited]);
     let child = crate::test_child::over_fake::in_tree(child_over(&root), Mechanism::Job(job));
     let first = child.kill_tree();
     drop(failing);
     let drained = child.tree.wait_drained(None).expect("the job's edge can be waited for");
-    assert_eq!(drained, TreeDrain::AllMembersExited);
+    assert_eq!(drained, EdgeVerdict::AllMembersExited);
     [first, child.kill_tree()]
 }
 

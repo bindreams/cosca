@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent};
 
 use super::{fill_pipe_to_capacity, fionread, kill_release_reap, marker_pipe, spawn_marker_holder};
+use crate::containment::drain_edge::EdgeVerdict;
 use crate::containment::marker_eof::{arm, block_until_drained, drain_test_hooks, interpret_read_event, probe};
-use crate::containment::TreeDrain;
 use crate::os_process::macos::kqueue::Event;
 
 /// This system's real pipe buffer capacity, MEASURED rather than assumed: fill a throwaway,
@@ -60,7 +60,7 @@ fn block_until_drained_never_returns_before_a_real_deadline() {
 
     assert_eq!(
         verdict,
-        TreeDrain::MembersRemain,
+        EdgeVerdict::MembersRemain,
         "a sustained writer must still report MembersRemain"
     );
     assert!(
@@ -185,7 +185,7 @@ fn probe_never_drains_even_past_the_low_water_clamp() {
 
     assert_eq!(
         verdict,
-        TreeDrain::MembersRemain,
+        EdgeVerdict::MembersRemain,
         "the writer is still alive and holding the descriptor — the event was non-EOF"
     );
     assert_eq!(
@@ -216,7 +216,7 @@ fn block_until_drained_with_an_elapsed_deadline_does_not_drain_a_full_pipe() {
 
     assert_eq!(
         verdict,
-        TreeDrain::MembersRemain,
+        EdgeVerdict::MembersRemain,
         "the writer is still alive and holding the descriptor — the event was non-EOF"
     );
     assert_eq!(

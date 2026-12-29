@@ -13,7 +13,7 @@ use crate::test_child::Console;
 use std::time::{Duration, Instant};
 
 use super::{arm, block_until_drained, drain_kqueue, probe, DrainOutcome};
-use crate::containment::TreeDrain;
+use crate::containment::drain_edge::EdgeVerdict;
 
 /// A marker pipe: `(read_end, write_end)`, both owned by this process. Built with
 /// `std::io::pipe()` (CLOEXEC by default, matching `fdmarker::create_pipe`'s own convention) —
@@ -80,7 +80,7 @@ fn probe_reports_drained_when_the_last_write_end_is_gone() {
     let _serialize = crate::spawn_lock();
     let (r, w) = marker_pipe();
     drop(w); // the last holder's descriptor closed
-    assert_eq!(probe(r.as_fd()).expect("probe"), TreeDrain::AllMarkersClosed);
+    assert_eq!(probe(r.as_fd()).expect("probe"), EdgeVerdict::AllMarkersClosed);
 }
 
 #[skuld::test]
@@ -94,7 +94,7 @@ fn probe_reports_drained_even_with_bytes_still_buffered() {
     let (r, w) = marker_pipe();
     nix::unistd::write(&w, b"noise from a member").expect("write");
     drop(w);
-    assert_eq!(probe(r.as_fd()).expect("probe"), TreeDrain::AllMarkersClosed);
+    assert_eq!(probe(r.as_fd()).expect("probe"), EdgeVerdict::AllMarkersClosed);
 }
 
 #[skuld::test]
@@ -145,7 +145,7 @@ fn drain_kqueue_reports_drained_once_the_write_end_is_closed() {
     child.wait().expect("reap");
     let outcome = drain_kqueue(&kq, marker.as_fd(), true).expect("drain_kqueue");
     assert!(
-        matches!(outcome, DrainOutcome::Drained(TreeDrain::AllMarkersClosed)),
+        matches!(outcome, DrainOutcome::Drained(EdgeVerdict::AllMarkersClosed)),
         "a closed write end must be Drained, got {outcome:?}"
     );
 }
@@ -153,7 +153,7 @@ fn drain_kqueue_reports_drained_once_the_write_end_is_closed() {
 #[skuld::test]
 fn probe_reports_members_remain_while_the_write_end_is_open() {
     let (_child, marker, _stdin) = spawn_marker_holder("exec cat >/dev/null");
-    assert_eq!(probe(marker.as_fd()).expect("probe"), TreeDrain::MembersRemain);
+    assert_eq!(probe(marker.as_fd()).expect("probe"), EdgeVerdict::MembersRemain);
 }
 
 #[skuld::test]
@@ -172,12 +172,12 @@ fn block_until_drained_with_a_past_deadline_behaves_like_a_one_shot_probe() {
     let (child, marker, stdin) = spawn_marker_holder("exec cat >/dev/null");
     assert_eq!(
         block_until_drained(marker.as_fd(), Some(Instant::now())).expect("probe"),
-        TreeDrain::MembersRemain
+        EdgeVerdict::MembersRemain
     );
     drop(stdin);
     assert_eq!(
         block_until_drained(marker.as_fd(), None).expect("unbounded wait"),
-        TreeDrain::AllMarkersClosed
+        EdgeVerdict::AllMarkersClosed
     );
     child.wait().expect("reap");
 }
@@ -196,7 +196,7 @@ fn block_until_drained_with_a_past_deadline_still_reports_an_already_drained_tre
     drop(w); // drained before the deadline below is even evaluated
     assert_eq!(
         block_until_drained(r.as_fd(), Some(already_past)).expect("probe"),
-        TreeDrain::AllMarkersClosed,
+        EdgeVerdict::AllMarkersClosed,
         "an already-drained tree must be reported as drained even past a stale deadline"
     );
 }
@@ -248,13 +248,13 @@ fn a_live_member_holds_the_edge_shut_and_releases_it_on_exit() {
     let (child, marker, stdin) = spawn_marker_holder("exec cat >/dev/null");
     assert_eq!(
         block_until_drained(marker.as_fd(), Some(Instant::now())).expect("probe"),
-        TreeDrain::MembersRemain,
+        EdgeVerdict::MembersRemain,
         "a live marker holder must hold the edge shut"
     );
     drop(stdin); // cat sees EOF on stdin and exits
     assert_eq!(
         block_until_drained(marker.as_fd(), None).expect("unbounded wait"),
-        TreeDrain::AllMarkersClosed
+        EdgeVerdict::AllMarkersClosed
     );
     child.wait().expect("reap");
 }
@@ -268,7 +268,7 @@ fn the_edge_is_sticky_for_a_waiter_that_arrives_late() {
     child.wait().expect("reap");
     assert_eq!(
         block_until_drained(marker.as_fd(), None).expect("late wait"),
-        TreeDrain::AllMarkersClosed
+        EdgeVerdict::AllMarkersClosed
     );
 }
 
@@ -279,7 +279,7 @@ fn a_member_that_closes_the_marker_leaves_the_set_early() {
     let (child, marker, stdin) = spawn_marker_holder("exec 3>&-; exec cat >/dev/null");
     assert_eq!(
         block_until_drained(marker.as_fd(), None).expect("wait"),
-        TreeDrain::AllMarkersClosed,
+        EdgeVerdict::AllMarkersClosed,
         "a member that closed the marker must leave the membership set"
     );
     assert_eq!(
@@ -334,14 +334,14 @@ fn an_orphan_reparented_to_launchd_holds_the_edge_shut() {
 
     assert_eq!(
         block_until_drained(marker.as_fd(), Some(Instant::now())).expect("probe"),
-        TreeDrain::MembersRemain,
+        EdgeVerdict::MembersRemain,
         "an orphan at ppid=1 must hold the edge shut after the root is gone"
     );
 
     drop(stdin); // the orphan's only exit path — no signal, no timer
     assert_eq!(
         block_until_drained(marker.as_fd(), None).expect("unbounded wait"),
-        TreeDrain::AllMarkersClosed,
+        EdgeVerdict::AllMarkersClosed,
         "the edge must fire when the orphan exits"
     );
 }
@@ -373,21 +373,21 @@ fn all_markers_closed_requires_every_simultaneous_holder_to_exit() {
 
     assert_eq!(
         block_until_drained(marker.as_fd(), Some(Instant::now())).expect("probe"),
-        TreeDrain::MembersRemain,
+        EdgeVerdict::MembersRemain,
         "two live holders must hold the edge shut"
     );
 
     drop(stdin_a); // holder A sees EOF on its own stdin and exits; holder B is untouched
     assert_eq!(
         block_until_drained(marker.as_fd(), Some(Instant::now())).expect("probe"),
-        TreeDrain::MembersRemain,
+        EdgeVerdict::MembersRemain,
         "one holder exiting while a second remains must not be mistaken for a full drain"
     );
 
     drop(stdin_b); // holder B sees EOF and exits; no holder remains
     assert_eq!(
         block_until_drained(marker.as_fd(), None).expect("unbounded wait"),
-        TreeDrain::AllMarkersClosed,
+        EdgeVerdict::AllMarkersClosed,
         "the edge must fire only once the LAST simultaneous holder is gone"
     );
     child
@@ -425,13 +425,13 @@ fn small_bytes_from_a_member_are_not_a_drain() {
 
     assert_eq!(
         block_until_drained(marker.as_fd(), Some(Instant::now())).expect("zero-deadline check"),
-        TreeDrain::MembersRemain,
+        EdgeVerdict::MembersRemain,
         "a handful of buffered bytes under the low-water clamp must not be mistaken for a drain"
     );
     drop(stdin);
     assert_eq!(
         block_until_drained(marker.as_fd(), None).expect("unbounded wait"),
-        TreeDrain::AllMarkersClosed
+        EdgeVerdict::AllMarkersClosed
     );
     child.wait().expect("reap");
 }
@@ -487,7 +487,7 @@ fn bytes_past_the_low_water_clamp_are_drained_without_a_wrong_verdict() {
     assert_eq!(
         block_until_drained(marker.as_fd(), Instant::now().checked_add(Duration::from_secs(10)))
             .expect("wait past the low-water clamp"),
-        TreeDrain::AllMarkersClosed,
+        EdgeVerdict::AllMarkersClosed,
         "closing the marker after writing past the clamp must still report drained, not hang or misfire"
     );
     assert_eq!(

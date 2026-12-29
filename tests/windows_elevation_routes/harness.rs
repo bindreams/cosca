@@ -482,9 +482,9 @@ impl std::fmt::Display for WaitFailure {
 pub(crate) fn wait_for(pi: &PROCESS_INFORMATION, job: Job) -> Result<u32, WaitFailure> {
     let drained = match job.wait_tree_timeout(CHILD_EXIT_BOUND) {
         Ok(TreeDrain::AllMembersExited) => Ok(()),
-        Ok(TreeDrain::AllMarkersClosed) => unreachable!(
+        Ok(TreeDrain::AllMarkersClosed | TreeDrain::RootUnmarked) => unreachable!(
             "wait_tree_timeout on a Windows Job drives only the Job Object completion channel; it \
-             never reports the macOS fd-marker variant"
+             never reports a macOS fd-marker variant"
         ),
         Ok(TreeDrain::MembersRemain) => Err(format!("the job tree did not exit within {CHILD_EXIT_BOUND:?}")),
         Err(e) => Err(format!("the wait for the job tree failed ({e})")),

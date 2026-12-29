@@ -4,6 +4,41 @@
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::DrainEdge;
+use super::EdgeVerdict;
+use crate::containment::TreeDrain;
+
+/// What a wait answers for each verdict of its edge, with the root shown and not, and which verdicts let a sweep be
+/// skipped.
+///
+/// Mutants: a closed marker keeps its verdict when the root was not shown; a kernel's count becomes `RootUnmarked` (a
+/// root that left its cgroup leaf); a closed marker lets a sweep be skipped.
+#[skuld::test]
+fn only_a_closed_markers_answer_depends_on_whether_the_root_was_shown() {
+    for (verdict, shown, not_shown, skips) in [
+        (
+            EdgeVerdict::AllMembersExited,
+            TreeDrain::AllMembersExited,
+            TreeDrain::AllMembersExited,
+            true,
+        ),
+        (
+            EdgeVerdict::AllMarkersClosed,
+            TreeDrain::AllMarkersClosed,
+            TreeDrain::RootUnmarked,
+            false,
+        ),
+        (
+            EdgeVerdict::MembersRemain,
+            TreeDrain::MembersRemain,
+            TreeDrain::MembersRemain,
+            false,
+        ),
+    ] {
+        assert_eq!(verdict.tree_drain(true), shown, "{verdict:?}, root shown");
+        assert_eq!(verdict.tree_drain(false), not_shown, "{verdict:?}, root not shown");
+        assert_eq!(verdict.permits_skipping_sweep(), skips, "{verdict:?}");
+    }
+}
 
 /// A cgroup leaf's `populated` is kernel-owned membership: its drain proves the leaf empty.
 ///
@@ -75,23 +110,12 @@ fn marker_a_root_that_exits_on_its_own_is_shown_when_the_drain_fires() {
 }
 
 /// macOS: a root that closed its marker and runs on left the tree, so the marker's edge does not show it.
-/// The root (`bash`, which recognizes the marker's two-digit fd) is told the fd on its stdin.
 ///
 /// Mutant: the marker's edge shows a root whose exit has not begun.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn marker_a_root_that_closed_its_marker_is_not_shown() {
-    use std::io::Write as _;
-
-    let (stdin, mut writer) = crate::test_child::held_writer_stdin();
-    let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
-    cmd.args(["/bin/bash", "-c", "read fd; eval \"exec ${fd}>&-\"; exec cat"]);
-    cmd.stdin(stdin).expect("set stdin");
-    _ = cmd.contain();
-    let child = cmd.spawn().expect("spawn bash");
-    assert_eq!(child.containment(), crate::Containment::FdMarker);
-    let fd = child.test_fdmarker_fd().expect("a marker's fd");
-    writeln!(writer, "{fd}").expect("tell the root its marker's fd");
+    let (child, writer) = crate::test_child::held_unmarked_root();
     let edge = child.tree.drain_edge().expect("a marker has a drain edge");
 
     edge.wait(None).expect("the marker drains when the root closes it");

@@ -105,7 +105,7 @@ fn drain_step_block_carries_the_original_deadline_instant() {
     // Already past: the zero-remaining shortcut, not a `Block` carrying a stale instant.
     let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
     match leaf.drain_step(Some(past)).expect("drain_step") {
-        DrainStep::Done(crate::containment::TreeDrain::MembersRemain) => {}
+        DrainStep::Done(crate::containment::drain_edge::EdgeVerdict::MembersRemain) => {}
         DrainStep::Done(other) => {
             panic!("expected Done(MembersRemain) for an already-expired deadline, got Done({other:?})")
         }
@@ -141,7 +141,7 @@ fn drain_step_pins_the_exact_zero_remaining_boundary() {
 
     crate::wait::test_clock::advance(Duration::from_nanos(1));
     match leaf.drain_step(deadline).expect("drain_step") {
-        DrainStep::Done(crate::containment::TreeDrain::MembersRemain) => {}
+        DrainStep::Done(crate::containment::drain_edge::EdgeVerdict::MembersRemain) => {}
         DrainStep::Done(other) => {
             panic!("at the deadline exactly, expected Done(MembersRemain), got Done({other:?})")
         }
@@ -158,7 +158,7 @@ fn drain_step_pins_the_exact_zero_remaining_boundary() {
 #[skuld::test]
 fn wait_drained_through_wait_deadline_never_answers_early() {
     use crate::containment::cgroup::test_support::{entered_leaf_at, FakeLeaf, WaitDeadlineArgGuard};
-    use crate::containment::TreeDrain;
+    use crate::containment::drain_edge::EdgeVerdict;
     use std::time::{Duration, Instant};
 
     let fake = FakeLeaf::new("cosca-wait-drained-fakeleaf-bounded", true);
@@ -174,7 +174,7 @@ fn wait_drained_through_wait_deadline_never_answers_early() {
 
     assert_eq!(
         result,
-        TreeDrain::MembersRemain,
+        EdgeVerdict::MembersRemain,
         "a populated leaf that never drains must report MembersRemain once its deadline passes"
     );
     assert!(
@@ -250,7 +250,7 @@ fn wait_drained_panics_when_its_advance_is_dropped() {
 #[skuld::test]
 fn wait_drained_terminates_under_a_frozen_clock() {
     use crate::containment::cgroup::test_support::{entered_leaf_at, FakeLeaf};
-    use crate::containment::TreeDrain;
+    use crate::containment::drain_edge::EdgeVerdict;
     use crate::wait::test_clock::FrozenClockGuard;
     use std::time::Duration;
 
@@ -262,7 +262,7 @@ fn wait_drained_terminates_under_a_frozen_clock() {
     let verdict = leaf
         .wait_drained(Some(at + Duration::from_millis(5)))
         .expect("wait_drained");
-    assert_eq!(verdict, TreeDrain::MembersRemain);
+    assert_eq!(verdict, EdgeVerdict::MembersRemain);
 }
 
 // CgroupLeaf::wait_drained real-mechanism test -----
@@ -283,7 +283,7 @@ fn wait_drained_terminates_under_a_frozen_clock() {
 fn cgroup_wait_drained_tracks_two_real_members_through_exit(#[fixture(cgroup)] _group: &Group) {
     use crate::containment::cgroup::fault;
     use crate::containment::cgroup::test_support::{assert_bounded_conclusion, WaitDeadlineArgGuard, WaitObserver};
-    use crate::containment::TreeDrain;
+    use crate::containment::drain_edge::EdgeVerdict;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     use std::sync::mpsc;
@@ -366,7 +366,7 @@ fn cgroup_wait_drained_tracks_two_real_members_through_exit(#[fixture(cgroup)] _
 
     assert_eq!(
         bounded_wait_drained(),
-        TreeDrain::MembersRemain,
+        EdgeVerdict::MembersRemain,
         "both members are alive; must report MembersRemain"
     );
 
@@ -375,7 +375,7 @@ fn cgroup_wait_drained_tracks_two_real_members_through_exit(#[fixture(cgroup)] _
     a.wait().expect("reap member a");
     assert_eq!(
         bounded_wait_drained(),
-        TreeDrain::MembersRemain,
+        EdgeVerdict::MembersRemain,
         "one member is still alive; must still report MembersRemain"
     );
 
@@ -404,7 +404,7 @@ fn cgroup_wait_drained_tracks_two_real_members_through_exit(#[fixture(cgroup)] _
     let blocks = 1 + rendezvous_rx.try_iter().count();
     assert_eq!(
         result,
-        TreeDrain::AllMembersExited,
+        EdgeVerdict::AllMembersExited,
         "both members exited; must report AllMembersExited"
     );
     assert_eq!(
@@ -2251,7 +2251,7 @@ fn a_disarmed_leaf_whose_kill_attempt_failed_is_reported_at_warn() {
 #[skuld::test]
 fn a_drain_wait_wakes_when_the_leaf_is_removed_without_a_populated_event() {
     use crate::containment::cgroup::test_support::FakeLeaf;
-    use crate::containment::TreeDrain;
+    use crate::containment::drain_edge::EdgeVerdict;
 
     let fake = FakeLeaf::new("cosca-removed-while-waited", true);
     let waited = fake.leaf.clone();
@@ -2263,7 +2263,7 @@ fn a_drain_wait_wakes_when_the_leaf_is_removed_without_a_populated_event() {
 
     assert_eq!(
         waiter.join().expect("waiter").expect("wait_drained"),
-        TreeDrain::AllMembersExited,
+        EdgeVerdict::AllMembersExited,
         "a removed leaf holds no member"
     );
 }
@@ -3820,7 +3820,7 @@ fn a_parked_async_wait_does_not_hold_up_another() {
     use std::future::Future as _;
 
     use crate::containment::cgroup::test_support::FakeLeaf;
-    use crate::containment::TreeDrain;
+    use crate::containment::drain_edge::EdgeVerdict;
 
     let fake = FakeLeaf::new("cosca-parked-waiter", true);
     let leaf = std::sync::Arc::new(crate::containment::cgroup::CgroupLeaf::for_test_at(fake.leaf.clone()));
@@ -3850,7 +3850,7 @@ fn a_parked_async_wait_does_not_hold_up_another() {
         FakeLeaf::set_populated(&fake.events, false);
         assert_eq!(
             other.join().expect("the second waiter").expect("wait"),
-            TreeDrain::AllMembersExited
+            EdgeVerdict::AllMembersExited
         );
         // Still parked, never polled again: it held nothing the second wait needed.
         let _ = &parked;
@@ -3864,7 +3864,7 @@ fn a_parked_async_wait_does_not_hold_up_another() {
 #[skuld::test]
 fn a_sync_and_an_async_wait_share_the_leafs_one_watch() {
     use crate::containment::cgroup::test_support::FakeLeaf;
-    use crate::containment::TreeDrain;
+    use crate::containment::drain_edge::EdgeVerdict;
 
     let fake = FakeLeaf::new("cosca-two-waiters", true);
     let leaf = std::sync::Arc::new(crate::containment::cgroup::CgroupLeaf::for_test_at(fake.leaf.clone()));
@@ -3894,11 +3894,11 @@ fn a_sync_and_an_async_wait_share_the_leafs_one_watch() {
 
     assert_eq!(
         sync_waiter.join().expect("sync waiter").expect("sync wait"),
-        TreeDrain::AllMembersExited
+        EdgeVerdict::AllMembersExited
     );
     assert_eq!(
         async_waiter.join().expect("async waiter").expect("async wait"),
-        TreeDrain::AllMembersExited
+        EdgeVerdict::AllMembersExited
     );
     assert_eq!(
         crate::containment::cgroup::fault::arms_of("cosca-two-waiters"),
@@ -3912,7 +3912,7 @@ fn a_sync_and_an_async_wait_share_the_leafs_one_watch() {
 #[skuld::test]
 fn a_cancelled_async_wait_leaves_the_others_waiting() {
     use crate::containment::cgroup::test_support::FakeLeaf;
-    use crate::containment::TreeDrain;
+    use crate::containment::drain_edge::EdgeVerdict;
 
     let fake = FakeLeaf::new("cosca-cancelled-waiter", true);
     let leaf = std::sync::Arc::new(crate::containment::cgroup::CgroupLeaf::for_test_at(fake.leaf.clone()));
@@ -3940,7 +3940,7 @@ fn a_cancelled_async_wait_leaves_the_others_waiting() {
     async_waiter.join().expect("the async waiter");
 
     FakeLeaf::set_populated(&fake.events, false);
-    assert_eq!(leaf.wait_drained(None).expect("wait"), TreeDrain::AllMembersExited);
+    assert_eq!(leaf.wait_drained(None).expect("wait"), EdgeVerdict::AllMembersExited);
 }
 
 /// A wait whose deadline has passed answers from the leaf's state at once.
@@ -3948,18 +3948,18 @@ fn a_cancelled_async_wait_leaves_the_others_waiting() {
 #[skuld::test]
 fn a_wait_past_its_deadline_answers_from_the_leafs_state() {
     use crate::containment::cgroup::test_support::FakeLeaf;
-    use crate::containment::TreeDrain;
+    use crate::containment::drain_edge::EdgeVerdict;
 
     let fake = FakeLeaf::new("cosca-past-deadline", true);
     let leaf = crate::containment::cgroup::CgroupLeaf::for_test_at(fake.leaf.clone());
     assert_eq!(
         leaf.wait_drained(Some(std::time::Instant::now())).expect("wait"),
-        TreeDrain::MembersRemain
+        EdgeVerdict::MembersRemain
     );
     FakeLeaf::set_populated(&fake.events, false);
     assert_eq!(
         leaf.wait_drained(Some(std::time::Instant::now())).expect("wait"),
-        TreeDrain::AllMembersExited
+        EdgeVerdict::AllMembersExited
     );
 }
 
@@ -3972,7 +3972,7 @@ fn a_wait_past_its_deadline_answers_from_the_leafs_state() {
 fn blocked_wait(
     leaf: &std::sync::Arc<crate::containment::cgroup::CgroupLeaf>,
 ) -> (
-    std::thread::JoinHandle<Result<crate::containment::TreeDrain, crate::error::Error>>,
+    std::thread::JoinHandle<Result<crate::containment::drain_edge::EdgeVerdict, crate::error::Error>>,
     std::sync::mpsc::Receiver<()>,
 ) {
     let (blocking, blocking_rx) = std::sync::mpsc::channel();
@@ -3993,7 +3993,7 @@ fn blocked_wait(
 fn dropping_the_leaf_stops_and_joins_its_pump() {
     use crate::containment::cgroup::fault;
     use crate::containment::cgroup::test_support::FakeLeaf;
-    use crate::containment::TreeDrain;
+    use crate::containment::drain_edge::EdgeVerdict;
 
     let fake = FakeLeaf::new("cosca-pumped-leaf", true);
     let leaf = std::sync::Arc::new(crate::containment::cgroup::CgroupLeaf::for_test_at(fake.leaf.clone()));
@@ -4013,7 +4013,7 @@ fn dropping_the_leaf_stops_and_joins_its_pump() {
     FakeLeaf::set_populated(&fake.events, false);
     assert_eq!(
         waiter.join().expect("waiter").expect("wait"),
-        TreeDrain::AllMembersExited
+        EdgeVerdict::AllMembersExited
     );
 
     FakeLeaf::set_populated(&fake.events, true);
@@ -4021,7 +4021,7 @@ fn dropping_the_leaf_stops_and_joins_its_pump() {
     FakeLeaf::set_populated(&fake.events, false);
     assert_eq!(
         waiter.join().expect("waiter").expect("wait"),
-        TreeDrain::AllMembersExited
+        EdgeVerdict::AllMembersExited
     );
     assert_eq!(fault::pumps_of("cosca-pumped-leaf"), (1, 0), "one pump per leaf");
 
@@ -4039,14 +4039,14 @@ fn dropping_the_leaf_stops_and_joins_its_pump() {
 fn a_drained_leaf_is_answered_without_a_pump() {
     use crate::containment::cgroup::fault;
     use crate::containment::cgroup::test_support::FakeLeaf;
-    use crate::containment::TreeDrain;
+    use crate::containment::drain_edge::EdgeVerdict;
 
     let fake = FakeLeaf::new("cosca-drained-unpumped", false);
     let leaf = crate::containment::cgroup::CgroupLeaf::for_test_at(fake.leaf.clone());
-    assert_eq!(leaf.wait_drained(None).expect("wait"), TreeDrain::AllMembersExited);
+    assert_eq!(leaf.wait_drained(None).expect("wait"), EdgeVerdict::AllMembersExited);
     assert_eq!(
         leaf.wait_drained(Some(std::time::Instant::now())).expect("wait"),
-        TreeDrain::AllMembersExited
+        EdgeVerdict::AllMembersExited
     );
     #[cfg(feature = "tokio")]
     {
@@ -4058,7 +4058,7 @@ fn a_drained_leaf_is_answered_without_a_pump() {
             runtime
                 .block_on(crate::containment::drain_edge::cgroup_wait_tree_drained(&leaf, None))
                 .expect("wait"),
-            TreeDrain::AllMembersExited
+            EdgeVerdict::AllMembersExited
         );
     }
     assert_eq!(fault::pumps_of("cosca-drained-unpumped"), (0, 0));
@@ -4101,7 +4101,7 @@ fn a_failed_pump_wakes_every_wait_with_its_error() {
 fn a_siblings_removal_wakes_no_wait() {
     use crate::containment::cgroup::fault;
     use crate::containment::cgroup::test_support::FakeLeaf;
-    use crate::containment::TreeDrain;
+    use crate::containment::drain_edge::EdgeVerdict;
 
     let fake = FakeLeaf::new("cosca-sibling-watcher", true);
     let leaf = std::sync::Arc::new(crate::containment::cgroup::CgroupLeaf::for_test_at(fake.leaf.clone()));
@@ -4121,7 +4121,7 @@ fn a_siblings_removal_wakes_no_wait() {
     assert!(batches_rx.recv().expect("a batch"), "a write to cgroup.events notifies");
     assert_eq!(
         waiter.join().expect("waiter").expect("wait"),
-        TreeDrain::AllMembersExited
+        EdgeVerdict::AllMembersExited
     );
 }
 
@@ -4181,7 +4181,7 @@ fn a_change_before_the_listener_exists_is_seen_by_the_read_after_it() {
 
     use crate::containment::cgroup::fault;
     use crate::containment::cgroup::test_support::FakeLeaf;
-    use crate::containment::TreeDrain;
+    use crate::containment::drain_edge::EdgeVerdict;
 
     let fake = FakeLeaf::new("cosca-change-before-listen", true);
     let leaf = crate::containment::cgroup::CgroupLeaf::for_test_at(fake.leaf.clone());
@@ -4216,7 +4216,7 @@ fn a_change_before_the_listener_exists_is_seen_by_the_read_after_it() {
 
     assert!(ran, "the step answered without reading the clock");
     match step.expect("drain_step_on") {
-        DrainStep::Done(drain) => assert_eq!(drain, TreeDrain::AllMembersExited),
+        DrainStep::Done(drain) => assert_eq!(drain, EdgeVerdict::AllMembersExited),
         DrainStep::Block { .. } => panic!("the step returned Block: its read after the listener missed the drain"),
     }
 }

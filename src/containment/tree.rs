@@ -186,7 +186,7 @@ impl Tree {
     pub(crate) fn wait_drained(
         &self,
         deadline: Option<std::time::Instant>,
-    ) -> Result<crate::containment::TreeDrain, Error> {
+    ) -> Result<crate::containment::drain_edge::EdgeVerdict, Error> {
         self.require_drain_edge()?.wait(deadline)
     }
 

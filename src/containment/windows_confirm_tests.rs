@@ -1,7 +1,7 @@
 //! Rows of the confirmation of an empty listing ([`super::ConfirmWalk`]) that hold whatever order the
 //! system snapshot names the members in.
 
-use crate::containment::TreeDrain;
+use crate::containment::drain_edge::EdgeVerdict;
 use crate::error::Error;
 use crate::identity::windows_fixture::spawn_query_only_without_console;
 use crate::test_child::blocker;
@@ -40,7 +40,7 @@ enum Wait {
 
 /// Run `walk` to its answer, a wait coming to what `outcome` says of the member it is for. Returns the
 /// pids the walk asked to wait for, in order, and the answer.
-fn run(mut walk: ConfirmWalk<'_>, outcome: impl Fn(u32) -> Wait) -> (Vec<u32>, Result<TreeDrain, Error>) {
+fn run(mut walk: ConfirmWalk<'_>, outcome: impl Fn(u32) -> Wait) -> (Vec<u32>, Result<EdgeVerdict, Error>) {
     let mut asked = Vec::new();
     loop {
         match walk.next() {
@@ -151,8 +151,8 @@ fn every_failure_is_in_the_answer_once() {
 fn the_count_is_stored_only_for_a_drain_every_member_of_which_exited() {
     let snapshot = || vec![Ok(id(3)), Ok(id(2))];
     for (outcome, expected, stored) in [
-        (outcome_by_pid as fn(u32) -> Wait, TreeDrain::MembersRemain, 0),
-        (|_| Wait::Exited, TreeDrain::AllMembersExited, COUNT),
+        (outcome_by_pid as fn(u32) -> Wait, EdgeVerdict::MembersRemain, 0),
+        (|_| Wait::Exited, EdgeVerdict::AllMembersExited, COUNT),
     ] {
         let job = JobHandle::create_empty_for_test();
         let (_, answer) = run(walk_of(&job, snapshot(), &Settled::default()), outcome);
@@ -192,7 +192,7 @@ fn a_member_with_a_settled_identity_is_not_waited_for_and_stands_for_no_count() 
     let (asked, answer) = run(walk_of(&job, vec![Ok(id(3)), Ok(id(4))], &settled), |_| Wait::Exited);
 
     assert_eq!(asked, [4]);
-    assert_eq!(answer.expect("drained"), TreeDrain::AllMembersExited);
+    assert_eq!(answer.expect("drained"), EdgeVerdict::AllMembersExited);
     assert_eq!(job.confirmed.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
@@ -250,7 +250,7 @@ fn drain_over(
     kind: Unobservable,
     running_first: bool,
     zero: bool,
-) -> (Result<TreeDrain, Error>, u32, bool) {
+) -> (Result<EdgeVerdict, Error>, u32, bool) {
     use std::os::windows::io::AsRawHandle as _;
     use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
 
@@ -294,7 +294,7 @@ fn drain_over(
     (verdict, pid, exited)
 }
 
-fn assert_names(verdict: Result<TreeDrain, Error>, pid: u32, order: &str) {
+fn assert_names(verdict: Result<EdgeVerdict, Error>, pid: u32, order: &str) {
     let error = verdict.expect_err(&format!("an unobservable member is the answer, {order}"));
     assert!(
         matches!(&error, Error::Unassessable { detail, .. } if detail.contains(&pid.to_string())),
