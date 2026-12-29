@@ -1,5 +1,5 @@
 //! Unit tests for the Windows spawn's choice of program ([`super::target`]) and command-line builder
-//! ([`super::raw_program_and_line`]), which decide what a malformed program token or argument is
+//! ([`super::program_and_line`]), which decide what a malformed program token or argument is
 //! BLAMED on, and for the refusals `spawn` makes before `CreateProcessW`.
 
 use super::*;
@@ -97,7 +97,7 @@ fn a_nul_in_the_program_token_is_not_blamed_on_the_environment() {
 fn a_nul_in_an_argument_is_blamed_on_its_index() {
     let mut c = crate::test_child::command(Console::Hidden);
     c.args([OsString::from("a"), nul_between("b", "c"), OsString::from("d")]);
-    let refused = super::raw_program_and_line(&c).map(drop).expect_err("argv");
+    let refused = super::program_and_line(&c).map(drop).expect_err("argv");
     let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, "argv").to_string();
     assert!(msg.contains("argument 1"), "must name the offending element, got {msg}");
 }
@@ -260,7 +260,7 @@ fn target_completes_an_exact_program_without_searching_it() {
 
 /// The file [`fixture_load_exact_probe`] loads by relative name: a copy of this test binary.
 const PROBE: &str = "cosca_exact_cwd_probe.exe";
-const FIXTURE_LOAD_EXACT_PROBE_TEST: &str = "child::spawn::windows_raw::windows_raw_tests::fixture_load_exact_probe";
+const FIXTURE_LOAD_EXACT_PROBE_TEST: &str = "child::spawn::windows::windows_tests::fixture_load_exact_probe";
 /// The `current_dir()` [`fixture_load_exact_probe`] gives [`PROBE`]. Its presence also marks a
 /// deliberate re-exec rather than an ordinary suite run.
 const FIXTURE_LOAD_EXACT_PROBE_ENV: &str = "COSCA_FIXTURE_LOAD_EXACT_PROBE_CURRENT_DIR";
@@ -1336,7 +1336,7 @@ fn a_completed_drive_relative_executable_is_read_as_the_located_name_written_out
 /// A blocker only a kill ends: `more.com` on a pipe whose writer the teardown's kill
 /// releases (see [`fault::teardown_blocker_stdin`]), so a teardown that sent no kill reaps a child
 /// that exited 0, which `assert_killed` rejects, instead of waiting on it for ever.
-fn raw_blocker() -> (Command, crate::child::spawn::fault::TeardownBlocker) {
+fn blocker() -> (Command, crate::child::spawn::fault::TeardownBlocker) {
     let crate::child::spawn::fault::TeardownBlockerParts {
         argv,
         stdin,
@@ -1356,9 +1356,9 @@ fn raw_blocker() -> (Command, crate::child::spawn::fault::TeardownBlocker) {
 /// Mutant: the teardown is skipped, leaving the child running; or it sends no kill (the child
 /// then exits 0 on its released stdin).
 #[skuld::test]
-fn a_raw_spawn_whose_attach_fails_tears_its_child_down() {
+fn a_spawn_whose_attach_fails_tears_its_child_down() {
     use crate::child::spawn::fault;
-    let (mut c, teardown) = raw_blocker();
+    let (mut c, teardown) = blocker();
     fault::set_force_attach_failure(true);
     let result = c.spawn();
     fault::set_force_attach_failure(false);
@@ -1376,7 +1376,7 @@ fn a_raw_spawn_whose_attach_fails_tears_its_child_down() {
 ///
 /// Mutant: the `CreateProcessW` failure answers that the program may have started.
 #[skuld::test]
-fn a_raw_spawn_whose_create_process_fails_did_not_start() {
+fn a_spawn_whose_create_process_fails_did_not_start() {
     let dir = tempfile::tempdir().expect("tempdir");
     let image = dir.path().join("not-a-program.exe");
     std::fs::write(&image, b"not a PE image").expect("write the image");
@@ -1394,7 +1394,7 @@ fn a_raw_spawn_whose_create_process_fails_did_not_start() {
 ///
 /// Mutant: any one of those arms answers that the program may have started, or another error.
 #[skuld::test]
-fn raw_refusals_before_create_process_did_not_start() {
+fn refusals_before_create_process_did_not_start() {
     use crate::child::spawn::failure::{invalid_input, unsupported};
     use crate::stdio::Stdio;
     let dir = tempfile::tempdir().expect("tempdir");

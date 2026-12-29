@@ -160,9 +160,9 @@ fn win_host(elevated: bool) -> crate::elevation::plan::Host {
 }
 
 /// [`super::plan_runas`] for `c`, over the reading a spawn of `c` makes before its routes split
-/// ([`spawn_env`](crate::child::spawn::windows_raw::spawn_env)).
+/// ([`spawn_env`](crate::child::spawn::windows::spawn_env)).
 fn plan(c: &crate::Command, host: &crate::elevation::plan::Host) -> Result<super::RunasStep, Error> {
-    let env = crate::child::spawn::windows_raw::spawn_env(c)?;
+    let env = crate::child::spawn::windows::spawn_env(c)?;
     super::plan_runas(c, &env, host)
 }
 
@@ -303,8 +303,7 @@ fn a_relative_current_dir_is_completed_for_the_launch() {
     c.args([r"C:\Windows\System32\whoami.exe"])
         .current_dir("work")
         .elevate();
-    let env =
-        crate::child::spawn::windows_raw::spawn_env_with(&c, || Ok(std::path::PathBuf::from(r"C:\stated"))).unwrap();
+    let env = crate::child::spawn::windows::spawn_env_with(&c, || Ok(std::path::PathBuf::from(r"C:\stated"))).unwrap();
     let launch = match super::plan_runas(&c, &env, &win_host(false)) {
         Ok(super::RunasStep::Launch(launch)) => launch,
         Ok(super::RunasStep::AlreadyElevated) => panic!("an unelevated host must not short-circuit"),
@@ -367,7 +366,7 @@ fn a_percent_in_the_completed_current_dir_is_refused() {
             .current_dir(written)
             .elevate();
         let env =
-            crate::child::spawn::windows_raw::spawn_env_with(&c, || Ok(std::path::PathBuf::from(process_cwd))).unwrap();
+            crate::child::spawn::windows::spawn_env_with(&c, || Ok(std::path::PathBuf::from(process_cwd))).unwrap();
         for elevated in [false, true] {
             let message = percent_refusal(super::plan_runas(&c, &env, &win_host(elevated)), written);
             for part in [format!("{written:?}"), format!("{completed:?}"), source.to_owned()] {
@@ -1554,7 +1553,7 @@ fn an_untracked_childs_failure_follows_how_its_teardown_ended() {
 fn an_already_elevated_spawn_leaves_the_callers_command_without_a_report() {
     let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
     cmd.args(["cmd", "/c", "exit", "0"]);
-    let env = crate::child::spawn::windows_raw::spawn_env(&cmd).unwrap();
+    let env = crate::child::spawn::windows::spawn_env(&cmd).unwrap();
     let child = super::spawn_already_elevated(
         &mut cmd,
         &env,
@@ -1572,7 +1571,7 @@ fn an_already_elevated_spawn_leaves_the_callers_command_without_a_report() {
 
 /// An already-elevated spawn is an ordinary spawn: its child carries the `AlreadyElevated` report, and
 /// an inheritable handle it was not handed does not reach it. The child writes a byte to that handle's
-/// value, as in `tests/raw_windows.rs`.
+/// value, as in `tests/windows_spawn.rs`.
 ///
 /// Mutants: the spawn drops the report; the child inherits every inheritable handle (the byte arrives).
 #[skuld::test]
@@ -1592,7 +1591,7 @@ fn an_already_elevated_spawn_reports_itself_elevated_and_hands_on_no_unlisted_ha
         "write-handle".into(),
     ])
     .arg(format!("{value:x}"));
-    let env = crate::child::spawn::windows_raw::spawn_env(&cmd).unwrap();
+    let env = crate::child::spawn::windows::spawn_env(&cmd).unwrap();
     let child = super::spawn_already_elevated(
         &mut cmd,
         &env,
@@ -1631,7 +1630,7 @@ fn an_already_elevated_spawn_runs_in_the_completed_current_dir() {
         OsStr::new("cd>where.txt"),
     ])
     .current_dir("sub");
-    let env = crate::child::spawn::windows_raw::spawn_env_with(&cmd, || Ok(process_cwd.path().to_path_buf())).unwrap();
+    let env = crate::child::spawn::windows::spawn_env_with(&cmd, || Ok(process_cwd.path().to_path_buf())).unwrap();
     let child = super::spawn_already_elevated(
         &mut cmd,
         &env,
@@ -1695,7 +1694,7 @@ fn fixture_a_percent_in_a_drives_variable_is_refused_naming_it() {
     c.args([r"C:\Windows\System32\whoami.exe"])
         .current_dir(&written)
         .elevate();
-    let env = crate::child::spawn::windows_raw::spawn_env(&c).unwrap();
+    let env = crate::child::spawn::windows::spawn_env(&c).unwrap();
     for elevated in [false, true] {
         let message = percent_refusal(super::plan_runas(&c, &env, &win_host(elevated)), &written);
         for part in [

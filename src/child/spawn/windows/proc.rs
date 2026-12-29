@@ -109,7 +109,7 @@ pub(crate) fn without_error_box<R>(f: impl FnOnce(&ErrorBoxOff) -> R) -> R {
 /// TRUE; `STARTF_USESTDHANDLES` requires `bInheritHandles` ([`STARTUPINFOW`]), so cosca passes a
 /// list whenever it sets the flag. The list scopes the child, not the window: another spawner in
 /// this process that passes `bInheritHandles` TRUE with no list can still take a listed handle
-/// while it is inheritable. See the module doc of `child::spawn::windows_raw`.
+/// while it is inheritable. See the module doc of `child::spawn::windows`.
 ///
 /// `_off`: the call runs with critical-error boxes off for this thread only ([`without_error_box`]).
 ///

@@ -19,7 +19,7 @@ fn handle<'a>(target: &Target<'a>) -> BorrowedHandle<'a> {
 /// `GetExitCodeProcess` on a signalled handle. The code is the status even when it is 259
 /// (`STILL_ACTIVE`): a child may exit with that code, and nothing re-reads it as "running".
 pub(crate) fn exit_status(h: BorrowedHandle<'_>) -> io::Result<std::process::ExitStatus> {
-    crate::child::spawn::windows_raw::exit_status(HANDLE(h.as_raw_handle()))
+    crate::child::spawn::windows::exit_status(HANDLE(h.as_raw_handle()))
 }
 
 pub(super) fn peek(target: &Target<'_>) -> io::Result<PeekOutcome> {

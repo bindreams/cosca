@@ -213,7 +213,7 @@ pub(crate) fn reject_unsupported_config(cmd: &Command) -> Result<(), Error> {
 /// **Reached only when a consent prompt is actually used.** `runas` returns
 /// `Transition::RunAsIs => RunasOutcome::AlreadyElevated` before it builds the
 /// `SHELLEXECUTEINFOW`, and `spawn_elevated`'s `AlreadyElevated` arm falls through to
-/// `spawn_raw` — so an already-elevated caller's `.elevate().no_window()` is carried by
+/// `spawn_unelevated` — so an already-elevated caller's `.elevate().no_window()` is carried by
 /// `CREATE_NO_WINDOW` on the ordinary spawn and never touches this function.
 ///
 /// The two lowerings differ observably for a graphical child: the show-command is the shell's
@@ -252,7 +252,7 @@ use crate::child::owned::OwnedChild;
 use crate::child::spawn::failure::failed_after_steps;
 use crate::child::spawn::held_teardown::tear_down_failed_spawn;
 use crate::child::spawn::policy::SpawnPolicy;
-use crate::child::spawn::windows_raw::SpawnEnv;
+use crate::child::spawn::windows::SpawnEnv;
 use crate::child::spawn::{resolve_identity, windows_identity_or_keep, Classify, Diagnosis, SpawnFailure};
 use crate::containment::Attachment;
 use crate::elevation::plan::Transition;
@@ -686,7 +686,7 @@ fn spawn_already_elevated(
         cmd.get_current_dir().map(ToOwned::to_owned),
         crate::elevation::already_elevated_report(ElevatedStdio::Passthrough),
     );
-    crate::child::spawn::windows_raw::spawn_raw(&mut derived, env, policy, kernel)
+    crate::child::spawn::windows::spawn_unelevated(&mut derived, env, policy, kernel)
 }
 
 #[cfg(test)]

@@ -963,7 +963,7 @@ fn get_system_windows_directory_via_names_its_own_api_on_failure() {
 /// [`find_with`] never queries [`Host::system_dirs`] for a `Located` name (one containing a
 /// separator) or an absolute path, proven by a closure that PANICS if called at all, rather than one
 /// that merely returns an error a search could recover from by falling through to the next step.
-/// This is the windows_raw mirror of `a_located_name_still_resolves_when_the_system_dirs_query_fails`
+/// This is the `child::spawn::windows` mirror of `a_located_name_still_resolves_when_the_system_dirs_query_fails`
 /// in `search_tests`, exercising the real Windows-specific plumbing
 /// (`GetFullPathNameW` via `normalise_candidate`) rather than a fabricated stand-in.
 ///

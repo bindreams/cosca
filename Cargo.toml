@@ -375,13 +375,13 @@ path = "tests/process_root.rs"
 harness = false
 
 [[test]]
-name = "raw_windows"
-path = "tests/raw_windows.rs"
+name = "windows_spawn"
+path = "tests/windows_spawn.rs"
 harness = false
 
 [[test]]
-name = "raw_windows_async"
-path = "tests/raw_windows_async.rs"
+name = "windows_spawn_async"
+path = "tests/windows_spawn_async.rs"
 harness = false
 
 [[test]]

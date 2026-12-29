@@ -1,4 +1,4 @@
-//! The Windows spawn through the async (tokio) API: the twin of `raw_windows.rs`.
+//! The Windows spawn through the async (tokio) API: the twin of `windows_spawn.rs`.
 
 #[cfg(all(windows, feature = "tokio"))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -20,7 +20,7 @@ async fn async_executable_independent_of_argv0() {
         .commandline("pretend-name argv0-report")
         .stdout(cosca::Stdio::pipe())
         .unwrap();
-    let mut child = c.spawn().await.expect("raw spawn");
+    let mut child = c.spawn().await.expect("spawn");
     let mut s = String::new();
     child.stdout().unwrap().read_to_string(&mut s).await.unwrap();
     child.wait().await.unwrap();
@@ -43,7 +43,7 @@ async fn async_fd3_pipe_out_delivers_child_bytes() {
         .args(["cosca_testbin", "write-fd", "3", "hi-fd3"])
         .fd(3, cosca::Stdio::pipe_out())
         .unwrap();
-    let mut child = c.spawn().await.expect("raw spawn");
+    let mut child = c.spawn().await.expect("spawn");
     let mut r = child.fd_read_end(cosca::Fd::from(3)).expect("fd 3 reader");
     let mut s = String::new();
     r.read_to_string(&mut s).await.unwrap();
@@ -64,7 +64,7 @@ async fn async_fd3_pipe_in_feeds_child() {
         .unwrap()
         .stdout(cosca::Stdio::pipe())
         .unwrap();
-    let mut child = c.spawn().await.expect("raw spawn");
+    let mut child = c.spawn().await.expect("spawn");
     let mut w = child.fd_write_end(cosca::Fd::from(3)).expect("fd 3 writer");
     w.write_all(b"ping3").await.unwrap();
     drop(w); // child reads to EOF, copies, exits
@@ -109,19 +109,19 @@ async fn an_async_commandline_only_child_gets_fd_3() {
 // Async containment =====
 
 #[cfg(all(windows, feature = "tokio"))]
-/// Async twin of sync `contained_raw_child_is_in_our_job`: a CONTAINED child
+/// Async twin of sync `contained_child_is_in_our_job`: a CONTAINED child
 /// loaded via `executable()` (with fd >= 3) lands in OUR
 /// Job Object — `test_job_handle_contains_self()` confirms membership (immutable once assigned).
 /// fd 3 delivers the child's bytes over the async read end; EOF bounds the read — no timer.
 #[skuld::test]
-async fn async_contained_raw_child_is_in_our_job() {
+async fn async_contained_child_is_in_our_job() {
     let mut c = common::tokio_command(common::Console::Hidden);
     c.executable(common::testbin())
         .args(["cosca_testbin", "write-fd", "3", "x"])
         .fd(3, cosca::Stdio::pipe_out())
         .unwrap()
         .contain();
-    let mut child = c.spawn().await.expect("contained raw spawn");
+    let mut child = c.spawn().await.expect("contained spawn");
     // Fixed at spawn (run-state-independent): the achieved mechanism is the Job Object.
     assert_eq!(child.containment(), cosca::Containment::JobObject);
     assert!(child.test_job_handle_contains_self(), "child must be inside OUR job");
@@ -133,11 +133,11 @@ async fn async_contained_raw_child_is_in_our_job() {
 }
 
 #[cfg(all(windows, feature = "tokio"))]
-/// Async twin of sync `contained_raw_child_is_killed_by_kill_tree`.
+/// Async twin of sync `contained_child_is_killed_by_kill_tree`.
 ///
 /// Mutant: `kill_tree` is a no-op.
 #[skuld::test]
-async fn async_contained_raw_child_is_killed_by_kill_tree() {
+async fn async_contained_child_is_killed_by_kill_tree() {
     let mut c = common::tokio_command(common::Console::Hidden);
     c.executable(common::stdin_blocker_program())
         .args(["more"])
@@ -146,7 +146,7 @@ async fn async_contained_raw_child_is_killed_by_kill_tree() {
         .stdout(cosca::Stdio::null())
         .unwrap()
         .contain();
-    let mut child = c.spawn().await.expect("contained raw spawn");
+    let mut child = c.spawn().await.expect("contained spawn");
     assert_eq!(child.containment(), cosca::Containment::JobObject);
     assert!(child.test_job_handle_contains_self(), "child must be inside OUR job");
     let stdin = child.stdin().expect("piped stdin");
@@ -221,7 +221,7 @@ async fn async_bare_argv0_does_not_load_a_binary_planted_in_the_process_cwd() {
 /// `STARTF_USESTDHANDLES` always set; `bInheritHandles` TRUE without a HANDLE_LIST; the flag set
 /// only when this process holds a live std handle (`pipe_out`, `null_io`, `pipe_fd3`).
 #[skuld::test]
-fn async_raw_spawn_with_null_parent_std_handles_gives_the_child_null() {
+fn async_spawn_with_null_parent_std_handles_gives_the_child_null() {
     common::null_std::assert_every_route("tokio", "all");
 }
 
@@ -230,7 +230,7 @@ fn async_raw_spawn_with_null_parent_std_handles_gives_the_child_null() {
 /// and a live slot merged from the null one is null too. Mutants: `STARTF_USESTDHANDLES` set only
 /// when some child end is non-null (`merge_live`); `GetFileType(NULL)`.
 #[skuld::test]
-fn async_raw_spawn_with_one_null_parent_std_handle_gives_the_child_that_one_null() {
+fn async_spawn_with_one_null_parent_std_handle_gives_the_child_that_one_null() {
     for nulled in ["stdin", "stdout", "stderr"] {
         common::null_std::assert_every_route("tokio", nulled);
     }
@@ -242,7 +242,7 @@ fn async_raw_spawn_with_one_null_parent_std_handle_gives_the_child_that_one_null
 /// HANDLE_LIST. Mutants: the flag set only when some child end is non-null (`merge_live` and
 /// `exe_merge` with `stdin+stdout` nulled); the flag keyed on one parent slot only (each set).
 #[skuld::test]
-fn async_raw_spawn_with_two_null_parent_std_handles_gives_the_child_two_null() {
+fn async_spawn_with_two_null_parent_std_handles_gives_the_child_two_null() {
     for nulled in ["stdin+stdout", "stdin+stderr", "stdout+stderr"] {
         common::null_std::assert_every_route("tokio", nulled);
     }
@@ -252,7 +252,7 @@ fn async_raw_spawn_with_two_null_parent_std_handles_gives_the_child_two_null() {
 /// Async: a parent whose std handles are `INVALID_HANDLE_VALUE` is treated as one whose are null,
 /// as `std` treats it.
 #[skuld::test]
-fn async_raw_spawn_with_invalid_parent_std_handles_gives_the_child_null() {
+fn async_spawn_with_invalid_parent_std_handles_gives_the_child_null() {
     for set in ["invalid:all", "invalid:stdout"] {
         common::null_std::assert_every_route("tokio", set);
     }
@@ -268,7 +268,7 @@ async fn async_an_unlisted_inheritable_handle_does_not_reach_the_child() {
     let mut c = common::tokio_command(common::Console::Hidden);
     c.executable(common::testbin())
         .args(["cosca_testbin", "write-handle", &format!("{value:x}")]);
-    let mut child = c.spawn().await.expect("raw spawn");
+    let mut child = c.spawn().await.expect("spawn");
     drop(writer);
     let got = tokio::task::spawn_blocking(move || {
         let mut got = Vec::new();
@@ -282,11 +282,11 @@ async fn async_an_unlisted_inheritable_handle_does_not_reach_the_child() {
 }
 
 #[cfg(all(windows, feature = "tokio"))]
-/// Async twin of sync `no_inheritable_handle_outlives_a_raw_spawn`, over the tokio backend's child
-/// ends (overlapped pipes included). Mutant: `drop(child_ends)` in the tokio `spawn_raw`
+/// Async twin of sync `no_inheritable_handle_outlives_a_spawn`, over the tokio backend's child
+/// ends (overlapped pipes included). Mutant: `drop(child_ends)` in the tokio `spawn_unelevated`
 /// replaced by `std::mem::forget(child_ends)`.
 #[skuld::test]
-async fn async_no_inheritable_handle_outlives_a_raw_spawn() {
+async fn async_no_inheritable_handle_outlives_a_spawn() {
     for (kind, targets) in common::inheritable::child_end_kinds() {
         let before = common::inheritable::snapshot();
         let mut c = common::tokio_command(common::Console::Hidden);
@@ -294,7 +294,7 @@ async fn async_no_inheritable_handle_outlives_a_raw_spawn() {
         for (slot, target) in targets {
             c.fd(slot, target).unwrap();
         }
-        let mut child = c.spawn().await.unwrap_or_else(|e| panic!("{kind}: raw spawn: {e}"));
+        let mut child = c.spawn().await.unwrap_or_else(|e| panic!("{kind}: spawn: {e}"));
         let leaked: Vec<_> = common::inheritable::snapshot().difference(&before).copied().collect();
         child.wait().await.unwrap();
         assert!(leaked.is_empty(), "{kind}: inheritable handles left open: {leaked:x?}");
@@ -302,10 +302,10 @@ async fn async_no_inheritable_handle_outlives_a_raw_spawn() {
 }
 
 #[cfg(all(windows, feature = "tokio"))]
-/// Async twin of sync `no_inheritable_handle_outlives_a_failed_raw_spawn`. Mutant: `drop(child_ends)` in the
-/// tokio `spawn_raw` runs only when the spawn succeeded.
+/// Async twin of sync `no_inheritable_handle_outlives_a_failed_spawn`. Mutant: `drop(child_ends)` in the
+/// tokio `spawn_unelevated` runs only when the spawn succeeded.
 #[skuld::test]
-async fn async_no_inheritable_handle_outlives_a_failed_raw_spawn() {
+async fn async_no_inheritable_handle_outlives_a_failed_spawn() {
     let missing = format!("{}.missing", common::testbin());
     for (kind, targets) in common::inheritable::child_end_kinds() {
         let before = common::inheritable::snapshot();

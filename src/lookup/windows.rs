@@ -198,7 +198,7 @@ pub(crate) fn complete_base(
 /// `CreateProcessW`'s own answer to `""`.
 ///
 /// Every spawn route reaches it: a Windows spawn completes `current_dir` before its routes split
-/// (`windows_raw::SpawnEnv`).
+/// (`child::spawn::windows::SpawnEnv`).
 fn check_current_dir(dir: &Path) -> Result<(), Error> {
     ensure_no_nul_wide("working directory", dir.as_os_str())?;
     if dir.as_os_str().is_empty() {
