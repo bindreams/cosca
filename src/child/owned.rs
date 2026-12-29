@@ -425,13 +425,14 @@ impl OwnedChild {
 
 impl OwnedChild {
     /// Send `sig` to the child. A child whose exit this handle has already recorded is sent nothing and
-    /// answered [`Sent::Gone`], reaped or not (an exit is permanent, and a zombie acts on no signal);
+    /// answered [`Sent::Exited`], reaped or not (an exit is permanent, and a zombie acts on no signal);
     /// otherwise the answer is what the OS says, with a refused send's bare errno. Under the lock, so the
     /// state read and the send are one step.
     ///
     /// The one send of the root's `SIGKILL`, which records the exit as certain ([`exit`](Self::exit)) when it was
     /// delivered or found the exit begun (an exited front's refusal is that, [`signal_to`](Self::signal_to)). Any other
-    /// refused send records nothing, nor one that found the root gone: this handle cannot wait for it.
+    /// refused send records nothing, nor one that found the root gone: this handle cannot wait for it. Nor does a call
+    /// that sends nothing.
     pub(crate) fn signal(&self, sig: Sig) -> Result<Sent, Error> {
         self.signal_to(sig, false)
     }
@@ -439,11 +440,11 @@ impl OwnedChild {
     /// [`signal`](Self::signal), for a root that is `exited_front`: an elevation front the rule found
     /// exited. A refused `SIGKILL` to it is [`Sent::Exited`], and is recorded as any send that found the
     /// exit begun: a root-owned zombie keeps its credentials, so the refusal changes nothing. A front whose
-    /// exit this handle has already recorded is sent nothing and answered [`Sent::Gone`], as any child is.
+    /// exit this handle has already recorded is sent nothing and answered [`Sent::Exited`], as any child is.
     pub(crate) fn signal_to(&self, sig: Sig, exited_front: bool) -> Result<Sent, Error> {
         let lock = self.lock();
         if matches!(lock.state, State::Exited(_)) {
-            return Ok(Sent::Gone);
+            return Ok(Sent::Exited);
         }
         let sent = match self.os.signal(sig) {
             Err(Error::Io(e))

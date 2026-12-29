@@ -35,6 +35,42 @@ fn a_tree_call_given_no_owner_sends_the_roots_kill_by_identity() {
     drop(stdin);
 }
 
+/// A walk's kill reaches a root whose exit it finds begun, and does not reach one whose exit its handle has recorded:
+/// that one had ended, and is sent nothing. The walk itself reads a live process, so only the handle tells the two
+/// apart.
+///
+/// Mutant: every root that answers `Exited` was reached.
+#[cfg(any(unix, windows))]
+#[skuld::test]
+fn a_walks_kill_reaches_a_root_that_is_exiting_and_not_one_whose_exit_is_recorded() {
+    use crate::child::owned::OwnedChild;
+    use crate::containment::RootReach;
+    use crate::os_process::child::ExitRecord;
+    use crate::os_process::fake::{FakeProcess, ReapAnswer};
+    use crate::signal::{Sent, Sig};
+
+    let (child, _stdin) = crate::test_child::held_uncontained_blocker(true);
+    let id = child.id().expect(crate::test_child::IDENTITY_READ);
+    let exit = ExitRecord::Status(std::process::ExitStatus::default());
+    for (recorded, reach, sent) in [
+        (false, RootReach::Reached, &[Sig::Kill][..]),
+        (true, RootReach::Ended, &[]),
+    ] {
+        let fake = FakeProcess::new([])
+            .signals([Ok(Sent::Exited)])
+            .reaps([ReapAnswer::Exited(exit)]);
+        let root = OwnedChild::new(Box::new(fake.clone()), None);
+        if recorded {
+            root.wait(None).expect("the exit is recorded");
+        }
+
+        let (_, wait) = super::hard_kill(&crate::identity::HostKernel, id, &root.hold(id.pid())).split();
+
+        assert_eq!(wait.root_reach(), reach, "recorded: {recorded}");
+        assert_eq!(fake.signal_calls(), sent, "recorded: {recorded}");
+    }
+}
+
 /// A walk's root with no handle records the exit its look saw, and does not look for one it has recorded.
 ///
 /// Mutants: a look records nothing; a look does not ask the record.

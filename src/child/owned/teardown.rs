@@ -709,14 +709,13 @@ impl OwnedChild {
             Ok(sent) => {
                 #[cfg(test)]
                 crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::BetweenKillAndWait);
-                let wait = TeardownWait::new(
-                    self,
-                    warn_after,
-                    matches!(sent, Sent::Delivered | Sent::Exited),
-                    id,
-                    self.teardown_subject(),
-                    disposition,
-                );
+                let reached = match sent {
+                    Sent::Delivered => true,
+                    // One that this handle saw exit was sent nothing.
+                    Sent::Exited => !self.exit.is_seen(),
+                    Sent::Gone => false,
+                };
+                let wait = TeardownWait::new(self, warn_after, reached, id, self.teardown_subject(), disposition);
                 // The exit is recorded for good: asking again answers it, and blocks on nothing.
                 if self.exit_recorded() {
                     let settlement = Settlement::new(self.wait(None), wait.pending.reached);

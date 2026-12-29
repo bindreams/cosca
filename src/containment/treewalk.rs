@@ -294,9 +294,10 @@ impl Contains for Walker {
 pub(crate) enum KillOutcome {
     /// The signal reached the verified identity.
     Terminated,
-    /// The verified identity's exit has begun or finished and it is not reaped ([`Sent::Exited`]): nothing was
+    /// The verified identity's exit has begun or finished ([`Sent::Exited`]): nothing was
     /// delivered. A kill treats it as [`Terminated`](KillOutcome::Terminated), its exit being what the kill
-    /// asks for and waits on; a cooperative walk's record does not count it as a send that reached a process.
+    /// asks for and waits on, unless it is a root whose handle had seen the exit, which the kill did not reach; a
+    /// cooperative walk's record does not count it as a send that reached a process.
     Exited,
     /// The pid holds no process, or holds a different one - nothing to kill.
     AlreadyGone,
@@ -956,6 +957,8 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
         let outcome = KillOutcome::of(crate::containment::root::kill_root(held, begun));
         let reach = match outcome {
             KillOutcome::NotOpened(_) | KillOutcome::Refused(_) => RootReach::SendFailed,
+            // Seen exited through its handle: no kill reached it.
+            KillOutcome::Exited if held.exit().is_seen() => RootReach::Ended,
             KillOutcome::Terminated | KillOutcome::Exited => RootReach::Reached,
             KillOutcome::AlreadyGone => RootReach::Ended,
         };

@@ -728,28 +728,28 @@ fn a_cached_status_never_reaches_the_os() {
     assert_eq!(fake.looks(), 1);
 }
 
-/// `signal` after the reap sends nothing.
+/// `signal` after a wait recorded the exit sends nothing and answers `Exited`.
 ///
-/// Mutant: a `signal` to the OS after `E`: the empty signal table panics.
+/// Mutants: a `signal` to the OS after `E`: the empty signal table panics; it answers `Gone`.
 #[skuld::test]
 fn signal_after_the_reap_sends_nothing() {
     let fake = FakeProcess::new([]).reaps([ReapAnswer::Exited(exit())]);
     let child = OwnedChild::new(Box::new(fake.clone()), None);
     status(child.wait(None));
     assert_eq!(
-        child.signal(Sig::Kill).expect("an already-reaped child is success"),
-        Sent::Gone
+        child.signal(Sig::Kill).expect("an exited child is success"),
+        Sent::Exited
     );
     assert_eq!(fake.signal_calls(), []);
 }
 
-/// `RootHandle::signal` after our own wait saw the exit (`State::Exited`) reports `Gone` and sends
+/// `RootHandle::signal` after our own wait saw the exit (`State::Exited`) reports `Exited` and sends
 /// nothing.
 ///
-/// Mutant: it reports `Delivered`, or signals, after `Exited`.
+/// Mutant: it reports `Gone` or `Delivered`, or signals, after `Exited`.
 #[cfg(unix)]
 #[skuld::test]
-fn a_held_signal_after_our_own_reap_is_gone() {
+fn a_held_signal_after_our_own_wait_is_exited() {
     let fake = FakeProcess::new([]).reaps([ReapAnswer::Exited(exit())]);
     let child = OwnedChild::new(Box::new(fake.clone()), None);
     status(child.wait(None));
@@ -757,8 +757,8 @@ fn a_held_signal_after_our_own_reap_is_gone() {
         child
             .hold(UNREAD_PID)
             .signal(Sig::Kill)
-            .expect("an already-reaped child is success"),
-        Sent::Gone
+            .expect("an exited child is success"),
+        Sent::Exited
     );
     assert_eq!(fake.signal_calls(), []);
 }

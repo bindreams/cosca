@@ -583,6 +583,29 @@ fn a_walk_with_no_root_records_the_root_ended_when_its_kill_made_the_exit_certai
     }
 }
 
+/// A root whose exit a wait has recorded is sent nothing after a walk that found no root. No kill reached it, so its
+/// exit is not recorded as certain, and the call does not look for it.
+///
+/// Mutant: an exit recorded before the kill counts as one that the kill found begun.
+#[skuld::test]
+fn a_walk_with_no_root_over_a_recorded_exit_sends_nothing_and_does_not_look_for_it() {
+    use crate::os_process::child::ExitRecord;
+    use crate::os_process::fake::ReapAnswer;
+
+    let exit = ExitRecord::Status(std::process::ExitStatus::default());
+    let root = root_looking([Answer::Exited]).reaps([ReapAnswer::Exited(exit)]);
+    let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
+    let child = child_with(&root, fake.answering_kills([TreeKillOutcome::NoRoot(ABSENT_PID, None)]));
+    child.proc.wait(None).expect("the exit is recorded");
+    let looks = root.looks();
+
+    _ = child.kill_tree();
+
+    assert_eq!(root.signal_calls(), [], "nothing was sent to the root");
+    assert!(!child.proc.exit().is_certain(), "no kill made the exit certain");
+    assert_eq!(root.looks(), looks, "the exit is not looked for again");
+}
+
 /// A skip whose root's number may name another process kills the root alone through its handle, and the
 /// root's record follows that send as for any other: written when it was delivered, not when it found
 /// the root gone.

@@ -290,9 +290,11 @@ impl Tree {
             _ => None,
         };
         // A kill the root's handle delivered is the handle's to record. One that found the root gone is recorded
-        // by nobody: the root was seen gone, which does not make this handle's wait for it certain to end.
-        if landed || matches!(root_kill, Some((_, Ok(crate::signal::Sent::Exited)))) {
-            if let Some(exit) = exit {
+        // by nobody: the root was seen gone, which does not make this handle's wait for it certain to end. Nor is one
+        // not sent, as the handle had seen the exit: that record stands by itself.
+        let found_exiting = matches!(root_kill, Some((_, Ok(crate::signal::Sent::Exited))));
+        if let Some(exit) = exit {
+            if landed || (found_exiting && !exit.is_seen()) {
                 exit.record_certain();
             }
         }

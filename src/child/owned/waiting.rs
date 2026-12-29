@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::holder::HolderGuard;
 use super::{ChildWaitOutcome, Guard, OwnedChild, State};
+use crate::containment::RootExit;
 use crate::error::Error;
 use crate::os_process::child::{PeekOutcome, TryObserveOutcome};
 use crate::os_process::drive::{run, RunOutcome, Step, Waitable};
@@ -114,13 +115,17 @@ impl OwnedChild {
 
 /// What a [`try_observe`](crate::os_process::child::OsChild::try_observe) answer means for the
 /// state, and for the loop: the state to write (`None`: leave it), and the step. Shared by the
-/// holder and [`OwnedChild::wait_async`], which differ in how they write the state.
-fn observe_step(outcome: TryObserveOutcome<'_>) -> (Option<State>, Step<'_, ChildWaitOutcome>) {
+/// holder and [`OwnedChild::wait_async`], which differ in how they write the state. An exit that the look found is
+/// recorded in `exit` as seen, before the state that has its record is written.
+fn observe_step<'o>(exit: &RootExit, outcome: TryObserveOutcome<'o>) -> (Option<State>, Step<'o, ChildWaitOutcome>) {
     match outcome {
-        TryObserveOutcome::Exited(record) => (
-            Some(State::Exited(record)),
-            Step::Done(ChildWaitOutcome::Exited(record)),
-        ),
+        TryObserveOutcome::Exited(record) => {
+            exit.record_seen();
+            (
+                Some(State::Exited(record)),
+                Step::Done(ChildWaitOutcome::Exited(record)),
+            )
+        }
         TryObserveOutcome::Foreign(foreign) => (Some(State::N), Step::Done(ChildWaitOutcome::Foreign(foreign))),
         TryObserveOutcome::Recheck => (None, Step::Recheck),
         TryObserveOutcome::Running(wait_for) => (None, Step::Wait(wait_for)),
@@ -137,14 +142,14 @@ impl Waitable for AsyncObserve<'_> {
     type Output = ChildWaitOutcome;
 
     fn look(&mut self) -> Result<Step<'_, ChildWaitOutcome>, Error> {
-        let OwnedChild { os, inner, .. } = &mut *self.0;
+        let OwnedChild { os, inner, exit, .. } = &mut *self.0;
         let inner = inner.get_mut().unwrap_or_else(PoisonError::into_inner);
         debug_assert!(
             !matches!(inner.state, State::W { .. }),
             "a holder exists though the handle is borrowed mutably: {:?}",
             inner.state
         );
-        let (state, step) = observe_step(os.try_observe()?);
+        let (state, step) = observe_step(exit, os.try_observe()?);
         if let Some(state) = state {
             inner.set(state);
         }
@@ -182,7 +187,7 @@ impl<'c> Waitable for Holder<'c> {
         // Re-read the state before acting on a look.
         self.guard().relock();
         // A panic here would lose the record just observed.
-        let (state, step) = observe_step(child.os.try_observe()?);
+        let (state, step) = observe_step(child.exit(), child.os.try_observe()?);
         match state {
             Some(state) => self.finish(state),
             None => self.guard().unlock(),

@@ -307,6 +307,43 @@ fn failures_of(remains: &crate::child::owned::teardown::Remains) -> Vec<String> 
         .collect()
 }
 
+/// Unix: a root whose exit a wait recorded and that something else then reaped stays `Gone` in a drop, whichever kill
+/// the drop makes, and is sent nothing.
+///
+/// Mutant: the drop reaps a root whose exit is recorded without asking whose it is.
+#[cfg(unix)]
+#[skuld::test]
+fn a_drop_over_a_recorded_exit_that_was_reaped_elsewhere_is_gone() {
+    use crate::containment::dispatch::TreeKillOutcome;
+    use crate::os_process::child::{Foreign, PeekOutcome};
+    use crate::test_child::over_fake::child_over;
+
+    let contained = |root: &FakeProcess, outcome| {
+        let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
+        child_with(root, fake.answering_kills([outcome]))
+    };
+    type Made<'a> = &'a dyn Fn(&FakeProcess) -> Child;
+    let rows: [(&str, Made<'_>); 3] = [
+        ("no tree", &child_over),
+        ("a tree's kill", &|root| contained(root, TreeKillOutcome::Ran(Ok(())))),
+        ("a walk that found no root", &|root| {
+            contained(root, TreeKillOutcome::NoRoot(ABSENT_PID, None))
+        }),
+    ];
+    for (row, made) in rows {
+        let root = root_looking([])
+            .peeks_always(|| Ok(PeekOutcome::Foreign(Foreign::Gone)))
+            .reaps([exited()]);
+        let mut child = made(&root);
+        child.proc.wait(None).expect("the exit is recorded");
+
+        let remains = child.tear_down_dropped();
+
+        assert_eq!(remains.fate, ChildFate::Gone, "{row}");
+        assert_eq!(root.signal_calls(), [], "{row}: nothing was sent");
+    }
+}
+
 /// Unix: a skipped kill leaves the root to its own, which the OS refuses, of a root known to have ended: recorded
 /// ended before, or reaped elsewhere when the skip was decided. The refusal changes nothing: it is no failure of the
 /// drop, and is said once, at `debug`.

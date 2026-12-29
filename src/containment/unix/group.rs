@@ -647,8 +647,12 @@ fn settle_root(kernel: &dyn Kernel, pgid: i32, root: &dyn Root, killed: &mut sup
     let place = || root_place(kernel, pgid, root);
     let send = || match place() {
         Place::Inside => {
-            let sent = crate::containment::root::kill_root(root, false);
-            reconfirm_refusal(pid, Some(MemberOutcome::of_kill(pid, KillOutcome::of(sent))), place)
+            let outcome = match crate::containment::root::kill_root(root, false) {
+                // Its handle saw the exit after the place was read: no kill reached it.
+                Ok(crate::signal::Sent::Exited) if root.exit().is_seen() => MemberOutcome::Ended,
+                sent => MemberOutcome::of_kill(pid, KillOutcome::of(sent)),
+            };
+            reconfirm_refusal(pid, Some(outcome), place)
         }
         Place::Exited => Some(MemberOutcome::Ended),
         Place::Unread(cause) => Some(MemberOutcome::not_tried(cause)),
