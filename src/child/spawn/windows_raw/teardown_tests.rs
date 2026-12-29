@@ -869,7 +869,7 @@ fn a_kill_teardown_of_a_child_waits_for_the_exit_it_started() {
         matches!(torn.said(), Some(Wording::Collected(log::Level::Debug, _))),
         "{torn:?}"
     );
-    assert!(handle.exit_seen(), "teardown must wait for the exit it started");
+    assert!(handle.exit_recorded(), "teardown must wait for the exit it started");
     let outcome = handle.wait(None).expect("wait after teardown");
     let ChildWaitOutcome::Exited(ExitRecord::Status(status)) = outcome else {
         panic!("the reaped child answers its status: {outcome:?}");

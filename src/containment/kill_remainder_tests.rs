@@ -1,7 +1,6 @@
 //! The order in which the record hands its members to a later wait.
 
 use super::KillRemainder;
-use crate::containment::dispatch::RootEnded;
 use crate::containment::tree_kill::Placing;
 use crate::identity::{Key, ProcessId};
 
@@ -20,7 +19,7 @@ fn a_later_wait_takes_the_members_in_the_order_they_were_first_recorded() {
     remainder.settle(id(5));
     remainder.record([2, 5, 3].map(id), &[]);
 
-    let earlier = remainder.placed(Placing::default(), &RootEnded::default());
+    let earlier = remainder.placed(Placing::default(), None);
 
     assert_eq!(earlier.reached, [8, 3, 1, 9, 2, 7, 4, 5].map(id));
 }

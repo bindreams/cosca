@@ -273,6 +273,38 @@ fn a_front_that_has_exited_is_reaped_though_its_subtree_cannot_be_read() {
     assert_outcome(&torn, ChildFate::Reaped, Went::Ended);
 }
 
+/// A live front that only its cgroup's kill can end is sent nothing, so what the rule reads after that kill records the
+/// front's exit as certain. A cgroup kill that failed reached no front, and records nothing.
+///
+/// Mutants: a front its cgroup's kill reached is not recorded; one of a failed kill is.
+#[skuld::test]
+fn a_front_its_cgroups_kill_reached_has_a_certain_exit() {
+    use crate::elevation::elevation_tests::report;
+    use crate::elevation::front::{AloneStep, KillRootOutcome};
+    use crate::elevation::{Backend, ElevatedVia};
+    use crate::os_process::child::PeekOutcome;
+
+    for landed in [true, false] {
+        // The rule's read before the kill, and the one after it.
+        let front = fake().peeks([Ok(PeekOutcome::Running), Ok(PeekOutcome::Running)]);
+        let sudo = report(ElevatedVia::Wrapped(Backend::Sudo));
+        let child = OwnedChild::new(Box::new(front.clone()), Some(sudo));
+        let sent = if landed { Ok(()) } else { Err(refusal()) };
+
+        let killed: KillRootOutcome<()> = child.kill_root(
+            Some(&FakeReach::answering(Ok(true))),
+            |_| AloneStep::Killed(sent),
+            |_| panic!("the rule left the front to its cgroup"),
+        );
+
+        let KillRootOutcome::Contained(reached) = killed else {
+            panic!("landed {landed}: the cgroup's kill was the front's one kill");
+        };
+        assert_eq!(reached.is_ok(), landed, "{reached:?}");
+        assert_eq!(child.exit().is_certain(), landed, "landed {landed}");
+    }
+}
+
 /// A front of a cgroup that was not killed, whose leaf's subtree cannot be read either: the clause says that the
 /// kill failed, and not beside it that the kill may have ended the front.
 ///

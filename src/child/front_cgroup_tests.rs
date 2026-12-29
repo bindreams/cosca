@@ -330,6 +330,7 @@ fn cgroup_kill_of_a_front_goes_through_the_cgroup_alone(#[fixture(cgroup)] _grou
     assert_eq!(sent.entries(), [], "nothing is signalled after it");
     drop(sent);
     assert!(child.tree.is_killed(), "the kill must go through the cgroup");
+    assert!(child.proc.exit().is_certain(), "the kill reached the front");
     // Closed first: a front nothing killed then exits 0, and the assertion fails.
     drop(stdin);
     assert_eq!(child.wait().expect("wait").signal(), Some(libc::SIGKILL));

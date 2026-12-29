@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use crate::containment::dispatch::{RootEnded, TreeKillOutcome, Unkilled};
+use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
 use crate::containment::drain_edge::DrainEdge;
 #[cfg(windows)]
 use crate::containment::mechanism::Members;
@@ -16,7 +16,7 @@ use crate::containment::mechanism::{Contains, KillLeftOutcome};
 use crate::containment::tree_kill::refused_unobserved;
 use crate::containment::tree_kill::{Listed, Placing, Unnamed};
 use crate::containment::treewalk::{Left, Sighting};
-use crate::containment::{Containment, MemberName, Root, TerminateOutcome, TreeKill, TreeStop};
+use crate::containment::{Containment, MemberName, Root, RootExit, TerminateOutcome, TreeKill, TreeStop};
 use crate::identity::{spawn_kernel, HostKernel, ProcessId, SpawnKernel};
 #[cfg(windows)]
 use crate::test_child::over_fake::live_member;
@@ -69,7 +69,7 @@ pub(crate) struct FakeContains {
     sends: Sends,
     /// The root's record its [`kill_left`](Contains::kill_left) writes
     /// ([`ending_the_root_at_kill_left`](FakeContains::ending_the_root_at_kill_left)).
-    root_ends_at_kill_left: Option<RootEnded>,
+    root_ends_at_kill_left: Option<Arc<RootExit>>,
     /// The kernel its kill's wait re-opens the members through. The members it states are host
     /// processes that a test ends.
     kernel: SpawnKernel,
@@ -362,8 +362,8 @@ impl FakeContains {
         self
     }
 
-    /// A mechanism whose root is recorded in `record` as ended while a settlement kills the held members.
-    pub(crate) fn ending_the_root_at_kill_left(mut self, record: RootEnded) -> FakeContains {
+    /// A mechanism whose root's exit is recorded in `record` as certain while a settlement kills the held members.
+    pub(crate) fn ending_the_root_at_kill_left(mut self, record: Arc<RootExit>) -> FakeContains {
         self.root_ends_at_kill_left = Some(record);
         self
     }
@@ -553,7 +553,7 @@ impl Contains for FakeContains {
 
     fn kill_left(&self, result: Result<(), Unkilled>, _left: Vec<Left>) -> KillLeftOutcome {
         if let Some(record) = &self.root_ends_at_kill_left {
-            record.record();
+            record.record_certain();
         }
         KillLeftOutcome {
             result,

@@ -86,7 +86,7 @@ async fn wait_async_waits_for_a_real_exit() {
         wait.await
     };
     assert_eq!(status(outcome).code(), Some(3));
-    assert!(child.exit_seen());
+    assert!(child.exit_recorded());
 }
 
 /// A wait dropped while it waits leaves the state `N` and holds nothing: a sync `wait` reaps the
@@ -100,7 +100,7 @@ async fn a_dropped_wait_async_leaves_nobody_waiting() {
         let mut wait = pin!(child.wait_async(None));
         assert!(poll_once(wait.as_mut()).is_pending(), "a running child is waited for");
     }
-    assert!(!child.exit_seen());
+    assert!(!child.exit_recorded());
     drop(stdin);
     assert_eq!(status(child.wait(None)).code(), Some(3));
 }

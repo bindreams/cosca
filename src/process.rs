@@ -166,6 +166,10 @@ impl crate::containment::Root for Process {
         self.id.pid()
     }
 
+    fn exit(&self) -> Option<&crate::containment::RootExit> {
+        None
+    }
+
     fn signal(&self, sig: crate::signal::Sig) -> Result<crate::signal::Sent, Error> {
         self.os.signal(sig)
     }

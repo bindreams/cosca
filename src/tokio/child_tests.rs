@@ -549,8 +549,6 @@ mod leaf_drain {
         let _failing = leaf_fault::fail_kill_writes();
         let (mut child, _stdin) = leaf.spawn_front().await;
         let pid = child.pid();
-        let record = child.inner.tree.root_ended_record();
-        child.inner.proc.link_tree(record);
         child.inner.proc.script_over(|f| {
             f.peeks_always(|| Ok(PeekOutcome::Exit(ExitRecord::Status(Default::default()))))
                 .signals([Ok(crate::signal::Sent::Exited)])

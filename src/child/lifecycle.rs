@@ -392,12 +392,12 @@ impl Child {
 
     /// What a wait does once the tree's edge answered `verdict`. `Continue`: await the root's exit report, then
     /// answer the held verdict. `Break`: answer it now. Records the drain ([`record_drain`](Child::record_drain));
-    /// a root then on record as ended will be reported, any other is outside what drained
-    /// ([`EdgeVerdict::tree_drain`]). `MembersRemain` records nothing.
+    /// a root whose exit is then certain ([`RootExit`](crate::containment::RootExit)) will be reported, any other is
+    /// outside what drained ([`EdgeVerdict::tree_drain`]). `MembersRemain` records nothing.
     pub(crate) fn after_drain(&self, verdict: EdgeVerdict) -> Result<ControlFlow<TreeDrain, TreeDrain>, Error> {
         let root_shown = verdict != EdgeVerdict::MembersRemain && {
             self.record_drain()?;
-            self.tree.root_ended()
+            self.proc.exit().is_certain()
         };
         let answer = verdict.tree_drain(root_shown);
         Ok(if root_shown {

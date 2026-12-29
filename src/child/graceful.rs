@@ -526,7 +526,7 @@ impl Child {
     /// **When the timeout runs out the answer is [`Error::TimedOut`](crate::error::Error::TimedOut)**:
     /// `members` are what the call's waits found running when the timeout ran out: the members its sweep
     /// killed, and the root when it has an identity, as the sweep's wait for it found it, or, when that wait did
-    /// not wait for the root (its kill was refused, or reached it only through a cgroup), as one look after the
+    /// not wait for the root (its kill was refused, or is not shown to have reached it), as one look after the
     /// sweep found it. One that exits after its look is still named (see [`Error::TimedOut`]). A mechanism that
     /// names no member (a cgroup's or a Job Object's drain edge) leaves it empty when only the tree's drain was
     /// not seen, and `detail` says so. The call's other failures (the sweep's, that look's, the refused

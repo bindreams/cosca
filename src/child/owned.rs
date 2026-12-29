@@ -151,9 +151,7 @@ pub(crate) struct OwnedChild {
     /// What the spawn's elevation achieved, `None` if none was requested. Who the tracked process is
     /// follows from it ([`tracked_kind`](OwnedChild::tracked_kind)).
     elevation: Option<ElevationReport>,
-    /// The record of the root's tree that a delivered `SIGKILL` writes; `None` until the child joins its
-    /// tree ([`link_tree`](OwnedChild::link_tree)).
-    root_ended: Option<crate::containment::dispatch::RootEnded>,
+    exit: crate::containment::RootExit,
     inner: Mutex<Inner>,
     condvar: Condvar,
     /// The thread that holds `inner`, for [`OwnedChild::lock`]'s self-deadlock check.
@@ -169,7 +167,7 @@ impl OwnedChild {
         OwnedChild {
             os,
             elevation,
-            root_ended: None,
+            exit: crate::containment::RootExit::default(),
             inner: Mutex::new(Inner {
                 state: State::N,
                 next_token: 0,
@@ -291,9 +289,14 @@ impl OwnedChild {
         None
     }
 
-    /// Whether this handle's own wait has recorded the exit, read under the lock. The zombie itself
+    /// The record that the child's exit is certain.
+    pub(crate) fn exit(&self) -> &crate::containment::RootExit {
+        &self.exit
+    }
+
+    /// Whether this handle's own wait has seen the exit, read under the lock. The zombie itself
     /// is consumed only when the handle drops.
-    pub(crate) fn exit_seen(&self) -> bool {
+    pub(crate) fn exit_recorded(&self) -> bool {
         matches!(self.lock().state, State::Exited(_))
     }
 
@@ -301,7 +304,7 @@ impl OwnedChild {
     /// same rule. Windows keeps no zombie to consume.
     pub(crate) fn consumes_at_drop(&self) -> bool {
         #[cfg(unix)]
-        return self.drop_consumes(self.exit_seen());
+        return self.drop_consumes(self.exit_recorded());
         #[cfg(not(unix))]
         true
     }
@@ -312,14 +315,14 @@ impl OwnedChild {
         self.peek_locked(&self.lock())
     }
 
-    /// Whether the child is running: `Dead`, without asking the OS, once this handle's wait has recorded
+    /// Whether the child is running: `Dead`, without asking the OS, once this handle's wait has seen
     /// the exit; otherwise what its exit edge shows
     /// ([`OsProcess::exited`](crate::os_process::OsProcess::exited)), as for [`Process::is_alive`].
     /// A failed edge is the error.
     ///
     /// [`Process::is_alive`]: crate::Process::is_alive
     pub(crate) fn liveness(&self) -> Result<crate::identity::Liveness, Error> {
-        let exit = if self.exit_seen() {
+        let exit = if self.exit_recorded() {
             crate::os_process::Exit::Exited
         } else {
             self.os.exited()?
@@ -421,16 +424,14 @@ impl OwnedChild {
 // Signals and holds =====
 
 impl OwnedChild {
-    /// Send `sig` to the child. A child whose exit this handle has already recorded is sent nothing and
+    /// Send `sig` to the child. A child whose exit this handle's wait has seen is sent nothing and
     /// answered [`Sent::Gone`], reaped or not (an exit is permanent, and a zombie acts on no signal);
     /// otherwise the answer is what the OS says, with a refused send's bare errno. Under the lock, so the
     /// state read and the send are one step.
     ///
-    /// The one send of the root's `SIGKILL`, and the one writer of the tree's record that the root ended
-    /// for it ([`link_tree`](Self::link_tree)): a send that makes the root's exit certain, delivered or
-    /// finding the exit begun (an exited front's refusal is that, [`signal_to`](Self::signal_to)), writes
-    /// it. Any other refused send records nothing, nor one that found the root
-    /// gone: this handle cannot wait for it.
+    /// The one send of the root's `SIGKILL`, which records the exit as certain ([`exit`](Self::exit)) when it was
+    /// delivered or found the exit begun (an exited front's refusal is that, [`signal_to`](Self::signal_to)). Any other
+    /// refused send records nothing, nor one that found the root gone: this handle cannot wait for it.
     pub(crate) fn signal(&self, sig: Sig) -> Result<Sent, Error> {
         self.signal_to(sig, false)
     }
@@ -438,7 +439,7 @@ impl OwnedChild {
     /// [`signal`](Self::signal), for a root that is `exited_front`: an elevation front the rule found
     /// exited. A refused `SIGKILL` to it is [`Sent::Exited`], and is recorded as any send that found the
     /// exit begun: a root-owned zombie keeps its credentials, so the refusal changes nothing. A front whose
-    /// exit this handle has already recorded is sent nothing and answered [`Sent::Gone`], as any child is.
+    /// exit this handle's wait has seen is sent nothing and answered [`Sent::Gone`], as any child is.
     pub(crate) fn signal_to(&self, sig: Sig, exited_front: bool) -> Result<Sent, Error> {
         let lock = self.lock();
         if matches!(lock.state, State::Exited(_)) {
@@ -458,17 +459,9 @@ impl OwnedChild {
             sent => sent?,
         };
         if sig == Sig::Kill && sent.reached() {
-            if let Some(record) = &self.root_ended {
-                record.record();
-            }
+            self.exit.record_certain();
         }
         Ok(sent)
-    }
-
-    /// Writes `record`, the record of the tree this child is the root of, at each delivered `SIGKILL`
-    /// ([`signal`](Self::signal)). Set once, where the child joins its tree, before the handle is shared.
-    pub(crate) fn link_tree(&mut self, record: crate::containment::dispatch::RootEnded) {
-        self.root_ended = Some(record);
     }
 
     /// The exit record or the foreign verdict a peek sees, without reaping, under `lock`.
@@ -587,6 +580,11 @@ impl crate::containment::Root for RootHandle<'_> {
         self.pid
     }
 
+    /// [`OwnedChild::exit`].
+    fn exit(&self) -> Option<&crate::containment::RootExit> {
+        Some(self.child.exit())
+    }
+
     /// [`OwnedChild::signal`].
     fn signal(&self, sig: Sig) -> Result<Sent, Error> {
         self.child.signal(sig)
@@ -627,6 +625,10 @@ pub(crate) struct ForcedRoot<'a>(RootHandle<'a>);
 impl crate::containment::Root for ForcedRoot<'_> {
     fn pid(&self) -> u32 {
         self.0.pid
+    }
+
+    fn exit(&self) -> Option<&crate::containment::RootExit> {
+        crate::containment::Root::exit(&self.0)
     }
 
     fn signal(&self, sig: Sig) -> Result<Sent, Error> {

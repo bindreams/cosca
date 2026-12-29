@@ -16,6 +16,7 @@ use crate::child::owned::RootHandle;
 use crate::containment::dispatch::{KillReport, TreeKillOutcome, UnidentifiedKill};
 use crate::containment::drain_edge::{DrainEdge, EdgeVerdict};
 use crate::containment::kill_remainder::KillRemainder;
+use crate::containment::RootExit;
 use crate::error::Error;
 use crate::identity::{Kernel, ProcessId};
 use crate::os_process::{OpenFailure, OsProcess};
@@ -329,7 +330,7 @@ impl RootReach {
 
 /// What a [`KillWait`] does about the root, which its owner holds.
 enum RootEnd<'a> {
-    /// It is not waited for here, whether or not the mechanism's kill reached it: the tree records the reach
+    /// It is not waited for here, whether or not the mechanism's kill reached it: the root's handle has the record
     /// ([`Tree::kill`](crate::containment::Tree::kill)), and a caller that holds its owner's handle waits
     /// through it for one that was reached ([`with_root`](KillWait::with_root)).
     NotWaited(RootReach),
@@ -412,8 +413,12 @@ impl<'a> TreeKill<'a> {
     }
 
     /// Records in `remainder` what the kill left, for a later call that waits. The kill's own wait takes out what it
-    /// settles.
-    pub(crate) fn recorded_in(mut self, remainder: &'a KillRemainder) -> TreeKill<'a> {
+    /// settles. Records in `exit`, the root's record, that the root's exit is certain if the kill reached the root or
+    /// found it ended.
+    pub(crate) fn recorded_in(mut self, remainder: &'a KillRemainder, exit: Option<&RootExit>) -> TreeKill<'a> {
+        if let Some(exit) = exit.filter(|_| self.wait.root_reach().landed()) {
+            exit.record_certain();
+        }
         let reached = self.wait.members().iter().filter_map(|member| member.identity());
         remainder.record(reached, &self.wait.wait.unobserved);
         self.wait.settles_in(remainder);
@@ -596,7 +601,7 @@ impl<'a> KillWait<'a> {
     }
 
     /// Whether the mechanism's kill reached the root, as the mechanism reported it
-    /// ([`TreeKill::root_reach`]). Read by the code that records it ([`Tree::kill`](crate::containment::Tree::kill)),
+    /// ([`TreeKill::root_reach`]). Read by the code that records it ([`TreeKill::recorded_in`]),
     /// and by a foreign `Process`'s walk, which has no record of its own.
     pub(crate) fn root_reach(&self) -> RootReach {
         match self.root {
