@@ -1879,7 +1879,7 @@ pub(crate) struct WindowsContain {
     /// Nested, `TreeWalk` and uncontained spawns hold nothing back.
     pub suspend_root: bool,
     /// Whether the child leads a console process group when the caller's request does not say: every
-    /// contained spawn, root or nested, and no uncontained one.
+    /// contained spawn, root or nested, and no uncontained one. A pseudoconsole overrides it (`command::flags`).
     pub default_group: bool,
 }
 

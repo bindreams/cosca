@@ -1051,11 +1051,13 @@ fn graceful_shutdown_tree_sends_the_actions_signal_once_to_a_root_reachable_only
 
 // Windows: what the prepared send refuses =====
 
-/// A child that leads no group of its own is refused, with the remedy named and nothing sent.
+/// A child on our console that leads no group of its own is refused, with the remedy named and nothing sent.
 #[cfg(windows)]
 #[skuld::test]
 fn a_prepared_send_on_a_child_without_the_group_flag_is_unsupported() {
-    let (child, stdin) = blocker_stopping_by(|_| Ok(()), false);
+    let (mut child, stdin) = blocker_stopping_by(|_| Ok(()), false);
+    // The blocker runs hidden, on a console of its own; the target is stated to be on ours.
+    child.console.own_console = false;
     for target in [
         StopTarget::from(&child),
         StopTarget::tree(&child, stop::TreeCall::SignalOnly),
@@ -1073,6 +1075,43 @@ fn a_prepared_send_on_a_child_without_the_group_flag_is_unsupported() {
         assert!(!detail.contains("  "), "a run of spaces: {detail:?}");
     }
     assert_nothing_was_sent(&child, stdin);
+}
+
+/// The refusal for a contained child on a pseudoconsole, which leads no group and is on another console, names
+/// the proxy and not `new_process_group`: a group there would make the direct send answer `Ok` and reach nobody.
+/// Mutant: the branch on `own_console` is dropped.
+#[cfg(windows)]
+#[skuld::test]
+fn a_prepared_send_on_a_child_on_another_console_names_the_proxy() {
+    use crate::containment::windows::ConsoleFacts;
+
+    let mut child = test_child::over_fake::child_over(&crate::os_process::fake::FakeProcess::new([]));
+    child.console = ConsoleFacts {
+        group: false,
+        own_console: true,
+        caller_had_console: true,
+        elevated: false,
+    };
+    let err = stop::send_ctrl_break_to_group(&StopTarget::from(&child)).expect_err("no group to address");
+    let Error::Unsupported { detail, .. } = &err else {
+        panic!("{err:?}");
+    };
+    assert!(
+        detail.contains("another console"),
+        "the refusal says why a direct send cannot reach it: {detail}"
+    );
+    assert!(
+        detail.contains("send_console_event_via_proxy"),
+        "the refusal names the send that reaches it: {detail}"
+    );
+    assert!(
+        detail.contains("kill()"),
+        "the refusal names the other remedy: {detail}"
+    );
+    assert!(!detail.contains("new_process_group"), "{detail}");
+    // A lost line continuation in the source leaves a run of spaces.
+    assert!(!detail.contains("  "), "a run of spaces: {detail:?}");
+    crate::test_child::ctrl_break::assert_no_break_sent();
 }
 
 /// A child a system service created is refused, whatever its facts say of a group.

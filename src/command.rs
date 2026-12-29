@@ -818,9 +818,9 @@ impl Command {
     /// with no container of its own: see [`ContainMode`].
     ///
     /// # Windows: the child's process group
-    /// On Windows a contained child also leads a console process group by default, which lets the
-    /// default stop send it Ctrl+Break directly from a caller that has a console; see
-    /// `new_process_group`. A contained child with a console of its own (see
+    /// On Windows a contained child also leads a console process group by default, except on a
+    /// `pseudoconsole`. The group lets the default stop send it Ctrl+Break directly from a
+    /// caller that has a console; see `new_process_group`. A contained child with a console of its own (see
     /// [`no_window`](Self::no_window)), or one of a caller with no console, is stopped through the
     /// console-event proxy instead, as [`stop::default`](crate::stop::default) says.
     ///
