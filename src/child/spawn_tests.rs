@@ -2199,6 +2199,37 @@ fn a_failed_copy_of_an_inherited_std_handle_fails_the_resolution() {
     );
 }
 
+/// On a pseudoconsole an inherited std stream is the pseudoconsole's, so a stale handle of this process there is no
+/// error.
+///
+/// Mutant: this process's handle is copied before the end is made absent.
+#[cfg(windows)]
+#[skuld::test]
+fn a_stale_std_handle_is_no_error_on_a_pseudoconsole() {
+    use std::os::windows::io::AsRawHandle;
+
+    let Some(done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(a_stale_std_handle_is_no_error_on_a_pseudoconsole),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let _swaps = swappable_std_slots().map(|(_, which, _)| {
+        let std = StdSwap::new(&done, which);
+        std.set(never_open_handle());
+        std
+    });
+
+    let ends = super::resolve_stdio(
+        &std::collections::BTreeMap::new(),
+        crate::command::flags::InheritedStream::Pseudoconsoles,
+    )
+    .unwrap_or_else(|e| panic!("a stale handle was read: {e}"));
+    for (slot, _, _) in swappable_std_slots() {
+        assert!(ends.child_ends[&slot].as_raw_handle().is_null(), "{slot}: an end");
+    }
+}
+
 /// An inherited std end is a copy of this process's handle for that slot.
 ///
 /// Mutant: an inherited stdin's end is a fresh handle to `NUL`.

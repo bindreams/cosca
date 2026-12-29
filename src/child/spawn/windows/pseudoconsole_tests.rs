@@ -7,8 +7,9 @@ use windows::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHER
 use windows::Win32::System::Console::{SetConsoleCtrlHandler, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 
 use crate::child::spawn::spawn_tests::StdSwap;
-use crate::stdio::Stdio;
-use crate::test_child::pseudoconsole::{mark, start, Pseudoconsole, Questions, Report, CTRL_C};
+use crate::stdio::{Fd, Stdio};
+use crate::test_child::pseudoconsole::{mark, prepare, start, Pseudoconsole, Questions, Report, CLOSED, CTRL_C};
+use crate::test_child::{command, Console, IDENTITY_READ};
 use crate::test_own_process::{own_process, test_path, Completion};
 
 const ALL_CONSOLES: &str = "console console console";
@@ -83,13 +84,13 @@ fn a_contained_child_receives_ctrl_c_typed_into_the_pseudoconsole() {
     assert_reads_what_is_typed(&mut console, &child, report);
 }
 
-/// The Ctrl+C is typed before the line, so the console has handled it once the child has read the line.
+/// The child's own flag is the proof. That no Ctrl+C arrives is not asserted: nothing says when one would have.
 ///
 /// Mutant: the setter is ignored on a pseudoconsole.
 #[skuld::test]
-fn a_child_given_a_process_group_does_not_receive_ctrl_c() {
+fn a_child_given_a_process_group_ignores_ctrl_c() {
     let Some(done) = own_process(
-        test_path!(a_child_given_a_process_group_does_not_receive_ctrl_c),
+        test_path!(a_child_given_a_process_group_ignores_ctrl_c),
         crate::test_spawn::spawn,
     ) else {
         return;
@@ -101,7 +102,6 @@ fn a_child_given_a_process_group_does_not_receive_ctrl_c() {
     });
     assert_eq!(report.streams, ALL_CONSOLES);
     assert!(report.ignores_ctrl_c, "the child does not ignore Ctrl+C");
-    console.type_in("\x03");
     assert_reads_what_is_typed(&mut console, &child, report);
 }
 
@@ -120,9 +120,53 @@ fn a_piped_stdout_gets_the_output_and_stdin_stays_the_pseudoconsoles() {
     assert!(output.contains(&mark(child.pid())), "{output:?}");
 }
 
-/// The child gets descriptor 3 and no inheritable handle that the command did not name.
+/// A merge onto an inherited stream is the pseudoconsole's stream, and a descriptor >= 3 merged onto one is closed.
 ///
-/// Mutant: the pseudoconsole attribute replaces the handle list, so the child inherits the stray handle.
+/// Mutant: a merge onto an absent end is `NUL`.
+#[skuld::test]
+fn a_merge_onto_an_inherited_stream_is_the_pseudoconsoles_or_closed() {
+    let mut console = Pseudoconsole::open();
+    let questions = Questions {
+        read_fd3: true,
+        ..Questions::default()
+    };
+    let (child, report) = start(&console, &questions, |cmd| {
+        cmd.stderr(Stdio::merge(Fd::STDOUT)).expect("merge stderr");
+        cmd.fd(3, Stdio::merge(Fd::STDOUT)).expect("merge descriptor 3");
+    });
+    assert_eq!(report.streams, ALL_CONSOLES);
+    assert_eq!(report.fd3, CLOSED);
+    assert_reads_what_is_typed(&mut console, &child, report);
+}
+
+/// A child started suspended is on the pseudoconsole once it runs, contained or not.
+///
+/// Mutant: a suspended start does not name the pseudoconsole.
+#[skuld::test]
+fn a_suspended_child_is_on_the_pseudoconsole_after_its_resume() {
+    let mut console = Pseudoconsole::open();
+    for contained in [false, true] {
+        let mut cmd = command(Console::Asked);
+        let listener = prepare(&mut cmd, &Questions::default());
+        // SAFETY: the one spawn of `cmd` ends below, while `console` is open.
+        unsafe { cmd.pseudoconsole(console.raw()) };
+        if contained {
+            cmd.contain();
+        }
+        let child = cmd.spawn_suspended().expect("spawn on the pseudoconsole");
+        let child = child.resume().expect("resume");
+        let report = Report::of(&listener, child.id().expect(IDENTITY_READ));
+        assert_eq!(report.streams, ALL_CONSOLES, "contained: {contained}");
+        console.wait_for_output(&mark(child.pid()));
+        assert_reads_what_is_typed(&mut console, &child, report);
+    }
+}
+
+/// The child gets descriptor 3 and no inheritable handle that the command did not name. The probe that does not find
+/// the stray file is the one that names descriptor 3's.
+///
+/// Mutants: the pseudoconsole attribute replaces the handle list, so the child inherits the stray handle; the child is
+/// not asked about the stray handle.
 #[skuld::test]
 fn descriptor_3_arrives_and_a_handle_the_command_did_not_name_does_not() {
     // Alone: a spawn of another thread could inherit the stray handle.
@@ -132,7 +176,10 @@ fn descriptor_3_arrives_and_a_handle_the_command_did_not_name_does_not() {
     ) else {
         return;
     };
-    let mut given = tempfile::NamedTempFile::new().expect("tempfile");
+    let mut given = tempfile::Builder::new()
+        .prefix("cosca-given-")
+        .tempfile()
+        .expect("tempfile");
     given.write_all(b"FD3").expect("write");
     let stray = tempfile::Builder::new()
         .prefix("cosca-stray-")
@@ -159,6 +206,8 @@ fn descriptor_3_arrives_and_a_handle_the_command_did_not_name_does_not() {
     });
     assert_eq!(report.streams, ALL_CONSOLES);
     assert_eq!(report.fd3, "FD3");
+    assert!(report.fd3_file.contains("cosca-given-"), "{}", report.fd3_file);
+    assert!(!report.stray.is_empty(), "the child did not look at the stray handle");
     assert!(!report.stray.contains("cosca-stray-"), "{}", report.stray);
     assert_reads_what_is_typed(&mut console, &child, report);
 }
@@ -167,7 +216,7 @@ fn descriptor_3_arrives_and_a_handle_the_command_did_not_name_does_not() {
 #[cfg(feature = "tokio")]
 #[skuld::test]
 async fn an_async_child_is_on_the_pseudoconsole() {
-    use crate::test_child::{pseudoconsole::prepare, tokio_command, Console, IDENTITY_READ};
+    use crate::test_child::tokio_command;
 
     let mut console = Pseudoconsole::open();
     let mut cmd = tokio_command(Console::Asked);

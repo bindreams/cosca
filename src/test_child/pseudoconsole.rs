@@ -115,14 +115,18 @@ const CHILD_TEST: &str = "test_child::pseudoconsole::fixture_pseudoconsole_child
 /// What the child says when its handler receives Ctrl+C.
 pub(crate) const CTRL_C: &str = "ctrl-c";
 
+/// What the child says of a descriptor that is not open.
+pub(crate) const CLOSED: &str = "closed";
+
 /// What the child `pid` prints on its stdout.
 pub(crate) fn mark(pid: u32) -> String {
     format!("mark-of-{pid}-end")
 }
 
 /// Prints its [`mark`], and reports over its control socket, a line each: which of its three standard streams are
-/// consoles; whether it ignores Ctrl+C; what it read from descriptor 3; the file the stray handle names. Then the
-/// line it reads from its stdin. [`CTRL_C`] comes whenever its handler runs. It leaves when the test releases it.
+/// consoles; whether it ignores Ctrl+C; what it read from descriptor 3, or [`CLOSED`]; the file descriptor 3 names; the
+/// file the stray handle names. Then the line it reads from its stdin. [`CTRL_C`] comes whenever its handler runs. It
+/// leaves when the test releases it.
 #[skuld::test]
 fn fixture_pseudoconsole_child() {
     use std::io::IsTerminal as _;
@@ -135,14 +139,18 @@ fn fixture_pseudoconsole_child() {
     println!("\r\n{}", mark(std::process::id()));
 
     let kind = |console: bool| if console { "console" } else { "other" };
+    let fd3 = std::env::var_os(READ_FD3_ENV).map(|_| crt_handle(3));
     let report = format!(
-        "{} {} {}\n{}\n{}\n{}\n",
+        "{} {} {}\n{}\n{}\n{}\n{}\n",
         kind(std::io::stdin().is_terminal()),
         kind(std::io::stdout().is_terminal()),
         kind(std::io::stderr().is_terminal()),
         crate::ctrl_c_ignored::ignores_ctrl_c(),
-        std::env::var_os(READ_FD3_ENV).map_or(String::new(), |_| read_fd3()),
-        std::env::var(STRAY_ENV).map_or(String::new(), |value| file_of(&value)),
+        fd3.map_or(String::new(), |fd3| fd3.map_or(CLOSED.to_owned(), read_all)),
+        fd3.flatten().map_or(String::new(), file_of),
+        std::env::var(STRAY_ENV).map_or(String::new(), |value| {
+            file_of(HANDLE(value.parse::<isize>().expect("a handle value") as RawHandle))
+        }),
     );
     sock.write_all(report.as_bytes()).expect("report");
 
@@ -156,22 +164,35 @@ fn fixture_pseudoconsole_child() {
     sock.shutdown(Shutdown::Write).expect("end the report");
 }
 
-fn read_fd3() -> String {
-    use std::os::windows::io::FromRawHandle as _;
+/// The handle behind the CRT's descriptor `fd`, or `None` if it is not open.
+fn crt_handle(fd: i32) -> Option<HANDLE> {
+    extern "C" fn ignore(_: *const u16, _: *const u16, _: *const u16, _: u32, _: usize) {}
+    #[link(name = "ucrt")]
+    unsafe extern "C" {
+        fn _set_invalid_parameter_handler(
+            handler: Option<extern "C" fn(*const u16, *const u16, *const u16, u32, usize)>,
+        ) -> usize;
+    }
+    // SAFETY: the handler does nothing. The CRT calls it for a descriptor that is not open, and by default ends the
+    // process; `get_osfhandle` then answers -1.
+    unsafe { _set_invalid_parameter_handler(Some(ignore)) };
     // SAFETY: reads the CRT's descriptor table.
-    let handle = unsafe { libc::get_osfhandle(3) };
-    assert_ne!(handle, -1, "descriptor 3 is not open");
+    let handle = unsafe { libc::get_osfhandle(fd) };
+    (handle != -1 && handle != -2).then_some(HANDLE(handle as RawHandle))
+}
+
+fn read_all(handle: HANDLE) -> String {
+    use std::os::windows::io::FromRawHandle as _;
     // SAFETY: the handle of an open descriptor, which stays the CRT's: it is not closed here.
-    let mut file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle as RawHandle) });
+    let mut file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle.0) });
     let mut read = String::new();
-    file.read_to_string(&mut read).expect("read descriptor 3");
+    file.read_to_string(&mut read).expect("read the descriptor");
     read
 }
 
-/// The path of the file that the handle with the decimal `value` is open on, or why there is none.
-fn file_of(value: &str) -> String {
+/// The path of the file that `handle` is open on, or why there is none.
+fn file_of(handle: HANDLE) -> String {
     use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED};
-    let handle = HANDLE(value.parse::<isize>().expect("a handle value") as RawHandle);
     let mut path = [0u16; 1024];
     // SAFETY: only a query, which fails for a value that names no handle or no file.
     let len = unsafe { GetFinalPathNameByHandleW(handle, &mut path, FILE_NAME_NORMALIZED) } as usize;
@@ -219,6 +240,8 @@ pub(crate) struct Report {
     pub(crate) streams: String,
     pub(crate) ignores_ctrl_c: bool,
     pub(crate) fd3: String,
+    /// The file descriptor 3 names.
+    pub(crate) fd3_file: String,
     pub(crate) stray: String,
 }
 
@@ -260,12 +283,13 @@ impl Report {
         let mut sock = BufReader::new(accept_or_die(listener, child));
         let streams = line(&mut sock);
         let ignores_ctrl_c = line(&mut sock).parse().expect("true or false");
-        let (fd3, stray) = (line(&mut sock), line(&mut sock));
+        let (fd3, fd3_file, stray) = (line(&mut sock), line(&mut sock), line(&mut sock));
         Report {
             sock,
             streams,
             ignores_ctrl_c,
             fd3,
+            fd3_file,
             stray,
         }
     }
