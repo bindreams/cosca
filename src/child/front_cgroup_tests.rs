@@ -122,18 +122,17 @@ pub(crate) fn pidfd_of(pid: u32) -> OwnedFd {
 
 /// Whether the child `pidfd` names has been reaped, by anyone. Consumes nothing.
 pub(crate) fn reaped(pidfd: &OwnedFd) -> bool {
-    loop {
-        match rustix::process::waitid(
+    match rustix::io::retry_on_intr(|| {
+        rustix::process::waitid(
             rustix::process::WaitId::PidFd(pidfd.as_fd()),
             rustix::process::WaitIdOptions::EXITED
                 | rustix::process::WaitIdOptions::NOHANG
                 | rustix::process::WaitIdOptions::NOWAIT,
-        ) {
-            Ok(_) => return false,
-            Err(rustix::io::Errno::CHILD) => return true,
-            Err(rustix::io::Errno::INTR) => {}
-            Err(e) => panic!("waitid on a pidfd: {e}"),
-        }
+        )
+    }) {
+        Ok(_) => false,
+        Err(rustix::io::Errno::CHILD) => true,
+        Err(e) => panic!("waitid on a pidfd: {e}"),
     }
 }
 
@@ -141,16 +140,15 @@ pub(crate) fn reaped(pidfd: &OwnedFd) -> bool {
 /// reaping it. Blocks until it has ended, so only for a child whose end is certain: one that has
 /// just been released.
 fn end_signal(pidfd: &OwnedFd) -> Option<i32> {
-    loop {
-        match rustix::process::waitid(
+    match rustix::io::retry_on_intr(|| {
+        rustix::process::waitid(
             rustix::process::WaitId::PidFd(pidfd.as_fd()),
             rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT,
-        ) {
-            Ok(Some(status)) => return status.terminating_signal(),
-            Ok(None) => unreachable!("a blocking waitid returns a status"),
-            Err(rustix::io::Errno::INTR) => {}
-            Err(e) => panic!("waitid on the pidfd of a child nothing has reaped: {e}"),
-        }
+        )
+    }) {
+        Ok(Some(status)) => status.terminating_signal(),
+        Ok(None) => unreachable!("a blocking waitid returns a status"),
+        Err(e) => panic!("waitid on the pidfd of a child nothing has reaped: {e}"),
     }
 }
 

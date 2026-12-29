@@ -63,10 +63,9 @@ pub(crate) fn ran_in_a_child(caught: &std::io::PipeReader) -> bool {
     let mut ran = false;
     loop {
         let mut pid = [0u8; 4];
-        match rustix::io::read(caught, &mut pid) {
+        match rustix::io::retry_on_intr(|| rustix::io::read(caught, &mut pid)) {
             Ok(4) => ran |= i32::from_ne_bytes(pid) != own,
             Err(rustix::io::Errno::AGAIN) => return ran,
-            Err(rustix::io::Errno::INTR) => {}
             other => panic!("the handler's pipe: {other:?}"),
         }
     }

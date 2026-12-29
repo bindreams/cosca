@@ -288,7 +288,7 @@ impl Status {
         }
         loop {
             let mut bytes = [0u8; 4];
-            match rustix::io::read(&self.read, &mut bytes) {
+            match rustix::io::retry_on_intr(|| rustix::io::read(&self.read, &mut bytes)) {
                 Ok(4) => match Record::decode(bytes) {
                     Ok(Record::Ready) => self.ready = true,
                     Ok(Record::Reported(value)) => _ = self.reported.get_or_insert(value),
@@ -299,7 +299,6 @@ impl Status {
                 },
                 Ok(0) => return Ok(*self.settled.insert(Progress::Ended { ready: self.ready })),
                 Ok(n) => return Err(self.garble(Garbled::Short(n))),
-                Err(Errno::INTR) => {}
                 Err(Errno::AGAIN) => return Ok(if self.ready { Progress::Ready } else { Progress::Pending }),
                 Err(e) => return Err(e.into()),
             }
