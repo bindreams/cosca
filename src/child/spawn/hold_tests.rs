@@ -11,7 +11,7 @@ use rustix::process::{pidfd_open, pidfd_send_signal, waitid, Pid, PidfdFlags, Si
 use super::platform::{exec_through, open, PidfdEdge, HELD_LEN};
 use super::{hold, Call, Hold, HoldStep};
 use crate::child::spawn::fork_exec::fork_exec_tests::{program, tool};
-use crate::child::spawn::fork_exec::signal_tests::platform::{install, refusing};
+use crate::child::spawn::fork_exec::signal_tests::platform::refusing;
 use crate::child::spawn::fork_exec::{
     spawn, CloneOptions, Failure, Handlers, Progress, Reporter, Spawned, StepFailure,
 };
@@ -650,18 +650,10 @@ fn a_release_sent_before_this_process_ended_is_read_first() {
 /// The held spawn of `/bin/true`, whose first step installs a seccomp filter that refuses each of `calls`
 /// with `EPERM`; the child is held.
 fn held_refusing(calls: &[libc::c_long]) -> (OwnedFd, Spawned) {
-    let mut filters: Vec<_> = calls.iter().map(|&nr| refusing(nr, &[])).collect();
-    let programs: Vec<libc::sock_fprog> = filters
-        .iter_mut()
-        .map(|filter| libc::sock_fprog {
-            len: filter.len() as u16,
-            filter: filter.as_mut_ptr(),
-        })
-        .collect();
+    let refusals: Vec<_> = calls.iter().map(|&nr| refusing(nr, &[])).collect();
     let refuse = |_: Reporter| {
-        for program in &programs {
-            // SAFETY: a program `programs` and `filters` keep alive across the clone; raw `prctl`s.
-            unsafe { install(program) }.map_err(|errno| StepFailure {
+        for refusal in &refusals {
+            refusal.install().map_err(|errno| StepFailure {
                 kind: KIND_STEP,
                 value: errno as u16,
             })?;

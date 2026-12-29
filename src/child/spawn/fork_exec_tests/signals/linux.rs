@@ -95,9 +95,9 @@ pub(crate) fn taken(pid: libc::pid_t, signal: libc::c_int, calls: &[libc::c_long
     }
 }
 
-/// The seccomp filter [`fork_refusing`]'s child installs. The test that stores it keeps it alive
-/// across its spawns.
-static REFUSAL: AtomicPtr<libc::sock_fprog> = AtomicPtr::new(std::ptr::null_mut());
+/// The filter [`fork_refusing`]'s child installs. The test that stores it keeps it alive across its
+/// spawns.
+static REFUSAL: AtomicPtr<Refusal> = AtomicPtr::new(std::ptr::null_mut());
 
 /// The exit code of a child whose filter could not be installed.
 const FILTER_FAILED: i32 = 118;
@@ -109,7 +109,7 @@ unsafe fn fork_refusing(kind: CloneKind) -> Result<Fork, i32> {
     let fork = unsafe { fork_with_pidfd(kind) }?;
     if matches!(fork, Fork::Child) {
         // SAFETY: a filter the parent keeps alive; raw system calls only.
-        if unsafe { install(REFUSAL.load(Ordering::Relaxed)) }.is_err() {
+        if unsafe { (*REFUSAL.load(Ordering::Relaxed)).install() }.is_err() {
             // SAFETY: the child ends here.
             unsafe { libc::_exit(FILTER_FAILED) };
         }
@@ -117,27 +117,37 @@ unsafe fn fork_refusing(kind: CloneKind) -> Result<Fork, i32> {
     Ok(fork)
 }
 
-/// Installs the seccomp `filter` on the calling thread, and on what it clones from then on, by raw
-/// `prctl`s. `Err` is the errno.
-///
-/// # Safety
-///
-/// `filter` points to a valid program.
-pub(crate) unsafe fn install(filter: *const libc::sock_fprog) -> Result<(), i32> {
-    // SAFETY: raw `prctl`s on the caller's valid program; the calling thread's errno.
-    unsafe {
-        if libc::syscall(libc::SYS_prctl, libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
-            || libc::syscall(libc::SYS_prctl, libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, filter) != 0
-        {
-            return Err(*libc::__errno_location());
+/// A seccomp filter that refuses a system call ([`refusing`]).
+pub(crate) struct Refusal(Vec<libc::sock_filter>);
+
+impl Refusal {
+    /// Installs the filter on the calling thread, and on what it clones from then on. Raw `prctl`s, so the
+    /// child of a clone may call it. `Err` is the errno.
+    pub(crate) fn install(&self) -> Result<(), i32> {
+        let program = libc::sock_fprog {
+            len: self.0.len() as u16,
+            filter: self.0.as_ptr().cast_mut(),
+        };
+        // SAFETY: a valid program, which the kernel copies and does not write to; the calling thread's errno.
+        unsafe {
+            if libc::syscall(libc::SYS_prctl, libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::syscall(
+                    libc::SYS_prctl,
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER,
+                    &raw const program,
+                ) != 0
+            {
+                return Err(*libc::__errno_location());
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
-/// A seccomp filter that fails with `EPERM` the system call `nr` made with every `(index, value)` of
-/// `args`, and lets every other call through.
-pub(crate) fn refusing(nr: libc::c_long, args: &[(u32, u64)]) -> Vec<libc::sock_filter> {
+/// The filter that fails with `EPERM` the system call `nr` made with every `(index, value)` of `args`,
+/// and lets every other call through.
+pub(crate) fn refusing(nr: libc::c_long, args: &[(u32, u64)]) -> Refusal {
     // `struct seccomp_data`: the call's number at 0, its arguments from 16, eight bytes each.
     let (low, high) = if cfg!(target_endian = "little") { (0, 4) } else { (4, 0) };
     let mut words = vec![(0, nr as u32)];
@@ -169,7 +179,7 @@ pub(crate) fn refusing(nr: libc::c_long, args: &[(u32, u64)]) -> Vec<libc::sock_
         0,
     ));
     filter.push(instruction(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0));
-    filter
+    Refusal(filter)
 }
 
 /// A signal whose default is to ignore it, caught by this process and sent to a held child whose
@@ -300,7 +310,7 @@ fn a_refused_reset_is_the_childs_failure_and_the_program_never_runs() {
         return;
     };
     let null = 0;
-    let rows: [(&str, &[CloneKind], Vec<libc::sock_filter>); 5] = [
+    let rows: [(&str, &[CloneKind], Refusal); 5] = [
         (
             "the read of SIGTERM's action",
             KINDS,
@@ -330,13 +340,9 @@ fn a_refused_reset_is_the_childs_failure_and_the_program_never_runs() {
     let _term = catch(libc::SIGTERM);
     let _winch = catch(libc::SIGWINCH);
     set_action(libc::SIGTSTP, libc::SIG_DFL);
-    for (refused, kinds, mut filter) in rows {
-        let program = libc::sock_fprog {
-            len: filter.len() as u16,
-            filter: filter.as_mut_ptr(),
-        };
-        REFUSAL.store((&raw const program).cast_mut(), Ordering::Relaxed);
-        for &kind in kinds {
+    for (refused, kinds, refusal) in &rows {
+        REFUSAL.store(std::ptr::from_ref(refusal).cast_mut(), Ordering::Relaxed);
+        for &kind in *kinds {
             let mut spawned = start_with(reset(kind), fork_refusing, &tool("/bin/true"), &|_| Ok(()))
                 .unwrap_or_else(|e| panic!("{refused}: the spawn of a {kind:?} child failed: {e:?}"));
             assert_eq!(exit_status(&spawned.child), STEP_EXIT, "{kind:?}, {refused}");
@@ -359,14 +365,7 @@ fn a_reset_spawn_that_cannot_block_the_mask_fails_before_the_clone() {
     let spawning = std::thread::spawn(|| {
         block(libc::SIGUSR1);
         let before = thread_mask();
-        let mut filter = refusing(libc::SYS_rt_sigprocmask, &[]);
-        let program = libc::sock_fprog {
-            len: filter.len() as u16,
-            filter: filter.as_mut_ptr(),
-        };
-        // SAFETY: `program` and its `filter` outlive the call.
-        let installed = unsafe { install(&program) };
-        assert_eq!(installed, Ok(()), "the filter");
+        assert_eq!(refusing(libc::SYS_rt_sigprocmask, &[]).install(), Ok(()), "the filter");
         for &kind in KINDS {
             let refused = start_with(reset(kind), |_| panic!("the spawn forked"), &tool("/bin/true"), &|_| {
                 Ok(())

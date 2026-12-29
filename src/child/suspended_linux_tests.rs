@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use rustix::process::{pidfd_open, waitid, Pid, PidfdFlags, WaitId, WaitIdOptions};
 
 use super::spawn_suspended_with_kernel;
-use crate::child::spawn::fork_exec::signal_tests::platform::{catch_in_children, install, refusing};
+use crate::child::spawn::fork_exec::signal_tests::platform::{catch_in_children, refusing};
 use crate::child::spawn::fork_exec::signal_tests::{ran_in_a_child, set_action};
 use crate::child::spawn::hold::hold_tests::{require_syscall_readable, until, POLLS};
 use crate::error::{Error, Report};
@@ -291,13 +291,11 @@ fn resume_whose_release_cannot_be_sent_fails_not_started() {
     let (_dir, marker) = marker();
     let held = touch(&marker).spawn_suspended().expect("the held spawn");
     let pidfd = pidfd_of(&held);
-    let mut filter = refusing(libc::SYS_sendto, &[]);
-    let program = libc::sock_fprog {
-        len: filter.len() as u16,
-        filter: filter.as_mut_ptr(),
-    };
-    // SAFETY: a valid program, which the kernel copies.
-    assert_eq!(unsafe { install(&program) }, Ok(()), "install the refusal of sendto");
+    assert_eq!(
+        refusing(libc::SYS_sendto, &[]).install(),
+        Ok(()),
+        "install the refusal of sendto"
+    );
 
     let err =
         crate::child::spawn::failure::expect_not_started(held.resume().expect_err("an unsent release does not resume"));
@@ -540,13 +538,7 @@ fn a_held_spawn_whose_attach_cannot_look_at_its_pidfd_is_not_started(#[fixture(c
         #[cfg(not(target_arch = "x86_64"))]
         let calls = [libc::SYS_ppoll];
         for call in calls {
-            let mut filter = refusing(call, &[]);
-            let program = libc::sock_fprog {
-                len: filter.len() as u16,
-                filter: filter.as_mut_ptr(),
-            };
-            // SAFETY: a valid program, which the kernel copies.
-            assert_eq!(unsafe { install(&program) }, Ok(()), "install the refusal of {call}");
+            assert_eq!(refusing(call, &[]).install(), Ok(()), "install the refusal of {call}");
         }
     });
     let spawned = held_spawn_of_unread_placement(&marker, crate::ContainMode::Strongest);

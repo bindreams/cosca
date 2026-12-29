@@ -11,7 +11,7 @@ use std::os::fd::{AsRawFd, IntoRawFd as _, RawFd};
 use super::channel_number_tests::MISSING;
 use super::platform::conclude;
 use super::{prepare_hold, start, start_held_via, start_via, OnFailure, Started};
-use crate::child::spawn::fork_exec::signal_tests::platform::{install, refusing};
+use crate::child::spawn::fork_exec::signal_tests::platform::refusing;
 use crate::child::spawn::in_child::InChild;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
@@ -1450,14 +1450,8 @@ unsafe fn clone_then_refuse_the_gate_read(kind: CloneKind) -> Result<Fork, i32> 
     let forked = unsafe { crate::os_process::linux::fork::fork_with_pidfd(kind) }?;
     if let Fork::Parent(child) = &forked {
         CLONED.set(Some(child.pid.unsigned_abs()));
-        let mut filter = refusing(libc::SYS_recvmsg, &[(0, GATE.get() as u64)]);
-        let program = libc::sock_fprog {
-            len: filter.len() as u16,
-            filter: filter.as_mut_ptr(),
-        };
-        // SAFETY: a valid program, which the kernel copies.
         assert_eq!(
-            unsafe { install(&program) },
+            refusing(libc::SYS_recvmsg, &[(0, GATE.get() as u64)]).install(),
             Ok(()),
             "install the refusal of the gate's read"
         );
@@ -1504,13 +1498,7 @@ thread_local! {
 ///
 /// As `fork_with_pidfd`.
 unsafe fn refuse_then_clone(kind: CloneKind) -> Result<Fork, i32> {
-    let mut filter = refusing(REFUSED.get(), &[]);
-    let program = libc::sock_fprog {
-        len: filter.len() as u16,
-        filter: filter.as_mut_ptr(),
-    };
-    // SAFETY: a valid program, which the kernel copies.
-    assert_eq!(unsafe { install(&program) }, Ok(()), "install the refusal");
+    assert_eq!(refusing(REFUSED.get(), &[]).install(), Ok(()), "install the refusal");
     // SAFETY: the caller's contract.
     let forked = unsafe { crate::os_process::linux::fork::fork_with_pidfd(kind) }?;
     if let Fork::Parent(child) = &forked {
@@ -1658,13 +1646,7 @@ unsafe fn clone_then_refuse_polls(kind: CloneKind) -> Result<Fork, i32> {
         #[cfg(not(target_arch = "x86_64"))]
         let calls = [libc::SYS_ppoll];
         for call in calls {
-            let mut filter = refusing(call, &[]);
-            let program = libc::sock_fprog {
-                len: filter.len() as u16,
-                filter: filter.as_mut_ptr(),
-            };
-            // SAFETY: a valid program, which the kernel copies.
-            assert_eq!(unsafe { install(&program) }, Ok(()), "install the refusal of {call}");
+            assert_eq!(refusing(call, &[]).install(), Ok(()), "install the refusal of {call}");
         }
     }
     Ok(forked)
