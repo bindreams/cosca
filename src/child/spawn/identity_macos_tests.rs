@@ -1344,10 +1344,10 @@ fn a_contained_child_with_no_id_is_killed_with_its_markers_holders() {
     let pid = child.id();
 
     let mark = crate::log_capture::mark();
-    let failure = super::leave_child_without_id(
+    let failure = super::unix::leave_child_without_id(
         pid,
         no_id(),
-        super::Unidentified::MayHaveStarted {
+        super::unix::Unidentified::MayHaveStarted {
             holders: prepared.marker_holders(),
         },
         super::SpawnPolicy::SYNC,
@@ -1380,10 +1380,10 @@ fn a_sweep_that_succeeds_without_the_child_among_its_holders_leaves_the_fate_run
     let pid = child.id();
 
     let mark = crate::log_capture::mark();
-    let failure = super::leave_child_without_id(
+    let failure = super::unix::leave_child_without_id(
         pid,
         no_id(),
-        super::Unidentified::MayHaveStarted {
+        super::unix::Unidentified::MayHaveStarted {
             holders: prepared.marker_holders(),
         },
         super::SpawnPolicy::SYNC,
@@ -1416,10 +1416,10 @@ fn a_failed_sweep_of_a_child_with_no_id_is_in_the_failures_cleanup() {
     kernel.state_pids(Err(libc::EIO));
 
     let mark = crate::log_capture::mark();
-    let failure = super::leave_child_without_id(
+    let failure = super::unix::leave_child_without_id(
         pid,
         no_id(),
-        super::Unidentified::MayHaveStarted {
+        super::unix::Unidentified::MayHaveStarted {
             holders: prepared.marker_holders(),
         },
         super::SpawnPolicy::SYNC,
@@ -1457,10 +1457,10 @@ fn a_sweep_whose_wait_fails_leaves_the_fate_running_and_says_so() {
     kernel.state_subscribe_refused(crate::os_process::macos::ExitWatch::registration(pid), libc::ENOMEM);
 
     let mark = crate::log_capture::mark();
-    let failure = super::leave_child_without_id(
+    let failure = super::unix::leave_child_without_id(
         pid,
         no_id(),
-        super::Unidentified::MayHaveStarted {
+        super::unix::Unidentified::MayHaveStarted {
             holders: prepared.marker_holders(),
         },
         super::SpawnPolicy::SYNC,
@@ -1518,7 +1518,7 @@ fn a_sweep_wait_that_is_still_waiting_at_the_threshold_warns_once_then_finishes(
     });
     let mut wait = crate::containment::KillWait::none(&HostKernel);
     wait.reaching([id]);
-    super::wait_for_killed_members(wait, pid, super::SpawnPolicy::WARNS_AT_ONCE).expect("the holder exited");
+    super::unix::wait_for_killed_members(wait, pid, super::SpawnPolicy::WARNS_AT_ONCE).expect("the holder exited");
 
     let warns = at_block.borrow_mut().take().expect("the wait blocked unbounded");
     assert_eq!(warns.len(), 1, "{warns:?}");

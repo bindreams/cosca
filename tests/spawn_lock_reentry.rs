@@ -37,7 +37,7 @@ fn assert_all_panicked<const N: usize>(rows: [Option<String>; N]) {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Mutants: the check removed from `spawn_over`; on Linux, from `child::spawn::spawn_held`.
+/// Mutants: the check removed from `spawn_over`; on Linux, from `child::spawn::unix::spawn_held`.
 #[skuld::test]
 fn a_spawn_under_the_guard_panics_before_it_looks_for_the_program() {
     #[cfg(target_os = "linux")]

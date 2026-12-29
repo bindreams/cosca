@@ -39,9 +39,11 @@ use crate::child::spawn::moved_channel::{
 };
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
+use crate::child::spawn::unix::{
+    leave_child_without_id, note_group_left_running, sweep_tree, SweptChild, TreeSweep, Unidentified,
+};
 use crate::child::spawn::{
-    identity_check_error, kept_without_identity, leave_child_without_id, note_group_left_running, sweep_tree,
-    Diagnosis, NotStartedCause, SpawnFailure, SpawnLockGuard, SweptChild, TreeSweep, Unidentified,
+    identity_check_error, kept_without_identity, Diagnosis, NotStartedCause, SpawnFailure, SpawnLockGuard,
 };
 use crate::containment::mechanism::FrontReach;
 use crate::containment::Prepared;

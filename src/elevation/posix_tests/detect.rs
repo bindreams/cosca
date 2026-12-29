@@ -274,7 +274,7 @@ fn a_sudo_without_the_execute_bit_is_found_and_its_failed_launch_is_backend_unav
         .elevation_backend(Backend::Sudo)
         .elevation_auth(Auth::NonInteractive);
     let rewrite = rewrite_on(&mut cmd, &host).expect("rewrite");
-    match crate::child::spawn::derived_tests::spawn_error(rewrite) {
+    match crate::child::spawn::unix::derived_tests::spawn_error(rewrite) {
         Error::Elevation {
             kind: ElevationErrorKind::BackendUnavailable,
             source: Some(cause),

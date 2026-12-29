@@ -423,7 +423,7 @@ fn fd3_pipe_in_feeds_child() {
 
 #[cfg(windows)]
 /// `Stdio::inherit()` on fd >= 3 has no defined parent stream to dup — the spawn rejects it via
-/// the hardened `inherit_end` arm.
+/// the `inherit_end` arm.
 #[skuld::test]
 fn inherit_on_fd3_is_unsupported() {
     let e = common::command(common::Console::Hidden)

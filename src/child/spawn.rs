@@ -1,7 +1,6 @@
 //! The spawn: resolve the crate's `Stdio` model, wire the program and arguments, and adopt the child into
 //! an `OwnedChild`. On Linux and macOS the child is made by the fork-exec core (`child::spawn::fork_exec`,
-//! through `fork_spawn`); on Windows by `CreateProcessW`. Each platform's spawn is one module, `unix` or
-//! `windows`, with one entry, `spawn`.
+//! through `fork_spawn`); on Windows by `CreateProcessW`.
 
 use std::collections::BTreeMap;
 
@@ -23,32 +22,13 @@ use crate::stdio::{Direction, Fd, ResolvedStdio};
 #[cfg(unix)]
 pub(crate) type ChildEnd = std::os::unix::io::OwnedFd;
 use crate::child::owned::teardown::joined;
-#[cfg(all(test, unix))]
-use program::Invocation;
 #[cfg(windows)]
 pub(crate) use windows_child_end::ChildEnd;
 
-// The spawn of the host's platform.
 #[cfg(unix)]
 use self::unix as platform;
 #[cfg(windows)]
 use self::windows as platform;
-
-// What the rest of the crate and the spawn's other modules reach of the Unix spawn.
-#[cfg(unix)]
-pub(crate) use unix::note_group_left_running;
-#[cfg(target_os = "linux")]
-pub(crate) use unix::spawn_held;
-#[cfg(all(test, target_os = "macos"))]
-use unix::wait_for_killed_members;
-#[cfg(all(test, unix))]
-pub(crate) use unix::{derived_tests, finish_elevated};
-#[cfg(target_os = "linux")]
-use unix::{front_subtree, owe_failed_kills, Start};
-#[cfg(target_os = "macos")]
-use unix::{leave_child_without_id, sweep_tree, SweptChild, TreeSweep, Unidentified};
-#[cfg(all(test, unix))]
-use unix::{spawn_reported, Ordinary};
 
 pub(crate) fn spawn(cmd: &mut Command) -> Result<Child, SpawnFailure> {
     spawn_with(cmd, crate::identity::HostKernel)
@@ -1188,10 +1168,9 @@ pub(crate) mod policy;
 #[path = "spawn/held_teardown.rs"]
 pub(crate) mod held_teardown;
 
-// The Unix spawn.
 #[cfg(unix)]
 #[path = "spawn/unix.rs"]
-mod unix;
+pub(crate) mod unix;
 
 #[cfg(windows)]
 #[path = "spawn/windows.rs"]

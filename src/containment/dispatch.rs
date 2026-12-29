@@ -150,7 +150,7 @@ pub(crate) struct ContainmentTeardown {
     /// Each kill that failed, in the order they were made.
     pub(crate) failures: Option<Failures>,
     /// The root's pid when its process group was the containment and nothing killed it, for the error's note
-    /// ([`note_group_left_running`](crate::child::spawn::note_group_left_running)).
+    /// ([`note_group_left_running`](crate::child::spawn::unix::note_group_left_running)).
     pub(crate) left_running: Option<u32>,
 }
 

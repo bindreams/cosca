@@ -765,7 +765,7 @@ fn run_sync(mechanism: Mechanism, reap: Reap, op: Op, without_group_signal: bool
         Op::FinishElevated => {
             // A root the teardown could not show ended is handed back in the error, which is held
             // until the root is released: its drop blocks until the root is reaped.
-            let failed = crate::child::spawn::finish_elevated(child, failed_write());
+            let failed = crate::child::spawn::unix::finish_elevated(child, failed_write());
             let sent = finish_teardown(reap, scripted, recorders, root, cat, stdin, stderr);
             drop(failed);
             return sent;

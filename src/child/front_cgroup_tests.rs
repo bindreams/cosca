@@ -882,7 +882,7 @@ fn cgroup_a_failed_password_write_terminates_a_front_that_refuses_signals(#[fixt
         let stdin = std::rc::Rc::clone(&stdin);
         move || drop(stdin.take())
     });
-    let err = crate::child::spawn::finish_elevated(
+    let err = crate::child::spawn::unix::finish_elevated(
         child,
         Err(crate::error::Error::Elevation {
             kind: crate::error::ElevationErrorKind::PasswordNotDelivered,
@@ -926,7 +926,7 @@ fn cgroup_a_failed_password_write_whose_cgroup_kill_fails_hands_the_front_back(#
             let stdin = Rc::clone(&stdin);
             move || drop(stdin.take())
         });
-        crate::child::spawn::finish_elevated(
+        crate::child::spawn::unix::finish_elevated(
             child,
             Err(crate::error::Error::Elevation {
                 kind: crate::error::ElevationErrorKind::PasswordNotDelivered,
@@ -1063,7 +1063,7 @@ fn cgroup_a_failed_password_write_kills_a_front_through_its_cgroup(#[fixture(cgr
     read_running_at_every_read(&mut child);
     let release = release_after_cgroup_kill(stdin);
     release.observe(child.pid());
-    let err = crate::child::spawn::finish_elevated(
+    let err = crate::child::spawn::unix::finish_elevated(
         child,
         Err(crate::error::Error::Elevation {
             kind: crate::error::ElevationErrorKind::PasswordNotDelivered,

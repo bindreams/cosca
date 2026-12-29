@@ -414,7 +414,7 @@ fn a_failed_elevated_spawns_cleanup_kills_the_tree_once_and_drops_its_handle_sil
     let sends = Capture::start();
 
     let mark = crate::log_capture::mark();
-    let (err, fate) = super::spawn::finish_elevated(
+    let (err, fate) = super::spawn::unix::finish_elevated(
         child,
         Err(crate::error::Error::Elevation {
             kind: crate::error::ElevationErrorKind::PasswordNotDelivered,

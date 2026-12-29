@@ -1,4 +1,4 @@
-//! The Unix spawn, Linux's and macOS's, on the fork-exec core ([`fork_spawn`]).
+//! The Unix spawn, on the fork-exec core ([`fork_spawn`]).
 
 use std::collections::BTreeMap;
 #[cfg(target_os = "macos")]
@@ -41,7 +41,7 @@ pub(super) fn spawn(
     // reading, so another thread's `set_var` is either wholly in it or wholly absent.
     let read_env = || crate::Env::from_process().not_started();
     // Elevation runs BEFORE the unelevated spawn's std::mem::take(cmd.fds_mut()), so the derived-command
-    // build sees cmd's descriptors while they are still there.
+    // build sees cmd's descriptors.
     if cmd.get_elevate() {
         ensure_deliverable(cmd, &Invocation::of(cmd)).not_started()?;
         let inherited = read_env()?;
@@ -60,7 +60,7 @@ pub(super) fn spawn(
 ///
 /// `invocation` is the reading of `cmd`. A `commandline()` that does not split has no words to check:
 /// [`Invocation::find`] refuses it.
-pub(crate) fn ensure_deliverable(cmd: &Command, invocation: &Invocation<'_>) -> Result<(), Error> {
+pub(super) fn ensure_deliverable(cmd: &Command, invocation: &Invocation<'_>) -> Result<(), Error> {
     if let Some(program) = invocation.program() {
         crate::lookup::refuse_nul(&program)?;
     }
@@ -111,7 +111,7 @@ fn with_invocation<T>(
 /// Its program is the backend, so a failed exec is the error
 /// [`exec_failed`](crate::elevation::posix::exec_failed) makes of it. Any other failure, a bad `current_dir`
 /// among them, is not the backend's. The command of an already elevated caller has no backend.
-pub(crate) fn spawn_derived(
+fn spawn_derived(
     rewrite: crate::elevation::posix::PosixRewrite,
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
@@ -159,7 +159,7 @@ pub(crate) fn finish_elevated(child: Child, written: Result<(), Error>) -> Resul
     Err(failed_after_the_spawn(write_err, torn, behind_front))
 }
 
-/// The spawn that asks for no elevation, whatever this process already has: resolve stdio, wire
+/// The spawn that asks for no elevation: resolve stdio, wire
 /// program/args, spawn, attach, read identity, adopt. Shared by the ordinary path and the elevation paths'
 /// already-elevated / derived-command continuations (which must spawn without re-entering the elevation
 /// branch).
@@ -169,7 +169,7 @@ pub(crate) fn finish_elevated(child: Child, written: Result<(), Error>) -> Resul
 ///
 /// `fds` are `cmd`'s descriptors, which the spawn takes, and `invocation` is the reading of `cmd`.
 /// `inherited` is this process's environment as the spawn read it; the spawn reads no other.
-pub(crate) fn spawn_unelevated(
+fn spawn_unelevated(
     cmd: &Command,
     fds: &mut BTreeMap<Fd, ResolvedStdio>,
     invocation: Invocation<'_>,
@@ -184,10 +184,11 @@ pub(crate) fn spawn_unelevated(
         .map_err(|failure| if behind_front { failure.behind_front() } else { failure })
 }
 
-/// Linux: [`spawn_uncommitted`](super::spawn_uncommitted) of `cmd`, which is not elevated, with its child held before its
-/// `execve`. Returns the child with its hold; the child is still uncommitted.
+/// Linux: [`spawn_uncommitted`](super::spawn_uncommitted) of `cmd`, which is not elevated, with its child
+/// held before its `execve`. Returns the child with its hold; the child is still uncommitted. It does not go
+/// through `spawn_over`.
 #[cfg(target_os = "linux")]
-pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
+pub(in crate::child) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
     cmd: &mut Command,
     policy: SpawnPolicy,
     kernel: K,
@@ -526,7 +527,7 @@ pub(super) fn owe_failed_kills(failed: Option<&Failures>, why: &mut Diagnosis) {
 /// macOS: an attach reads nothing, and one that needs the root's identity is made only with it, so it
 /// cannot fail.
 #[cfg(target_os = "macos")]
-pub(crate) fn assert_attach_cannot_fail(error: &Error) {
+fn assert_attach_cannot_fail(error: &Error) {
     #[cfg(test)]
     debug_assert!(
         fault::force_attach_failure(),
@@ -796,7 +797,7 @@ fn resolve_into_fork(
 /// Unix: every child fd number above stdio that a spawn occupies, so the macOS fd-marker install places
 /// its own descriptor above all of them rather than colliding with a user mapping. `prepare` ignores
 /// it on Linux.
-pub(crate) fn reserved_fds(fds: &BTreeMap<Fd, ResolvedStdio>) -> Vec<i32> {
+fn reserved_fds(fds: &BTreeMap<Fd, ResolvedStdio>) -> Vec<i32> {
     fds.keys().map(|fd| fd.raw()).filter(|&n| n >= 3).collect()
 }
 
@@ -808,7 +809,7 @@ const GROUP_LEFT_BECAUSE: &str = "macOS has no exact kill of a process group, so
 
 /// Owes `why` that members of the process group of the root `unkilled` may be left running. `None`: the group is
 /// not the containment, or its kill was delivered.
-pub(crate) fn note_group_left_running(unkilled: Option<u32>, why: &mut Diagnosis) {
+pub(super) fn note_group_left_running(unkilled: Option<u32>, why: &mut Diagnosis) {
     if let Some(pid) = unkilled {
         why.add(format_args!(
             "members of the process group of pid {pid} may be left running: {GROUP_LEFT_BECAUSE}"
@@ -820,7 +821,7 @@ pub(crate) fn note_group_left_running(unkilled: Option<u32>, why: &mut Diagnosis
 /// failure arm drops the leaf, killing it. A failed read is logged here at `debug`: only a teardown that looks at
 /// the front puts it in an error, and a spawn that succeeds makes none.
 #[cfg(target_os = "linux")]
-pub(crate) fn front_subtree(leaf: Option<&crate::containment::cgroup::CgroupLeaf>) -> FrontReach {
+pub(super) fn front_subtree(leaf: Option<&crate::containment::cgroup::CgroupLeaf>) -> FrontReach {
     FrontReach(leaf.map(|leaf| leaf.subtree()).transpose().inspect_err(|unread| {
         log::debug!(
             "spawn: an elevation front's leaf subtree cannot be read ({report}); its teardown cannot place it",

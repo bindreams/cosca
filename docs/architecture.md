@@ -342,8 +342,7 @@ In order:
    cannot be examined is kept as the cause of the `BackendUnavailable` for a front the plan picks, or
    for a request it leaves open (the table in `Backend::Auto`'s doc). The
    core's child execs only the one path it is given, with no `/bin/sh` retry of `ENOEXEC` (a file
-   removed after the search fails with `ENOENT`). Each platform's spawn is one module,
-   `child::spawn::unix` or `child::spawn::windows`, with one entry, `spawn`. A Windows
+   removed after the search fails with `ENOENT`). A Windows
    spawn reads this process's environment once, before its routes split, and completes
    `current_dir` in the child's (`windows::SpawnEnv`); both routes, `CreateProcessW` and the
    elevated launch, run the child there. On every platform the child's environment is that reading,

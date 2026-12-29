@@ -103,7 +103,7 @@ fn a_drop_checks_the_root_again_before_a_send_by_number(#[fixture(stray_signal)]
 fn finish_elevated_checks_the_root_again_before_a_send_by_number(#[fixture(stray_signal)] _stray: &Group) {
     let child = zombie_group_root();
     let (steps, failed) = reaped_after_the_look(child.pid(), || {
-        crate::child::spawn::finish_elevated(
+        crate::child::spawn::unix::finish_elevated(
             child,
             Err(crate::error::Error::Io(std::io::Error::other("no password"))),
         )

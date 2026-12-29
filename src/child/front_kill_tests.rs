@@ -268,7 +268,7 @@ pub(crate) fn failed_password_write<R>(
     crate::test_child::HandedBack<R>,
 ) {
     let error = Error::from(
-        crate::child::spawn::finish_elevated(
+        crate::child::spawn::unix::finish_elevated(
             child,
             Err(Error::Elevation {
                 kind: ElevationErrorKind::PasswordNotDelivered,
@@ -502,7 +502,7 @@ fn failed_password_write_fate<R>(
     child: crate::Child,
     release: R,
 ) -> (crate::error::ChildFate, crate::test_child::HandedBack<R>) {
-    let (_, fate, handed_back) = crate::child::spawn::finish_elevated(
+    let (_, fate, handed_back) = crate::child::spawn::unix::finish_elevated(
         child,
         Err(Error::Elevation {
             kind: ElevationErrorKind::PasswordNotDelivered,
@@ -540,7 +540,7 @@ fn a_failed_password_write_flags_a_front_and_no_other_child() {
     for (via, front) in vias {
         let (child, stdin) = spawn_as(cat(), via.clone());
         let error = Error::from(
-            crate::child::spawn::finish_elevated(
+            crate::child::spawn::unix::finish_elevated(
                 child,
                 Err(Error::Elevation {
                     kind: ElevationErrorKind::PasswordNotDelivered,

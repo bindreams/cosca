@@ -13,7 +13,7 @@ pub(crate) fn to_wide_nul(s: &OsStr) -> Vec<u16> {
 /// Reject a string carrying an embedded NUL, which Win32 would silently truncate at.
 ///
 /// Serves the wide strings built out of CALLER INPUT on either Windows launch path: the program on
-/// both; the raw backend's working directory, argv tokens and command line; the elevated
+/// both; the `CreateProcessW` spawn's working directory, argv tokens and command line; the elevated
 /// launch's directory, verb and class fields (via `elevation::windows::wide_nul`) and its arguments
 /// (per element, in `elevation::windows::elevated_params`). `what` names the offending field, so
 /// the refusal does not blame one caller's field for another's defect. Shared rather than restated

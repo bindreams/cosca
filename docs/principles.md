@@ -54,7 +54,7 @@ something it killed warn once past 1 s, as the drop's does, each naming what it 
   among them when it held the marker, and for the killed tree (the marker's holders, or the
   descendants of a tree walk's root with no marker) of a child whose start failed after its program
   may have started, and of a child that failed its identity check, once the child itself is reaped
-  (`wait_for_killed_members` in [`spawn.rs`](../src/child/spawn.rs)): a member slow to finish exiting
+  (`wait_for_killed_members` in [`unix.rs`](../src/child/spawn/unix.rs)): a member slow to finish exiting
   holds it;
 - on Linux, the wait for a child it killed that its status channel showed never ran the program
   ([`conclude`](../src/child/spawn/fork_spawn/linux.rs)), after `spawn_lock` is released;

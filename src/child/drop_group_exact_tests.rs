@@ -43,7 +43,7 @@ fn tear_down(mut child: crate::Child, teardown: Teardown) -> Option<crate::error
         Teardown::Drop => child.tear_down_dropped().failures,
         Teardown::FinishElevated => {
             let error = crate::error::Error::from(
-                crate::child::spawn::finish_elevated(
+                crate::child::spawn::unix::finish_elevated(
                     child,
                     Err(crate::error::Error::Io(std::io::Error::other("no password"))),
                 )

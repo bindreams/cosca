@@ -192,8 +192,9 @@ mod linux {
             .proc
             .script_over(|f| f.peeks([Err(std::io::Error::other("forced peek failure"))]));
 
-        let err = crate::child::spawn::finish_elevated(child, Err(crate::error::Error::Io(std::io::Error::other("w"))))
-            .expect_err("the spawn fails");
+        let err =
+            crate::child::spawn::unix::finish_elevated(child, Err(crate::error::Error::Io(std::io::Error::other("w"))))
+                .expect_err("the spawn fails");
 
         fake.assert_peeks_exhausted();
         blocker.assert_killed();
@@ -221,8 +222,9 @@ mod linux {
             ])
         });
 
-        let err = crate::child::spawn::finish_elevated(child, Err(crate::error::Error::Io(std::io::Error::other("w"))))
-            .expect_err("the spawn fails");
+        let err =
+            crate::child::spawn::unix::finish_elevated(child, Err(crate::error::Error::Io(std::io::Error::other("w"))))
+                .expect_err("the spawn fails");
 
         fake.assert_peeks_exhausted();
         blocker.assert_killed();
@@ -529,7 +531,7 @@ mod macos {
             .script_over(|f| f.peeks([Ok(PeekOutcome::Foreign(Foreign::Orphaned))]));
 
         let err = crate::error::Error::from(
-            crate::child::spawn::finish_elevated(child, Err(crate::error::Error::Io(std::io::Error::other("w"))))
+            crate::child::spawn::unix::finish_elevated(child, Err(crate::error::Error::Io(std::io::Error::other("w"))))
                 .expect_err("the spawn fails"),
         );
         let cleanup = crate::test_child::cleanup_of(&err);

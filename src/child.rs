@@ -416,7 +416,7 @@ impl Child {
             }
         }
         // Returns Ok(()) for an already-exited child (std delegates to std::process::Child::kill;
-        // the raw path maps an already-dead TerminateProcess to Ok). ACCESS_DENIED on a UAC child
+        // the Windows spawn's handle maps an already-dead TerminateProcess to Ok). ACCESS_DENIED on a UAC child
         // becomes the typed `Unkillable`.
         #[cfg(not(unix))]
         {

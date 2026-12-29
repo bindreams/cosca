@@ -74,7 +74,7 @@ pub(crate) fn tear_down_after_containment(
     policy: SpawnPolicy,
     why: &mut Diagnosis,
 ) -> super::SpawnFailure {
-    super::note_group_left_running(containment.left_running, why);
+    super::unix::note_group_left_running(containment.left_running, why);
     let how = HeldTeardown {
         id: None,
         reach,
@@ -145,7 +145,7 @@ pub(crate) fn tear_down_after_failed_attach(
         tear_down_unexecuted(child, id, policy, why)
     } else {
         #[cfg(target_os = "linux")]
-        super::note_group_left_running(left_running, why);
+        super::unix::note_group_left_running(left_running, why);
         otherwise(child, why)
     };
     super::failure::failed_attach(not_started, cause, cleanup, torn)

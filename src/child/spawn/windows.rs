@@ -1,6 +1,6 @@
 //! The Windows spawn, on `CreateProcessW`.
 //!
-//! [`spawn`] is the module's entry. Every spawn that is not launched through UAC goes through [`spawn_unelevated`],
+//! Every spawn that is not launched through UAC goes through [`spawn_unelevated`],
 //! which loads an `executable()` file independently of `argv[0]`, and wires the child's std handles via
 //! `STARTUPINFOEXW` + a scoped `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
 //! The process-handle + FFI primitives live in [`proc`]; the child's environment block in
@@ -97,15 +97,15 @@ pub(super) fn spawn(
     // One reading before the routes split; see [`SpawnEnv`].
     let env = spawn_env(cmd).not_started()?;
     // Elevation runs BEFORE `spawn_unelevated`'s std::mem::take(cmd.fds_mut()), so the reject gate sees cmd's
-    // descriptors while they are still there.
+    // descriptors.
     if cmd.get_elevate() {
         return crate::elevation::windows::spawn_elevated(cmd, &env, policy, kernel);
     }
     spawn_unelevated(cmd, &env, policy, kernel)
 }
 
-/// The spawn that asks for no elevation, whatever this process already has: `cmd` via `CreateProcessW`,
-/// for the ordinary path and an already elevated caller's. Handles descriptors 0/1/2 plus arbitrary fd >= 3
+/// Spawns `cmd` via `CreateProcessW` without asking for elevation: the ordinary path and an already elevated
+/// caller's. Handles descriptors 0/1/2 plus arbitrary fd >= 3
 /// (wired through the MSVCRT `lpReserved2` table), contained (Job Object / TreeWalk) or uncontained.
 ///
 /// Everything up to `CreateProcessW` fails before the program could start; everything after may

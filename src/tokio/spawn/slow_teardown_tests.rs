@@ -262,7 +262,7 @@ async fn a_failed_elevation_writes_cleanup_warns_once_while_the_root_is_held(#[f
         Names::Pid,
         move || {
             let blocker = fault::release_between_kill_and_wait(stdin);
-            let cleaned = crate::child::spawn::finish_elevated(
+            let cleaned = crate::child::spawn::unix::finish_elevated(
                 child.inner,
                 Err(crate::error::Error::Io(std::io::Error::other("w"))),
             )

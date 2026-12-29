@@ -229,7 +229,7 @@ async fn kill_tree_reaches_a_setsid_double_forked_reparented_orphan_via_tokio_sp
 
 #[cfg(target_os = "macos")]
 /// Proves the marker survives a REAL `cosca::Command::fd()` mapping through the ACTUAL
-/// production wiring (`child_ends.keys()` in `src/child/spawn.rs`, feeding `prepare`'s
+/// production wiring (`reserved_fds`, feeding `prepare`'s
 /// `reserved` argument) — not `super::install()` called directly with a hand-typed reserved
 /// slice (`fdmarker_tests.rs`'s `install_places_the_marker_above_every_reserved_child_fd`,
 /// which never spawns) nor a hand-built `fd_map::install` map bypassing `cosca::Command`

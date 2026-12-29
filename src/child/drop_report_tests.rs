@@ -133,7 +133,7 @@ fn finish_elevated_with_an_unknown_root_and_a_failed_reap_says_both_in_the_error
             .reaps([crate::os_process::fake::ReapAnswer::Err(std::io::ErrorKind::Other)])
     });
 
-    let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
+    let failure = crate::child::spawn::unix::finish_elevated(child, failed_write()).expect_err("the spawn fails");
 
     fake.assert_peeks_exhausted();
     let error = crate::error::Error::from(failure);
@@ -175,7 +175,7 @@ fn a_failed_tree_kill_is_the_cleanups_one_kill_and_the_root_is_handed_back() {
         }
     });
 
-    let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
+    let failure = crate::child::spawn::unix::finish_elevated(child, failed_write()).expect_err("the spawn fails");
 
     first.assert_fired();
     assert!(!second.get(), "the tree's kill is written once");
@@ -302,7 +302,7 @@ fn finish_elevated_hands_back_a_root_whose_kill_was_refused() {
     let mark = crate::log_capture::mark();
     let fake = child.proc.script_over(|f| f.signals([refused()]));
 
-    let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
+    let failure = crate::child::spawn::unix::finish_elevated(child, failed_write()).expect_err("the spawn fails");
     let error = crate::error::Error::from(failure);
     let cleanup = crate::test_child::cleanup_of(&error);
     let (_, fate, handed_back) = crate::test_child::expect_handed_back(error, writer);
@@ -336,7 +336,7 @@ fn finish_elevated_hands_back_a_root_whose_kill_was_refused_and_look_failed() {
             .reaps([crate::os_process::fake::ReapAnswer::Err(std::io::ErrorKind::Other)])
     });
 
-    let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
+    let failure = crate::child::spawn::unix::finish_elevated(child, failed_write()).expect_err("the spawn fails");
     let (_, fate, handed_back) = crate::test_child::expect_handed_back(failure.into(), writer);
 
     assert_eq!(fate, crate::error::ChildFate::Unknown);
@@ -366,7 +366,7 @@ fn finish_elevated_names_the_failure_of_the_look_after_a_refused_kill() {
             .reaps([crate::os_process::fake::ReapAnswer::Err(std::io::ErrorKind::Other)])
     });
 
-    let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
+    let failure = crate::child::spawn::unix::finish_elevated(child, failed_write()).expect_err("the spawn fails");
     let error = crate::error::Error::from(failure);
     let cleanup = crate::test_child::cleanup_of(&error);
     let detail = crate::test_child::detail_of(&error);
@@ -415,7 +415,7 @@ fn finish_elevated_does_not_look_again_at_a_front_the_rule_saw_exited() {
             .reaps([ReapAnswer::Err(std::io::ErrorKind::InvalidData)])
     });
 
-    let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
+    let failure = crate::child::spawn::unix::finish_elevated(child, failed_write()).expect_err("the spawn fails");
     let error = crate::error::Error::from(failure);
     let (kills, looks) = (fake.signal_calls().len(), fake.looks());
     let (_, _, handed_back) = crate::test_child::expect_handed_back(error, stdin);
@@ -444,7 +444,7 @@ fn finish_elevated_hands_back_nothing_when_the_root_was_reaped_elsewhere_after_t
             )])
     });
 
-    let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
+    let failure = crate::child::spawn::unix::finish_elevated(child, failed_write()).expect_err("the spawn fails");
     let (_, fate, handed_back) = crate::test_child::expect_may_have_started_parts(failure.into(), writer);
 
     assert_eq!(fate, crate::error::ChildFate::Killed);
@@ -472,7 +472,7 @@ fn finish_elevated_logs_a_root_reaped_elsewhere_after_the_kill_at_debug() {
             )])
     });
 
-    let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
+    let failure = crate::child::spawn::unix::finish_elevated(child, failed_write()).expect_err("the spawn fails");
     let (_, _, handed_back) = crate::test_child::expect_may_have_started_parts(failure.into(), writer);
 
     assert!(handed_back.is_none());
@@ -516,7 +516,7 @@ fn finish_elevated_drops_the_refusal_when_the_look_finds_the_root_reaped_elsewhe
             )])
     });
 
-    let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
+    let failure = crate::child::spawn::unix::finish_elevated(child, failed_write()).expect_err("the spawn fails");
     let error = crate::error::Error::from(failure);
     assert_refusal_discarded(&error, mark);
     let (_, fate, handed_back) = crate::test_child::expect_may_have_started_parts(error, writer);
@@ -543,7 +543,7 @@ fn finish_elevated_drops_the_refusal_when_the_look_finds_launchd_holding_the_roo
             )])
     });
 
-    let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
+    let failure = crate::child::spawn::unix::finish_elevated(child, failed_write()).expect_err("the spawn fails");
     let error = crate::error::Error::from(failure);
     let detail = crate::test_child::detail_of(&error);
     assert_refusal_discarded(&error, mark);
@@ -572,7 +572,7 @@ fn finish_elevated_names_the_root_when_launchd_holds_it_after_a_delivered_kill()
             )])
     });
 
-    let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
+    let failure = crate::child::spawn::unix::finish_elevated(child, failed_write()).expect_err("the spawn fails");
     let error = crate::error::Error::from(failure);
     let detail = crate::test_child::detail_of(&error);
     let (_, fate, handed_back) = crate::test_child::expect_may_have_started_parts(error, writer);
@@ -601,7 +601,7 @@ fn finish_elevated_hands_back_a_root_whose_reap_failed_after_a_delivered_kill() 
             .reaps([crate::os_process::fake::ReapAnswer::Err(std::io::ErrorKind::Other)])
     });
 
-    let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
+    let failure = crate::child::spawn::unix::finish_elevated(child, failed_write()).expect_err("the spawn fails");
     let error = crate::error::Error::from(failure);
     let detail = crate::test_child::detail_of(&error);
     let (_, fate, handed_back) = crate::test_child::expect_handed_back(error, writer);
@@ -678,7 +678,7 @@ fn a_skipped_tree_kill_is_in_the_cleanup_when_the_root_is_handed_back() {
             .signals([refused()])
     });
 
-    let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
+    let failure = crate::child::spawn::unix::finish_elevated(child, failed_write()).expect_err("the spawn fails");
     let error = crate::error::Error::from(failure);
     let cleanup = crate::test_child::cleanup_of(&error);
     let (_, _, handed_back) = crate::test_child::expect_handed_back(error, writer);

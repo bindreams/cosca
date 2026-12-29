@@ -27,14 +27,14 @@ fn write_tool(dir: &Path, printed: &str) {
 fn run_tool(cmd: &mut crate::Command, inherited: Env) -> (Containment, String) {
     cmd.stdout(crate::Stdio::pipe()).expect("set the stdout pipe");
     let mut fds = std::mem::take(cmd.fds_mut());
-    let mut child = crate::child::spawn::spawn_reported(
+    let mut child = crate::child::spawn::unix::spawn_reported(
         cmd,
         &mut fds,
         crate::child::spawn::program::Invocation::of(cmd),
         SpawnPolicy::SYNC,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         inherited,
-        crate::child::spawn::Ordinary,
+        crate::child::spawn::unix::Ordinary,
     )
     .map(|(child, ())| child)
     .expect("spawn");

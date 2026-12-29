@@ -73,7 +73,7 @@ fn a_failed_elevated_spawns_cleanup_kills_the_group_through_the_root_pidfd(
     let (child, writer) = group_root();
     let blocker = release_between_kill_and_wait(writer);
     let capture = Capture::start();
-    let failed = crate::child::spawn::finish_elevated(
+    let failed = crate::child::spawn::unix::finish_elevated(
         child,
         Err(crate::error::Error::Io(std::io::Error::other("no password"))),
     );

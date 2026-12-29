@@ -47,9 +47,10 @@ use crate::child::spawn::in_child::{InChild, Step};
 use crate::child::spawn::moved_channel::{await_move, GateReader, MoveOutcome};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
+use crate::child::spawn::unix::{front_subtree, owe_failed_kills, Start};
 use crate::child::spawn::{
-    failure, front_subtree, held_teardown, kept_without_identity, named, owe_failed_kills, spawn_identity_error,
-    Diagnosis, NotStartedCause, SpawnFailure, SpawnLockGuard, Start,
+    failure, held_teardown, kept_without_identity, named, spawn_identity_error, Diagnosis, NotStartedCause,
+    SpawnFailure, SpawnLockGuard,
 };
 use crate::containment::cgroup::{CgroupLeaf, PlacementReport};
 use crate::containment::mechanism::FrontReach;

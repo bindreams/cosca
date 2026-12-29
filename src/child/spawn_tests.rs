@@ -862,7 +862,7 @@ fn a_failed_password_write_kills_the_contained_tree() {
         detail: "forced password-write failure".into(),
         source: None,
     });
-    let error = Error::from(super::finish_elevated(child, written).expect_err("a failed write fails the spawn"));
+    let error = Error::from(super::unix::finish_elevated(child, written).expect_err("a failed write fails the spawn"));
     let (err, _, handed_back) = crate::test_child::expect_handed_back(error, writer);
 
     assert!(
@@ -905,7 +905,8 @@ fn a_failed_password_write_removes_the_leaf_once_the_tree_drains() {
     put_in_leaf(&mut child, &fake.leaf);
 
     let mark = crate::log_capture::mark();
-    let error = Error::from(super::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
+    let error =
+        Error::from(super::unix::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
     leaf_fault::take_rmdir_hook();
 
     let (_, _, handed_back) = crate::test_child::expect_handed_back(error, writer);
@@ -941,7 +942,8 @@ fn a_failed_password_write_returns_the_tree_kills_failure() {
     std::fs::remove_file(leaf_path.join("cgroup.kill")).expect("remove the fixture's cgroup.kill file");
     std::fs::create_dir(leaf_path.join("cgroup.kill")).expect("make cgroup.kill a directory");
     let mark = crate::log_capture::mark();
-    let error = Error::from(super::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
+    let error =
+        Error::from(super::unix::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
     let cleanup = crate::test_child::cleanup_of(&error);
     let (err, fate, handed_back) = crate::test_child::expect_handed_back(error, writer);
     assert!(matches!(fate, ChildFate::Running { .. }), "{fate:?}");
@@ -982,7 +984,8 @@ fn a_failed_password_write_reports_a_failed_root_reap() {
         .proc
         .script_over(|f| f.reaps([crate::os_process::fake::ReapAnswer::Err(std::io::ErrorKind::Other)]));
     let mark = crate::log_capture::mark();
-    let error = Error::from(super::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
+    let error =
+        Error::from(super::unix::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
     let cleanup = crate::test_child::cleanup_of(&error);
     assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
     assert!(
@@ -1034,7 +1037,8 @@ fn a_failed_password_write_kills_and_reaps_a_delegated_root() {
     child.tree = crate::containment::Tree::delegated();
     let pid = child.pid();
 
-    let error = Error::from(super::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
+    let error =
+        Error::from(super::unix::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
     let (err, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
     assert_eq!(fate, ChildFate::Reaped);
     teardown.assert_killed();
@@ -1069,7 +1073,8 @@ fn a_failed_tree_kill_and_an_unknown_root_are_both_in_the_cleanup() {
         .proc
         .script_over(|f| f.peeks([Err(std::io::Error::other("forced peek failure 7a2e"))]));
 
-    let error = Error::from(super::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
+    let error =
+        Error::from(super::unix::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
 
     unsure.assert_peeks_exhausted();
     let cleanup: Vec<String> = crate::test_child::cleanup_of(&error)
@@ -1214,7 +1219,7 @@ fn finish_elevated_after_a_foreign_reap_does_not_claim_a_kill() {
     let child = cmd.spawn().expect("spawn");
     foreign_reap(&child, writer);
 
-    let error = Error::from(super::finish_elevated(child, failed_write()).expect_err("the spawn fails"));
+    let error = Error::from(super::unix::finish_elevated(child, failed_write()).expect_err("the spawn fails"));
     let (_, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
     assert_eq!(fate, ChildFate::Gone, "reaped by someone else");
 }
@@ -1241,8 +1246,9 @@ fn a_skipped_tree_kill_over_a_reaped_root_is_in_the_cleanup(#[fixture(stray_sign
         foreign_reap(&child, writer);
 
         let (fate, cleanup) = if finish_elevated {
-            let error =
-                Error::from(super::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
+            let error = Error::from(
+                super::unix::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"),
+            );
             let cleanup = crate::test_child::cleanup_of(&error);
             let (_, fate, handed_back) = crate::test_child::expect_may_have_started_parts(error, ());
             assert!(handed_back.is_none(), "{fate:?}");
@@ -1350,7 +1356,8 @@ fn a_failed_password_write_ends_a_kill_on_drop_false_child() {
     let child = super::spawn_uncommitted(&mut cmd, SpawnPolicy::SYNC, crate::identity::HostKernel).expect("spawn");
     let pid = child.pid();
 
-    let error = Error::from(super::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
+    let error =
+        Error::from(super::unix::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
 
     let (_, fate, handed_back) = crate::test_child::expect_may_have_started_parts(error, writer);
     assert_eq!(fate, ChildFate::Reaped, "killed and reaped");
@@ -1894,7 +1901,7 @@ fn held_tree_walk_with_a_refused_check(other_cause: bool) -> (Error, Vec<String>
     fault::set_force_attach_failure(other_cause);
     let mark = crate::log_capture::mark();
 
-    let failure = super::spawn_held(&mut cmd, super::policy::SpawnPolicy::SYNC, Arc::clone(&kernel)).err();
+    let failure = super::unix::spawn_held(&mut cmd, super::policy::SpawnPolicy::SYNC, Arc::clone(&kernel)).err();
 
     fault::set_force_attach_failure(false);
     assert_eq!(kernel.peeks_left(), 0, "the identity check's peek was the refused one");
@@ -2303,7 +2310,7 @@ fn a_posix_argv_is_the_callers_words_whichever_names_the_program() {
         let mut named = make();
         named.executable("/bin/sh");
         for (cmd, program) in [(&plain, "./name"), (&named, "/bin/sh")] {
-            let exec = super::Invocation::of(cmd)
+            let exec = super::program::Invocation::of(cmd)
                 .find(&crate::Env::new(), &crate::lookup::ErrorPolicy::STOP)
                 .expect("a located name is not looked up");
 

@@ -49,5 +49,5 @@ pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
     policy: SpawnPolicy,
     kernel: K,
 ) -> Result<(Child, Hold), SpawnFailure> {
-    crate::child::spawn::spawn_held(cmd, policy, kernel)
+    crate::child::spawn::unix::spawn_held(cmd, policy, kernel)
 }
