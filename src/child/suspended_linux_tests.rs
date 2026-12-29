@@ -302,7 +302,7 @@ fn resume_whose_release_cannot_be_sent_fails_not_started() {
     let err =
         crate::child::spawn::failure::expect_not_started(held.resume().expect_err("an unsent release does not resume"));
     assert!(
-        matches!(&err, Error::Io(_)) && Report(&err).to_string().contains(super::platform::RELEASE),
+        matches!(&err, Error::Io(_)) && Report(&err).to_string().contains(super::held::RELEASE),
         "{err:?}"
     );
     assert_eq!(crate::error::first_os_code(&err), Some(libc::EPERM), "{err:?}");

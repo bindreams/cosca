@@ -16,6 +16,9 @@ use crate::os_process::drive;
 
 // What differs by OS: `resolve`, `spawn_held`, `release`, `Hold` and `ExecWait`. They and
 // `spawn_frozen` are also the async frozen spawn's core.
+#[cfg(target_os = "linux")]
+#[path = "suspended/held.rs"]
+mod held;
 #[cfg(any(windows, target_os = "macos"))]
 #[path = "suspended/loaded.rs"]
 mod loaded;

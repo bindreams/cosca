@@ -8,7 +8,8 @@ use std::process::Stdio;
 
 use rustix::process::{pidfd_open, pidfd_send_signal, waitid, Pid, PidfdFlags, Signal, WaitId, WaitIdOptions};
 
-use super::{exec_through, hold, open, Call, Hold, HoldStep, PidfdEdge, HELD_LEN};
+use super::platform::{exec_through, open, PidfdEdge, HELD_LEN};
+use super::{hold, Call, Hold, HoldStep};
 use crate::child::spawn::fork_exec::fork_exec_tests::{program, tool};
 use crate::child::spawn::fork_exec::signal_tests::platform::{install, refusing};
 use crate::child::spawn::fork_exec::{
@@ -46,7 +47,7 @@ fn opened(program: &Program) -> (OwnedFd, HoldStep) {
         crate::os_process::linux::fd_walk::open_spawn_proc(&HostKernel, &[]).expect("move /proc"),
         &[],
         program,
-        hold_kind(Call::Dup3),
+        hold_kind(Call::Ready(super::platform::Call::Dup3)),
     )
     .expect("open the hold")
 }
@@ -355,7 +356,8 @@ fn a_gate_that_ended_before_the_child_did_is_not_polled_again() {
     assert!(
         matches!(
             progress,
-            Progress::Failed(Failure::Step(StepFailure { kind, .. })) if kind == hold_kind(Call::Sendmsg)
+            Progress::Failed(Failure::Step(StepFailure { kind, .. }))
+                if kind == hold_kind(Call::Ready(super::platform::Call::Sendmsg))
         ),
         "{progress:?}"
     );
@@ -630,7 +632,7 @@ fn a_release_sent_before_this_process_ended_is_read_first() {
     let (gate, mut step) = opened(&program);
     // This process's end, as the child sees it: a pidfd that is readable already.
     let ended = exited_child();
-    step.this_process = ended.pidfd.try_clone().expect("a copy of the pidfd");
+    step.platform.this_process = ended.pidfd.try_clone().expect("a copy of the pidfd");
     let sent = rustix::net::send(&gate, &[super::RELEASE], rustix::net::SendFlags::NOSIGNAL);
     assert_eq!(sent, Ok(1), "the release");
     let (gate, mut spawned) = start_held_with(fork_with_pidfd, &program, (gate, step), &nothing, &then_nothing);

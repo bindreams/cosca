@@ -1,17 +1,17 @@
 //! The Linux held spawn: the ordinary spawn on the fork-exec core, with the hold before the `execve` as
 //! the child's last step ([`hold`](crate::child::spawn::hold)). `resume` releases the hold and waits for
-//! the `execve`.
+//! the `execve` ([`held`](super::held)).
 
-use super::{ResumeFailure, SuspendMode, Suspension};
-use crate::child::spawn::fork_spawn::warn_garbled;
-use crate::child::spawn::moved_channel::{self, Execed};
+use super::{SuspendMode, Suspension};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::SpawnFailure;
 use crate::child::Child;
 use crate::command::Command;
 use crate::error::Error;
-use crate::os_process::drive::{Step, Waitable};
 
+pub(crate) use super::held::release;
+#[cfg(any(test, feature = "tokio"))]
+pub(crate) use super::held::ExecWait;
 pub(crate) use crate::child::spawn::hold::Hold;
 
 /// How `cmd` is held as `mode` asks, or why it cannot be. Called first, before the command is touched or
@@ -51,46 +51,3 @@ pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
 ) -> Result<(Child, Hold), SpawnFailure> {
     crate::child::spawn::spawn_held(cmd, policy, kernel)
 }
-
-/// Releases the hold; the returned wait confirms the `execve`. A failed send is
-/// [`ResumeFailure::NotStarted`]: the one-byte release is sent whole or not at all, so the child, still
-/// held, never ran.
-pub(crate) fn release(child: &Child, hold: Hold) -> Result<ExecWait, ResumeFailure> {
-    hold.release()
-        .map(|wait| ExecWait::new(wait, child.pid()))
-        .map_err(|e| ResumeFailure::NotStarted(Error::Io(crate::error::io_context(RELEASE, e))))
-}
-
-/// The wait for the released child's `execve`, as `resume` reads it. A channel that cannot be read proves
-/// nothing: the program is taken to have started, with a warning.
-#[derive(Debug)]
-pub(crate) struct ExecWait {
-    wait: moved_channel::ExecWait,
-    pid: u32,
-}
-
-impl ExecWait {
-    pub(crate) fn new(wait: moved_channel::ExecWait, pid: u32) -> ExecWait {
-        ExecWait { wait, pid }
-    }
-}
-
-impl Waitable for ExecWait {
-    type Output = Result<(), Error>;
-
-    fn look(&mut self) -> Result<Step<'_, Self::Output>, Error> {
-        Ok(match self.wait.look()? {
-            Step::Done(Ok(Execed::Started)) => Step::Done(Ok(())),
-            Step::Done(Ok(Execed::Garbled(e))) => {
-                warn_garbled(self.pid, &e, true);
-                Step::Done(Ok(()))
-            }
-            Step::Done(Err(cause)) => Step::Done(Err(cause.into())),
-            Step::Wait(on) => Step::Wait(on),
-            Step::Recheck => Step::Recheck,
-        })
-    }
-}
-
-/// What failed for a held child whose release could not be sent.
-pub(crate) const RELEASE: &str = "sending the held child's release";
