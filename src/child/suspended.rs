@@ -194,7 +194,7 @@ impl Command {
     /// The spawn needs `pidfd_open` of this process and `/proc`, which `spawn` does not: a seccomp
     /// profile that refuses `pidfd_open`, or an `openat2` refusal that leaves `/proc` unopened, is
     /// [`Error::Unsupported`], with no child made. The held child makes calls `spawn`'s child does not
-    /// (`openat2`, `getdents64`, `fcntl`, `lseek`, `pipe2`, `sendmsg`, `dup3`, `poll`, `recv`), under the
+    /// (`openat2`, `getdents64`, `fcntl`, `lseek`, `sendmsg`, `dup3`, `poll`, `recv`), under the
     /// spawning thread's seccomp filter. A refused `openat2` there is [`Error::Unsupported`] too, and
     /// another refused call is the spawn's [`Error::Io`], naming the call. A filter that kills the child
     /// fails the spawn as for a child that died before its `execve`. The child calls `poll` and `recv`

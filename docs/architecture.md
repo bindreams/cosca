@@ -314,7 +314,8 @@ In order:
    The one fork that execs is `child::spawn::fork_exec` ([#383](https://github.com/bindreams/cosca/issues/383)
    S2): a clone kind (Linux: a raw clone, vfork without `CLONE_VM` or plain; macOS: plain, by
    libc's `fork`), the env block built in the parent, the caller's async-signal-safe steps, and a
-   status channel of errno, ready and report records read without blocking.
+   status channel of errno, ready and report records read without blocking (Linux: a stream socket pair;
+   macOS: a pipe).
    `child::spawn::fork_spawn` starts a spawn on it. On Linux every spawn does: the ordinary one with
    the vfork kind, its outcome the core's records alone, and the held one with the plain kind. The
    elevation shim, Linux only, uses the core too. On macOS every spawn runs on it.

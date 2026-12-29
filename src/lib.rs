@@ -227,10 +227,15 @@
 //!   earlier read answered is kept. An elevated command's front is checked at spawn the same way: a
 //!   `/proc` that fails too refuses the spawn, [`Error::Unsupported`](error::Error::Unsupported) naming
 //!   both.
+//! - Every spawn needs `socketpair` and `sendto`, for the socket its child reports over until its `execve`.
+//!   The child makes its calls under the spawning thread's seccomp filter. A refused `socketpair` is
+//!   [`Error::Io`](error::Error::Io) naming it, with no child made. Where `sendto` is refused the child cannot
+//!   report that either: it ends before its `execve`, and the spawn fails as for a child that died before
+//!   it, with no errno.
 //! - A held spawn ([`Command::spawn_suspended_with`] on Linux) also needs `pidfd_open` of this
 //!   process and `/proc` (through `openat2`), which a refusal makes
 //!   [`Error::Unsupported`](error::Error::Unsupported) with no child made. Its child then calls,
-//!   under the spawning thread's seccomp filter, `openat2`, `getdents64`, `fcntl`, `lseek`, `pipe2`,
+//!   under the spawning thread's seccomp filter, `openat2`, `getdents64`, `fcntl`, `lseek`,
 //!   `sendmsg`, `dup3`, `poll` and `recv`. A refused `openat2` there is
 //!   [`Error::Unsupported`](error::Error::Unsupported) too, any other refused call is
 //!   [`Error::Io`](error::Error::Io) naming the call, and a filter that kills the child fails the
