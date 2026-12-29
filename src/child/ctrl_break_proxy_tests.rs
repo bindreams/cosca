@@ -17,6 +17,7 @@ use crate::test_child::ctrl_break::{
     report_done, spawn_member, spawn_uncontained_member, Handler, STATUS_CONTROL_C_EXIT,
 };
 use crate::test_child::desktop::Desktop;
+use crate::test_child::pseudoconsole::Pseudoconsole;
 use crate::test_groups::{ctrl_proxy, default_terminal, Group};
 use crate::ContainMode;
 
@@ -63,6 +64,19 @@ fn assert_default_stops_through_the_proxy(mode: ContainMode, configure: impl Fn(
 #[skuld::test]
 fn a_no_window_contained_root_is_stopped_through_the_proxy(#[fixture(ctrl_proxy)] _group: &Group) {
     assert_default_stops_through_the_proxy(ContainMode::Strongest, |cmd| _ = cmd.no_window());
+}
+
+/// A contained root on a pseudoconsole is stopped by the default through the proxy, in every call. It leads no
+/// group, so nothing but the record of its console tells it from a child the default refuses.
+///
+/// Mutant: `ConsoleFacts` ignores the setter.
+#[skuld::test]
+fn a_contained_root_on_a_pseudoconsole_is_stopped_through_the_proxy(#[fixture(ctrl_proxy)] _group: &Group) {
+    let console = Pseudoconsole::open();
+    assert_default_stops_through_the_proxy(ContainMode::Strongest, |cmd| {
+        // SAFETY: every spawn ends while `console` is open.
+        unsafe { cmd.pseudoconsole(console.raw()) };
+    });
 }
 
 /// As [`a_no_window_contained_root_is_stopped_through_the_proxy`], under the tree walk, which reaches the

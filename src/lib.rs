@@ -379,6 +379,8 @@ extern crate self as cosca;
 
 mod command;
 pub mod lookup;
+#[cfg(windows)]
+pub use command::RawPseudoConsole;
 pub use command::{Arguments, Command, ExecutableSpec};
 pub use lookup::env::Env;
 

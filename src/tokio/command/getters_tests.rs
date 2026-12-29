@@ -81,6 +81,11 @@ fn windows_getters_answer_what_was_set() {
     assert!(!cmd.get_detached());
     assert!(!cmd.get_new_console());
     assert!(!cmd.get_breakaway_from_job());
+    assert_eq!(cmd.get_pseudoconsole(), None);
+    let console: crate::RawPseudoConsole = std::ptr::without_provenance_mut(0x1129);
+    // SAFETY: the command is never spawned.
+    unsafe { cmd.pseudoconsole(console) };
+    assert_eq!(cmd.get_pseudoconsole(), Some(console));
     cmd.detached()
         .new_console()
         .breakaway_from_job()

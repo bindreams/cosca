@@ -100,6 +100,12 @@ impl Command {
         self.inner.get_new_console()
     }
 
+    /// As [`Command::get_pseudoconsole`](crate::Command::get_pseudoconsole).
+    #[cfg(windows)]
+    pub fn get_pseudoconsole(&self) -> Option<crate::RawPseudoConsole> {
+        self.inner.get_pseudoconsole()
+    }
+
     /// As [`Command::get_new_process_group`](crate::Command::get_new_process_group).
     #[cfg(windows)]
     pub fn get_new_process_group(&self) -> Option<bool> {

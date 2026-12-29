@@ -519,23 +519,23 @@ impl crate::containment::Contains for JobHandle {
 /// What the spawn recorded about a child's console, for the stop functions to read: where a console
 /// event addressed to the child's group would go, from this process.
 ///
-/// Fixed at the child's creation, from the flag word the spawn actually passed to `CreateProcessW` and
-/// from this process's own console at that moment. The word is a sound negative and an unsound positive:
-/// a detaching or window-suppressing flag being present is enough to know the child is not on this
-/// process's console, but no flag can establish that it is. A GUI-subsystem image never attaches to its
-/// spawner's console whatever the flags say, and any child may `FreeConsole`/`AllocConsole`/
-/// `AttachConsole` after it starts. So the facts say which event could be sent and whether this process
-/// has a route to send it, never that a given send will arrive.
+/// Fixed at the child's creation, from the flag word the spawn actually passed to `CreateProcessW`, from the
+/// pseudoconsole it named, and from this process's own console at that moment. The word is a sound negative and an
+/// unsound positive: a detaching or window-suppressing flag, or a pseudoconsole, being present is enough to know
+/// the child is not on this process's console, but no flag can establish that it is. A GUI-subsystem image never
+/// attaches to its spawner's console whatever the flags say, and any child may `FreeConsole`/`AllocConsole`/
+/// `AttachConsole` after it starts. So the facts say which event could be sent and whether this process has a route
+/// to send it, never that a given send will arrive.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ConsoleFacts {
     /// The child leads a console process group of its own (`CREATE_NEW_PROCESS_GROUP`). Absent, it sits in
     /// its spawner's group, so no console event can ever be addressed to it alone, by any process, and
     /// group leadership cannot be changed after creation.
     pub(crate) group: bool,
-    /// The word carries a flag that puts the child on a console of its own or none (`DETACHED_PROCESS`,
-    /// `CREATE_NEW_CONSOLE`, `CREATE_NO_WINDOW`): its group is not on this process's console. Not
-    /// "unreachable": a process attached to the child's own console can deliver an event.
-    pub(crate) own_console_flags: bool,
+    /// The spawn put the child on another console than this process's, or on none: a pseudoconsole, or a flag of the
+    /// word (`DETACHED_PROCESS`, `CREATE_NEW_CONSOLE`, `CREATE_NO_WINDOW`). Its group is not on this process's
+    /// console. Not "unreachable": a process attached to the child's own console can deliver an event.
+    pub(crate) own_console: bool,
     /// This process had a console when it created the child. Read once before the create; `false` when
     /// the probe failed.
     pub(crate) caller_had_console: bool,
@@ -546,16 +546,16 @@ pub(crate) struct ConsoleFacts {
 }
 
 impl ConsoleFacts {
-    /// The facts of a child created with `creation_flags` by a process that had a console
-    /// (`caller_had_console`). The one place that reads the four bits: any future creation-flag surface
+    /// The facts of a child created with `creation_flags`, on `pseudoconsole` if one was named, by a process that
+    /// had a console (`caller_had_console`). The one place that reads the four bits: any future creation-flag surface
     /// extends this function rather than deriving a fact of its own.
-    pub(crate) fn of(creation_flags: u32, caller_had_console: bool) -> ConsoleFacts {
+    pub(crate) fn of(creation_flags: u32, pseudoconsole: Option<isize>, caller_had_console: bool) -> ConsoleFacts {
         use windows::Win32::System::Threading::{CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, DETACHED_PROCESS};
 
         let out_of_console = DETACHED_PROCESS.0 | CREATE_NEW_CONSOLE.0 | CREATE_NO_WINDOW.0;
         ConsoleFacts {
             group: creation_flags & CREATE_NEW_PROCESS_GROUP.0 != 0,
-            own_console_flags: creation_flags & out_of_console != 0,
+            own_console: pseudoconsole.is_some() || creation_flags & out_of_console != 0,
             caller_had_console,
             elevated: false,
         }
@@ -563,13 +563,17 @@ impl ConsoleFacts {
 
     /// [`after_probe`](Self::after_probe) for a spawn about to create the child, which reads this
     /// process's console now.
-    pub(crate) fn at_spawn(creation_flags: u32) -> ConsoleFacts {
-        ConsoleFacts::after_probe(creation_flags, caller_has_console())
+    pub(crate) fn at_spawn(creation_flags: u32, pseudoconsole: Option<isize>) -> ConsoleFacts {
+        ConsoleFacts::after_probe(creation_flags, pseudoconsole, caller_has_console())
     }
 
     /// [`of`](Self::of) for the answer `probe` of [`caller_has_console`]. A probe that failed is recorded
     /// as no console, and logged.
-    pub(crate) fn after_probe(creation_flags: u32, probe: io::Result<bool>) -> ConsoleFacts {
+    pub(crate) fn after_probe(
+        creation_flags: u32,
+        pseudoconsole: Option<isize>,
+        probe: io::Result<bool>,
+    ) -> ConsoleFacts {
         let caller_had_console = probe.unwrap_or_else(|e| {
             log::debug!(
                 "the console probe failed ({report}); recording that this process had no console at the spawn",
@@ -577,7 +581,7 @@ impl ConsoleFacts {
             );
             false
         });
-        ConsoleFacts::of(creation_flags, caller_had_console)
+        ConsoleFacts::of(creation_flags, pseudoconsole, caller_had_console)
     }
 
     /// The facts of a child a system service created on a UAC consent.

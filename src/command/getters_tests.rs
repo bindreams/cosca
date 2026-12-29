@@ -199,6 +199,18 @@ fn get_detached_get_new_console_and_get_breakaway_from_job_each_answer_their_own
     assert_eq!(flags(&cmd), (false, false, true));
 }
 
+/// Mutant: the getter answers `None`, or a null value.
+#[cfg(windows)]
+#[skuld::test]
+fn get_pseudoconsole_answers_the_value_that_was_set() {
+    let mut cmd = unconfigured();
+    assert_eq!(cmd.get_pseudoconsole(), None);
+    let console: crate::RawPseudoConsole = std::ptr::without_provenance_mut(0x1129);
+    // SAFETY: the command is never spawned.
+    unsafe { cmd.pseudoconsole(console) };
+    assert_eq!(cmd.get_pseudoconsole(), Some(console));
+}
+
 /// Mutant: "not set" reads as `Some(false)`, or the value is not the one set.
 #[cfg(windows)]
 #[skuld::test]

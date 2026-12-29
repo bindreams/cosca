@@ -13,6 +13,8 @@ pub(crate) use crate::child::spawn::failure::{
 };
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::Child;
+#[cfg(windows)]
+use crate::command::flags::InheritedStream;
 use crate::command::{Command, EnvOp};
 use crate::error::Error;
 use crate::identity::ProcessId;
@@ -276,11 +278,11 @@ pub(crate) struct ResolvedStdioEnds {
 ///
 /// On macOS the caller holds `spawn_lock` (see `pipe::unix::child_pipe`).
 ///
-/// On Windows, `new_console` is whether the child gets a console of its own. A stream that would inherit one
-/// of this process's console handles is then absent, and the new console's own stream is the child's.
+/// On Windows, `inherited` is where a std stream that inherits comes from. Where that is the child's own console,
+/// the end is absent: a null handle in the child, which its console fills with its own stream.
 pub(crate) fn resolve_stdio(
     fds: &BTreeMap<Fd, ResolvedStdio>,
-    #[cfg(windows)] new_console: bool,
+    #[cfg(windows)] inherited: InheritedStream,
 ) -> Result<ResolvedStdioEnds, Error> {
     // Each slot's configuration, decided here alone: 0/1/2 inherit when unconfigured, and an fd >= 3
     // has a slot only when configured.
@@ -316,11 +318,20 @@ pub(crate) fn resolve_stdio(
         if matches!(r, ResolvedStdio::Merge(_)) {
             continue; // second pass
         }
+        // This process's stream is not even read: it may be a stale handle.
+        #[cfg(windows)]
+        if inherited == InheritedStream::Pseudoconsoles && slot <= Fd::STDERR && matches!(r, ResolvedStdio::Inherit) {
+            child_ends.insert(slot, ChildEnd::absent());
+            continue;
+        }
         let (child_end, parent) = resolve_non_merge(slot, r)?;
         // A console handle that was opened by name is dead in a child with a console of its own, and the
         // copy would hide the child's own stream. This runs before the merges copy the end.
         #[cfg(windows)]
-        let child_end = if new_console && matches!(r, ResolvedStdio::Inherit) && parent_std::is_console(&child_end) {
+        let child_end = if inherited == InheritedStream::SpawnersOrNewConsoles
+            && matches!(r, ResolvedStdio::Inherit)
+            && parent_std::is_console(&child_end)
+        {
             ChildEnd::absent()
         } else {
             child_end

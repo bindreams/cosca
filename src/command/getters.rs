@@ -125,8 +125,16 @@ impl Command {
         self.flags.new_console
     }
 
+    /// The pseudoconsole set with [`pseudoconsole`](Self::pseudoconsole).
+    #[cfg(windows)]
+    pub fn get_pseudoconsole(&self) -> Option<crate::RawPseudoConsole> {
+        self.flags
+            .pseudoconsole
+            .map(|console| console as crate::RawPseudoConsole)
+    }
+
     /// What [`new_process_group`](Self::new_process_group) was last given. `None` if it was not called: a
-    /// contained child then leads a group and an uncontained one does not.
+    /// contained child then leads a group, unless it is on a pseudoconsole, and an uncontained one does not.
     #[cfg(windows)]
     pub fn get_new_process_group(&self) -> Option<bool> {
         self.flags.process_group

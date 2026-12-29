@@ -158,9 +158,68 @@ fn a_new_console_child_is_recorded_as_on_a_console_of_its_own() {
         new_console: true,
         ..Default::default()
     };
-    let facts = ConsoleFacts::of(word(&contained(), flags, true), true);
-    assert!(facts.own_console_flags);
+    let facts = ConsoleFacts::of(word(&contained(), flags, true), None, true);
+    assert!(facts.own_console);
     assert!(facts.group);
+}
+
+/// A command on a pseudoconsole that no test opened: never spawn it.
+fn on_a_pseudoconsole() -> crate::Command {
+    let mut cmd = crate::test_child::command(crate::test_child::Console::Asked);
+    // SAFETY: the command is never spawned.
+    unsafe { cmd.pseudoconsole(std::ptr::without_provenance_mut(0x1129)) };
+    cmd
+}
+
+/// `new_console()` and `detached()` each ask for another console than the pseudoconsole: the word is refused,
+/// naming both setters, whichever was called first.
+///
+/// Mutants: one of the two is not refused.
+#[skuld::test]
+fn a_pseudoconsole_request_is_refused_with_new_console_or_detached() {
+    type Setter = fn(&mut crate::Command) -> &mut crate::Command;
+    let setters: [(&str, Setter); 2] = [
+        ("new_console()", |cmd| cmd.new_console()),
+        ("detached()", |cmd| cmd.detached()),
+    ];
+    for (name, set) in setters {
+        let mut before = crate::test_child::command(crate::test_child::Console::Asked);
+        set(&mut before);
+        // SAFETY: the command is never spawned.
+        unsafe { before.pseudoconsole(std::ptr::without_provenance_mut(0x1129)) };
+        let mut after = on_a_pseudoconsole();
+        set(&mut after);
+        for cmd in [before, after] {
+            let detail = refusal(*cmd.flags_request());
+            assert!(detail.contains("pseudoconsole()"), "{detail}");
+            assert!(detail.contains(name), "{detail}");
+            crate::error::assert_detail_is_not_hard_wrapped(&detail);
+        }
+    }
+}
+
+/// A pseudoconsole adds no bit, `no_window()` adds none beside it, and containment adds its suspend but no process
+/// group, which only `new_process_group(true)` gives.
+///
+/// Mutants: `CREATE_NO_WINDOW` is emitted; the group follows containment; the setter is ignored.
+#[skuld::test]
+fn a_pseudoconsole_request_adds_no_console_bit_and_no_group() {
+    let mut cmd = on_a_pseudoconsole();
+    cmd.no_window();
+    let flags = *cmd.flags_request();
+    assert_eq!(word(&uncontained(), flags, false), STRUCTURAL, "uncontained");
+    assert_eq!(
+        word(&contained(), flags, true),
+        CREATE_SUSPENDED.0 | STRUCTURAL,
+        "contained root"
+    );
+    assert_eq!(word(&contained(), flags, false), STRUCTURAL, "nested");
+    cmd.new_process_group(true);
+    assert_eq!(
+        word(&uncontained(), *cmd.flags_request(), false),
+        CREATE_NEW_PROCESS_GROUP.0 | STRUCTURAL,
+        "a group asked for"
+    );
 }
 
 /// The breakaway bit is emitted from the request alone, never from a reading of the ambient job:
@@ -264,12 +323,12 @@ fn the_composed_word_records_different_console_facts_for_each_containment_shape(
     use crate::containment::windows::ConsoleFacts;
 
     let none = FlagsRequest::default();
-    let facts = |word| ConsoleFacts::of(word, true);
+    let facts = |word| ConsoleFacts::of(word, None, true);
     assert_eq!(
         facts(word(&uncontained(), none, true)),
         ConsoleFacts {
             group: false,
-            own_console_flags: false,
+            own_console: false,
             caller_had_console: true,
             elevated: false,
         },
@@ -277,7 +336,7 @@ fn the_composed_word_records_different_console_facts_for_each_containment_shape(
     );
     let on_our_console = ConsoleFacts {
         group: true,
-        own_console_flags: false,
+        own_console: false,
         caller_had_console: true,
         elevated: false,
     };
@@ -301,7 +360,7 @@ fn the_composed_word_records_different_console_facts_for_each_containment_shape(
             true
         )),
         ConsoleFacts {
-            own_console_flags: true,
+            own_console: true,
             ..on_our_console
         },
         "window suppression puts the child's group in a console of its own"
@@ -535,8 +594,8 @@ fn suspended_request_adds_no_other_bit_so_the_console_facts_are_unchanged() {
         );
         assert_eq!(frozen & !CREATE_SUSPENDED.0, plain & !CREATE_SUSPENDED.0);
         assert_eq!(
-            crate::containment::windows::ConsoleFacts::of(frozen, true),
-            crate::containment::windows::ConsoleFacts::of(plain, true),
+            crate::containment::windows::ConsoleFacts::of(frozen, None, true),
+            crate::containment::windows::ConsoleFacts::of(plain, None, true),
         );
     }
 }

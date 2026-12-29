@@ -1460,7 +1460,7 @@ fn io_code(r: Result<impl std::fmt::Debug, Error>) -> Option<i32> {
 /// Mutant: `initialize_attribute_list` converts with `.into()`, so the code is `0x8007007A`.
 #[skuld::test]
 fn initialize_attribute_list_failure_carries_the_win32_code() {
-    let code = io_code(initialize_attribute_list(&mut []).map(|_| ()));
+    let code = io_code(initialize_attribute_list(&mut [], 1).map(|_| ()));
     assert_eq!(code, Some(122), "ERROR_INSUFFICIENT_BUFFER expected");
 }
 
@@ -1474,7 +1474,7 @@ fn add_handle_list_failure_carries_the_win32_code() {
     // SAFETY: the null-list form is the documented way to query the buffer size.
     _ = unsafe { InitializeProcThreadAttributeList(None, 1, None, &mut size) };
     let mut buf = vec![0u8; size];
-    let list = initialize_attribute_list(&mut buf).expect("a right-sized buffer initializes");
+    let list = initialize_attribute_list(&mut buf, 1).expect("a right-sized buffer initializes");
     let code = io_code(add_handle_list_or_delete(list, &[]));
     assert_eq!(code, Some(24), "ERROR_BAD_LENGTH (24) expected");
 }

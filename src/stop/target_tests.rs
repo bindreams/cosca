@@ -786,7 +786,7 @@ fn leads_group_on_our_console_is_the_recorded_facts() {
     use crate::containment::windows::ConsoleFacts;
 
     let mut child = child_over(&FakeProcess::new([]));
-    for (group, own_console_flags, caller_had_console, leads) in [
+    for (group, own_console, caller_had_console, leads) in [
         (true, false, true, true),
         (false, false, true, false),
         (true, true, true, false),
@@ -794,7 +794,7 @@ fn leads_group_on_our_console_is_the_recorded_facts() {
     ] {
         child.console = ConsoleFacts {
             group,
-            own_console_flags,
+            own_console,
             caller_had_console,
             elevated: false,
         };

@@ -2,7 +2,8 @@
 //!
 //! [`spawn`] is the module's entry. Every spawn that is not launched through UAC goes through [`spawn_unelevated`],
 //! which loads an `executable()` file independently of `argv[0]`, and wires the child's std handles via
-//! `STARTUPINFOEXW` + a scoped `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+//! `STARTUPINFOEXW` + a scoped `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, beside which a
+//! `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` names the pseudoconsole the command asks for.
 //! The process-handle + FFI primitives live in [`proc`]; the child's environment block in
 //! [`env_block`]; the MSVCRT fd-table encoder (for fd >= 3) in [`crt_fds`].
 //! The directory the child runs in is [`SpawnEnv::run_dir`];
@@ -65,7 +66,8 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{SetHandleInformation, ERROR_FILE_NOT_FOUND, HANDLE, HANDLE_FLAG_INHERIT};
 use windows::Win32::System::Threading::{
     DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, UpdateProcThreadAttribute,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
 use crate::child::owned::OwnedChild;
@@ -159,7 +161,8 @@ pub(crate) fn spawn_unelevated(
 
     // A Strongest root is spawned CREATE_SUSPENDED, then job-assigned and resumed in `attach_or_fault`.
     let req = cmd.contain_request();
-    let plan = crate::command::flags::windows_spawn(&req, *cmd.flags_request(), spawn_env.is_root()).not_started()?;
+    let request = *cmd.flags_request();
+    let plan = crate::command::flags::windows_spawn(&req, request, spawn_env.is_root()).not_started()?;
 
     let cwd_w = target
         .dir
@@ -177,21 +180,21 @@ pub(crate) fn spawn_unelevated(
         child_ends,
         parent_ends,
         replaced_std_live,
-    } = resolve_stdio(&fds, cmd.get_new_console()).not_started()?;
+    } = resolve_stdio(&fds, request.inherited_stream()).not_started()?;
 
     // Classify each resolved child end (0/1/2 + fd >= 3) and encode the dense 0..=maxfd MSVCRT
     // fd-table the child CRT reads back from `lpReserved2`.
     let table = build_fd_table(&child_ends).not_started()?;
 
     // The table (`bytes`) and the attribute list stay alive until after CreateProcessW.
-    let startup = startup_info(&child_ends, &table, replaced_std_live).not_started()?;
+    let startup = startup_info(&child_ends, &table, replaced_std_live, request.pseudoconsole).not_started()?;
     // The listed handles: `table.handles` (the non-null ends among 0/1/2 + fd >= 3, each a distinct
     // dup made for this spawn, its 0/1/2 entries being the hStd* handles) or, when that is
     // empty, the filler. No duplicate reaches the list.
     let all_handles: Vec<HANDLE> = startup.handles(&table).to_vec();
     let flags = plan.creation_flags;
     // This process's console is read once, before the create.
-    let console = crate::containment::windows::ConsoleFacts::at_spawn(flags);
+    let console = crate::containment::windows::ConsoleFacts::at_spawn(flags, request.pseudoconsole);
 
     // UNDER THE LOCK: mark the listed child ends inheritable, spawn, then CLOSE the child ends and
     // the attribute list BEFORE the guard releases on EVERY path.
@@ -209,7 +212,7 @@ pub(crate) fn spawn_unelevated(
             &spawn_env.block,
             &cwd_w,
             flags,
-            *cmd.flags_request(),
+            request,
         )
     });
     let (proc, pid, thread) = spawned.not_started()?;
@@ -225,7 +228,7 @@ pub(crate) fn spawn_unelevated(
         // decision: a derivation reading only the containment half would report an in-process
         // route for a child this spawn deliberately put in another console.
         console,
-        frozen: cmd.flags_request().suspended.is_some(),
+        frozen: request.suspended.is_some(),
         initial_thread: Some(thread),
         kernel: std::sync::Arc::clone(&kernel),
     };
@@ -288,8 +291,9 @@ fn build_fd_table(child_ends: &BTreeMap<Fd, ChildEnd>) -> Result<crt_fds::FdTabl
         let h = HANDLE(end.as_raw_handle());
         // A null end is a gap: not open in the child, not inherited. It comes from an inherited
         // null std handle (this process's, e.g. a GUI process's), from an inherited console handle
-        // under `new_console()`, or from a dup of either: `fd(3, Stdio::merge(Fd::STDOUT))` with a
-        // null stdout leaves fd 3 closed in the child, as a null std slot is.
+        // under `new_console()`, from any inherited std stream under `pseudoconsole()`, or from a dup of one:
+        // `fd(3, Stdio::merge(Fd::STDOUT))` with a null stdout leaves fd 3 closed in the child, as a null std slot
+        // is.
         if h.0.is_null() {
             continue;
         }
@@ -599,20 +603,22 @@ fn listed_handles<'a>(filler: &'a Option<Filler>, table: &'a crt_fds::FdTable) -
 /// stream. An inheriting slot's handle is non-null exactly where its end is, except under `new_console()`,
 /// where a console handle of this process becomes an absent end and all three ends can be absent while
 /// this process has three live handles: no flag is set then. `replaced_std_live` answers
-/// for the other std slots. The flag requires `bInheritHandles`, which needs a HANDLE_LIST
-/// (never blanket inheritance), and a list cannot be empty: when the flag is set and no child end
-/// is listed, a NUL handle opened for this spawn is the list. Without the flag and without ends
-/// there is no list.
+/// for the other std slots. Under `pseudoconsole` (its `HPCON`) the flag is always set: without it the child gets
+/// this process's redirected streams in place of the pseudoconsole's (measured). The flag requires
+/// `bInheritHandles`, which needs a HANDLE_LIST (never blanket inheritance), and a list cannot be empty: when the
+/// flag is set and no child end is listed, a NUL handle opened for this spawn is the list. Without the flag and
+/// without ends there is no list.
 pub(crate) fn startup_info(
     child_ends: &BTreeMap<Fd, ChildEnd>,
     table: &crt_fds::FdTable,
     replaced_std_live: bool,
+    pseudoconsole: Option<isize>,
 ) -> Result<Startup, Error> {
     // resolve_stdio with the 0/1/2 slot list always resolves all three (None -> inherit).
     let std_handle = |slot: Fd| HANDLE(child_ends[&slot].as_raw_handle());
     let mut si = STARTUPINFOEXW::default();
     let (stdin, stdout, stderr) = (std_handle(Fd::STDIN), std_handle(Fd::STDOUT), std_handle(Fd::STDERR));
-    if [stdin, stdout, stderr].iter().any(|h| !h.0.is_null()) || replaced_std_live {
+    if [stdin, stdout, stderr].iter().any(|h| !h.0.is_null()) || replaced_std_live || pseudoconsole.is_some() {
         si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
         si.StartupInfo.hStdInput = stdin;
         si.StartupInfo.hStdOutput = stdout;
@@ -629,10 +635,14 @@ pub(crate) fn startup_info(
         None
     };
     let listed = listed_handles(&filler, table);
+    debug_assert!(
+        pseudoconsole.is_none() || !listed.is_empty(),
+        "a pseudoconsole sets the flag, and the flag lists a handle"
+    );
     let attr = if listed.is_empty() {
         None
     } else {
-        let attr = AttributeList::build(listed)?;
+        let attr = AttributeList::build(listed, pseudoconsole)?;
         si.lpAttributeList = attr.as_ptr();
         Some(attr)
     };
@@ -696,13 +706,13 @@ fn program_and_line(cmd: &Command) -> Result<Vec<u16>, Error> {
     }
 }
 
-/// Initialize `buf` as a `PROC_THREAD_ATTRIBUTE_LIST` of one attribute. A `buf` smaller than the
+/// Initialize `buf` as a `PROC_THREAD_ATTRIBUTE_LIST` of up to `count` attributes. A `buf` smaller than the
 /// sizing call reported fails with the plain Win32 code.
-fn initialize_attribute_list(buf: &mut [u8]) -> Result<LPPROC_THREAD_ATTRIBUTE_LIST, Error> {
+fn initialize_attribute_list(buf: &mut [u8], count: u32) -> Result<LPPROC_THREAD_ATTRIBUTE_LIST, Error> {
     let mut size = buf.len();
     let list = LPPROC_THREAD_ATTRIBUTE_LIST(buf.as_mut_ptr().cast());
     // SAFETY: `buf` is `size` bytes; the call fails rather than write past a buffer it finds too small.
-    unsafe { InitializeProcThreadAttributeList(Some(list), 1, None, &mut size) }
+    unsafe { InitializeProcThreadAttributeList(Some(list), count, None, &mut size) }
         .map_err(|e| Error::Io(win32_io_error(e)))?;
     Ok(list)
 }
@@ -712,17 +722,46 @@ fn initialize_attribute_list(buf: &mut [u8]) -> Result<LPPROC_THREAD_ATTRIBUTE_L
 fn add_handle_list_or_delete(list: LPPROC_THREAD_ATTRIBUTE_LIST, handles: &[HANDLE]) -> Result<(), Error> {
     // SAFETY: `list` is initialized; the HANDLE_LIST attribute takes an array of `handles.len()`
     // HANDLEs by pointer (not copied), which the caller keeps alive until the list is deleted.
-    let update = unsafe {
-        UpdateProcThreadAttribute(
+    unsafe {
+        add_attribute_or_delete(
             list,
-            0,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-            Some(handles.as_ptr().cast()),
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            handles.as_ptr().cast(),
             std::mem::size_of_val(handles),
-            None,
-            None,
         )
-    };
+    }
+}
+
+/// Put the PSEUDOCONSOLE attribute for the `HPCON` `console` into the initialized `list`. On failure as
+/// [`add_handle_list_or_delete`].
+fn add_pseudoconsole_or_delete(list: LPPROC_THREAD_ATTRIBUTE_LIST, console: isize) -> Result<(), Error> {
+    // SAFETY: `list` is initialized; this attribute's value is the `HPCON` itself, not a pointer to it. It is open by
+    // the promise of `Command::pseudoconsole`.
+    unsafe {
+        add_attribute_or_delete(
+            list,
+            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+            console as *const core::ffi::c_void,
+            size_of::<isize>(),
+        )
+    }
+}
+
+/// Put `attribute` with `value` into the initialized `list`. On failure `list` is deleted and the error has the
+/// plain Win32 code.
+///
+/// # Safety
+///
+/// `list` is initialized with room for the attribute, and `value` is what the attribute takes, `size` bytes of it,
+/// alive until the list is deleted.
+unsafe fn add_attribute_or_delete(
+    list: LPPROC_THREAD_ATTRIBUTE_LIST,
+    attribute: u32,
+    value: *const core::ffi::c_void,
+    size: usize,
+) -> Result<(), Error> {
+    // SAFETY: the caller's promise.
+    let update = unsafe { UpdateProcThreadAttribute(list, 0, attribute as usize, Some(value), size, None, None) };
     if let Err(e) = update {
         // SAFETY: `list` was initialized by the caller; delete it before its buffer drops.
         unsafe { DeleteProcThreadAttributeList(list) };
@@ -731,7 +770,8 @@ fn add_handle_list_or_delete(list: LPPROC_THREAD_ATTRIBUTE_LIST, handles: &[HAND
     Ok(())
 }
 
-/// RAII owner of a `PROC_THREAD_ATTRIBUTE_LIST` carrying a HANDLE_LIST. Deletes the list on drop.
+/// RAII owner of a `PROC_THREAD_ATTRIBUTE_LIST` carrying a HANDLE_LIST, and a PSEUDOCONSOLE where the command asks
+/// for one. Deletes the list on drop.
 /// The slice passed to [`AttributeList::build`] must outlive the list (per
 /// `UpdateProcThreadAttribute`): callers keep it alive across both `CreateProcessW` and this drop.
 struct AttributeList {
@@ -740,14 +780,18 @@ struct AttributeList {
 }
 
 impl AttributeList {
-    fn build(handles: &[HANDLE]) -> Result<AttributeList, Error> {
+    fn build(handles: &[HANDLE], pseudoconsole: Option<isize>) -> Result<AttributeList, Error> {
+        let count = 1 + u32::from(pseudoconsole.is_some());
         let mut size: usize = 0;
         // Sizing call: returns ERROR_INSUFFICIENT_BUFFER and writes the required byte count.
         // SAFETY: the null-list form is the documented way to query the buffer size.
-        _ = unsafe { InitializeProcThreadAttributeList(None, 1, None, &mut size) };
+        _ = unsafe { InitializeProcThreadAttributeList(None, count, None, &mut size) };
         let mut buf: Vec<u8> = vec![0u8; size];
-        let list = initialize_attribute_list(&mut buf)?;
+        let list = initialize_attribute_list(&mut buf, count)?;
         add_handle_list_or_delete(list, handles)?;
+        if let Some(console) = pseudoconsole {
+            add_pseudoconsole_or_delete(list, console)?;
+        }
         Ok(AttributeList { _buf: buf, list })
     }
 
@@ -770,3 +814,7 @@ mod windows_tests;
 #[cfg(test)]
 #[path = "windows/teardown_tests.rs"]
 mod teardown_tests;
+
+#[cfg(test)]
+#[path = "windows/pseudoconsole_tests.rs"]
+mod pseudoconsole_tests;

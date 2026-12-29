@@ -2135,7 +2135,8 @@ fn a_std_slot_that_does_not_inherit_gets_its_own_end() {
         std.set(file.as_raw_handle());
         let fds = std::collections::BTreeMap::from([(slot, ResolvedStdio::Pipe(dir))]);
 
-        let ends = super::resolve_stdio(&fds, false).expect("resolve the slots");
+        let ends =
+            super::resolve_stdio(&fds, crate::command::flags::InheritedStream::Spawners).expect("resolve the slots");
         assert!(
             !same_object(&ends.child_ends[&slot], &file),
             "{slot}: the piped slot's end is this process's handle"
@@ -2163,7 +2164,7 @@ fn a_stale_std_handle_in_a_slot_that_does_not_inherit_is_no_error() {
         std.set(never_open_handle());
         let fds = std::collections::BTreeMap::from([(slot, ResolvedStdio::Pipe(dir))]);
 
-        if let Err(e) = super::resolve_stdio(&fds, false) {
+        if let Err(e) = super::resolve_stdio(&fds, crate::command::flags::InheritedStream::Spawners) {
             panic!("{slot}: the piped slot's stale handle was copied: {e}");
         }
     }
@@ -2187,7 +2188,10 @@ fn a_failed_copy_of_an_inherited_std_handle_fails_the_resolution() {
     let std = StdSwap::new(&done, STD_INPUT_HANDLE);
     std.set(never_open_handle());
 
-    let result = super::resolve_stdio(&std::collections::BTreeMap::new(), false);
+    let result = super::resolve_stdio(
+        &std::collections::BTreeMap::new(),
+        crate::command::flags::InheritedStream::Spawners,
+    );
     assert!(
         matches!(result, Err(Error::Io(_))),
         "inheriting a stale stdin: {:?}",
@@ -2214,7 +2218,11 @@ fn an_inherited_std_end_is_a_copy_of_this_processs_handle() {
     let std = StdSwap::new(&done, STD_INPUT_HANDLE);
     std.set(file.as_raw_handle());
 
-    let ends = super::resolve_stdio(&std::collections::BTreeMap::new(), false).expect("resolve the slots");
+    let ends = super::resolve_stdio(
+        &std::collections::BTreeMap::new(),
+        crate::command::flags::InheritedStream::Spawners,
+    )
+    .expect("resolve the slots");
     assert!(
         same_object(&ends.child_ends[&crate::stdio::Fd::STDIN], &file),
         "the inherited stdin is not this process's stdin"

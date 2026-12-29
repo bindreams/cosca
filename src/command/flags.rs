@@ -46,10 +46,14 @@ pub(crate) struct FlagsRequest {
     /// The child gets a console of its own with a visible window (`CREATE_NEW_CONSOLE`).
     #[cfg(windows)]
     pub new_console: bool,
+    /// The `HPCON` of the pseudoconsole the child is attached to. A number, so that the request stays `Send`.
+    #[cfg(windows)]
+    pub pseudoconsole: Option<isize>,
     #[cfg(windows)]
     pub breakaway_from_job: bool,
     /// Whether the child leads a console process group of its own (`CREATE_NEW_PROCESS_GROUP`).
-    /// `None` is "as containment decides": on for a contained spawn, off for an uncontained one.
+    /// `None` is "as containment decides": on for a contained spawn, off for an uncontained one and for a child
+    /// on a pseudoconsole.
     #[cfg(windows)]
     pub process_group: Option<bool>,
     /// How the child is held until its `resume`, or `None` for a spawn that lets it run: set by
@@ -61,6 +65,31 @@ pub(crate) struct FlagsRequest {
     /// correct: a zero word requests no bits, so there is nothing to refuse and nothing to emit.
     #[cfg(windows)]
     pub raw: u32,
+}
+
+/// Where a standard stream that inherits comes from.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InheritedStream {
+    /// This process's own stream.
+    Spawners,
+    /// This process's own stream, or the new console's where that is a console's.
+    SpawnersOrNewConsoles,
+    /// The pseudoconsole's.
+    Pseudoconsoles,
+}
+
+#[cfg(windows)]
+impl FlagsRequest {
+    pub(crate) fn inherited_stream(&self) -> InheritedStream {
+        if self.pseudoconsole.is_some() {
+            InheritedStream::Pseudoconsoles
+        } else if self.new_console {
+            InheritedStream::SpawnersOrNewConsoles
+        } else {
+            InheritedStream::Spawners
+        }
+    }
 }
 
 /// Everything cosca decided about a Windows spawn before it happens.
@@ -206,14 +235,34 @@ pub(crate) fn windows_spawn(
         });
     }
 
+    if flags.pseudoconsole.is_some() && (flags.new_console || flags.detached) {
+        let other = if flags.new_console {
+            "new_console()"
+        } else {
+            "detached()"
+        };
+        return Err(Error::Unsupported {
+            op: format!("pseudoconsole() with {other}"),
+            platform: "windows",
+            detail: format!(
+                "pseudoconsole() attaches the child to the caller's pseudoconsole, and {other} \
+                 asks for a different console or none. Drop one of the two."
+            ),
+            source: None,
+        });
+    }
+
     let setup = crate::containment::dispatch::windows_contain_setup(contain, is_root);
     // A Windows spawn builds a UTF-16 environment block and a `STARTUPINFOEXW`, always.
     let mut creation_flags = flags.raw | CREATE_UNICODE_ENVIRONMENT.0 | EXTENDED_STARTUPINFO_PRESENT.0;
-    // Containment's mechanisms do not read this bit.
-    if flags.process_group.unwrap_or(setup.default_group) {
+    // Containment's mechanisms do not read this bit. On a pseudoconsole the default is off: the child is on another
+    // console, so no direct Ctrl+Break needs the group, and its leader ignores the Ctrl+C typed there.
+    let default_group = setup.default_group && flags.pseudoconsole.is_none();
+    if flags.process_group.unwrap_or(default_group) {
         creation_flags |= CREATE_NEW_PROCESS_GROUP.0;
     }
-    if flags.no_window {
+    // A pseudoconsole has no window to suppress.
+    if flags.no_window && flags.pseudoconsole.is_none() {
         creation_flags |= CREATE_NO_WINDOW.0;
     }
     if flags.detached {

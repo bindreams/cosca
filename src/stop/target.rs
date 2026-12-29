@@ -674,9 +674,9 @@ impl<'a> StopTarget<'a> {
     }
 
     /// Windows: whether the spawn recorded that a console event addressed to the child's process
-    /// group is delivered from this process: the child was created with the group flag and none of
-    /// `DETACHED_PROCESS`, `CREATE_NEW_CONSOLE` and `CREATE_NO_WINDOW`, and this process had a console
-    /// when it created it.
+    /// group is delivered from this process: the child was created with the group flag, on no pseudoconsole and
+    /// with none of `DETACHED_PROCESS`, `CREATE_NEW_CONSOLE` and `CREATE_NO_WINDOW`, and this process had a
+    /// console when it created it.
     ///
     /// A fact fixed at the child's creation, not a delivery guarantee: a program with a GUI subsystem
     /// never attaches to its creator's console whatever the flags say, and a child may free or attach a
@@ -686,13 +686,14 @@ impl<'a> StopTarget<'a> {
         self.child.console.group && self.created_on_our_console()
     }
 
-    /// Windows: whether the spawn recorded that the child was created on this process's console: none of
-    /// `DETACHED_PROCESS`, `CREATE_NEW_CONSOLE` and `CREATE_NO_WINDOW`, and this process had a console when
-    /// it created it. A child cosca did not create (a UAC elevation's) records no console, so it was not.
+    /// Windows: whether the spawn recorded that the child was created on this process's console: no
+    /// pseudoconsole, none of `DETACHED_PROCESS`, `CREATE_NEW_CONSOLE` and `CREATE_NO_WINDOW`, and this process had
+    /// a console when it created it. A child cosca did not create (a UAC elevation's) records no console, so it was
+    /// not.
     #[cfg(windows)]
     pub(crate) fn created_on_our_console(&self) -> bool {
         let console = self.child.console;
-        !console.own_console_flags && console.caller_had_console
+        !console.own_console && console.caller_had_console
     }
 
     /// The mechanism's own cooperative route, sent the stop `how`, answering what the tree call that runs

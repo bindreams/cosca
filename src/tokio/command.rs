@@ -192,6 +192,22 @@ impl Command {
         self
     }
 
+    /// Start the child attached to a pseudoconsole the caller owns, as
+    /// [`Command::pseudoconsole`](crate::Command::pseudoconsole) does.
+    ///
+    /// # Safety
+    ///
+    /// `console` is open until every spawn of this command has ended.
+    ///
+    /// A spawn whose future is dropped has not ended: it goes on on the blocking pool, and nothing reports its end.
+    /// Await each spawn before closing the console.
+    #[cfg(windows)]
+    pub unsafe fn pseudoconsole(&mut self, console: crate::RawPseudoConsole) -> &mut Command {
+        // SAFETY: the caller's promise, which is the same one.
+        unsafe { self.inner.pseudoconsole(console) };
+        self
+    }
+
     /// Sets what the child's cooperative stop does, as [`Command::graceful_stop`](crate::Command::graceful_stop)
     /// does, with an async action: the function [`Child::terminate`](crate::tokio::Child::terminate),
     /// [`graceful_shutdown`](crate::tokio::Child::graceful_shutdown),

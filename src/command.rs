@@ -17,6 +17,10 @@ use crate::stdio::{Fd, ResolvedStdio, Stdio};
 pub(crate) mod flags;
 mod getters;
 
+/// A pseudoconsole's `HPCON`, as `CreatePseudoConsole` returned it.
+#[cfg(windows)]
+pub type RawPseudoConsole = *mut core::ffi::c_void;
+
 /// A process to be configured and (later) spawned.
 ///
 /// # The child's environment
@@ -922,7 +926,7 @@ impl Command {
     ///
     /// | Platform / path | Lowered to |
     /// | --- | --- |
-    /// | Windows, no [`elevate`](Self::elevate) | `CREATE_NO_WINDOW` in `dwCreationFlags` |
+    /// | Windows, no [`elevate`](Self::elevate) | `CREATE_NO_WINDOW` in `dwCreationFlags` (nothing with `pseudoconsole`) |
     /// | Windows, `elevate()` from an **already-elevated** caller | `CREATE_NO_WINDOW` — the ordinary backends, unchanged |
     /// | Windows, `elevate()` where a **consent prompt is used** | the launch's show-command becomes `SW_HIDE` |
     /// | Unix | nothing; a documented no-op |
@@ -936,7 +940,8 @@ impl Command {
     /// "elevation was requested" is not what selects the wider reach.
     ///
     /// A child that would not have had a console anyway — a windows-subsystem image, for
-    /// instance — needs no suppression and is not an error; the request is already satisfied.
+    /// instance — needs no suppression and is not an error; the request is already satisfied. Nor does one on a
+    /// pseudoconsole (`Command::pseudoconsole`), which has no window: no flag is added.
     ///
     /// # Consequence for cooperative shutdown
     ///
@@ -1020,6 +1025,61 @@ impl Command {
         self
     }
 
+    /// Start the child attached to `console`, a pseudoconsole the caller created and owns
+    /// (`PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`).
+    ///
+    /// cosca only passes the value on: it never closes, resizes, reads or writes the pseudoconsole. One command may
+    /// start several children on one pseudoconsole.
+    ///
+    /// # Safety
+    ///
+    /// `console` is open until every spawn of this command has ended.
+    ///
+    /// # After the spawn
+    ///
+    /// Keep the pseudoconsole open until the child has connected to it. Closing it earlier makes the child fail to
+    /// start with exit code `0xC0000142`
+    /// ([Creating a Pseudoconsole
+    /// session](https://learn.microsoft.com/windows/console/creating-a-pseudoconsole-session)). A
+    /// [`spawn_suspended`](Self::spawn_suspended) child connects only after its `resume`.
+    ///
+    /// # Standard streams
+    ///
+    /// A standard stream that is unset or [`Stdio::inherit`](crate::Stdio::inherit) is the pseudoconsole's, even
+    /// where this process's own stream is a pipe or a file. Every other stream goes where the command says. So
+    /// [`output`](Self::output) and [`read`](Self::read) capture through pipes and give the child a null stdin: what
+    /// they capture does not reach the pseudoconsole.
+    ///
+    /// # Ctrl+C
+    ///
+    /// Ctrl+C typed into the pseudoconsole reaches the child, contained or not, unless this process ignores Ctrl+C
+    /// itself. That is why [`contain`](Self::contain) gives such a child no console process group; with
+    /// [`new_process_group(true)`](Self::new_process_group) it leads one, and starts with Ctrl+C ignored.
+    ///
+    /// # Stopping the child
+    ///
+    /// The child is on another console than this process, so the default stop asks the console-event proxy, which
+    /// attaches to the pseudoconsole and sends Ctrl+Break to every process on it. That needs
+    /// [`cosca::init_helpers()`](crate::init_helpers); see [`stop::default`](crate::stop::default#panics).
+    /// [`graceful_stop`](Self::graceful_stop) can ask in another way: write `\x03` (Ctrl+C) to the pseudoconsole's
+    /// input, or [close the pseudoconsole](https://learn.microsoft.com/windows/console/closepseudoconsole), which
+    /// sends `CTRL_CLOSE_EVENT` to every process on it.
+    ///
+    /// The console host behind the pseudoconsole is a child of the process that created it, not of this child, so
+    /// [`contain`](Self::contain) does not hold it: closing the pseudoconsole ends it.
+    ///
+    /// # Combinations
+    ///
+    /// [`no_window`](Self::no_window) is accepted and adds nothing, as a pseudoconsole has no window.
+    /// [`new_console`](Self::new_console) and [`detached`](Self::detached) ask for another console, and the launch of
+    /// [`elevate`](Self::elevate) cannot carry a pseudoconsole: with any of the three the spawn is
+    /// [`Error::Unsupported`], whichever was called first and whether or not this process is already elevated.
+    #[cfg(windows)]
+    pub unsafe fn pseudoconsole(&mut self, console: RawPseudoConsole) -> &mut Command {
+        self.flags.pseudoconsole = Some(console as isize);
+        self
+    }
+
     /// Whether the child is created with `CREATE_NEW_PROCESS_GROUP`, leading a console process group
     /// of its own.
     ///
@@ -1030,11 +1090,11 @@ impl Command {
     /// whole group. Leadership is fixed at creation.
     ///
     /// Unset, the child leads a group when it is contained ([`contain`](Self::contain), root and
-    /// nested) and none otherwise. `true` gives one to an uncontained child; `false` takes it from a
-    /// contained one, which stays contained and is killed as before, and cannot be sent a console
-    /// event alone. The default stop refuses such a child while it is on this process's own console, with
-    /// the direct send's refusal that names this setter (the event would reach this process too), and
-    /// starts no proxy for it; where it has a console of its own, the default sends Ctrl+Break through the
+    /// nested) and not on a [`pseudoconsole`](Self::pseudoconsole), and none otherwise. `true` gives one to an
+    /// uncontained child; `false` takes it from a contained one, which stays contained and is killed as before, and
+    /// cannot be sent a console event alone. The default stop refuses such a child while it is on this process's
+    /// own console, with the direct send's refusal that names this setter (the event would reach this process too),
+    /// and starts no proxy for it; where it has a console of its own, the default sends Ctrl+Break through the
     /// console-event proxy, which reaches it with everything else there.
     ///
     /// A child created with the group starts with `Ctrl+C` ignored, which its descendants inherit

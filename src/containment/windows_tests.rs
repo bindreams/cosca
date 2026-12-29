@@ -2435,7 +2435,7 @@ fn a_different_failure_code_stays_io_whatever_the_probe_says() {
 }
 
 // The console facts the creation-flag word settles, one test per row. Nine inputs, three distinct
-// outcomes: no constant implementation passes, and the last three rows pin that `own_console_flags` is
+// outcomes: no constant implementation passes, and the last three rows pin that `own_console` is
 // a statement about a console of its own for a group that EXISTS, not a synonym for "detached" — with no
 // group flag there is nothing to address, whatever the console situation. The probe's answer is the
 // caller's: it passes through whatever the word says.
@@ -2460,9 +2460,9 @@ mod console_facts_tests {
     }
 
     fn facts(word: u32) -> (bool, bool) {
-        let facts = ConsoleFacts::of(word, true);
+        let facts = ConsoleFacts::of(word, None, true);
         assert!(facts.caller_had_console && !facts.elevated, "{facts:?}");
-        (facts.group, facts.own_console_flags)
+        (facts.group, facts.own_console)
     }
 
     #[skuld::test]
@@ -2510,10 +2510,18 @@ mod console_facts_tests {
         assert_eq!(facts(CREATE_NO_WINDOW.0), (false, true));
     }
 
+    /// Mutant: the pseudoconsole is ignored.
+    #[skuld::test]
+    fn console_facts_report_a_pseudoconsole_as_a_console_of_its_own_with_and_without_a_group() {
+        let facts = |word| ConsoleFacts::of(word, Some(0x1129), true);
+        assert!(facts(0).own_console && !facts(0).group);
+        assert!(facts(group_flags()).own_console && facts(group_flags()).group);
+    }
+
     #[skuld::test]
     fn console_facts_carry_the_callers_console_as_given() {
-        assert!(!ConsoleFacts::of(group_flags(), false).caller_had_console);
-        assert!(ConsoleFacts::of(group_flags(), true).caller_had_console);
+        assert!(!ConsoleFacts::of(group_flags(), None, false).caller_had_console);
+        assert!(ConsoleFacts::of(group_flags(), None, true).caller_had_console);
     }
 
     /// A probe that failed is recorded as no console, whatever the word says of the rest, and logged.
@@ -2523,23 +2531,23 @@ mod console_facts_tests {
     fn console_facts_record_a_failed_probe_as_no_console() {
         crate::log_capture::install();
         let mark = crate::log_capture::mark();
-        let failed = ConsoleFacts::after_probe(group_flags(), Err(std::io::Error::other("forced probe failure")));
+        let failed = ConsoleFacts::after_probe(group_flags(), None, Err(std::io::Error::other("forced probe failure")));
         assert_eq!(
             failed,
             ConsoleFacts {
                 caller_had_console: false,
-                ..ConsoleFacts::of(group_flags(), true)
+                ..ConsoleFacts::of(group_flags(), None, true)
             }
         );
-        assert!(failed.group && !failed.own_console_flags, "{failed:?}");
+        assert!(failed.group && !failed.own_console, "{failed:?}");
         let logged = crate::log_capture::records_since_on_current_thread(mark, "the console probe failed");
         assert!(
             matches!(&logged[..], [(log::Level::Debug, said)] if said.contains("forced probe failure")),
             "{logged:?}"
         );
         assert_eq!(
-            ConsoleFacts::after_probe(group_flags(), Ok(true)),
-            ConsoleFacts::of(group_flags(), true)
+            ConsoleFacts::after_probe(group_flags(), None, Ok(true)),
+            ConsoleFacts::of(group_flags(), None, true)
         );
     }
 }

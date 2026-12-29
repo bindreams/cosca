@@ -567,7 +567,7 @@ fn assert_own_console_route(child: &crate::Child, expected_containment: Containm
     );
     let console = child.console;
     assert!(
-        console.group && console.own_console_flags && !StopTarget::from(child).leads_group_on_our_console(),
+        console.group && console.own_console && !StopTarget::from(child).leads_group_on_our_console(),
         "cosca's honest report of the route: a group in a console of its own, {console:?}"
     );
 }

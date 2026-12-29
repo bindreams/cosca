@@ -575,6 +575,7 @@ fn attach_trivial(
                 crate::command::flags::FlagsRequest::default(),
                 is_root,
             ),
+            None,
             true,
         ),
         #[cfg(windows)]
@@ -4116,7 +4117,7 @@ fn uac_elevated_attachment_has_no_in_process_route() {
         a.console,
         ConsoleFacts {
             group: false,
-            own_console_flags: false,
+            own_console: false,
             caller_had_console: false,
             elevated: true,
         }
@@ -4731,7 +4732,7 @@ mod frozen_attach {
         Prepared {
             mode,
             is_root,
-            console: crate::containment::windows::ConsoleFacts::of(0, true),
+            console: crate::containment::windows::ConsoleFacts::of(0, None, true),
             frozen,
             initial_thread: None,
             kernel: crate::identity::spawn_kernel(crate::identity::HostKernel),

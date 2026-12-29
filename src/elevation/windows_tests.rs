@@ -657,6 +657,32 @@ fn elevation_rejects_new_console() {
     crate::error::assert_detail_is_not_hard_wrapped(&detail);
 }
 
+/// The consent launch cannot carry a pseudoconsole: refused whichever setter was called first, and whether or not
+/// the caller is already elevated.
+///
+/// Mutant: the refusal removed.
+#[skuld::test]
+fn elevation_rejects_a_pseudoconsole() {
+    let commands = [true, false].map(|elevate_first| {
+        let mut c = crate::test_child::command(Console::Asked);
+        c.args([r"C:\Windows\System32\whoami.exe"]);
+        if elevate_first {
+            c.elevate();
+        }
+        // SAFETY: the command is planned, never spawned.
+        unsafe { c.pseudoconsole(std::ptr::without_provenance_mut(0x1129)) };
+        c.elevate();
+        c
+    });
+    for c in commands {
+        for elevated in [true, false] {
+            let detail = unsupported_detail(plan(&c, &win_host(elevated)).map(|_| ()));
+            assert!(detail.contains("pseudoconsole()"), "{detail}");
+            crate::error::assert_detail_is_not_hard_wrapped(&detail);
+        }
+    }
+}
+
 /// An explicit process-group request, either value, is refused whoever the caller is: the consent
 /// launch cannot carry it, and the verdict is a property of the request. Unset requests nothing.
 #[skuld::test]

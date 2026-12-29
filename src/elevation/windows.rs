@@ -179,6 +179,13 @@ pub(crate) fn reject_unsupported_config(cmd: &Command) -> Result<(), Error> {
              cannot be expressed. Elevate without new_console(), or spawn unelevated.",
         );
     }
+    if cmd.get_pseudoconsole().is_some() {
+        return unsupported(
+            "pseudoconsole() + elevate on Windows",
+            "the runas launch takes no process attributes, so a pseudoconsole cannot be named. Elevate \
+             without pseudoconsole(), or spawn unelevated.",
+        );
+    }
     if cmd.get_breakaway_from_job() {
         return unsupported(
             "breakaway_from_job() + elevate on Windows",

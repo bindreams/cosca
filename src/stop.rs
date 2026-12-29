@@ -85,12 +85,12 @@
 //!   only some signals and an `osascript` front none: `send_signal` lists them.
 //! - **Ctrl+C in place of Ctrl+Break (Windows).**
 //!   `stop::send_console_event_via_proxy(target, CtrlEvent::CtrlC)`. A child created with a console
-//!   process group starts with Ctrl+C ignored, and `contain` creates one: give the child none with
-//!   `Command::new_process_group(false)`, and see `send_console_event_via_proxy` for when Ctrl+C then
+//!   process group starts with Ctrl+C ignored, and `contain` creates one, except on a pseudoconsole: give the child
+//!   none with `Command::new_process_group(false)`, and see `send_console_event_via_proxy` for when Ctrl+C then
 //!   reaches it. A `new_console()` child does not start with Ctrl+C ignored for leading a group: it takes
 //!   this process's own state. The proxy sends to a whole console and refuses one that is this process's
-//!   own, so this suits a child with a console of its own (`no_window()` or `new_console()`) or a caller with
-//!   no console.
+//!   own, so this suits a child with a console of its own (`no_window()`, `new_console()` or `pseudoconsole()`) or
+//!   a caller with no console.
 //! - **A GUI child (Windows).** `stop::send_wm_close(target)` posts `WM_CLOSE` to the child's visible
 //!   top-level windows that have no owner, which is what asks a program with no console to close: pick it
 //!   with `Command::graceful_stop(stop::send_wm_close)`. It never posts to a console's window, and a program
@@ -98,7 +98,9 @@
 //! - **A composition.** [`StopTarget::wait_exit`] waits up to a grace for the root to exit, so an action
 //!   can ask, wait, and ask harder. [`covers_tree`](StopTarget::covers_tree) tells the action which kind
 //!   of target it has.
-//! - **An action of your own.** Write to a control pipe, call a service's stop.
+//! - **An action of your own.** Write to a control pipe, call a service's stop. For a child on a pseudoconsole
+//!   (Windows): write `\x03` to the pseudoconsole's input, which is Ctrl+C typed there, or close the pseudoconsole,
+//!   which sends `CTRL_CLOSE_EVENT` to every process on it.
 //!
 //! ```no_run
 //! # #[cfg(unix)] fn demo() {
@@ -185,20 +187,20 @@ use crate::error::Error;
 /// Windows, `CTRL_BREAK`, sent the way that can reach the child, which what the spawn recorded of its
 /// console decides (`StopTarget::leads_group_on_our_console` and what it reads). A child is *created on this
 /// process's console* when it was spawned with none of [`no_window`](crate::Command::no_window),
-/// `detached` and a console of its own, by a process that had a console.
+/// `detached`, a pseudoconsole and a console of its own, by a process that had a console.
 ///
 /// 1. The child was created on this process's console and leads a console process group there (a child
-///    spawned with [`contain`](crate::Command::contain) does by default, a nested contained one too, and an
+///    spawned with [`contain`](crate::Command::contain) there does by default, a nested contained one too, and an
 ///    uncontained child only if `Command::new_process_group(true)` asked for it):
 ///    `send_ctrl_break_to_group`, which reaches every member of that group.
 /// 2. The child was created on this process's console and leads no group (an uncontained child by default,
 ///    a contained one given `Command::new_process_group(false)`): `send_ctrl_break_to_group` too, which
 ///    refuses it. No proxy is started.
-/// 3. Any other child (one created with `no_window`, `detached` or a console of its own, a child of a
-///    caller that had no console, a child cosca did not create): `send_console_event_via_proxy` with
-///    `CtrlEvent::CtrlBreak`, which blocks the calling thread for the proxy's answer and reaches every
-///    process on the child's console. It needs the host program to have called
-///    [`cosca::init_helpers()`](crate::init_helpers) (see `# Panics`).
+/// 3. Any other child (one created with `no_window`, `detached`, a pseudoconsole or a console of its own, a child
+///    of a caller that had no console, a child cosca did not create): `send_console_event_via_proxy` with
+///    `CtrlEvent::CtrlBreak`, which blocks the calling thread for the proxy's answer and reaches every process on
+///    the child's console. It needs the host program to have called [`cosca::init_helpers()`](crate::init_helpers)
+///    (see `# Panics`).
 ///
 /// The second case cannot be written with the public functions (`leads_group_on_our_console` is the only
 /// public fact), so a hand-written `if leads { direct } else { proxy }` sends that child to the proxy.
@@ -489,9 +491,9 @@ fn send_signal_now(target: &StopTarget<'_>, signal: crate::Signal) -> Result<(),
 /// The event reaches every process in the group, so a descendant that stayed in the group is told to stop
 /// too, and a nested contained descendant, which by default leads a group of its own, is not. Windows reports
 /// success for an event aimed at a group in another console and delivers nothing, and this process
-/// cannot rule that case out: a child created with `no_window` or `new_console` has a console of its own,
-/// and the send answers `Ok` and reaches nobody; so does a child created with `detached`, which has none. Each call
-/// also leaves a dead entry in the caller's console process list.
+/// cannot rule that case out: a child created with `no_window`, `new_console` or `pseudoconsole` is on another
+/// console, and the send answers `Ok` and reaches nobody; so does a child created with `detached`, which has none.
+/// Each call also leaves a dead entry in the caller's console process list.
 ///
 /// The caller must have a console: [`Error::NoConsole`] otherwise (a GUI program, a service, a detached
 /// process). A tree target is sent the same event; the group is the same.
@@ -622,20 +624,20 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 ///
 /// A Windows process can send a console event only to the console it is attached to, and a process
 /// attached to one console cannot attach to another. A stop that must reach a child outside this
-/// process's console (a child created with `no_window`, or this process having no console at all, as a
-/// service has none) starts a helper, the proxy, that has no console of its own: the proxy attaches to
-/// the child's console, sends `event` to it, and answers by its exit code. This function starts it
-/// (see [`CtrlProxy`](crate::CtrlProxy) and [`Command::ctrl_proxy`](crate::Command::ctrl_proxy)), waits
-/// for its answer, and returns what the answer means. It runs inside the rules
-/// [`send_ctrl_break_to_group`] runs inside, and a tree target is handed the answer as that function
-/// hands its own.
+/// process's console (a child created with `no_window` or `pseudoconsole`, or this process having no console at
+/// all, as a service has none) starts a helper, the proxy, that has no console of its own: the proxy attaches to
+/// the child's console, sends `event` to it, and answers by its exit code. This function starts it (see
+/// [`CtrlProxy`](crate::CtrlProxy) and [`Command::ctrl_proxy`](crate::Command::ctrl_proxy)), waits for its answer,
+/// and returns what the answer means. It runs inside the rules [`send_ctrl_break_to_group`] runs inside, and a tree
+/// target is handed the answer as that function hands its own.
 ///
 /// # What it reaches
 ///
 /// The event goes to **every process on the child's console**: the child, its descendants that share the
 /// console, and any other process attached to it, in whatever process group. [`CtrlEvent::CtrlBreak`]
 /// ends a process that has no handler for it. A child created with the process-group flag
-/// ([`Command::new_process_group`](crate::Command::new_process_group), which `contain` sets) starts
+/// ([`Command::new_process_group`](crate::Command::new_process_group), which `contain` sets except on a
+/// [`pseudoconsole`](crate::Command::pseudoconsole)) starts
 /// with Ctrl+C ignored, and so do its descendants unless one re-enables it, so [`CtrlEvent::CtrlC`]
 /// does nothing to such a child, except one created with
 /// [`Command::new_console`](crate::Command::new_console), which Ctrl+C reaches as it would without the flag.

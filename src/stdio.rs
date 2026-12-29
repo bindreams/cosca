@@ -101,7 +101,8 @@ impl Stdio {
     /// Pass the parent's matching descriptor through to the child.
     ///
     /// On Windows, a child with `Command::new_console` gets its new console's stream instead of a console
-    /// handle of this process.
+    /// handle of this process, and one with `Command::pseudoconsole` gets the pseudoconsole's stream whatever this
+    /// process's is.
     ///
     /// A descriptor >= 3 has no parent stream: `inherit` on one is refused at spawn with
     /// [`Error::Unsupported`].
@@ -139,7 +140,8 @@ impl Stdio {
     ///
     /// A child with `Command::new_console` differs when the target inherits a console handle of this
     /// process: a descriptor 0-2 merged onto it is the new console's own stream, and a
-    /// descriptor >= 3 is closed in the child.
+    /// descriptor >= 3 is closed in the child. With `Command::pseudoconsole` that holds for every inherited
+    /// target, with the pseudoconsole's stream.
     ///
     /// A merge whose target is itself a merge is refused at spawn with
     /// [`Error::Unsupported`]; name a pipe, file, null or inherited slot instead.
