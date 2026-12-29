@@ -1229,7 +1229,7 @@ fn signal_direct(pid: i32, signal: Signal, root: Option<&dyn Root>) -> io::Resul
     match sent {
         Ok(()) => Ok(crate::signal::Sent::Delivered),
         #[cfg(target_os = "macos")]
-        Err(nix::errno::Errno::ESRCH) => Ok(crate::signal::Sent::Exited),
+        Err(nix::errno::Errno::ESRCH) => Ok(crate::signal::Sent::Exited { seen: false }),
         #[cfg(not(target_os = "macos"))]
         Err(nix::errno::Errno::ESRCH) => Ok(crate::signal::Sent::Gone),
         Err(e) => {

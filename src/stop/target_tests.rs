@@ -404,7 +404,7 @@ fn a_signal_through_a_handle_is_sent_only_when_delivered() {
 
     assert_eq!(signal_outcome(&Ok(Sent::Delivered)), SendOutcome::Sent);
     assert_eq!(signal_outcome(&Ok(Sent::Gone)), SendOutcome::NotSent);
-    assert_eq!(signal_outcome(&Ok(Sent::Exited)), SendOutcome::NotSent);
+    assert_eq!(signal_outcome(&Ok(Sent::Exited { seen: false })), SendOutcome::NotSent);
     assert_eq!(
         signal_outcome(&Err(crate::error::Error::Io(std::io::Error::other("refused")))),
         SendOutcome::NotSent
@@ -431,7 +431,7 @@ fn a_signal_the_root_was_gone_for_is_recorded_as_not_sent() {
     let rows = [
         (Sent::Delivered, SendOutcome::Sent),
         (Sent::Gone, SendOutcome::NotSent),
-        (Sent::Exited, SendOutcome::NotSent),
+        (Sent::Exited { seen: false }, SendOutcome::NotSent),
     ];
     for (answer, outcome) in rows {
         let child = child_answering(answer);

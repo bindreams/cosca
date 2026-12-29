@@ -125,7 +125,7 @@ fn signal_after_exit_is_exited() {
     let p = open(id).unwrap().expect("a live process opens");
     child.kill().unwrap();
     child.wait().unwrap();
-    assert_eq!(p.signal(Sig::Kill).unwrap(), Sent::Exited);
+    assert_eq!(p.signal(Sig::Kill).unwrap(), Sent::Exited { seen: false });
 }
 
 #[skuld::test]

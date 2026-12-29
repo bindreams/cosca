@@ -551,7 +551,7 @@ mod leaf_drain {
         let pid = child.pid();
         child.inner.proc.script_over(|f| {
             f.peeks_always(|| Ok(PeekOutcome::Exit(ExitRecord::Status(Default::default()))))
-                .signals([Ok(crate::signal::Sent::Exited)])
+                .signals([Ok(crate::signal::Sent::Exited { seen: false })])
                 .reaps([ReapAnswer::Running])
                 .held_until_woken()
         });

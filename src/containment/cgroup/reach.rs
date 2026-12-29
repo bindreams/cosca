@@ -1090,7 +1090,7 @@ fn kill_and_reap(
     channel: std::os::unix::net::UnixStream,
 ) -> io::Result<ProbeEnd> {
     match child.signal(Sig::Kill) {
-        Ok(Sent::Delivered | Sent::Exited) => {}
+        Ok(Sent::Delivered | Sent::Exited { .. }) => {}
         Ok(Sent::Gone) => log::debug!(
             "containment::cgroup: the placement probe's child {pid} had already exited, or was reaped by another reaper in this process, when it was to be killed"
         ),

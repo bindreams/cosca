@@ -665,7 +665,7 @@ mod call {
             let delivered = matches!(root, Some(Ok(Sent::Delivered)));
             let root = root.as_ref().map(|sent| match sent {
                 Ok(Sent::Delivered) => format!("{sent_root} through its {ROOT_HANDLE}, which names it exactly"),
-                Ok(Sent::Gone | Sent::Exited) => {
+                Ok(Sent::Gone | Sent::Exited { .. }) => {
                     format!("sent nothing to the root: its {ROOT_HANDLE} shows it is gone")
                 }
                 Err(_) => format!("sent nothing to the root: {failed_root} through its {ROOT_HANDLE} failed"),

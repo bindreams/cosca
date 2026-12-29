@@ -1131,7 +1131,7 @@ fn a_foreign_kill_tree_waits_for_a_root_whose_exit_flag_is_set() {
     let tree = foreign::blocked_tree();
     let id = ProcessId::of(tree.root.id()).found().expect("the root runs");
     let kernel = with_exiting_root(FakeKernel::over(&HostKernel), id);
-    let fake = FakeProcess::new([Answer::Running, Answer::Exited]).signals([Ok(Sent::Exited)]);
+    let fake = FakeProcess::new([Answer::Running, Answer::Exited]).signals([Ok(Sent::Exited { seen: false })]);
     let held = crate::Process {
         id,
         os: crate::os_process::ProcessHandle::new(Box::new(fake.clone())),

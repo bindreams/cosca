@@ -35,6 +35,42 @@ fn a_tree_call_given_no_owner_sends_the_roots_kill_by_identity() {
     drop(stdin);
 }
 
+/// A walk's kill reaches a root whose exit it finds begun, and does not reach one whose exit its handle has recorded:
+/// that one had ended, and is sent nothing. The walk itself reads a live process, so only the handle tells the two
+/// apart.
+///
+/// Mutant: every root that answers `Exited` was reached.
+#[cfg(any(unix, windows))]
+#[skuld::test]
+fn a_walks_kill_reaches_a_root_that_is_exiting_and_not_one_whose_exit_is_recorded() {
+    use crate::child::owned::OwnedChild;
+    use crate::containment::RootReach;
+    use crate::os_process::child::ExitRecord;
+    use crate::os_process::fake::{FakeProcess, ReapAnswer};
+    use crate::signal::{Sent, Sig};
+
+    let (child, _stdin) = crate::test_child::held_uncontained_blocker(true);
+    let id = child.id().expect(crate::test_child::IDENTITY_READ);
+    let exit = ExitRecord::Status(std::process::ExitStatus::default());
+    for (recorded, reach, sent) in [
+        (false, RootReach::Reached, &[Sig::Kill][..]),
+        (true, RootReach::Ended, &[]),
+    ] {
+        let fake = FakeProcess::new([])
+            .signals([Ok(Sent::Exited { seen: false })])
+            .reaps([ReapAnswer::Exited(exit)]);
+        let root = OwnedChild::new(Box::new(fake.clone()), None);
+        if recorded {
+            root.wait(None).expect("the exit is recorded");
+        }
+
+        let (_, wait) = super::hard_kill(&crate::identity::HostKernel, id, Some(&root.hold(id.pid()))).split();
+
+        assert_eq!(wait.root_reach(), reach, "recorded: {recorded}");
+        assert_eq!(fake.signal_calls(), sent, "recorded: {recorded}");
+    }
+}
+
 /// [`a_tree_call_given_no_owner_sends_the_roots_kill_by_identity`], for the `SIGTERM`.
 ///
 /// Mutant: a call given no owner answers an error and sends nothing.
@@ -70,7 +106,14 @@ fn a_sends_answer_is_one_outcome_whoever_sent() {
 
     assert!(matches!(KillOutcome::of(Ok(Sent::Delivered)), KillOutcome::Terminated));
     assert!(matches!(KillOutcome::of(Ok(Sent::Gone)), KillOutcome::AlreadyGone));
-    assert!(matches!(KillOutcome::of(Ok(Sent::Exited)), KillOutcome::Exited));
+    assert!(matches!(
+        KillOutcome::of(Ok(Sent::Exited { seen: false })),
+        KillOutcome::Exited
+    ));
+    assert!(matches!(
+        KillOutcome::of(Ok(Sent::Exited { seen: true })),
+        KillOutcome::AlreadyGone
+    ));
     match KillOutcome::of(Err(Error::Io(std::io::Error::from(
         std::io::ErrorKind::PermissionDenied,
     )))) {
@@ -1922,7 +1965,7 @@ async fn an_async_treewalk_childs_terminate_tree_whose_every_send_is_refused_is_
 #[cfg(unix)]
 #[skuld::test]
 fn a_terminate_whose_every_send_found_its_process_gone_sent_to_nobody() {
-    for answered in [crate::signal::Sent::Gone, crate::signal::Sent::Exited] {
+    for answered in [crate::signal::Sent::Gone, crate::signal::Sent::Exited { seen: false }] {
         let (child, stdin) = crate::test_child::held_uncontained_blocker(false);
         let id = child.id().expect(crate::test_child::IDENTITY_READ);
         let kernel = crate::identity::HostKernel;

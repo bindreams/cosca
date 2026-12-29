@@ -208,7 +208,7 @@ fn read_refused(failure: PidinfoFailure) -> Error {
 pub(crate) fn release(child: &Child, _hold: Hold) -> Result<ExecWait, ResumeFailure> {
     match child.proc.signal(Sig::Graceful(Signal::Cont)) {
         Ok(Sent::Delivered) => Ok(ExecWait),
-        Ok(Sent::Exited | Sent::Gone) => Err(ResumeFailure::Release(crate::error::io_context(
+        Ok(Sent::Exited { .. } | Sent::Gone) => Err(ResumeFailure::Release(crate::error::io_context(
             "SIGCONT reached no process: the child had exited",
             io::Error::from_raw_os_error(libc::ESRCH),
         ))),

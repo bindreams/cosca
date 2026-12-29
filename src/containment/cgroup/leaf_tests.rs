@@ -5757,7 +5757,7 @@ fn cgroup_terminate_does_not_signal_a_member_that_exited_unreaped(#[fixture(cgro
     member.wait().expect("reap the member");
     drop(leaf);
     assert!(
-        matches!(member_answer, Ok(crate::signal::Sent::Exited)),
+        matches!(member_answer, Ok(crate::signal::Sent::Exited { .. })),
         "an exited member that is not reaped still holds its pid"
     );
     assert_eq!(

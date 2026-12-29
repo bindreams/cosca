@@ -87,9 +87,13 @@ fn graceful_shutdown_kills_a_root_launchd_holds_and_answers_its_reap() {
     for from_the_start in [true, false] {
         let mark = crate::log_capture::mark();
         // A zombie's send reaches nothing, and answers so.
-        let term = if from_the_start { Sent::Exited } else { Sent::Delivered };
+        let term = if from_the_start {
+            Sent::Exited { seen: false }
+        } else {
+            Sent::Delivered
+        };
         let root = root_looking([Answer::Running])
-            .signals([Ok(term), Ok(Sent::Exited)])
+            .signals([Ok(term), Ok(Sent::Exited { seen: false })])
             .reaps([ReapAnswer::Foreign(Foreign::Orphaned)]);
         let root = if from_the_start {
             root.peeks([Untrusted::Unpinned.result()])

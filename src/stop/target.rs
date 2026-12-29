@@ -291,7 +291,7 @@ pub(super) fn signal_outcome(sent: &Result<crate::signal::Sent, Error>) -> SendO
     use crate::signal::Sent;
     match sent {
         Ok(Sent::Delivered) => SendOutcome::Sent,
-        Ok(Sent::Exited | Sent::Gone) | Err(_) => SendOutcome::NotSent,
+        Ok(Sent::Exited { .. } | Sent::Gone) | Err(_) => SendOutcome::NotSent,
     }
 }
 

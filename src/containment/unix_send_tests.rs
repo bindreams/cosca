@@ -683,7 +683,7 @@ fn the_leader_signal_to_an_exiting_leader_is_exited() {
 
     assert_eq!(
         sent.expect("an exiting leader is no failure"),
-        crate::signal::Sent::Exited
+        crate::signal::Sent::Exited { seen: false }
     );
 }
 

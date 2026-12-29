@@ -188,7 +188,7 @@ mod macos {
         crate::test_child::wait_until_zombie(child.id());
         assert_eq!(
             via_audit_token(&HostKernel, child.id(), identity, Sig::Kill).expect("send"),
-            Sent::Exited
+            Sent::Exited { seen: false }
         );
     }
 
@@ -224,7 +224,7 @@ mod macos {
             drop(refused);
             assert_eq!(
                 sent.unwrap_or_else(|e| panic!("{sig}: an exiting child is no refuser: {e}")),
-                Sent::Exited,
+                Sent::Exited { seen: false },
                 "{sig}"
             );
         }

@@ -275,7 +275,7 @@ pub(crate) fn assert_sent_by_identity(sends: &Capture, sig: Sig, want: &[u32], w
 fn lone_sends() -> [(&'static str, Option<SignalAnswer>); 3] {
     [
         ("the real send", None),
-        ("a zombie's answer", Some(Ok(Sent::Exited))),
+        ("a zombie's answer", Some(Ok(Sent::Exited { seen: false }))),
         ("a refused send", Some(failed_signal(libc::EPERM))),
     ]
 }

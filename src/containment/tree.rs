@@ -202,8 +202,8 @@ impl Tree {
     /// left too, besides what it reaches. `wait` says whether the members the kill reaches are read for a wait. The
     /// wait is never for the root, which is its owner's to wait for. Records in `root` that its exit
     /// is certain ([`ExitFacts`]) where the mechanism reached it or found it ended
-    /// ([`TreeKill::root_reach`](crate::containment::TreeKill::root_reach)), or where the kill through `root` answers
-    /// [`Sent::Exited`](crate::signal::Sent::Exited); a delivered send through `root` records itself. A kill that
+    /// ([`TreeKill::root_reach`](crate::containment::TreeKill::root_reach)), or where the kill through `root` reached it
+    /// ([`Sent::reached`](crate::signal::Sent::reached)). A kill that
     /// failed, the root's through `root` included, leaves the tree not `Killed`, so a later kill kills again.
     ///
     /// The root is killed through `root` where the mechanism names it by nothing else: a walk that found
@@ -290,10 +290,9 @@ impl Tree {
             }
             _ => None,
         };
-        // A kill the root's handle delivered is the handle's to record, and what the mechanism's own kill reached is
-        // recorded already (`keep`). One that found the root gone is recorded by nobody: the root was seen gone, which
-        // does not make this handle's wait for it certain to end.
-        if matches!(root_kill, Some((_, Ok(crate::signal::Sent::Exited)))) {
+        // What the mechanism's own kill reached is recorded already (`keep`). A root that its own kill found gone, or
+        // whose exit its handle had seen, is not: nothing reached it, so this handle's wait for it is not certain to end.
+        if matches!(root_kill, Some((_, Ok(sent))) if sent.reached()) {
             if let Some(exit) = exit {
                 exit.record_certain();
             }

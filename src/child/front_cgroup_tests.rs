@@ -1482,7 +1482,10 @@ fn cgroup_a_front_reaped_by_a_concurrent_wait_inside_the_gate_has_exited(#[fixtu
             },
         );
         assert!(
-            matches!(killed, KillRootOutcome::Root(Ok(crate::signal::Sent::Gone))),
+            matches!(
+                killed,
+                KillRootOutcome::Root(Ok(crate::signal::Sent::Exited { seen: true }))
+            ),
             "a front that exited is not refused"
         );
         assert_eq!(sent.entries(), [], "nothing is signalled to a reaped front");

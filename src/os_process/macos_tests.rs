@@ -437,7 +437,7 @@ fn signal_to_a_zombie_is_exited_after_one_attempt() {
     child.kill().unwrap();
     wait_until_zombie(id.pid());
     let sends = crate::send_log::Capture::start();
-    assert_eq!(p.signal(Sig::Kill).unwrap(), Sent::Exited);
+    assert_eq!(p.signal(Sig::Kill).unwrap(), Sent::Exited { seen: false });
     assert_eq!(sends.attempts(), vec![1], "a zombie is not signalled again");
 }
 
@@ -497,7 +497,7 @@ fn a_token_send_refused_while_the_exit_has_begun_is_exited() {
         drop(refused);
         assert_eq!(
             outcome.unwrap_or_else(|e| panic!("{sig}: an exiting process is no refuser: {e}")),
-            Sent::Exited,
+            Sent::Exited { seen: false },
             "{sig}"
         );
         assert!(
@@ -656,7 +656,7 @@ fn a_token_send_refused_by_a_zombie_is_exited() {
         drop(refused);
         assert_eq!(
             outcome.unwrap_or_else(|e| panic!("{sig}: a zombie is no refuser: {e}")),
-            Sent::Exited,
+            Sent::Exited { seen: false },
             "{sig}"
         );
     }
@@ -680,7 +680,11 @@ fn signal_to_a_process_whose_exit_began_is_exited() {
         let refused = crate::signal::seams::refuse_kills();
         let sent = p.signal(sig);
         drop(refused);
-        assert_eq!(sent.unwrap_or_else(|e| panic!("{sig}: {e}")), Sent::Exited, "{sig}");
+        assert_eq!(
+            sent.unwrap_or_else(|e| panic!("{sig}: {e}")),
+            Sent::Exited { seen: false },
+            "{sig}"
+        );
     }
 }
 

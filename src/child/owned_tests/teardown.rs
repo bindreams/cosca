@@ -571,10 +571,10 @@ fn a_failed_bounded_wait_is_the_result_and_is_not_repeated() {
     assert_eq!(slow_warns(&records), Vec::<&String>::new());
 }
 
-/// The first half of a teardown of a child that has already exited and been reaped ends there: it
-/// answers `Done`, and no wait is left for the caller to make.
+/// The first half of a teardown of a child whose exit a wait has recorded ends there: it answers `Done`, and no wait
+/// is left for the caller to make. No kill was sent, so none is said to have reached the child.
 ///
-/// Mutant: `begin_tear_down` always answers a pending wait.
+/// Mutants: `begin_tear_down` always answers a pending wait; a recorded exit counts as one that a kill reached.
 #[skuld::test]
 fn the_first_half_of_a_teardown_of_a_reaped_child_is_done() {
     let fake = fake().reaps([ReapAnswer::Exited(exit())]);
@@ -594,6 +594,47 @@ fn the_first_half_of_a_teardown_of_a_reaped_child_is_done() {
     };
     assert_eq!(torn.fate(), ChildFate::Reaped, "{torn:?}");
     assert_eq!(fake.looks(), looks, "the first half looked at a reaped child");
+    assert_eq!(fake.signal_calls(), [], "it was sent nothing");
+    assert_eq!(
+        said_of(&torn),
+        Some((log::Level::Debug, "teardown of child 4242: reaped it".to_owned()))
+    );
+}
+
+/// A teardown's kill that found the exit begun reached the child, though another wait on the handle records the exit
+/// between the send and the settling.
+///
+/// Mutant: whether the kill reached the child is told from the handle's record after the send.
+#[skuld::test]
+fn a_teardowns_kill_reached_a_child_whose_exit_another_wait_recorded_after_the_send() {
+    use crate::graceful_hooks::{at, HookPoint};
+
+    let fake = fake()
+        .signals([Ok(Sent::Exited { seen: false })])
+        .reaps([ReapAnswer::Exited(exit())]);
+    let child = std::rc::Rc::new(OwnedChild::new(Box::new(fake.clone()), None));
+    let waiter = std::rc::Rc::clone(&child);
+    let _recorded = at(HookPoint::BetweenKillAndWait, move || {
+        waiter.wait(None).expect("the exit is recorded");
+    });
+
+    let torn = child.tear_down(
+        Some(id()),
+        Kill {
+            disposition: Disposition::Leave,
+            need: crate::elevation::front::KillNeed::ThenRoot,
+        },
+        None,
+    );
+
+    assert_eq!(fake.signal_calls(), [crate::signal::Sig::Kill]);
+    assert_eq!(
+        said_of(&torn),
+        Some((
+            log::Level::Debug,
+            "teardown of child 4242: reaped it after the kill".to_owned()
+        ))
+    );
 }
 
 /// The slow-teardown warns that `step` logs on this thread.

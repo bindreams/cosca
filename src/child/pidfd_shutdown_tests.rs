@@ -262,7 +262,7 @@ fn a_failed_sigterm_waits_no_grace_and_is_the_error() {
 #[skuld::test]
 fn a_sigterm_that_finds_the_root_gone_waits_no_grace() {
     let says = "sent nothing: the root's pidfd shows it is gone";
-    for found in [Sent::Gone, Sent::Exited] {
+    for found in [Sent::Gone, Sent::Exited { seen: false }] {
         let (err, sent, warns) = run(LiveBox::Own, Ok(found), None, Ok(Sent::Delivered));
         let said = assert_names_the_skip(&err);
         assert_eq!(sent, ["term"], "{found:?}: {says}");
@@ -274,7 +274,7 @@ fn a_sigterm_that_finds_the_root_gone_waits_no_grace() {
 
 #[skuld::test]
 fn a_kill_that_finds_the_root_gone_says_so() {
-    for found in [Sent::Gone, Sent::Exited] {
+    for found in [Sent::Gone, Sent::Exited { seen: false }] {
         let (err, sent, warns) = run(LiveBox::Own, Ok(Sent::Delivered), Some(Ok(false)), Ok(found));
         let said = assert_names_the_skip(&err);
         assert_eq!(sent, ["term", "grace", "kill"], "{found:?}");

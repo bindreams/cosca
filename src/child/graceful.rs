@@ -763,10 +763,10 @@ impl PidfdShutdown {
             (Ok(Sent::Delivered), Some(Err(_))) => {
                 format!("{termed}, then the kill of the root through its pidfd failed")
             }
-            (Ok(Sent::Delivered), Some(Ok(Sent::Gone | Sent::Exited))) => {
+            (Ok(Sent::Delivered), Some(Ok(Sent::Gone | Sent::Exited { .. }))) => {
                 format!("{termed}, and its pidfd showed it gone after the grace; sent nothing else")
             }
-            (Ok(Sent::Gone | Sent::Exited), _) => "sent nothing: the root's pidfd shows it is gone".to_owned(),
+            (Ok(Sent::Gone | Sent::Exited { .. }), _) => "sent nothing: the root's pidfd shows it is gone".to_owned(),
         };
         // Nothing else says what was skipped.
         let skipped = Error::Unassessable {

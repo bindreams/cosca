@@ -1138,7 +1138,7 @@ fn a_resends_answer_is_the_members_outcome() {
     );
     assert!(
         matches!(
-            MemberOutcome::of_kill(1, KillOutcome::of(Ok(Sent::Exited))),
+            MemberOutcome::of_kill(1, KillOutcome::of(Ok(Sent::Exited { seen: false }))),
             MemberOutcome::Delivered
         ),
         "exited, not reaped"

@@ -761,7 +761,7 @@ fn a_kill_tree_that_finds_the_exit_begun_still_waits_for_the_root() {
     use crate::os_process::fake::{Answer, FakeProcess};
     use crate::signal::{Sent, Sig};
 
-    let fake = FakeProcess::new([Answer::Running, Answer::Exited]).signals([Ok(Sent::Exited)]);
+    let fake = FakeProcess::new([Answer::Running, Answer::Exited]).signals([Ok(Sent::Exited { seen: false })]);
     let (held, _child, _stdin) = held_root(&fake);
 
     held.kill_tree().expect("the root finished its exit");
@@ -778,7 +778,7 @@ async fn tokio_a_kill_tree_that_finds_the_exit_begun_still_waits_for_the_root() 
     use crate::os_process::fake::{Answer, FakeProcess};
     use crate::signal::{Sent, Sig};
 
-    let fake = FakeProcess::new([Answer::Running, Answer::Exited]).signals([Ok(Sent::Exited)]);
+    let fake = FakeProcess::new([Answer::Running, Answer::Exited]).signals([Ok(Sent::Exited { seen: false })]);
     let (held, _child, _stdin) = held_root(&fake);
     let held = crate::tokio::Process::from(held);
 
@@ -786,6 +786,58 @@ async fn tokio_a_kill_tree_that_finds_the_exit_begun_still_waits_for_the_root() 
 
     assert_eq!(fake.signal_calls(), [Sig::Kill]);
     assert_eq!(fake.looks(), 2, "the call waited until the root's exit showed");
+}
+
+/// A walk's kill that the root refuses, and whose look then finds the root exited, reached it: it was sent, whatever the
+/// handle has recorded by the time the reach is read.
+///
+/// Mutant: the reach is told from the handle's record after the send.
+#[skuld::test]
+fn a_walks_kill_reached_a_root_whose_exit_the_look_after_its_refusal_recorded() {
+    use crate::containment::RootReach;
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::Sig;
+
+    let fake = FakeProcess::new([Answer::Exited]).signals([Err(std::io::ErrorKind::PermissionDenied.into())]);
+    let (held, _child, _stdin) = held_root(&fake);
+
+    let (_, wait) =
+        crate::containment::treewalk::hard_kill(&crate::identity::HostKernel, held.id(), Some(&held)).split();
+
+    assert_eq!(fake.signal_calls(), [Sig::Kill]);
+    assert!(held.os.exit().is_seen(), "the look recorded the exit");
+    assert_eq!(wait.root_reach(), RootReach::Reached);
+}
+
+/// [`a_walks_kill_reached_a_root_whose_exit_the_look_after_its_refusal_recorded`], for the root's own kill after a walk
+/// that found no root's tree: it makes the exit certain.
+///
+/// Mutant: what the kill did is told from the handle's record after the send.
+#[skuld::test]
+fn a_trees_kill_makes_certain_an_exit_that_the_look_after_its_refusal_recorded() {
+    use crate::containment::dispatch::TreeKillOutcome;
+    use crate::containment::fake::FakeContains;
+    use crate::containment::{Call, Containment, KillTree, Mechanism, Tree};
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::Sig;
+
+    let fake = FakeProcess::new([Answer::Exited]).signals([Err(std::io::ErrorKind::PermissionDenied.into())]);
+    let (held, _child, _stdin) = held_root(&fake);
+    let unread = Error::Io(std::io::Error::other("the walk was not made"));
+    let (walk, _) = FakeContains::new(Containment::TreeWalk, false);
+    let tree = Tree::contained(Mechanism::Fake(
+        walk.answering_kills([TreeKillOutcome::Unwalked(unread)]),
+    ));
+    let call = Call {
+        walk: None,
+        walk_follows: &|| false,
+    };
+
+    _ = tree.kill(Some(&held), call, KillTree::SendOnly);
+
+    assert_eq!(fake.signal_calls(), [Sig::Kill]);
+    assert!(held.os.exit().is_seen(), "the look recorded the exit");
+    assert!(held.os.exit().is_certain(), "the kill found the exit begun");
 }
 
 /// What a kill records of the root's exit: certain once a `SIGKILL` was delivered or found the exit begun, or a tree's
@@ -807,7 +859,13 @@ fn a_kill_records_the_exit_as_certain_and_only_a_look_records_it_as_seen() {
     type Row = (&'static str, fn(&Process), SignalAnswer, bool, bool);
     let rows: [Row; 7] = [
         ("a delivered kill", kill, Ok(Sent::Delivered), true, false),
-        ("a kill that found the exit begun", kill, Ok(Sent::Exited), true, false),
+        (
+            "a kill that found the exit begun",
+            kill,
+            Ok(Sent::Exited { seen: false }),
+            true,
+            false,
+        ),
         ("a kill that found it gone", kill, Ok(Sent::Gone), false, false),
         ("a refused kill", kill, Err(PermissionDenied.into()), false, false),
         (

@@ -461,7 +461,7 @@ fn expected(mechanism: Mechanism, reap: Reap, op: Op) -> Expected {
     let by_pid = if mechanism.is_cgroup() && !op.kills() {
         Want::No
     } else if reap == Reap::Waited {
-        // The handle has recorded the exit, so a signal to the root is `Sent::Gone` before any send,
+        // The handle has recorded the exit, so a signal to the root is `Sent::Exited` before any send,
         // and nothing else is sent by a bare pid.
         Want::No
     } else if cfg!(target_os = "macos") && reap == Reap::Unanswered {
@@ -527,7 +527,7 @@ fn expected(mechanism: Mechanism, reap: Reap, op: Op) -> Expected {
     let pidfd = match (cfg!(target_os = "linux"), reaped, op) {
         (false, _, _) => Want::No,
         (true, true, _) => Want::Any,
-        // The handle has recorded the exit: its signals to the root are `Sent::Gone`, none through the pidfd.
+        // The handle has recorded the exit: its signals to the root are `Sent::Exited`, none through the pidfd.
         (true, false, _) if reap == Reap::Waited => Want::No,
         (true, false, _) if reap != Reap::None => Want::Yes,
         (true, false, _) if mechanism.walks() => Want::Yes,
