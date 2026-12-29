@@ -92,7 +92,7 @@ fn executable_independent_of_argv0_on_windows() {
         .commandline("pretend-name argv0-report")
         .stdout(cosca::Stdio::pipe())
         .unwrap();
-    let mut child = c.spawn().expect("raw spawn");
+    let mut child = c.spawn().expect("spawn");
     let mut s = String::new();
     std::io::Read::read_to_string(&mut child.stdout().unwrap(), &mut s).unwrap();
     child.wait().unwrap();
@@ -195,7 +195,7 @@ fn an_empty_current_dir_is_an_invalid_filename() {
 
 #[cfg(windows)]
 /// A `.bat`/`.cmd` found via `executable()` is refused (CVE-2024-24576): a batch program has cmd.exe
-/// escaping semantics the raw quoter does not implement.
+/// escaping semantics the quoter does not implement.
 #[skuld::test]
 fn batch_script_via_executable_is_unsupported() {
     let dir = tempfile::tempdir().unwrap();
@@ -392,7 +392,7 @@ fn fd3_pipe_out_delivers_child_bytes() {
         .args(["cosca_testbin", "write-fd", "3", "hi-fd3"])
         .fd(3, cosca::Stdio::pipe_out())
         .unwrap();
-    let mut child = c.spawn().expect("raw spawn");
+    let mut child = c.spawn().expect("spawn");
     let mut s = String::new();
     std::io::Read::read_to_string(&mut child.fd_read_end(cosca::Fd::from(3)).unwrap(), &mut s).unwrap();
     child.wait().unwrap();
@@ -411,7 +411,7 @@ fn fd3_pipe_in_feeds_child() {
         .unwrap()
         .stdout(cosca::Stdio::pipe())
         .unwrap();
-    let mut child = c.spawn().expect("raw spawn");
+    let mut child = c.spawn().expect("spawn");
     let mut w = child.fd_write_end(cosca::Fd::from(3)).unwrap();
     std::io::Write::write_all(&mut w, b"ping3").unwrap();
     drop(w); // child reads to EOF, copies, exits
@@ -422,7 +422,7 @@ fn fd3_pipe_in_feeds_child() {
 }
 
 #[cfg(windows)]
-/// `Stdio::inherit()` on fd >= 3 has no defined parent stream to dup — the raw path rejects it via
+/// `Stdio::inherit()` on fd >= 3 has no defined parent stream to dup — the spawn rejects it via
 /// the hardened `inherit_end` arm.
 #[skuld::test]
 fn inherit_on_fd3_is_unsupported() {
@@ -449,7 +449,7 @@ fn fd3_file_is_not_a_tty() {
         .unwrap()
         .stdout(cosca::Stdio::pipe())
         .unwrap();
-    let mut child = c.spawn().expect("raw spawn");
+    let mut child = c.spawn().expect("spawn");
     let mut s = String::new();
     std::io::Read::read_to_string(&mut child.stdout().unwrap(), &mut s).unwrap();
     child.wait().unwrap();
@@ -469,7 +469,7 @@ fn fd3_nul_is_a_char_device() {
         .unwrap()
         .stdout(cosca::Stdio::pipe())
         .unwrap();
-    let mut child = c.spawn().expect("raw spawn");
+    let mut child = c.spawn().expect("spawn");
     let mut s = String::new();
     std::io::Read::read_to_string(&mut child.stdout().unwrap(), &mut s).unwrap();
     child.wait().unwrap();
@@ -536,14 +536,14 @@ fn a_commandline_only_child_gets_fd_3() {
 /// bytes. The child exits by itself once it has written, so EOF (child closing fd 3 on exit)
 /// bounds the read and the final `wait` returns; no timer.
 #[skuld::test]
-fn contained_raw_child_is_in_our_job() {
+fn contained_child_is_in_our_job() {
     let mut c = common::command(common::Console::Hidden);
     c.executable(common::testbin())
         .args(["cosca_testbin", "write-fd", "3", "x"])
         .fd(3, cosca::Stdio::pipe_out())
         .unwrap()
         .contain();
-    let mut child = c.spawn().expect("contained raw spawn");
+    let mut child = c.spawn().expect("contained spawn");
     // Fixed at spawn (run-state-independent): the achieved mechanism is the Job Object.
     assert_eq!(child.containment(), cosca::Containment::JobObject);
     assert!(child.test_job_handle_contains_self(), "child must be inside OUR job");
@@ -561,7 +561,7 @@ fn contained_raw_child_is_in_our_job() {
 ///
 /// Mutant: `kill_tree` is a no-op.
 #[skuld::test]
-fn contained_raw_child_is_killed_by_kill_tree() {
+fn contained_child_is_killed_by_kill_tree() {
     let mut c = common::command(common::Console::Hidden);
     c.executable(common::stdin_blocker_program())
         .args(["more"])
@@ -570,7 +570,7 @@ fn contained_raw_child_is_killed_by_kill_tree() {
         .stdout(cosca::Stdio::null())
         .unwrap()
         .contain();
-    let mut child = c.spawn().expect("contained raw spawn");
+    let mut child = c.spawn().expect("contained spawn");
     assert_eq!(child.containment(), cosca::Containment::JobObject);
     assert!(child.test_job_handle_contains_self(), "child must be inside OUR job");
     let stdin = child.stdin().expect("piped stdin");
@@ -589,7 +589,7 @@ fn contained_raw_child_is_killed_by_kill_tree() {
 /// An UNCONTAINED executable spawn (no `.contain()`) reports `Containment::None` — the spawn
 /// wires containment only when requested; without it the child is a lone process.
 #[skuld::test]
-fn uncontained_raw_child_has_no_containment() {
+fn uncontained_child_has_no_containment() {
     let mut c = common::command(common::Console::Hidden);
     c.executable(common::testbin())
         .commandline("x argv0-report")
@@ -905,7 +905,7 @@ fn an_unlisted_inheritable_handle_does_not_reach_the_child() {
     let mut c = common::command(common::Console::Hidden);
     c.executable(common::testbin())
         .args(["cosca_testbin", "write-handle", &format!("{value:x}")]);
-    let child = c.spawn().expect("raw spawn");
+    let child = c.spawn().expect("spawn");
     drop(writer);
     let mut got = Vec::new();
     std::io::Read::read_to_end(&mut reader, &mut got).expect("read the pipe");
@@ -971,9 +971,9 @@ fn an_unlisted_inheritable_handle_does_not_reach_an_already_elevated_child() {
 /// `bInheritHandles` TRUE with no list. After one spawn per kind of child end
 /// (`child_end_kinds`), this process holds no inheritable handle it did not hold before, with the
 /// child's `Child` still open.
-/// Mutant: `drop(child_ends)` in `spawn_raw` replaced by `std::mem::forget(child_ends)`.
+/// Mutant: `drop(child_ends)` in `spawn_unelevated` replaced by `std::mem::forget(child_ends)`.
 #[skuld::test]
-fn no_inheritable_handle_outlives_a_raw_spawn() {
+fn no_inheritable_handle_outlives_a_spawn() {
     for (kind, targets) in common::inheritable::child_end_kinds() {
         let before = common::inheritable::snapshot();
         let mut c = common::command(common::Console::Hidden);
@@ -981,7 +981,7 @@ fn no_inheritable_handle_outlives_a_raw_spawn() {
         for (slot, target) in targets {
             c.fd(slot, target).unwrap();
         }
-        let child = c.spawn().unwrap_or_else(|e| panic!("{kind}: raw spawn: {e}"));
+        let child = c.spawn().unwrap_or_else(|e| panic!("{kind}: spawn: {e}"));
         let leaked: Vec<_> = common::inheritable::snapshot().difference(&before).copied().collect();
         child.wait().unwrap();
         assert!(leaked.is_empty(), "{kind}: inheritable handles left open: {leaked:x?}");
@@ -989,12 +989,12 @@ fn no_inheritable_handle_outlives_a_raw_spawn() {
 }
 
 #[cfg(windows)]
-/// As `no_inheritable_handle_outlives_a_raw_spawn`, for a spawn that fails after its child ends
+/// As `no_inheritable_handle_outlives_a_spawn`, for a spawn that fails after its child ends
 /// exist: `CreateProcessW` is refused for a nonexistent `raw_executable()` (`executable()` fails in
-/// resolution, before any child end exists). Mutant: `drop(child_ends)` in `spawn_raw` runs only
+/// resolution, before any child end exists). Mutant: `drop(child_ends)` in `spawn_unelevated` runs only
 /// when the spawn succeeded.
 #[skuld::test]
-fn no_inheritable_handle_outlives_a_failed_raw_spawn() {
+fn no_inheritable_handle_outlives_a_failed_spawn() {
     let missing = format!("{}.missing", common::testbin());
     for (kind, targets) in common::inheritable::child_end_kinds() {
         let before = common::inheritable::snapshot();
@@ -1019,7 +1019,7 @@ fn no_inheritable_handle_outlives_a_failed_raw_spawn() {
 /// `STARTF_USESTDHANDLES` always set; `bInheritHandles` TRUE without a HANDLE_LIST; the flag set
 /// only when this process holds a live std handle (`pipe_out`, `null_io`, `pipe_fd3`).
 #[skuld::test]
-fn raw_spawn_with_null_parent_std_handles_gives_the_child_null() {
+fn spawn_with_null_parent_std_handles_gives_the_child_null() {
     common::null_std::assert_every_route("sync", "all");
 }
 
@@ -1028,7 +1028,7 @@ fn raw_spawn_with_null_parent_std_handles_gives_the_child_null() {
 /// live slot merged from the null one is null too. Mutants: `STARTF_USESTDHANDLES` set only when
 /// some child end is non-null (`merge_live`); `GetFileType(NULL)`.
 #[skuld::test]
-fn raw_spawn_with_one_null_parent_std_handle_gives_the_child_that_one_null() {
+fn spawn_with_one_null_parent_std_handle_gives_the_child_that_one_null() {
     for nulled in ["stdin", "stdout", "stderr"] {
         common::null_std::assert_every_route("sync", nulled);
     }
@@ -1040,7 +1040,7 @@ fn raw_spawn_with_one_null_parent_std_handle_gives_the_child_that_one_null() {
 /// HANDLE_LIST. Mutants: the flag set only when some child end is non-null (`merge_live` and
 /// `exe_merge` with `stdin+stdout` nulled); the flag keyed on one parent slot only (each set).
 #[skuld::test]
-fn raw_spawn_with_two_null_parent_std_handles_gives_the_child_two_null() {
+fn spawn_with_two_null_parent_std_handles_gives_the_child_two_null() {
     for nulled in ["stdin+stdout", "stdin+stderr", "stdout+stderr"] {
         common::null_std::assert_every_route("sync", nulled);
     }
@@ -1052,7 +1052,7 @@ fn raw_spawn_with_two_null_parent_std_handles_gives_the_child_two_null() {
 /// it would get this process's handle, and no handle of this process leaks. `std` itself hands
 /// down the -1, which is the same absence of a handle.
 #[skuld::test]
-fn raw_spawn_with_invalid_parent_std_handles_gives_the_child_null() {
+fn spawn_with_invalid_parent_std_handles_gives_the_child_null() {
     for set in ["invalid:all", "invalid:stdout"] {
         common::null_std::assert_every_route("sync", set);
     }

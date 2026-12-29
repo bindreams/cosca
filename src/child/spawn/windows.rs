@@ -1,6 +1,6 @@
 //! The Windows spawn, on `CreateProcessW`.
 //!
-//! [`spawn`] is the module's entry. Every spawn that is not launched through UAC goes through [`spawn_raw`],
+//! [`spawn`] is the module's entry. Every spawn that is not launched through UAC goes through [`spawn_unelevated`],
 //! which loads an `executable()` file independently of `argv[0]`, and wires the child's std handles via
 //! `STARTUPINFOEXW` + a scoped `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
 //! The process-handle + FFI primitives live in [`proc`]; the child's environment block in
@@ -43,13 +43,13 @@
 //! [Raymond Chen, 2011]: https://devblogs.microsoft.com/oldnewthing/20111216-00/?p=8873
 //! [Raymond Chen, 2026]: https://devblogs.microsoft.com/oldnewthing/20260511-00/?p=112313
 
-#[path = "windows_raw/crt_fds.rs"]
+#[path = "windows/crt_fds.rs"]
 mod crt_fds;
 
-#[path = "windows_raw/env_block.rs"]
+#[path = "windows/env_block.rs"]
 pub(crate) mod env_block;
 
-#[path = "windows_raw/proc.rs"]
+#[path = "windows/proc.rs"]
 mod proc;
 
 // The exit-status reader, which `wait::exit_only` reads a signalled handle's code through too.
@@ -96,21 +96,22 @@ pub(super) fn spawn(
     ensure_env_deliverable(cmd).not_started()?;
     // One reading before the routes split; see [`SpawnEnv`].
     let env = spawn_env(cmd).not_started()?;
-    // Elevation runs BEFORE `spawn_raw`'s std::mem::take(cmd.fds_mut()), so the reject gate sees cmd's
+    // Elevation runs BEFORE `spawn_unelevated`'s std::mem::take(cmd.fds_mut()), so the reject gate sees cmd's
     // descriptors while they are still there.
     if cmd.get_elevate() {
         return crate::elevation::windows::spawn_elevated(cmd, &env, policy, kernel);
     }
-    spawn_raw(cmd, &env, policy, kernel)
+    spawn_unelevated(cmd, &env, policy, kernel)
 }
 
-/// Spawn `cmd` via `CreateProcessW`. Handles descriptors 0/1/2 plus arbitrary fd >= 3 (wired
-/// through the MSVCRT `lpReserved2` table), contained (Job Object / TreeWalk) or uncontained.
+/// The spawn that asks for no elevation, whatever this process already has: `cmd` via `CreateProcessW`,
+/// for the ordinary path and an already elevated caller's. Handles descriptors 0/1/2 plus arbitrary fd >= 3
+/// (wired through the MSVCRT `lpReserved2` table), contained (Job Object / TreeWalk) or uncontained.
 ///
 /// Everything up to `CreateProcessW` fails before the program could start; everything after may
 /// come after it started. The child carries `cmd`'s elevation report, which an already-elevated
 /// continuation has.
-pub(crate) fn spawn_raw(
+pub(crate) fn spawn_unelevated(
     cmd: &mut Command,
     spawn_env: &SpawnEnv,
     policy: SpawnPolicy,
@@ -124,7 +125,7 @@ pub(crate) fn spawn_raw(
     let target = target(cmd, spawn_env).not_started()?;
     let long_paths = long_paths_enabled();
     let app = ApplicationName::new(&target.file, long_paths).not_started()?;
-    let mut cmdline = raw_program_and_line(cmd).not_started()?; // each token NUL-checked
+    let mut cmdline = program_and_line(cmd).not_started()?; // each token NUL-checked
     cmdline.push(0);
 
     // A Strongest root is spawned CREATE_SUSPENDED, then job-assigned and resumed in `attach_or_fault`.
@@ -636,7 +637,7 @@ pub(crate) fn program_token(cmd: &Command) -> Option<PathBuf> {
 /// always the user's name (independent of the loaded `executable()`); each token is NUL-checked.
 /// `commandline()` is passed through verbatim (the OS parses `argv[0]` as its first token); `argv` is
 /// joined via the MSVCRT quoter.
-fn raw_program_and_line(cmd: &Command) -> Result<Vec<u16>, Error> {
+fn program_and_line(cmd: &Command) -> Result<Vec<u16>, Error> {
     debug_assert!(
         cmd.get_executable().is_some() || program_token(cmd).is_some(),
         "the command has no program, and target did not refuse it"
@@ -731,9 +732,9 @@ impl Drop for AttributeList {
 }
 
 #[cfg(test)]
-#[path = "windows_raw_tests.rs"]
-mod windows_raw_tests;
+#[path = "windows_tests.rs"]
+mod windows_tests;
 
 #[cfg(test)]
-#[path = "windows_raw/teardown_tests.rs"]
+#[path = "windows/teardown_tests.rs"]
 mod teardown_tests;

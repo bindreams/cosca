@@ -1,7 +1,7 @@
 //! The spawn: resolve the crate's `Stdio` model, wire the program and arguments, and adopt the child into
 //! an `OwnedChild`. On Linux and macOS the child is made by the fork-exec core (`child::spawn::fork_exec`,
 //! through `fork_spawn`); on Windows by `CreateProcessW`. Each platform's spawn is one module, `unix` or
-//! `windows_raw`, with one entry, `spawn`.
+//! `windows`, with one entry, `spawn`.
 
 use std::collections::BTreeMap;
 
@@ -30,9 +30,9 @@ pub(crate) use windows_child_end::ChildEnd;
 
 // The spawn of the host's platform.
 #[cfg(unix)]
-use unix as platform;
+use self::unix as platform;
 #[cfg(windows)]
-use windows_raw as platform;
+use self::windows as platform;
 
 // What the rest of the crate and the spawn's other modules reach of the Unix spawn.
 #[cfg(unix)]
@@ -1194,8 +1194,8 @@ pub(crate) mod held_teardown;
 mod unix;
 
 #[cfg(windows)]
-#[path = "spawn/windows_raw.rs"]
-pub(crate) mod windows_raw;
+#[path = "spawn/windows.rs"]
+pub(crate) mod windows;
 
 // Windows: a child-side handle that may be absent.
 #[cfg(windows)]

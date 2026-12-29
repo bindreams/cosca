@@ -342,13 +342,14 @@ In order:
    cannot be examined is kept as the cause of the `BackendUnavailable` for a front the plan picks, or
    for a request it leaves open (the table in `Backend::Auto`'s doc). The
    core's child execs only the one path it is given, with no `/bin/sh` retry of `ENOEXEC` (a file
-   removed after the search fails with `ENOENT`). A Windows
+   removed after the search fails with `ENOENT`). Each platform's spawn is one module,
+   `child::spawn::unix` or `child::spawn::windows`, with one entry, `spawn`. A Windows
    spawn reads this process's environment once, before its routes split, and completes
-   `current_dir` in the child's (`windows_raw::SpawnEnv`); both routes, `CreateProcessW` and the
+   `current_dir` in the child's (`windows::SpawnEnv`); both routes, `CreateProcessW` and the
    elevated launch, run the child there. On every platform the child's environment is that reading,
    an `Env`, with the command's calls and the nesting marker applied by `child::spawn::child_env`.
    Every Windows child that is not launched through UAC is started by one `CreateProcessW` call
-   (`windows_raw::spawn_raw`), whichever setter names its program. That spawn finds its program by
+   (`windows::spawn_unelevated`), whichever setter names its program. That spawn finds its program by
    `lookup::windows::find_in`, handed the child's environment, and completes a `raw_executable()`
    program by `lookup::windows::exact_in`, both against that directory. It hands Win32 the program by
    `lookup::windows::api_string`, refuses a batch file by that string (`batch_gate`), and hands over the

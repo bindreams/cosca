@@ -620,7 +620,7 @@ fn a_tree_walk_spawns_tree_walks_through_the_kernel_the_spawn_was_started_with()
 /// wait settles the root through a host kernel.
 #[cfg(windows)]
 #[skuld::test]
-fn a_windows_raw_tree_walk_spawn_walks_through_the_kernel_the_spawn_was_started_with() {
+fn a_windows_tree_walk_spawn_walks_through_the_kernel_the_spawn_was_started_with() {
     use std::sync::Arc;
 
     use crate::identity::{FakeKernel, Key};

@@ -159,10 +159,10 @@ pub(crate) fn finish_elevated(child: Child, written: Result<(), Error>) -> Resul
     Err(failed_after_the_spawn(write_err, torn, behind_front))
 }
 
-/// The non-elevated spawn core on Unix: resolve stdio, wire program/args, spawn, attach,
-/// read identity, adopt. Shared by the ordinary path and the elevation paths'
-/// already-elevated / derived-command continuations (which must spawn without
-/// re-entering the elevation branch).
+/// The spawn that asks for no elevation, whatever this process already has: resolve stdio, wire
+/// program/args, spawn, attach, read identity, adopt. Shared by the ordinary path and the elevation paths'
+/// already-elevated / derived-command continuations (which must spawn without re-entering the elevation
+/// branch).
 ///
 /// Every failure says whether the program could have started; see [`SpawnFailure`]. One that
 /// says so is marked as a front's when the command's report names one.
