@@ -1,7 +1,8 @@
 //! The Windows spawn, on `CreateProcessW`.
 //!
-//! [`spawn_raw`] is the entry point of every spawn that is not launched through UAC. It loads an
-//! `executable()` file independently of `argv[0]`, and wires the child's std handles via `STARTUPINFOEXW` + a scoped `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+//! [`spawn`] is the module's entry. Every spawn that is not launched through UAC goes through [`spawn_raw`],
+//! which loads an `executable()` file independently of `argv[0]`, and wires the child's std handles via
+//! `STARTUPINFOEXW` + a scoped `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
 //! The process-handle + FFI primitives live in [`proc`]; the child's environment block in
 //! [`env_block`]; the MSVCRT fd-table encoder (for fd >= 3) in [`crt_fds`].
 //! The directory the child runs in is [`SpawnEnv::run_dir`];
@@ -71,8 +72,8 @@ use crate::child::owned::OwnedChild;
 use crate::child::spawn::held_teardown::tear_down_after_failed_windows_attach;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::{
-    attach_or_fault, child_env, is_batch_name, null_end, reject_batch_path, resolve_identity, resolve_stdio,
-    spawn_lock, ChildEnd, Classify, ResolvedStdioEnds, SpawnFailure, BATCH,
+    attach_or_fault, child_env, ensure_env_deliverable, is_batch_name, null_end, reject_batch_path, resolve_identity,
+    resolve_stdio, spawn_lock, ChildEnd, Classify, ResolvedStdioEnds, SpawnFailure, BATCH,
 };
 use crate::child::Child;
 use crate::command::{Arguments, Command, ExecutableSpec};
@@ -84,6 +85,24 @@ use crate::lookup::windows::{
 use crate::lookup::NameKind;
 use crate::os_process::windows::WindowsProcess;
 use crate::stdio::{Fd, ResolvedStdio};
+
+/// The Windows spawn of `cmd`, elevated or not.
+pub(super) fn spawn(
+    cmd: &mut Command,
+    policy: SpawnPolicy,
+    kernel: crate::identity::SpawnKernel,
+) -> Result<Child, SpawnFailure> {
+    // Once, before the routes split (elevated or not).
+    ensure_env_deliverable(cmd).not_started()?;
+    // One reading before the routes split; see [`SpawnEnv`].
+    let env = spawn_env(cmd).not_started()?;
+    // Elevation runs BEFORE `spawn_raw`'s std::mem::take(cmd.fds_mut()), so the reject gate sees cmd's
+    // descriptors while they are still there.
+    if cmd.get_elevate() {
+        return crate::elevation::windows::spawn_elevated(cmd, &env, policy, kernel);
+    }
+    spawn_raw(cmd, &env, policy, kernel)
+}
 
 /// Spawn `cmd` via `CreateProcessW`. Handles descriptors 0/1/2 plus arbitrary fd >= 3 (wired
 /// through the MSVCRT `lpReserved2` table), contained (Job Object / TreeWalk) or uncontained.
