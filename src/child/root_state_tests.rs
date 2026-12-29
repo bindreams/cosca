@@ -297,17 +297,17 @@ mod linux {
             matches!(kill, crate::containment::dispatch::TreeKillOutcome::Skipped(_)),
             "the number-named kill must be skipped"
         );
-        child.tree.settle(kill).answer.expect("a skip is not an error");
+        child.tree.settle(kill, None).answer.expect("a skip is not an error");
 
         assert!(!child.tree.is_killed(), "a skipped kill must not mark the tree killed");
         assert_eq!(recorder.killed(), Vec::<i32>::new());
     }
 
     /// A `kill_tree` on a root whose handle cannot say whether it is reaped sends nothing by the
-    /// root's number, and kills the root through its pidfd, which names it exactly. The tree records the
-    /// root killed, so `graceful_shutdown_tree` reaps it before it returns the error.
+    /// root's number, and kills the root through its pidfd, which names it exactly. The root's handle records
+    /// the exit as certain, so `graceful_shutdown_tree` reaps the root before it returns the error.
     ///
-    /// Mutant: the tree does not record the root killed.
+    /// Mutant: the root's handle does not record the exit as certain.
     #[skuld::test]
     fn kill_tree_after_a_failed_root_peek_says_it_killed_the_root_through_its_pidfd() {
         let recorder = record_kill_group();
@@ -324,7 +324,7 @@ mod linux {
             .expect_err("the number may name another process");
 
         fake.assert_peeks_exhausted();
-        assert!(child.tree.root_ended(), "{failure:?}");
+        assert!(child.proc.exit().is_certain(), "{failure:?}");
         assert_eq!(sends.entries(), vec![(pid, Sig::Kill, Via::Pidfd)]);
         assert_eq!(
             recorder.killed(),

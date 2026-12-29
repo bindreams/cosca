@@ -1164,6 +1164,10 @@ impl Root for ByIdentity<'_> {
         self.id.pid()
     }
 
+    fn exit(&self) -> Option<&crate::containment::RootExit> {
+        None
+    }
+
     fn signal(&self, sig: Sig) -> Result<Sent, Error> {
         match open_by_identity(self.kernel, self.id)? {
             Some(os) => os.signal(sig),
@@ -1173,6 +1177,11 @@ impl Root for ByIdentity<'_> {
 
     fn exited(&self) -> Result<bool, Error> {
         open_by_identity(self.kernel, self.id)?.map_or(Ok(true), |os| crate::os_process::has_exited(&*os))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_front(&self) -> bool {
+        false
     }
 
     /// No handle is held, so none says whether the root was reaped.

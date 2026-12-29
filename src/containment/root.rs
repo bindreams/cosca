@@ -1,11 +1,32 @@
 //! The root of a tree whose mechanism sends by the root's pid (a process group, a macOS fd marker's
 //! group), and what such a mechanism does about the number from one look at it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::error::Error;
 use crate::identity::RawPid;
 #[cfg(unix)]
 use crate::signal::RootState;
 use crate::signal::{Sent, Sig};
+
+/// Whether a root's exit is certain: set and never cleared, since an ended root does not run again.
+#[derive(Debug, Default)]
+pub(crate) struct RootExit {
+    certain: AtomicBool,
+}
+
+impl RootExit {
+    /// Records that the root's exit has happened or is already caused.
+    pub(crate) fn record_certain(&self) {
+        self.certain.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the root's exit is recorded as certain, so that a wait for it is for an exit already caused. A root with
+    /// no such record may run for ever.
+    pub(crate) fn is_certain(&self) -> bool {
+        self.certain.load(Ordering::SeqCst)
+    }
+}
 
 /// The root of a tree, asked right before each send by its pid: the answer serves that send alone,
 /// so no checked pid outlives the send it was checked for. Every call that takes one takes
@@ -14,6 +35,9 @@ use crate::signal::{Sent, Sig};
 /// answer for the same root.
 pub(crate) trait Root {
     fn pid(&self) -> u32;
+
+    /// The record of the root's exit; `None` from a root that keeps none.
+    fn exit(&self) -> Option<&RootExit>;
 
     /// Send `sig` to the root through the handle that holds it, the one route a walk sends the root
     /// its own signal by, with no second open of its identity. [`Sent::Gone`] when the root is no
@@ -29,6 +53,11 @@ pub(crate) trait Root {
     fn exit_seen(&self) -> bool {
         false
     }
+
+    /// Whether this is an elevation front. While it lives, the elevation rule alone reads whether a kill reached it
+    /// ([`OwnedChild::kill_contained`](crate::child::owned::OwnedChild::kill_contained)).
+    #[cfg(target_os = "linux")]
+    fn is_front(&self) -> bool;
 
     /// What the root's own handle shows now ([`RootState`]), read live: right before each send by
     /// the root's pid.
@@ -138,6 +167,10 @@ impl Root for Seen<'_> {
         self.root.pid()
     }
 
+    fn exit(&self) -> Option<&RootExit> {
+        self.root.exit()
+    }
+
     fn signal(&self, sig: Sig) -> Result<Sent, Error> {
         self.root.signal(sig)
     }
@@ -152,6 +185,11 @@ impl Root for Seen<'_> {
     /// A root the caller saw reaped, or saw as a zombie launchd holds, has exited.
     fn exit_seen(&self) -> bool {
         matches!(self.look, RootState::Reaped | RootState::Unpinned) || self.root.exit_seen()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_front(&self) -> bool {
+        self.root.is_front()
     }
 
     fn state(&self) -> RootState {

@@ -90,7 +90,7 @@ fn kill_reports_root_killed(child: &crate::Child) -> bool {
     };
     let killed = child.tree.kill(Some(&root), call, KillTree::Waiting);
     killed.answer.expect("the group's kill completed");
-    child.tree.root_ended()
+    child.proc.exit().is_certain()
 }
 
 /// Kills `root` through its pid, which this handle pins unreaped, and reaps it.
@@ -147,13 +147,16 @@ fn a_group_kill_reports_a_root_that_stayed_in_its_group() {
 fn a_send_only_group_kill_records_whether_it_reached_the_root() {
     let stayed = spawn_root(None);
     stayed.child.send_kill_tree().expect("the group's kill");
-    assert!(stayed.child.tree.root_ended(), "the root in the group was reached");
+    assert!(
+        stayed.child.proc.exit().is_certain(),
+        "the root in the group was reached"
+    );
     let status = stayed.child.wait().expect("reap the root");
     assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
 
     let moved = spawn_root(Some(own_group()));
     moved.child.send_kill_tree().expect("the group's kill");
-    assert!(!moved.child.tree.root_ended(), "the moved root was not reached");
+    assert!(!moved.child.proc.exit().is_certain(), "the moved root was not reached");
     kill_and_reap(&moved.child);
 }
 

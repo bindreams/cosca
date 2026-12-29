@@ -145,22 +145,25 @@ fn a_look_reaps_an_exited_child_once() {
     let second = status(try_wait(&child));
     assert_eq!(first, second);
     assert_eq!(fake.looks(), 1);
-    assert!(child.exit_seen());
+    assert!(child.exit_recorded());
 }
 
 /// A look that finds the child running records nothing: the exit is seen only once a look finds its
 /// record.
 ///
-/// Mutant: `exit_seen` reads the OS, or a look that found the child running records an exit.
+/// Mutant: `exit_recorded` reads the OS, or a look that found the child running records an exit.
 #[skuld::test]
-fn exit_seen_only_once_the_record_is_found() {
+fn exit_recorded_only_once_the_record_is_found() {
     let fake = FakeProcess::new([]).reaps([ReapAnswer::Running, ReapAnswer::Exited(exit())]);
     let child = OwnedChild::new(Box::new(fake.clone()), None);
-    assert!(!child.exit_seen());
+    assert!(!child.exit_recorded());
     assert_eq!(try_wait(&child).expect("try_wait"), ChildWaitOutcome::DeadlinePassed);
-    assert!(!child.exit_seen(), "a look that found the child running is not an exit");
+    assert!(
+        !child.exit_recorded(),
+        "a look that found the child running is not an exit"
+    );
     status(try_wait(&child));
-    assert!(child.exit_seen());
+    assert!(child.exit_recorded());
 }
 
 /// A reap error is returned as it is, and the state stays `N`.
@@ -693,7 +696,7 @@ fn a_foreign_reap_is_cached_as_nothing_and_wait_stays_n() {
         ChildWaitOutcome::Foreign(Foreign::Gone)
     );
     assert!(matches!(child.lock().state, State::N));
-    assert!(!child.exit_seen());
+    assert!(!child.exit_recorded());
     status(child.wait(None));
 }
 
@@ -706,7 +709,7 @@ fn exited_by_looks_through_exited_and_reaps_nothing() {
     let child = OwnedChild::new(Box::new(fake.clone()), None);
     assert!(child.exited_by(None).expect("exited_by"));
     assert_eq!(fake.looks(), 1);
-    assert!(!child.exit_seen());
+    assert!(!child.exit_recorded());
 }
 
 // After the reap =====
@@ -801,7 +804,7 @@ fn adopt_never_reaps() {
     let fake = FakeProcess::new([]);
     let child = OwnedChild::new(Box::new(fake.clone()), None);
     assert_eq!(fake.looks(), 0);
-    assert!(!child.exit_seen());
+    assert!(!child.exit_recorded());
 }
 
 /// `adopt` never reaps: an already-exited child is still a zombie afterwards, so a later
@@ -894,12 +897,12 @@ fn the_exit_is_recorded_as_soon_as_the_look_sees_it() {
             reached.recv().expect("the exit was recorded");
             #[cfg(unix)]
             let seen = matches!(child.hold(UNREAD_PID).state(), crate::signal::RootState::Unreaped);
-            let seen_own = child.exit_seen();
+            let seen_own = child.exit_recorded();
             release.send(()).expect("release");
             assert!(matches!(a.join().expect("join"), Ok(ChildWaitOutcome::Exited(_))));
             #[cfg(unix)]
             assert!(seen, "the exit was recorded, but the state was not Unreaped");
-            assert!(seen_own, "the exit was recorded, but exit_seen answered false");
+            assert!(seen_own, "the exit was recorded, but exit_recorded answered false");
         });
     }
 }
@@ -918,10 +921,10 @@ fn the_state_stays_the_oss_answer_once_a_look_returns_the_record() {
     let child = OwnedChild::new(Box::new(fake), None);
     assert_eq!(try_wait(&child).expect("try_wait"), ChildWaitOutcome::DeadlinePassed);
     assert!(matches!(child.hold(UNREAD_PID).state(), RootState::Unreaped));
-    assert!(!child.exit_seen());
+    assert!(!child.exit_recorded());
     status(try_wait(&child));
     assert!(matches!(child.hold(UNREAD_PID).state(), RootState::Unreaped));
-    assert!(child.exit_seen());
+    assert!(child.exit_recorded());
 }
 
 /// A hold's group check reads the hold's own state (on a kernel whose group goes by its number):
@@ -968,9 +971,9 @@ fn the_state_is_unreaped_while_a_holder_waits() {
     let child = owned_over(&fake);
     let holder = park_holder(&child, &fake, |c| c.wait(None));
     let seen = child.hold(UNREAD_PID).state();
-    let seen_own = child.exit_seen();
+    let seen_own = child.exit_recorded();
     status(holder.release_and_join());
     assert!(matches!(seen, RootState::Unreaped), "{seen:?}");
-    assert!(!seen_own, "a holder is waiting, but exit_seen answered true");
-    assert!(child.exit_seen());
+    assert!(!seen_own, "a holder is waiting, but exit_recorded answered true");
+    assert!(child.exit_recorded());
 }

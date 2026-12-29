@@ -230,14 +230,16 @@ impl OwnedChild {
     /// completed (`killed`). Nothing is signalled after it: it could only be
     /// refused. Whether the kill landed is read through the front's place, not through
     /// `Reach::reached`: a front the kill ended and another thread reaped has no place left, and has
-    /// exited.
+    /// exited. `Ok` records that the front's exit is certain ([`exit`](Self::exit)).
     fn front_reached(&self, front: Front, reach: Option<&dyn Reach>, killed: bool) -> Result<(), Unreached> {
         let pid = self.pid();
         if !killed {
             return Err(cgroup_not_killed(front, pid));
         }
         let placed = || reach.map_or(Ok(false), |reach| reach.would_reach(self));
-        cgroup_kill_reached(front, pid, || self.running().map(|running| !running), placed)
+        cgroup_kill_reached(front, pid, || self.running().map(|running| !running), placed)?;
+        self.exit().record_certain();
+        Ok(())
     }
 
     /// [`kill_root`](Self::kill_root) for a caller with no containment kill to make: the root's own

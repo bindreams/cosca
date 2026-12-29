@@ -1058,7 +1058,7 @@ fn a_tree_shutdown_whose_root_refuses_its_kill_reports_the_root_unless_the_grace
 /// A root the grace saw exit, which the sweep's kill did not find in the tree: the call reaps it and answers its status,
 /// though a look at that moment does not show the exit yet (a zombie its tracer holds).
 ///
-/// Mutant: the reap asks the tree's record alone, so the call looks at the root and answers that it runs.
+/// Mutant: the reap asks the root's record alone, so the call looks at the root and answers that it runs.
 #[skuld::test]
 fn a_tree_shutdown_that_saw_the_root_exit_reaps_it_though_its_kill_did_not_find_it() {
     use crate::containment::fake::FakeContains;
@@ -1099,6 +1099,80 @@ fn a_timed_tree_shutdown_whose_sweep_ran_out_does_not_name_a_root_the_grace_saw_
     };
     assert_eq!(members, &[id]);
     assert!(!detail.contains("the root"), "{detail}");
+    drop(writer);
+    _ = member.wait();
+}
+
+/// An elevation front that does not exit, at any of `looks` looks at its exit.
+#[cfg(target_os = "linux")]
+fn front_that_does_not_exit(looks: usize) -> crate::os_process::fake::FakeProcess {
+    root_looking(vec![Answer::Running; looks])
+        .peeks_always(|| Ok(crate::os_process::child::PeekOutcome::Running))
+        .reaps([ReapAnswer::Running])
+}
+
+/// A tree shutdown of the front `child` with no time answers `TimedOut` naming `others`, then the front, once, over
+/// one kill of the cgroup.
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn assert_a_timed_tree_shutdown_names(
+    child: &crate::Child,
+    others: &[crate::identity::ProcessId],
+    sends: &crate::containment::fake::Sends,
+) {
+    let error = child
+        .graceful_shutdown_tree_timeout(Duration::ZERO, Duration::ZERO)
+        .expect_err("the front was not seen to exit");
+
+    let Error::TimedOut { members, .. } = &error else {
+        panic!("{error:?}");
+    };
+    let mut named = others.to_vec();
+    named.extend(the_root(child));
+    assert_eq!(members, &named, "{error:?}");
+    let kills = sends.lock().unwrap().iter().filter(|&&send| send == "kill").count();
+    assert_eq!(kills, 1, "the cgroup is killed once");
+}
+
+/// A `kill` reached an elevation front through its cgroup, and the front does not exit. A timed tree shutdown after it
+/// runs out waiting for the tree to drain, and names the front. The tree's kill states that it did not reach the root,
+/// as a leaf's does of a live front, so the record is the elevation rule's alone.
+///
+/// Mutant: the sweep leaves a front out of its wait.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_timed_tree_shutdown_after_a_kill_of_a_front_names_the_front() {
+    use crate::containment::fake::{undrained_edge, FakeContains, EDGE_KIND};
+    use crate::test_child::over_fake::front_with;
+
+    // The sweep's wait for the front.
+    let root = front_that_does_not_exit(1);
+    let (_kept, edge, _empty) = undrained_edge();
+    let (fake, sends) = FakeContains::new(EDGE_KIND, true);
+    let child = front_with(&root, fake.with_edge(edge).missing_the_root());
+    child.kill().expect("the cgroup's kill reached the front");
+
+    assert_a_timed_tree_shutdown_names(&child, &[], &sends);
+}
+
+/// A timed tree shutdown whose own sweep reaches an elevation front through its cgroup, and which runs out waiting for
+/// a member of the tree, names the front after the member. The tree's kill states of the root what it does in
+/// `a_timed_tree_shutdown_after_a_kill_of_a_front_names_the_front`.
+///
+/// Mutant: the sweep leaves a front out of its wait.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_timed_tree_shutdown_that_kills_a_front_names_the_front() {
+    use crate::containment::fake::{FakeContains, EDGE_KIND};
+    use crate::test_child::over_fake::{front_with, live_member};
+
+    let (member, writer, id) = live_member();
+    // The grace, which has no drain edge to watch, and the sweep's wait for the front.
+    let root = front_that_does_not_exit(1 + 1);
+    let (fake, sends) = FakeContains::new(EDGE_KIND, true);
+    let child = front_with(&root, fake.reaching([id]).missing_the_root());
+
+    assert_a_timed_tree_shutdown_names(&child, &[id], &sends);
     drop(writer);
     _ = member.wait();
 }

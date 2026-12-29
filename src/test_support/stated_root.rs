@@ -11,6 +11,8 @@ pub(crate) struct StatedRoot<'a> {
     answer: crate::signal::Sent,
     /// What a look at its exit through the handle answers.
     exited: Box<dyn Fn() -> Result<bool, crate::error::Error> + 'a>,
+    #[cfg(target_os = "linux")]
+    front: bool,
     /// The signals sent through the handle.
     signals: std::cell::RefCell<Vec<crate::signal::Sig>>,
     #[cfg(target_os = "linux")]
@@ -46,6 +48,8 @@ impl<'a> StatedRoot<'a> {
             state: Box::new(state),
             answer: crate::signal::Sent::Gone,
             exited: Box::new(|| Ok(false)),
+            #[cfg(target_os = "linux")]
+            front: false,
             signals: std::cell::RefCell::default(),
             #[cfg(target_os = "linux")]
             pidfd: None,
@@ -63,6 +67,13 @@ impl<'a> StatedRoot<'a> {
     /// A look at its exit answers `exited`; unstated, that it still runs.
     pub(crate) fn exiting(mut self, exited: impl Fn() -> Result<bool, crate::error::Error> + 'a) -> StatedRoot<'a> {
         self.exited = Box::new(exited);
+        self
+    }
+
+    /// An elevation front.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn being_a_front(mut self) -> StatedRoot<'a> {
+        self.front = true;
         self
     }
 
@@ -87,6 +98,10 @@ impl Root for StatedRoot<'_> {
         self.pid
     }
 
+    fn exit(&self) -> Option<&crate::containment::RootExit> {
+        None
+    }
+
     /// A stated root holds no process: its handle answers as stated, that the root is gone unless told
     /// otherwise.
     fn signal(&self, sig: crate::signal::Sig) -> Result<crate::signal::Sent, crate::error::Error> {
@@ -96,6 +111,11 @@ impl Root for StatedRoot<'_> {
 
     fn exited(&self) -> Result<bool, crate::error::Error> {
         (self.exited)()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_front(&self) -> bool {
+        self.front
     }
 
     fn state(&self) -> RootState {

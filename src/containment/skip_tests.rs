@@ -1,6 +1,6 @@
 use super::call::ROOT_HANDLE;
 use super::{SendAnswer, Skip, Why};
-use crate::containment::dispatch::TreeKillOutcome;
+use crate::containment::dispatch::{Settled, TreeKillOutcome};
 use crate::containment::{Refusal, Tree};
 use crate::test_child::over_fake::left_by_a_drop;
 
@@ -25,7 +25,7 @@ fn skipping(skip: Skip) -> Tree {
 fn killed(settled: bool) -> Tree {
     let tree = Tree::none();
     if settled {
-        tree.settle(TreeKillOutcome::Ran(Ok(())))
+        tree.settle(TreeKillOutcome::Ran(Ok(())), None)
             .answer
             .expect("a kill that left nothing");
     }
@@ -170,19 +170,10 @@ fn a_skip_is_moot_only_over_a_killed_tree_whose_root_is_untrusted() {
 /// tree unvouched, so a drop after it warns that the tree could not be vouched for.
 #[skuld::test]
 fn a_tree_call_that_skipped_an_untrusted_root_leaves_the_drop_what_a_drop_alone_finds() {
-    use super::SkipCall;
-    use crate::signal::Sig;
-
     let untrusted = |swept: bool| Skip {
         no_holder_reached: false,
         holders: swept.then_some(Ok(())),
         ..skip(Why::untrusted(&crate::signal::RootState::Unpinned))
-    };
-    let call = SkipCall {
-        op: "skip_untrusted_probe_c3",
-        pid: PID,
-        signal: Sig::Kill,
-        earlier: None,
     };
     for swept in [false, true] {
         let alone = skipping(untrusted(swept));
@@ -192,7 +183,7 @@ fn a_tree_call_that_skipped_an_untrusted_root_leaves_the_drop_what_a_drop_alone_
         );
 
         let called = skipping(untrusted(swept));
-        call.answer(&called, untrusted(swept), None)
+        skipped_kill("skip_untrusted_probe_c3", &called, untrusted(swept), None)
             .answer
             .expect_err("a skipped kill is no success");
         assert!(!called.is_killed(), "swept {swept}: a skip kills nothing");
@@ -218,12 +209,23 @@ fn kinds() -> [Kind; 2] {
     ]
 }
 
-fn kill_call(op: &'static str) -> super::SkipCall<'static> {
-    super::SkipCall {
+/// What the tree call `op`, a kill, answers to `skip`: settled as [`Tree::kill`] settles it, and worded by the call.
+fn skipped_kill(
+    op: &'static str,
+    tree: &Tree,
+    skip: Skip,
+    root: Option<Result<crate::signal::Sent, crate::error::Error>>,
+) -> Settled<Result<(), crate::error::Error>> {
+    let call = super::SkipCall {
         op,
         pid: PID,
         signal: crate::signal::Sig::Kill,
         earlier: None,
+    };
+    let (settled, skipped) = super::SkippedKill::settle(tree, call.signal, skip, root, None);
+    Settled {
+        answer: call.word(settled.answer, skipped),
+        killed_again: settled.killed_again,
     }
 }
 
@@ -293,8 +295,7 @@ fn a_skipped_kill_that_swept_the_holders_and_signalled_the_root_says_both() {
         };
         let mark = crate::log_capture::mark();
 
-        let answer = kill_call("skip_both_probe_r9")
-            .answer(&killed(false), skip, Some(sent))
+        let answer = skipped_kill("skip_both_probe_r9", &killed(false), skip, Some(sent))
             .answer
             .expect_err("a skipped kill is no success");
 
@@ -328,19 +329,22 @@ fn walking_tree_and_unreachable_member() -> (Tree, crate::identity::ProcessId) {
 /// Members an earlier kill refused, as a settlement holds them.
 fn refused(tree: &Tree, members: &[crate::identity::ProcessId]) {
     use crate::containment::dispatch::{MemberLeft, Unkilled};
-    tree.settle(TreeKillOutcome::Ran(Err(Unkilled {
-        members: members
-            .iter()
-            .map(|&id| MemberLeft::Refused {
-                id,
-                why: std::sync::Arc::new(crate::error::Error::Containment {
-                    detail: "the kill was refused".into(),
-                    source: None,
-                }),
-            })
-            .collect(),
-        root: None,
-    })))
+    tree.settle(
+        TreeKillOutcome::Ran(Err(Unkilled {
+            members: members
+                .iter()
+                .map(|&id| MemberLeft::Refused {
+                    id,
+                    why: std::sync::Arc::new(crate::error::Error::Containment {
+                        detail: "the kill was refused".into(),
+                        source: None,
+                    }),
+                })
+                .collect(),
+            root: None,
+        })),
+        None,
+    )
     .answer
     .expect_err("the members were left");
 }
@@ -358,8 +362,7 @@ fn a_skipped_kill_answers_a_member_the_tree_holds_for_either_kind() {
         let (tree, left) = walking_tree_and_unreachable_member();
         refused(&tree, &[left]);
 
-        let answer = kill_call("skip_held_probe_e1")
-            .answer(&tree, skip(why()), None)
+        let answer = skipped_kill("skip_held_probe_e1", &tree, skip(why()), None)
             .answer
             .expect_err("a skipped kill is no success");
 
@@ -391,7 +394,7 @@ fn a_skipped_kill_that_left_a_member_says_what_it_skipped_and_killed() {
         let (tree, left) = walking_tree_and_unreachable_member();
         refused(&tree, &[left, id]);
 
-        let settled = kill_call("skip_left_probe_h1").answer(&tree, skip(why()), None);
+        let settled = skipped_kill("skip_left_probe_h1", &tree, skip(why()), None);
 
         drop(stdin);
         crate::test_child::assert_killed("the held member", blocker.wait().expect("reap the member"));
@@ -426,7 +429,7 @@ fn a_skipped_kill_that_killed_a_held_member_says_so_for_either_kind() {
         let tree = walking_tree();
         refused(&tree, &[id]);
 
-        let settled = kill_call("skip_held_probe_e2").answer(&tree, skip(why()), None);
+        let settled = skipped_kill("skip_held_probe_e2", &tree, skip(why()), None);
 
         // Released after the kill: a settlement that sent nothing lets the member exit on EOF, which
         // fails the assertion instead of leaving a wait unbounded.
@@ -471,7 +474,7 @@ fn a_skipped_kill_that_signalled_the_root_and_killed_a_held_member_says_both() {
             refused(&tree, &[id]);
             let mark = crate::log_capture::mark();
 
-            let settled = kill_call("skip_held_probe_e3").answer(&tree, skip(why()), Some(Ok(sent)));
+            let settled = skipped_kill("skip_held_probe_e3", &tree, skip(why()), Some(Ok(sent)));
 
             drop(stdin);
             crate::test_child::assert_killed("the held member", blocker.wait().expect("reap the member"));
@@ -507,7 +510,6 @@ fn a_skipped_kill_whose_holders_failed_leaves_the_drop_a_warn_in_either_order() 
             })),
             ..skip(why())
         };
-        let call = kill_call("skip_failed_probe_f1");
         let says = |answer: Error| {
             assert!(
                 matches!(&answer, Error::Containment { detail, .. } if detail == "the holders' sweep failed"),
@@ -517,7 +519,7 @@ fn a_skipped_kill_whose_holders_failed_leaves_the_drop_a_warn_in_either_order() 
 
         let called_first = skipping(failing());
         says(
-            call.answer(&called_first, failing(), None)
+            skipped_kill("skip_failed_probe_f1", &called_first, failing(), None)
                 .answer
                 .expect_err("a failed sweep is no success"),
         );
@@ -526,7 +528,7 @@ fn a_skipped_kill_whose_holders_failed_leaves_the_drop_a_warn_in_either_order() 
         let dropped_first = skipping(failing());
         let before = left_by_a_drop(&dropped_first).unwrap_or_else(|| panic!("{kind}: the drop alone warns"));
         says(
-            call.answer(&dropped_first, failing(), None)
+            skipped_kill("skip_failed_probe_f1", &dropped_first, failing(), None)
                 .answer
                 .expect_err("a failed sweep is no success"),
         );
@@ -564,13 +566,11 @@ fn a_skipped_call_over_a_killed_tree_is_moot_when_a_kill_does_not_outlive_its_re
     for (name, why, moot) in cases {
         for signal in crate::test_support::kill_and_two_graceful_signals() {
             let mark = crate::log_capture::mark();
-            let answer = super::SkipCall {
-                op: "skip_moot_probe_g1",
-                pid: PID,
-                signal,
-                earlier: None,
+            let (op, tree) = ("skip_moot_probe_g1", killed(true));
+            let answer = match signal {
+                crate::signal::Sig::Kill => skipped_kill(op, &tree, skip(why()), None),
+                crate::signal::Sig::Graceful(signal) => graceful_call(op, signal).answer(&tree, skip(why()), None),
             }
-            .answer(&killed(true), skip(why()), None)
             .answer;
             let warns = crate::log_capture::warns_since(mark, "skip_moot_probe_g1");
             if moot {
@@ -603,10 +603,14 @@ fn a_skipped_kill_over_a_killed_tree_keeps_the_roots_failure_and_the_reason() {
     let delivered = format!("killed the root through its {ROOT_HANDLE}, which names it exactly");
     let failed = format!("sent nothing to the root: the kill of the root through its {ROOT_HANDLE} failed");
     let answer = |sent, said: &str| {
-        let answer = kill_call("skip_killed_probe_h1")
-            .answer(&killed(true), skip(unsure(libc::EACCES)), Some(sent))
-            .answer
-            .expect_err("the member's exit was not seen");
+        let answer = skipped_kill(
+            "skip_killed_probe_h1",
+            &killed(true),
+            skip(unsure(libc::EACCES)),
+            Some(sent),
+        )
+        .answer
+        .expect_err("the member's exit was not seen");
         let Error::Unassessable { detail, .. } = &answer else {
             panic!("{said}: {answer:?}");
         };
@@ -650,8 +654,7 @@ fn a_skipped_kill_over_a_killed_tree_says_whether_a_later_call_can_look_for_the_
     for (why, said) in cases {
         let name = format!("{why:?}");
 
-        let answer = kill_call("skip_killed_probe_h2")
-            .answer(&killed(true), skip(why), None)
+        let answer = skipped_kill("skip_killed_probe_h2", &killed(true), skip(why), None)
             .answer
             .expect_err("the member's exit was not seen");
 
@@ -671,15 +674,14 @@ fn a_skip_is_not_moot_over_a_tree_moved_off_killed() {
     let whys: [fn() -> Why; 1] = [|| Why::untrusted(&crate::signal::RootState::Unpinned)];
     for why in whys {
         let (tree, left) = walking_tree_and_unreachable_member();
-        tree.settle(TreeKillOutcome::Ran(Ok(())))
+        tree.settle(TreeKillOutcome::Ran(Ok(())), None)
             .answer
             .expect("a kill that left nothing");
         assert!(tree.is_killed());
         refused(&tree, &[left]);
         assert!(!tree.is_killed(), "a member left moves the tree off killed");
 
-        kill_call("skip_moot_probe_g2")
-            .answer(&tree, skip(why()), None)
+        skipped_kill("skip_moot_probe_g2", &tree, skip(why()), None)
             .answer
             .expect_err("a skip over a tree that is not killed is not moot");
     }
@@ -698,14 +700,14 @@ fn a_moot_skips_root_failure_is_logged_at_debug() {
         source: None,
     };
 
-    kill_call("skip_moot_probe_g3")
-        .answer(
-            &killed(true),
-            skip(Why::untrusted(&crate::signal::RootState::Unpinned)),
-            Some(Err(root)),
-        )
-        .answer
-        .expect("a moot skip answers Ok");
+    skipped_kill(
+        "skip_moot_probe_g3",
+        &killed(true),
+        skip(Why::untrusted(&crate::signal::RootState::Unpinned)),
+        Some(Err(root)),
+    )
+    .answer
+    .expect("a moot skip answers Ok");
 
     let records = crate::log_capture::records_since(mark, "skip_moot_probe_g3");
     assert!(
