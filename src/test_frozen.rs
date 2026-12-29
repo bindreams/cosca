@@ -4,7 +4,7 @@
 //! The suspend count is a kernel fact, so "this child ran nothing yet" is asserted from it and never
 //! from the absence of an event.
 
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
@@ -20,7 +20,8 @@ use windows::Win32::System::Threading::{
 use crate::test_child::{blocker_with_flags, StdChild, StdTree};
 use crate::test_spawn::console_flags::Console;
 
-use crate::containment::windows::JobHandle;
+use crate::containment::windows::windows_tests::open_initial_thread;
+use crate::containment::windows::{JobHandle, ThreadHandle};
 
 /// A blocker child created `CREATE_SUSPENDED` through std, with piped stdin; closing it lets the
 /// child exit once it runs.
@@ -67,22 +68,23 @@ pub(crate) fn assert_not_released(who: &str, status: std::process::ExitStatus) {
     );
 }
 
-/// The initial thread of a process that is still alive, held by handle: the thread the product's
-/// `initial_thread_among` picks (via `windows_tests::initial_thread_id_of`). Opened while the
-/// caller's own handle on the process pins the pid, and checked through the held handle to belong
-/// to it. The handle is live, owned and closed once, with suspend rights, for as long as the value
-/// exists.
-pub(crate) struct InitialThread(HANDLE);
+/// The initial thread of a process that is still alive, by a handle of the test's own with suspend rights
+/// ([`open_initial_thread`]). Opened while the caller's own handle on the process pins the pid.
+pub(crate) struct InitialThread(OwnedHandle);
 
 impl InitialThread {
     pub(crate) fn of(pid: u32) -> InitialThread {
-        InitialThread(crate::containment::windows::windows_tests::open_initial_thread(pid))
+        InitialThread(open_initial_thread(pid))
+    }
+
+    fn raw(&self) -> HANDLE {
+        HANDLE(self.0.as_raw_handle())
     }
 
     /// The thread id.
     pub(crate) fn tid(&self) -> u32 {
-        // SAFETY: `self.0` is a live thread handle.
-        unsafe { GetThreadId(self.0) }
+        // SAFETY: the handle is live.
+        unsafe { GetThreadId(self.raw()) }
     }
 
     /// The suspend count, read by suspending and resuming once. Only meaningful while the thread
@@ -95,7 +97,7 @@ impl InitialThread {
 
     /// `SuspendThread`: returns the previous count.
     pub(crate) fn suspend_once(&self) -> u32 {
-        let previous = unsafe { SuspendThread(self.0) };
+        let previous = unsafe { SuspendThread(self.raw()) };
         assert_ne!(
             previous,
             u32::MAX,
@@ -107,7 +109,7 @@ impl InitialThread {
 
     /// `ResumeThread`: returns the previous count.
     pub(crate) fn release_one(&self) -> u32 {
-        let previous = unsafe { ResumeThread(self.0) };
+        let previous = unsafe { ResumeThread(self.raw()) };
         assert_ne!(
             previous,
             u32::MAX,
@@ -118,21 +120,14 @@ impl InitialThread {
     }
 }
 
-impl Drop for InitialThread {
-    fn drop(&mut self) {
-        unsafe { _ = CloseHandle(self.0) };
-    }
-}
-
 impl InitialThread {
     /// `ResumeThread` with its outcome ignored. A frozen child's drop releases the child's holders
     /// with this, so a drop whose kill sent nothing lets the child run to its natural exit (code 0)
     /// and fail the test's exit-code assertion rather than hang on a child that never runs. After a
     /// kill the thread is gone and the call fails, which is the expected case.
     pub(crate) fn resume_whatever_the_outcome(&self) {
-        // SAFETY: `self.0` is a live thread handle with resume rights; a terminated thread only
-        // makes the call fail.
-        unsafe { _ = ResumeThread(self.0) };
+        // SAFETY: the handle is live, with resume rights; a terminated thread only makes the call fail.
+        unsafe { _ = ResumeThread(self.raw()) };
     }
 }
 
@@ -151,12 +146,6 @@ impl Drop for ResumeOnDrop {
 pub(crate) struct InjectedThread(HANDLE);
 
 impl InjectedThread {
-    /// The thread id.
-    pub(crate) fn tid(&self) -> u32 {
-        // SAFETY: `self.0` is a live thread handle.
-        unsafe { GetThreadId(self.0) }
-    }
-
     /// The suspend count, read by suspending and resuming once; meaningful because the thread is
     /// blocked for good (see [`inject_running_thread`]) and so never changes the count itself.
     pub(crate) fn suspend_count(&self) -> u32 {
@@ -241,13 +230,17 @@ pub(crate) fn inject_suspended_thread_into_std_child(child: &std::process::Child
     inject_suspended_thread(HANDLE(raw(child)))
 }
 
-/// [`inject_running_thread`] into a std child, whose handle has full access.
-pub(crate) fn inject_running_thread_into_std_child(child: &std::process::Child) -> InjectedThread {
-    inject_running_thread(HANDLE(raw(child)))
-}
-
 /// [`inject_running_thread`] into the live process `pid`, which the caller keeps from being reaped.
 pub(crate) fn inject_running_thread_into_pid(pid: u32) -> InjectedThread {
+    inject_into_pid(pid, inject_running_thread)
+}
+
+/// [`inject_suspended_thread`] into the live process `pid`, which the caller keeps from being reaped.
+pub(crate) fn inject_suspended_thread_into_pid(pid: u32) -> InjectedThread {
+    inject_into_pid(pid, inject_suspended_thread)
+}
+
+fn inject_into_pid(pid: u32, inject: fn(HANDLE) -> InjectedThread) -> InjectedThread {
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
         PROCESS_VM_WRITE,
@@ -265,10 +258,17 @@ pub(crate) fn inject_running_thread_into_pid(pid: u32) -> InjectedThread {
         )
     }
     .expect("open the frozen process");
-    let thread = inject_running_thread(process);
+    let thread = inject(process);
     // SAFETY: owned and closed once; the thread does not depend on this handle.
     unsafe { _ = CloseHandle(process) };
     thread
+}
+
+/// The initial thread of the std child `child`, as a spawn of cosca's keeps it.
+pub(crate) fn kept_thread(child: &std::process::Child) -> ThreadHandle {
+    let thread = InitialThread::of(child.id());
+    let tid = thread.tid();
+    ThreadHandle::new(thread.0, tid, child.id())
 }
 
 /// The limit flags `job` holds now.

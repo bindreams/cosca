@@ -5,7 +5,9 @@ use windows::Win32::Foundation::HANDLE;
 use super::{loader_started, prove_not_started, unproved, NotProved, Reason};
 use crate::containment::windows::fault::{force_next, Step};
 use crate::error::{first_os_code, said, Error};
-use crate::test_frozen::{inject_suspended_thread_into_std_child, raw, spawn_suspended_blocker, InitialThread};
+use crate::test_frozen::{
+    inject_suspended_thread_into_std_child, kept_thread, raw, spawn_suspended_blocker, InitialThread,
+};
 
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
@@ -22,7 +24,7 @@ fn an_untouched_suspended_root_is_proved_not_started_and_stays_suspended() {
     let child = spawn_suspended_blocker();
     let thread = InitialThread::of(child.id());
 
-    let proven = prove_not_started(raw(&child)).expect("an untouched suspended root is proved");
+    let proven = prove_not_started(raw(&child), kept_thread(&child)).expect("an untouched suspended root is proved");
 
     assert_eq!(thread.suspend_count(), 2, "the proof holds its own suspend");
     drop(proven);
@@ -40,7 +42,7 @@ fn a_root_whose_initial_thread_was_resumed_is_not_proved_and_is_left_as_found() 
     let thread = InitialThread::of(child.id());
     assert_eq!(thread.release_one(), 1, "the root was created suspended");
 
-    prove_not_started(raw(&child)).expect_err("a running root is not proved");
+    prove_not_started(raw(&child), kept_thread(&child)).expect_err("a running root is not proved");
 
     assert_eq!(thread.suspend_count(), 0, "the read's suspend was undone");
 }
@@ -55,7 +57,8 @@ fn a_root_with_a_second_thread_is_not_proved() {
     let thread = InitialThread::of(child.id());
     let _injected = inject_suspended_thread_into_std_child(&child);
 
-    let not_proved = prove_not_started(raw(&child)).expect_err("a root with two threads is not proved");
+    let not_proved =
+        prove_not_started(raw(&child), kept_thread(&child)).expect_err("a root with two threads is not proved");
 
     let Reason::Observed(saw) = &not_proved.reason else {
         panic!("a thread count is an observation: {not_proved:?}");
@@ -117,9 +120,8 @@ fn a_root_is_proved_only_while_its_thread_is_suspended_and_its_loader_has_not_ru
     );
 }
 
-/// A read the proof needs that fails proves nothing, and the read's suspend is undone: the thread's
-/// open for the loader's state, the loader's state. The reason names the call and holds the read's OS
-/// error as its source, not only in its words.
+/// A read the proof needs that fails proves nothing, and the read's suspend is undone. The reason names
+/// the call and holds the read's OS error as its source, not only in its words.
 ///
 /// Mutants: a failed read is taken as "not started"; the suspend taken before the failure is kept;
 /// the read's OS error is folded into the reason's text.
@@ -128,21 +130,14 @@ fn a_root_whose_state_cannot_be_read_is_not_proved() {
     let child = spawn_suspended_blocker();
     let thread = InitialThread::of(child.id());
 
-    let forced = force_next(Step::LoaderRead, ERROR_ACCESS_DENIED);
-    let not_proved = prove_not_started(raw(&child)).expect_err("an unreadable loader state proves nothing");
-    drop(forced);
+    let _forced = force_next(Step::LoaderRead, ERROR_ACCESS_DENIED);
+    let not_proved =
+        prove_not_started(raw(&child), kept_thread(&child)).expect_err("an unreadable loader state proves nothing");
     let why = unread(&not_proved);
     assert!(said(why).contains("the loader's state"), "{why:?}");
     assert_eq!(first_os_code(why), Some(ERROR_ACCESS_DENIED as i32), "{why:?}");
     assert!(not_proved.undo.is_none(), "the undo worked");
     assert_eq!(thread.suspend_count(), 1, "the read's suspend was undone");
-
-    let _forced = force_next(Step::ResumeOpen, ERROR_ACCESS_DENIED);
-    let not_proved = prove_not_started(raw(&child)).expect_err("an unopenable thread proves nothing");
-    let why = unread(&not_proved);
-    assert!(said(why).contains("OpenThread"), "{why:?}");
-    assert_eq!(first_os_code(why), Some(ERROR_ACCESS_DENIED as i32), "{why:?}");
-    assert_eq!(thread.suspend_count(), 1, "nothing was suspended");
 }
 
 /// The failed read of the state the proof needs, from a `NotProved`; panics when it is an observation.
@@ -165,7 +160,8 @@ fn a_failed_undo_of_the_reads_suspend_is_another_failure_beside_the_read_and_the
 
     let _read = force_next(Step::LoaderRead, ERROR_READ_FAULT);
     let _undo = force_next(Step::Resume, ERROR_INVALID_HANDLE);
-    let not_proved = prove_not_started(raw(&child)).expect_err("an unreadable loader state proves nothing");
+    let not_proved =
+        prove_not_started(raw(&child), kept_thread(&child)).expect_err("an unreadable loader state proves nothing");
 
     assert_eq!(
         first_os_code(unread(&not_proved)),

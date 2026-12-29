@@ -4,10 +4,10 @@ use std::os::windows::io::{AsHandle, BorrowedHandle};
 
 use super::{ResumeFailure, SuspendMode, Suspension};
 use crate::child::spawn::policy::SpawnPolicy;
-use crate::child::spawn::{spawn_uncommitted, SpawnFailure};
+use crate::child::spawn::SpawnFailure;
 use crate::child::{Child, SuspendedChild};
 use crate::command::Command;
-use crate::containment::windows::{resume_initial_threads, SuspendCount};
+use crate::containment::windows::ThreadHandle;
 use crate::error::Error;
 
 /// The frozen child's process handle, as its [`Child`] lends it, and the same one after
@@ -68,7 +68,11 @@ pub(crate) fn resolve(cmd: &Command, mode: SuspendMode) -> Result<Suspension, Er
     Ok(suspension)
 }
 
-pub(crate) use super::loaded::{ExecWait, Hold};
+pub(crate) use super::loaded::ExecWait;
+
+/// The child's initial thread, as the start returned it, closed once `release` has resumed it.
+#[derive(Debug)]
+pub(crate) struct Hold(Option<ThreadHandle>);
 
 /// The uncommitted spawn of `cmd`, whose suspended request creates the child suspended.
 pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
@@ -76,11 +80,13 @@ pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
     policy: SpawnPolicy,
     kernel: K,
 ) -> Result<(Child, Hold), SpawnFailure> {
-    Ok((spawn_uncommitted(cmd, policy, kernel)?, Hold))
+    crate::child::spawn::windows::spawn_held(cmd, policy, kernel).map(|(child, thread)| (child, Hold(thread)))
 }
 
 /// Resume the child's initial thread, which must have been suspended exactly once.
-pub(crate) fn release(child: &Child, _hold: Hold) -> Result<ExecWait, ResumeFailure> {
-    resume_initial_threads(child.process_handle(), SuspendCount::ExactlyOne).map_err(ResumeFailure::Release)?;
+pub(crate) fn release(_child: &Child, Hold(thread): Hold) -> Result<ExecWait, ResumeFailure> {
+    ThreadHandle::kept(thread)
+        .and_then(|thread| thread.release())
+        .map_err(ResumeFailure::Release)?;
     Ok(ExecWait)
 }

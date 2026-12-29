@@ -672,6 +672,66 @@ mod on_windows {
         }
     }
 
+    /// A thread another party holds suspended in the frozen child is theirs: `resume` runs the initial
+    /// thread and leaves the other at its count, contained or not.
+    ///
+    /// Mutant: `resume` resumes every thread of the child.
+    #[skuld::test]
+    fn resume_leaves_a_thread_another_party_holds_suspended() {
+        for contain in [false, true] {
+            let mut cmd = blocker();
+            if contain {
+                cmd.contain();
+            }
+            let frozen = cmd.spawn_suspended().expect("spawn suspended");
+            let initial = InitialThread::of(frozen.pid());
+            let held = crate::test_frozen::inject_suspended_thread_into_pid(frozen.pid());
+
+            let child = frozen.resume().expect("the initial thread was suspended once");
+
+            assert_eq!(
+                initial.suspend_count(),
+                0,
+                "contain={contain}: the initial thread must run"
+            );
+            assert_eq!(
+                held.suspend_count(),
+                1,
+                "contain={contain}: the other party's suspension"
+            );
+            end(child);
+        }
+    }
+
+    /// `resume` needs no open of the child's thread by its id, which this process may be refused: it goes
+    /// through the handle the start returned.
+    ///
+    /// Mutant: `resume` finds the thread by its id.
+    #[skuld::test]
+    fn resume_runs_a_child_whose_thread_refuses_every_open_by_id() {
+        use crate::identity::windows_fixture::{deny_every_open_by_tid, drop_se_debug_privilege};
+        use windows::Win32::System::Threading::{OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+
+        let Some(done) = crate::test_own_process::own_process(
+            crate::test_own_process::test_path!(resume_runs_a_child_whose_thread_refuses_every_open_by_id),
+            crate::test_spawn::spawn,
+        ) else {
+            return;
+        };
+        drop_se_debug_privilege(&done);
+        let frozen = blocker().spawn_suspended().expect("spawn suspended");
+        let thread = InitialThread::of(frozen.pid());
+        deny_every_open_by_tid(thread.tid());
+        // SAFETY: a plain open, which is refused.
+        unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, thread.tid()) }
+            .expect_err("precondition: no open of the thread by its id is granted");
+
+        let child = frozen.resume().expect("resume");
+
+        assert_eq!(thread.suspend_count(), 0, "running after resume");
+        end(child);
+    }
+
     #[skuld::test]
     fn id_recorded_while_frozen_equals_the_resumed_childs_id() {
         let frozen = blocker().spawn_suspended().expect("spawn suspended");
@@ -1095,6 +1155,25 @@ mod on_windows {
         InitialThread::of(id.pid()).suspend_once();
 
         let err = frozen.resume().expect_err("the child is still frozen after one resume");
+
+        assert!(err.fate().is_some(), "got {err:?}");
+        assert_eq!(id.is_alive(), crate::identity::Liveness::Dead);
+        teardown.assert_killed();
+    }
+
+    /// Something resumed the initial thread during the window, so the child ran before `resume`, which must not
+    /// return `Ok`.
+    ///
+    /// Mutant: the count is not checked.
+    #[skuld::test]
+    fn resume_when_the_initial_thread_was_already_resumed_kills_the_child_instead_of_returning_ok() {
+        let (mut cmd, writer) = held_blocker();
+        let frozen = cmd.spawn_suspended().expect("spawn suspended");
+        let id = frozen.id().expect(crate::test_child::IDENTITY_READ);
+        let teardown = release_at_teardown_kill(&frozen, writer);
+        assert_eq!(InitialThread::of(id.pid()).release_one(), 1, "frozen until now");
+
+        let err = frozen.resume().expect_err("the child ran before the resume");
 
         assert!(err.fate().is_some(), "got {err:?}");
         assert_eq!(id.is_alive(), crate::identity::Liveness::Dead);

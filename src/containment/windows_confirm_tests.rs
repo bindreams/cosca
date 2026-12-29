@@ -270,7 +270,7 @@ fn drain_over(
         .expect("assign the running member to the job");
     let _failed = match kind {
         Unobservable::Refused => None,
-        Unobservable::Unreadable => Some(super::fault::force_next_for_thread(
+        Unobservable::Unreadable => Some(super::fault::force_next_for_pid(
             super::fault::Step::Identity,
             ERROR_ACCESS_DENIED.0,
             pid,

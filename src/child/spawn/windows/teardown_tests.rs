@@ -27,6 +27,7 @@ use crate::child::spawn::failure::SpawnFailure;
 use crate::child::spawn::held_teardown::{tear_down_after_failed_windows_attach, tear_down_failed_spawn};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::Diagnosis;
+use crate::containment::windows::ThreadHandle;
 use crate::elevation::elevation_tests::report;
 use crate::elevation::ElevatedVia;
 use crate::error::ChildFate;
@@ -43,13 +44,15 @@ const KIND: std::io::ErrorKind = std::io::ErrorKind::Other;
 struct Suspended {
     owned: OwnedChild,
     pid: u32,
+    /// Taken by a test that resumes the child.
+    thread: Option<ThreadHandle>,
 }
 
 impl Suspended {
     fn spawn() -> Suspended {
         let mut cmdline: Vec<u16> = "cmd /C exit 0\0".encode_utf16().collect();
         let mut si = STARTUPINFOEXW::default();
-        let (proc, pid) = without_error_box(|off| {
+        let (proc, pid, thread) = without_error_box(|off| {
             create_process(
                 off,
                 None,
@@ -64,6 +67,7 @@ impl Suspended {
         Suspended {
             owned: OwnedChild::new(Box::new(WindowsProcess::for_child(HostKernel, proc, pid)), None),
             pid,
+            thread: Some(thread),
         }
     }
 
@@ -776,7 +780,7 @@ fn a_failed_spawn_teardown_with_a_failed_wait_reports_the_wait_as_its_cleanup() 
 fn a_failed_resume_whose_job_kill_landed_and_whose_wait_fails_hands_the_child_back() {
     use crate::containment::windows::fault::{force_next, Step};
 
-    let owner = Suspended::spawn();
+    let mut owner = Suspended::spawn();
     let (child, fake) = owned(
         real(owner.duplicate(), owner.pid)
             .reaps([ReapAnswer::Running, ReapAnswer::Err(KIND)])
@@ -785,9 +789,13 @@ fn a_failed_resume_whose_job_kill_landed_and_whose_wait_fails_hands_the_child_ba
     crate::log_capture::install();
     let mark = crate::log_capture::mark();
     let _resume = force_next(Step::Resume, ERROR_ACCESS_DENIED.0);
-    let failure =
-        crate::containment::windows::attach_job(owner.handle().0, true, crate::identity::spawn_kernel(HostKernel))
-            .expect_err("the resume failed");
+    let failure = crate::containment::windows::attach_job(
+        owner.handle().0,
+        owner.thread.take(),
+        true,
+        crate::identity::spawn_kernel(HostKernel),
+    )
+    .expect_err("the resume failed");
 
     let failed = tear_down_after_failed_windows_attach(
         child,

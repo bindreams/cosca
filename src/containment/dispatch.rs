@@ -47,6 +47,9 @@ pub(crate) struct Prepared {
     /// [`Command::spawn_suspended`](crate::Command::spawn_suspended)).
     #[cfg(windows)]
     pub frozen: bool,
+    /// The child's initial thread, which the attach resumes it through. `None` for a child cosca did not create.
+    #[cfg(windows)]
+    pub initial_thread: Option<crate::containment::windows::ThreadHandle>,
     /// The kernel the spawn started with: the single source for whatever consumes a `Prepared`.
     pub kernel: crate::identity::SpawnKernel,
 }
@@ -345,6 +348,10 @@ pub(crate) struct Attachment {
     pub tree: Tree,
     #[cfg(windows)]
     pub console: crate::containment::windows::ConsoleFacts,
+    /// The initial thread of a child the attach left suspended ([`Prepared::frozen`]), for its resume. The
+    /// spawn takes it out before the [`Child`](crate::Child) is built.
+    #[cfg(windows)]
+    pub initial_thread: Option<crate::containment::windows::ThreadHandle>,
 }
 
 #[cfg(windows)]
@@ -360,6 +367,7 @@ impl Attachment {
         Attachment {
             tree: Tree::none(),
             console: crate::containment::windows::ConsoleFacts::uac_elevated(),
+            initial_thread: None,
         }
     }
 }
@@ -2270,7 +2278,11 @@ pub(crate) fn attach(
     prepared: Prepared,
 ) -> Result<Attachment, AttachFailure> {
     #[cfg(windows)]
+    let mut prepared = prepared;
+    #[cfg(windows)]
     let console = prepared.console;
+    #[cfg(windows)]
+    let initial_thread = prepared.initial_thread.take_if(|_| prepared.frozen);
     let tree = attach_tree(
         #[cfg(unix)]
         pid,
@@ -2285,6 +2297,8 @@ pub(crate) fn attach(
         tree,
         #[cfg(windows)]
         console,
+        #[cfg(windows)]
+        initial_thread,
     })
 }
 
@@ -2470,8 +2484,12 @@ fn attach_tree(
                 };
             }
             let strict = prepared.mode.is_some_and(ContainMode::is_strict);
-            match crate::containment::windows::attach_job(proc_handle, strict, std::sync::Arc::clone(&prepared.kernel))
-            {
+            match crate::containment::windows::attach_job(
+                proc_handle,
+                prepared.initial_thread,
+                strict,
+                std::sync::Arc::clone(&prepared.kernel),
+            ) {
                 Ok(Some(job)) => return Ok(Tree::contained(Mechanism::Job(job))),
                 Ok(None) => {
                     // Fall back to the universal TreeWalk mechanism rather than silently yielding no

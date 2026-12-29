@@ -1,10 +1,11 @@
-//! The hold of a child whose program is loaded and stopped before its first instruction, on Windows
-//! and macOS.
+//! What a child whose program is loaded and stopped before its first instruction has on both Windows and
+//! macOS, and the macOS hold.
 
 use crate::error::Error;
 use crate::os_process::drive::{Step, Waitable};
 
-/// A frozen child carries nothing beyond its handle, which the platform's `release` acts through.
+/// A frozen macOS child carries nothing beyond its handle, which `release` acts through.
+#[cfg(target_os = "macos")]
 #[derive(Debug)]
 pub(crate) struct Hold;
 

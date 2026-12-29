@@ -117,8 +117,8 @@ frees nothing the OS can still reach. A dropped wait unregisters, blocking until
 running has returned.
 
 [`SuspendedChild::resume`](../src/tokio/child/suspended.rs) is an `async fn` on the same terms. On
-the calling thread it does bounded work that waits for no process exit: on Windows it walks one
-snapshot of the system's threads to resume the child's initial thread, and asks the job to disarm
+the calling thread it does bounded work that waits for no process exit: on Windows it resumes the
+child's initial thread through the handle the start returned, and asks the job to disarm
 for `kill_on_drop` the same way; on macOS it sends one `SIGCONT`. On Linux it sends the release and
 then waits for the child's `execve`, which the child's progress bounds as it bounds the spawn's wait:
 inside a runtime through the reactor, without blocking a runtime thread, and outside one on the

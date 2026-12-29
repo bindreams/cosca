@@ -13,7 +13,7 @@
 use std::io;
 use std::mem::size_of;
 use std::ops::ControlFlow;
-use std::os::windows::io::{AsRawHandle as _, BorrowedHandle};
+use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, OwnedHandle};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -24,9 +24,8 @@ use windows::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows::Win32::System::Threading::{
-    GetProcessId, GetProcessIdOfThread, OpenProcess, OpenThread, ResumeThread, WaitForMultipleObjects,
-    CREATE_NEW_PROCESS_GROUP, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, THREAD_QUERY_LIMITED_INFORMATION,
-    THREAD_SUSPEND_RESUME,
+    GetProcessId, OpenProcess, ResumeThread, SuspendThread, WaitForMultipleObjects, CREATE_NEW_PROCESS_GROUP,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 
 use crate::containment::mechanism::Members;
@@ -905,15 +904,11 @@ pub(crate) mod fault {
         FORCE_CONSOLE_PROBE_ERROR.with(|f| f.get())
     }
 
-    /// The Win32 call `resume_if_owned` makes at each step, for [`force_next`].
+    /// A Win32 call, for [`force_next`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Step {
-        QueryOpen,
-        Owner,
-        ResumeOpen,
+        /// The resume of a child's initial thread.
         Resume,
-        /// The read of a thread's creation time, in the search for a frozen child's initial thread.
-        CreationTime,
         /// The assignment of a Strongest root's job.
         Assign,
         /// The read of a root's loader state, in the proof that it never ran.
@@ -997,91 +992,35 @@ pub(crate) mod fault {
     }
 
     thread_local! {
-        static INJECTED: Cell<Option<(u32, Option<u32>)>> = const { Cell::new(None) };
-        static INJECTED_VISIT: Cell<Option<Option<super::Visit>>> = const { Cell::new(None) };
         static FORCED: RefCell<Vec<(Step, u32, Option<u32>)>> = const { RefCell::new(Vec::new()) };
-        static EQUAL_CREATION_TIMES: Cell<bool> = const { Cell::new(false) };
-    }
-    /// Make `resume_initial_threads` on THIS thread walk one extra snapshot entry for thread
-    /// `tid`, owned by `owner` (`None`: the CHILD's pid, which is what a stale id looks like).
-    /// Reset on drop, which also clears the recorded visit and any forced failure.
-    pub(crate) fn inject_snapshot_tid(tid: u32, owner: Option<u32>) -> Injected {
-        INJECTED.with(|f| {
-            debug_assert!(f.get().is_none(), "a snapshot tid is already injected");
-            f.set(Some((tid, owner)));
-        });
-        INJECTED_VISIT.with(|f| f.set(None));
-        Injected(())
-    }
-    /// The injected entry's `(tid, owner)`.
-    pub(crate) fn injected_entry() -> Option<(u32, Option<u32>)> {
-        INJECTED.with(|f| f.get())
-    }
-    /// Record what the walk did with the injected entry (`None`: the owner filter dropped it).
-    pub(crate) fn record_injected_visit(visit: Option<super::Visit>) {
-        INJECTED_VISIT.with(|f| f.set(Some(visit)));
-    }
-    /// What the walk did with the injected entry. The outer `None` means it was never walked.
-    pub(crate) fn take_injected_visit() -> Option<Option<super::Visit>> {
-        INJECTED_VISIT.with(|f| f.take())
     }
     /// Make the NEXT `step` call on THIS thread fail with Win32 error `code`. Different steps can
-    /// be forced at once. Reset on drop of the guard. Neither an owner of 0 nor a failed
-    /// `ResumeThread` can be produced on a live system.
+    /// be forced at once. Reset on drop of the guard.
     pub(crate) fn force_next(step: Step, code: u32) -> Forced {
         arm(step, code, None)
     }
-    /// [`force_next`], but only for the call that handles thread `tid`; a call for another thread
-    /// does not consume it.
-    pub(crate) fn force_next_for_thread(step: Step, code: u32, tid: u32) -> Forced {
-        arm(step, code, Some(tid))
+    /// [`force_next`], but only for the call keyed by `pid`; a call for another does not consume it.
+    pub(crate) fn force_next_for_pid(step: Step, code: u32, pid: u32) -> Forced {
+        arm(step, code, Some(pid))
     }
-    fn arm(step: Step, code: u32, tid: Option<u32>) -> Forced {
+    fn arm(step: Step, code: u32, pid: Option<u32>) -> Forced {
         FORCED.with(|f| {
             let mut f = f.borrow_mut();
             debug_assert!(f.iter().all(|(armed, ..)| *armed != step), "{step:?} is already forced");
-            f.push((step, code, tid));
+            f.push((step, code, pid));
         });
         Forced(())
     }
-    /// Whether a forced failure is still armed: the call it was armed for never happened.
-    pub(crate) fn forced_is_armed() -> bool {
-        FORCED.with(|f| !f.borrow().is_empty())
-    }
-    /// Consume a forced failure for `step` (on thread `tid`, where the call has one), if one is
+    /// Consume a forced failure for `step` (keyed by `pid`, where the call has one), if one is
     /// armed for it.
-    pub(crate) fn take_forced(step: Step, tid: Option<u32>) -> Option<u32> {
+    pub(crate) fn take_forced(step: Step, pid: Option<u32>) -> Option<u32> {
         FORCED.with(|f| {
             let mut f = f.borrow_mut();
             let at = f
                 .iter()
-                .position(|&(armed, _, only)| armed == step && (only.is_none() || only == tid))?;
+                .position(|&(armed, _, only)| armed == step && (only.is_none() || only == pid))?;
             Some(f.remove(at).1)
         })
-    }
-    /// Make every creation time read on THIS thread answer the same value, as a coarse clock would,
-    /// until the guard drops. No live system can be made to tie.
-    pub(crate) fn equal_creation_times() -> EqualTimes {
-        EQUAL_CREATION_TIMES.with(|f| f.set(true));
-        EqualTimes(())
-    }
-    pub(crate) fn creation_times_are_equal() -> bool {
-        EQUAL_CREATION_TIMES.with(|f| f.get())
-    }
-    #[must_use = "dropping this immediately restores the real clock"]
-    pub(crate) struct EqualTimes(());
-    impl Drop for EqualTimes {
-        fn drop(&mut self) {
-            EQUAL_CREATION_TIMES.with(|f| f.set(false));
-        }
-    }
-    #[must_use = "dropping this immediately removes the injected entry"]
-    pub(crate) struct Injected(());
-    impl Drop for Injected {
-        fn drop(&mut self) {
-            INJECTED.with(|f| f.set(None));
-            INJECTED_VISIT.with(|f| f.set(None));
-        }
     }
     #[must_use = "dropping this immediately disarms the forced failure"]
     pub(crate) struct Forced(());
@@ -2047,136 +1986,72 @@ fn list_members_or_drained(job: HANDLE) -> io::Result<ControlFlow<(), Vec<u32>>>
     })
 }
 
-/// What `resume_if_owned` did with one thread id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Visit {
-    Resumed,
-    /// The opened thread belongs to `owner`, not to the child: the id was reused.
-    Foreign {
-        owner: u32,
-    },
-    /// No thread has this id any more (`ERROR_INVALID_PARAMETER`).
-    Gone,
-    /// The query-only open was denied. The child's own threads are openable by its creator, so
-    /// the id belongs to someone else.
-    Denied,
-    /// A call failed on a thread that is the child's; recorded in `last_err`.
-    Failed,
-}
-
-/// What a resume asks of the suspend count it answers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum SuspendCount {
-    /// Any count: the ordinary `contain()` spawn resumes whatever the snapshot lists and accepts a
-    /// thread something else already ran.
-    #[default]
-    Any,
-    /// A frozen child's release: resumes the child's INITIAL thread only, and only if its previous
-    /// count was exactly 1. An initial thread that ran, or that something else suspended again,
-    /// means the child is not as its creator left it. Every other thread (one an EDR agent or a
-    /// debugger started) is opened query-only, to read its creation time, and never for
-    /// suspend/resume: the creator suspended only the initial thread, so a resume of any other would
-    /// take away a suspension that is someone else's. Other threads are never resumed and keep
-    /// their count. The initial thread is the one created first, so the release fails, resuming
-    /// nothing, if the creation time of any thread of the child cannot be read or the earliest two
-    /// are equal. A thread that is gone, or that the creator cannot open, is skipped.
-    ExactlyOne,
-}
-
-/// The state of one walk over the snapshot.
-#[derive(Default)]
-struct Walk {
-    expected: SuspendCount,
-    resumed: u32,
-    /// The FIRST failure: it is the root cause, and the walk's error ([`record`](Self::record)).
-    last_err: Option<io::Error>,
-    /// Reason for the latest stale skip, for the none-resumed error.
-    last_skip: Option<String>,
-}
-
-impl Walk {
-    fn skip(&mut self, reason: String) {
-        log::debug!("resume_initial_threads: {reason}; skipped");
-        self.last_skip = Some(reason);
-    }
-
-    /// Keep `err` if it is the walk's first failure, and warn of it if not.
-    fn record(&mut self, err: io::Error) {
-        if self.last_err.is_some() {
-            log::warn!("resume_initial_threads: {report}", report = crate::error::Report(&err));
-        } else {
-            self.last_err = Some(err);
-        }
-    }
-
-    /// Record that the initial thread of `process_pid` cannot be told from the threads `first` and
-    /// `second`.
-    fn fail_unidentified(&mut self, process_pid: u32, first: u32, second: u32) {
-        self.record(io::Error::other(format!(
-            "the initial thread of pid {process_pid} cannot be identified: threads {first} and {second} have the same creation time"
-        )));
-    }
-
-    /// Record a failure that is cosca's own finding about a thread. No OS call failed, so the error
-    /// has no OS code.
-    fn fail(&mut self, call: &str, tid: u32, process_pid: u32, cause: impl std::fmt::Display) -> Visit {
-        self.record(io::Error::other(format!(
-            "{call} failed for thread {tid} of pid {process_pid}: {cause}"
-        )));
-        Visit::Failed
-    }
-
-    /// Record the failure of the Win32 call `call`, keeping its code as the error's source.
-    fn fail_win32(&mut self, call: &str, tid: u32, process_pid: u32, cause: windows::core::Error) -> Visit {
-        let context = format!("{call} failed for thread {tid} of pid {process_pid}");
-        self.record(io_context(context, win32_io_error(cause)));
-        Visit::Failed
-    }
-}
-
-/// A thread handle, closed on drop.
+/// The initial thread of a process that `CreateProcessW` made, by the handle the call returned. Nothing
+/// opens the thread by its id, which this process may be refused (a child of another account).
 #[derive(Debug)]
-struct ThreadHandle(HANDLE);
+pub(crate) struct ThreadHandle {
+    handle: OwnedHandle,
+    tid: u32,
+    /// The pid of the thread's process.
+    pid: u32,
+}
 
-impl Drop for ThreadHandle {
-    fn drop(&mut self) {
-        // SAFETY: the handle is owned and closed exactly once.
-        unsafe { _ = CloseHandle(self.0) };
+impl ThreadHandle {
+    /// `handle` is the thread `tid` of the process `pid`, with `THREAD_SUSPEND_RESUME`.
+    pub(crate) fn new(handle: OwnedHandle, tid: u32, pid: u32) -> ThreadHandle {
+        ThreadHandle { handle, tid, pid }
+    }
+
+    /// The thread to resume a child through, which cosca keeps for every child it creates suspended. `None` breaks that
+    /// contract.
+    pub(crate) fn kept(thread: Option<ThreadHandle>) -> io::Result<ThreadHandle> {
+        debug_assert!(thread.is_some(), "a child to resume has its initial thread's handle");
+        thread.ok_or_else(|| io::Error::other("the child's initial thread has no handle to resume it through"))
+    }
+
+    fn raw(&self) -> HANDLE {
+        HANDLE(self.handle.as_raw_handle())
+    }
+
+    /// Resume the thread once, whatever its suspend count, and answer the count it had.
+    fn resume(&self) -> io::Result<u32> {
+        resume_thread(self).map_err(|e| {
+            let ThreadHandle { tid, pid, .. } = self;
+            io_context(
+                format!("ResumeThread failed for thread {tid} of pid {pid}"),
+                win32_io_error(e),
+            )
+        })
+    }
+
+    /// Release a frozen child: resume the thread, which must have been suspended exactly once. An error for any
+    /// other count: the child is not as its creator left it.
+    pub(crate) fn release(&self) -> io::Result<()> {
+        let previous = self.resume()?;
+        if previous == 1 {
+            return Ok(());
+        }
+        let ThreadHandle { tid, pid, .. } = self;
+        Err(io::Error::other(format!(
+            "ResumeThread failed for thread {tid} of pid {pid}: the previous suspend count was {previous}, not 1: {}",
+            if previous > 1 {
+                // A debugger, an EDR agent or the caller's own tooling suspended it in the window.
+                "the thread is still suspended"
+            } else {
+                "the thread was not suspended, so the child had already run"
+            }
+        )))
     }
 }
 
 /// Fail with the Win32 error a test armed for `step`, if any.
 #[cfg(test)]
-fn forced(step: fault::Step, tid: Option<u32>) -> windows::core::Result<()> {
-    match fault::take_forced(step, tid) {
+fn forced(step: fault::Step, pid: Option<u32>) -> windows::core::Result<()> {
+    match fault::take_forced(step, pid) {
         Some(code) => Err(windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(
             code,
         ))),
         None => Ok(()),
-    }
-}
-
-fn open_query(tid: u32) -> windows::core::Result<ThreadHandle> {
-    #[cfg(test)]
-    forced(fault::Step::QueryOpen, Some(tid))?;
-    // SAFETY: plain Win32 call; the handle is owned by the returned guard.
-    unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) }.map(ThreadHandle)
-}
-
-fn open_for_resume(tid: u32) -> windows::core::Result<ThreadHandle> {
-    #[cfg(test)]
-    forced(fault::Step::ResumeOpen, Some(tid))?;
-    // SAFETY: plain Win32 call; the handle is owned by the returned guard.
-    unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, false, tid) }.map(ThreadHandle)
-}
-
-fn owner_of(thread: &ThreadHandle) -> windows::core::Result<u32> {
-    #[cfg(test)]
-    forced(fault::Step::Owner, None)?;
-    // SAFETY: `thread` is a live handle with THREAD_QUERY_LIMITED_INFORMATION.
-    match unsafe { GetProcessIdOfThread(thread.0) } {
-        0 => Err(windows::core::Error::from_thread()),
-        pid => Ok(pid),
     }
 }
 
@@ -2187,7 +2062,7 @@ fn resume_thread(thread: &ThreadHandle) -> windows::core::Result<u32> {
     forced(fault::Step::Resume, None)?;
     // ResumeThread returns the previous suspend count, or u32::MAX on failure.
     // SAFETY: `thread` is a live handle with THREAD_SUSPEND_RESUME.
-    match unsafe { ResumeThread(thread.0) } {
+    match unsafe { ResumeThread(thread.raw()) } {
         u32::MAX => Err(windows::core::Error::from_thread()),
         previous => Ok(previous),
     }
@@ -2197,331 +2072,10 @@ fn resume_thread(thread: &ThreadHandle) -> windows::core::Result<u32> {
 fn suspend_thread(thread: &ThreadHandle) -> windows::core::Result<u32> {
     // SuspendThread returns the previous suspend count, or u32::MAX on failure.
     // SAFETY: `thread` is a live handle with THREAD_SUSPEND_RESUME.
-    match unsafe { windows::Win32::System::Threading::SuspendThread(thread.0) } {
+    match unsafe { SuspendThread(thread.raw()) } {
         u32::MAX => Err(windows::core::Error::from_thread()),
         previous => Ok(previous),
     }
-}
-
-/// Walk one snapshot entry; `None` if the snapshot lists it under another pid. Ownership is then
-/// re-checked on the opened handle by [`resume_if_owned`].
-fn visit_thread_entry(
-    entry: &windows::Win32::System::Diagnostics::ToolHelp::THREADENTRY32,
-    process_pid: u32,
-    walk: &mut Walk,
-) -> Option<Visit> {
-    (entry.th32OwnerProcessID == process_pid).then(|| resume_if_owned(entry.th32ThreadID, process_pid, walk))
-}
-
-/// Resume thread `tid` only if it provably belongs to `process_pid`.
-///
-/// The Toolhelp snapshot is stale by the time the thread is opened: an id can be released and
-/// reused by another process, or released and not reused. So:
-/// 1. Open with query-only rights and KEEP the handle: it pins the thread, so the id cannot be
-///    reused while it is held. Read the owner through it. A thread's owner never changes.
-/// 2. Only for the child's own thread, open with suspend/resume rights (the pin guarantees it
-///    is the same thread) and resume.
-///
-/// A stale id (reused, gone, or not openable by the child's creator) means the child's own thread
-/// with that id has exited, so nothing is left to resume: skipped, not an error. A failed call on
-/// the child's own thread is recorded in `last_err`.
-fn resume_if_owned(tid: u32, process_pid: u32, walk: &mut Walk) -> Visit {
-    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
-
-    let gone = windows::core::HRESULT::from_win32(ERROR_INVALID_PARAMETER.0);
-    let denied = windows::core::HRESULT::from_win32(ERROR_ACCESS_DENIED.0);
-
-    let query = match open_query(tid) {
-        Ok(h) => h,
-        Err(e) if e.code() == gone => {
-            walk.skip(format!("thread {tid} no longer exists"));
-            return Visit::Gone;
-        }
-        Err(e) if e.code() == denied => {
-            walk.skip(format!(
-                "thread {tid} cannot be opened for query (access denied), so it is not the child's"
-            ));
-            return Visit::Denied;
-        }
-        Err(e) => return walk.fail_win32("OpenThread(query)", tid, process_pid, e),
-    };
-
-    match owner_of(&query) {
-        Ok(owner) if owner == process_pid => {}
-        Ok(owner) => {
-            walk.skip(format!("thread {tid} now belongs to pid {owner}"));
-            return Visit::Foreign { owner };
-        }
-        Err(e) => return walk.fail_win32("GetProcessIdOfThread", tid, process_pid, e),
-    }
-
-    let resume = match open_for_resume(tid) {
-        Ok(h) => h,
-        Err(e) => return walk.fail_win32("OpenThread(suspend/resume)", tid, process_pid, e),
-    };
-    debug_assert!(
-        owner_of(&resume).is_ok_and(|again| again == process_pid),
-        "`query` pins thread {tid}, so its id opens the thread just checked"
-    );
-
-    match resume_thread(&resume) {
-        Ok(1) => {
-            walk.resumed += 1;
-            Visit::Resumed
-        }
-        Ok(_) if walk.expected == SuspendCount::Any => {
-            walk.resumed += 1;
-            Visit::Resumed
-        }
-        // Anything else leaves a process that is not running the way its creator left it. A count
-        // above 1 is an initial thread still suspended after this resume (a debugger, an EDR agent
-        // or the caller's own tooling suspended it in the window); 0 is an initial thread that was
-        // already running, so the child ran before it was released.
-        Ok(previous) => walk.fail(
-            "ResumeThread",
-            tid,
-            process_pid,
-            format_args!(
-                "the previous suspend count was {previous}, not 1: {}",
-                if previous > 1 {
-                    "the thread is still suspended"
-                } else {
-                    "the thread was not suspended, so the child had already run"
-                }
-            ),
-        ),
-        Err(e) => walk.fail_win32("ResumeThread", tid, process_pid, e),
-    }
-}
-
-/// The creation time of thread `tid` (100 ns ticks) if it is a thread of `process_pid`; `None` if
-/// the id is stale (gone, another process's, not openable by the child's creator). The error names
-/// the failed call.
-fn creation_time_if_owned(tid: u32, process_pid: u32) -> Result<Option<u64>, (&'static str, windows::core::Error)> {
-    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME};
-    use windows::Win32::System::Threading::GetThreadTimes;
-
-    let gone = windows::core::HRESULT::from_win32(ERROR_INVALID_PARAMETER.0);
-    let denied = windows::core::HRESULT::from_win32(ERROR_ACCESS_DENIED.0);
-
-    // SAFETY: plain Win32 call; the handle is owned by the returned guard, which pins the thread.
-    let thread = match unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) } {
-        Ok(h) => ThreadHandle(h),
-        Err(e) if e.code() == gone || e.code() == denied => return Ok(None),
-        Err(e) => return Err(("OpenThread(query)", e)),
-    };
-    match owner_of(&thread) {
-        Ok(owner) if owner == process_pid => {}
-        Ok(_) => return Ok(None),
-        Err(e) => return Err(("GetProcessIdOfThread", e)),
-    }
-    let (mut created, mut exited, mut kernel, mut user) = (
-        FILETIME::default(),
-        FILETIME::default(),
-        FILETIME::default(),
-        FILETIME::default(),
-    );
-    #[cfg(test)]
-    forced(fault::Step::CreationTime, Some(tid)).map_err(|e| ("GetThreadTimes", e))?;
-    // SAFETY: `thread` is a live handle with THREAD_QUERY_LIMITED_INFORMATION; the out-parameters
-    // are valid.
-    unsafe { GetThreadTimes(thread.0, &mut created, &mut exited, &mut kernel, &mut user) }
-        .map_err(|e| ("GetThreadTimes", e))?;
-    #[cfg(test)]
-    if fault::creation_times_are_equal() {
-        return Ok(Some(1));
-    }
-    Ok(Some(
-        (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
-    ))
-}
-
-/// The id of the child's initial thread among `tids`: the thread of `process_pid` created first.
-///
-/// A frozen child has one thread, its initial one, until someone else starts another; a thread
-/// created later has a later creation time. Thread ids say nothing about order, and the snapshot
-/// lists threads in no promised order.
-///
-/// `None`, with the cause in `walk`, when the initial thread cannot be told: the snapshot lists no
-/// thread of the child, every listed thread is stale, the creation time of a thread of the child
-/// cannot be read (it might be the earlier), or the earliest two are equal. The
-/// clock was measured only on Windows 11 10.0.26100, where 300 threads started back to back in one
-/// process were 56 us or more apart; whether an older build's clock can tie is unmeasured, so a tie
-/// is a failure, never a guess by thread id.
-fn initial_thread_id(process_pid: u32, tids: &[u32], walk: &mut Walk) -> Option<u32> {
-    let mut times = Vec::with_capacity(tids.len());
-    for &tid in tids {
-        match creation_time_if_owned(tid, process_pid) {
-            Ok(Some(created)) => times.push((created, tid)),
-            Ok(None) => walk.skip(format!(
-                "thread {tid} is gone, is not pid {process_pid}'s, or cannot be opened by the child's creator"
-            )),
-            Err((call, e)) => {
-                walk.fail_win32(call, tid, process_pid, e);
-                return None;
-            }
-        }
-    }
-    match earliest_created(times) {
-        Earliest::NoThread => None,
-        Earliest::Unique(tid) => Some(tid),
-        Earliest::Tie(first, second) => {
-            walk.fail_unidentified(process_pid, first, second);
-            None
-        }
-    }
-}
-
-/// The initial thread of `process_pid` among the snapshot's `entries`: [`initial_thread_id`] over the
-/// ids the snapshot lists under that pid.
-fn initial_thread_among(
-    entries: &[windows::Win32::System::Diagnostics::ToolHelp::THREADENTRY32],
-    process_pid: u32,
-    walk: &mut Walk,
-) -> Option<u32> {
-    let own: Vec<u32> = entries
-        .iter()
-        .filter(|e| e.th32OwnerProcessID == process_pid)
-        .map(|e| e.th32ThreadID)
-        .collect();
-    initial_thread_id(process_pid, &own, walk)
-}
-
-/// Which of some `(creation time, thread id)` pairs is the earliest.
-#[derive(Debug, PartialEq, Eq)]
-enum Earliest {
-    NoThread,
-    Unique(u32),
-    /// Two threads share the earliest time, in the order they were listed: which came first is
-    /// unknowable.
-    Tie(u32, u32),
-}
-
-fn earliest_created(times: impl IntoIterator<Item = (u64, u32)>) -> Earliest {
-    let mut best: Option<(u64, u32)> = None;
-    let mut tied: Option<u32> = None;
-    for (created, tid) in times {
-        match best {
-            Some((time, _)) if created > time => {}
-            Some((time, _)) if created == time => {
-                tied.get_or_insert(tid);
-            }
-            _ => {
-                best = Some((created, tid));
-                tied = None;
-            }
-        }
-    }
-    match (best, tied) {
-        (None, _) => Earliest::NoThread,
-        (Some((_, tid)), None) => Earliest::Unique(tid),
-        (Some((_, first)), Some(second)) => Earliest::Tie(first, second),
-    }
-}
-
-/// The pid of the process at `raw_handle`, or an error naming `GetProcessId` that keeps its Win32
-/// code as its source.
-///
-/// `GetProcessId` answers 0 on failure, and a walk filtered to owner 0 would match the System
-/// Idle process instead of the child.
-fn process_pid_of(raw_handle: HANDLE) -> io::Result<u32> {
-    // SAFETY: `GetProcessId` only reads the handle; an invalid one is reported as 0.
-    let pid = unsafe { GetProcessId(raw_handle) };
-    if pid == 0 {
-        return Err(io_context(
-            "GetProcessId failed on the child's handle",
-            io::Error::last_os_error(),
-        ));
-    }
-    Ok(pid)
-}
-
-/// The error for a walk that resumed nothing, naming why every listed thread was skipped.
-fn none_resumed_error(process_pid: u32, last_skip: Option<&str>) -> io::Error {
-    match last_skip {
-        Some(reason) => io::Error::other(format!(
-            "no suspended threads resumed: every thread the snapshot listed for pid {process_pid} was stale (last: {reason})"
-        )),
-        None => io::Error::other(format!(
-            "no suspended threads resumed: the snapshot listed no threads for pid {process_pid}"
-        )),
-    }
-}
-
-/// The outcome of a finished walk. A failed resume is an error even when siblings resumed: a
-/// thread left suspended is exactly the "frozen process" `resume_initial_threads` exists to rule
-/// out, however many of its siblings got moving first.
-fn walk_verdict(process_pid: u32, walk: Walk) -> io::Result<()> {
-    let Walk {
-        resumed,
-        last_err,
-        last_skip,
-        ..
-    } = walk;
-    if let Some(e) = last_err {
-        return Err(e);
-    }
-    if resumed == 0 {
-        return Err(none_resumed_error(process_pid, last_skip.as_deref()));
-    }
-    Ok(())
-}
-
-/// Resume every suspended thread of the process at `proc_handle` after job assignment.
-///
-/// Why resume REGARDLESS of job-assign result: the kill-group race invariant
-/// requires the child to be inside the job before executing, so it was spawned
-/// frozen (CREATE_SUSPENDED). Whether or not job assignment succeeded, the child
-/// MUST be resumed — a frozen process is unacceptable. If `ResumeThread` fails
-/// the child is killed immediately and an error returned.
-///
-/// `expected` is what each resume's previous suspend count must be; see [`SuspendCount`].
-///
-/// PID-reuse safety: the caller holds the child's process handle (via the owning
-/// `Child`), keeping its PID alive for the duration of the Toolhelp snapshot walk.
-pub(crate) fn resume_initial_threads(
-    proc_handle: std::os::windows::io::RawHandle,
-    expected: SuspendCount,
-) -> io::Result<()> {
-    let raw_handle = HANDLE(proc_handle.cast());
-
-    let mut walk = Walk {
-        expected,
-        ..Walk::default()
-    };
-
-    let process_pid = process_pid_of(raw_handle);
-    debug_assert!(
-        process_pid.is_ok(),
-        "the caller must pass a live process handle: {process_pid:?}"
-    );
-    let process_pid = process_pid?;
-
-    let entries = thread_entries()?;
-    if walk.expected == SuspendCount::ExactlyOne {
-        // Only the initial thread is resumed. The others are opened query-only, to read their
-        // creation time, and that read failing fails the release.
-        if let Some(initial) = initial_thread_among(&entries, process_pid, &mut walk) {
-            resume_if_owned(initial, process_pid, &mut walk);
-        }
-    } else {
-        for entry in &entries {
-            visit_thread_entry(entry, process_pid, &mut walk);
-        }
-    }
-
-    // Test-only: the injected entry goes through the same owner filter as a real one.
-    #[cfg(test)]
-    if let Some((tid, owner)) = fault::injected_entry() {
-        let entry = windows::Win32::System::Diagnostics::ToolHelp::THREADENTRY32 {
-            th32OwnerProcessID: owner.unwrap_or(process_pid),
-            th32ThreadID: tid,
-            ..Default::default()
-        };
-        fault::record_injected_visit(visit_thread_entry(&entry, process_pid, &mut walk));
-    }
-
-    walk_verdict(process_pid, walk)
 }
 
 /// What a failed attach's Job Object did to the root. The job is closed by then.
@@ -2535,12 +2089,13 @@ pub(crate) enum JobEnd {
     Closed,
 }
 
-/// Assign the process at `proc_handle` to a `KILL_ON_JOB_CLOSE` job and resume its
-/// initial threads. `strict`: the request accepts no weaker mechanism than the job.
+/// Assign the process at `proc_handle` to a `KILL_ON_JOB_CLOSE` job, then resume its initial thread
+/// through `thread`, whatever its suspend count. `strict`: the request accepts no weaker mechanism than the
+/// job.
 ///
-/// `proc_handle` must remain open for the whole call (it pins the pid against reuse during the
-/// Toolhelp thread walk in `resume_initial_threads`). Every caller holds the process it spawned
-/// across the call, so it does.
+/// `proc_handle` and `thread` are of one process, created suspended, and `proc_handle` stays open for
+/// the whole call. `thread` is `None` only for a child cosca did not create, which is not to be resumed: see
+/// [`ThreadHandle::kept`].
 ///
 /// Returns `Ok(Some(JobHandle))` on full success (job assigned AND resumed).
 /// Returns `Ok(None)` when job assignment fails and the request is not `strict`: the child is
@@ -2559,15 +2114,28 @@ pub(crate) enum JobEnd {
 /// ([`JobEnd`]).
 pub(crate) fn attach_job(
     proc_handle: std::os::windows::io::RawHandle,
+    thread: Option<ThreadHandle>,
     strict: bool,
     kernel: SpawnKernel,
 ) -> Result<Option<JobHandle>, crate::containment::dispatch::AttachFailure> {
     use crate::containment::RootReach;
     const UNASSIGNED: &str = "the child could not be put in its Job Object";
+    let not_resumed = |cause: io::Error| crate::error::Error::Containment {
+        detail: "the child's initial thread could not be resumed".to_owned(),
+        source: Some(crate::error::Error::io_cause(cause)),
+    };
+    let thread = ThreadHandle::kept(thread).map_err(not_resumed)?;
+    let pid = thread.pid;
+    debug_assert_eq!(
+        // SAFETY: only reads the handle, which the caller holds open.
+        unsafe { GetProcessId(HANDLE(proc_handle.cast())) },
+        pid,
+        "the thread is the process's"
+    );
     let job_result = match assign_held(proc_handle, kernel) {
         Err(e) if strict => {
             let source = crate::error::Error::io_cause(e);
-            return Err(match not_started::prove_not_started(proc_handle) {
+            return Err(match not_started::prove_not_started(proc_handle, thread) {
                 Ok(proven) => crate::containment::dispatch::AttachFailure {
                     cause: crate::error::Error::Containment {
                         detail: format!("{UNASSIGNED}, so the program did not run"),
@@ -2587,8 +2155,8 @@ pub(crate) fn attach_job(
         other => other,
     };
 
-    // Resume REGARDLESS of job assignment result. A frozen child cannot be left running.
-    if let Err(resume_err) = resume_initial_threads(proc_handle, SuspendCount::Any) {
+    // Resume REGARDLESS of job assignment result: a frozen child is unacceptable.
+    if let Err(resume_err) = thread.resume() {
         let (unassigned, cleanup, job_end) = match job_result {
             // The job closes at the end of this arm.
             Ok(job) => {
@@ -2598,7 +2166,7 @@ pub(crate) fn attach_job(
                     RootReach::NotReached | RootReach::Unknown => JobEnd::Closed,
                 };
                 let refused = sent.into_result().err().map(|unkilled| {
-                    let child = crate::os_process::child_named(process_pid_of(HANDLE(proc_handle.cast())).ok());
+                    let child = crate::os_process::child_named(Some(pid));
                     std::sync::Arc::new(crate::error::Error::Containment {
                         detail: format!("the kill of {child} by its job failed"),
                         source: Some(std::sync::Arc::new(unkilled.into_error())),
@@ -2615,11 +2183,7 @@ pub(crate) fn attach_job(
             }
         };
         return Err(crate::containment::dispatch::AttachFailure {
-            cause: crate::error::Error::Containment {
-                detail: "the child's initial threads could not be resumed".to_owned(),
-                source: Some(crate::error::Error::io_cause(resume_err)),
-            }
-            .with_peers(unassigned),
+            cause: not_resumed(resume_err).with_peers(unassigned),
             cleanup: crate::error::Failures::collect(cleanup),
             not_started: false,
             needs_identity: false,
@@ -2633,10 +2197,8 @@ pub(crate) fn attach_job(
         Err(e) => {
             // Job assignment failed, and the request accepts a weaker mechanism: dispatch
             // falls back to the TreeWalk mechanism.
-            let child = process_pid_of(HANDLE(proc_handle.cast()))
-                .map_or_else(|_| "the child".to_owned(), |pid| format!("pid {pid}"));
             log::warn!(
-                "Job Object containment: {child} could not be put in its Job Object ({report}); falling back to a process-tree walk",
+                "Job Object containment: pid {pid} could not be put in its Job Object ({report}); falling back to a process-tree walk",
                 report = crate::error::Report(&e)
             );
             Ok(None)

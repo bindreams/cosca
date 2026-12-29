@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use windows::Win32::Foundation::HANDLE;
 
-use super::{open_for_resume, owner_of, process_pid_of, resume_thread, suspend_thread, thread_entries, ThreadHandle};
+use super::{resume_thread, suspend_thread, thread_entries, ThreadHandle};
 use crate::error::{io_context, win32_io_error, Error};
 
 /// A root proved not to have started: its initial thread, kept suspended by the suspend the proof
@@ -35,8 +35,8 @@ pub(crate) struct NotProved {
 /// What stops the proof.
 #[derive(Debug)]
 pub(crate) enum Reason {
-    /// What the proof saw: the root may have run, or its process is not the one to read. The
-    /// words of the error that carries it, not a failure of any call.
+    /// What the proof saw: the root may have run. The words of the error that carries it, not a failure
+    /// of any call.
     Observed(String),
     /// A read the proof needs failed (an [`Error::Unassessable`] naming the call, with the OS error as
     /// its `source`), so the root's state is not known.
@@ -66,9 +66,9 @@ impl NotProved {
 }
 
 /// Proves that the program of the process at `proc_handle`, created suspended, has not run, or says
-/// why it cannot. `Err` is the [`NotProved`]: the root may have run, or its process is not the one to
-/// read (a [`Reason::Observed`]), or a read the proof needs failed, which proves nothing (a
-/// [`Reason::Unread`]). The proof holds when all of these do:
+/// why it cannot. `Err` is the [`NotProved`]: the root may have run (a [`Reason::Observed`]), or a read
+/// the proof needs failed, which proves nothing (a [`Reason::Unread`]). The proof holds when all of these
+/// do:
 ///
 /// - the snapshot lists exactly one thread for the pid;
 /// - its suspend count is not 0 (the read suspends it once, the one thing the OS offers, and the
@@ -79,41 +79,34 @@ impl NotProved {
 /// before the caller ends the process, which a snapshot cannot rule out.
 ///
 /// `proc_handle` must be a live process handle with `PROCESS_QUERY_LIMITED_INFORMATION` and
-/// `PROCESS_VM_READ`, as `CreateProcess`'s is.
-pub(crate) fn prove_not_started(proc_handle: std::os::windows::io::RawHandle) -> Result<ProvenRoot, NotProved> {
+/// `PROCESS_VM_READ`, as `CreateProcess`'s is. `thread` is the initial thread of that process.
+pub(crate) fn prove_not_started(
+    proc_handle: std::os::windows::io::RawHandle,
+    thread: ThreadHandle,
+) -> Result<ProvenRoot, NotProved> {
     let process = HANDLE(proc_handle.cast());
-    let pid = process_pid_of(process).map_err(|e| read_failed("GetProcessId", e))?;
+    let ThreadHandle { tid, pid, .. } = thread;
     let entries = thread_entries().map_err(|e| read_failed("the thread snapshot", e))?;
-    let own: Vec<u32> = entries
-        .iter()
-        .filter(|e| e.th32OwnerProcessID == pid)
-        .map(|e| e.th32ThreadID)
-        .collect();
-    let [initial] = own[..] else {
+    let threads = entries.iter().filter(|e| e.th32OwnerProcessID == pid).count();
+    if threads != 1 {
         return Err(saw(format!(
-            "the snapshot lists {} threads for pid {pid}, not one",
-            own.len()
-        )));
-    };
-
-    let call = |call: &str, e: windows::core::Error| {
-        read_failed(&format!("{call} for thread {initial} of pid {pid}"), win32_io_error(e))
-    };
-    let thread = open_for_resume(initial).map_err(|e| call("OpenThread(suspend/resume)", e))?;
-    let owner = owner_of(&thread).map_err(|e| call("GetProcessIdOfThread", e))?;
-    if owner != pid {
-        return Err(saw(format!(
-            "thread {initial} belongs to pid {owner}, not to pid {pid}"
+            "the snapshot lists {threads} threads for pid {pid}, not one"
         )));
     }
-    let previous = suspend_thread(&thread).map_err(|e| call("SuspendThread", e))?;
+
+    let previous = suspend_thread(&thread).map_err(|e| {
+        read_failed(
+            &format!("SuspendThread for thread {tid} of pid {pid}"),
+            win32_io_error(e),
+        )
+    })?;
     let Some(reason) = unproved(previous, || loader_started(process)) else {
         return Ok(ProvenRoot(thread));
     };
     // Not proved: undo the read's suspend, so a root handed back is left as it was found.
     let undo = resume_thread(&thread).err().map(|e| {
         Error::io_cause(io_context(
-            format!("undoing the read's suspend (ResumeThread for thread {initial} of pid {pid}) failed"),
+            format!("undoing the read's suspend (ResumeThread for thread {tid} of pid {pid}) failed"),
             win32_io_error(e),
         ))
     });
@@ -135,8 +128,7 @@ fn unread(what: &str, source: io::Error) -> Reason {
     })
 }
 
-/// What the proof saw that shows the root may have run, or that the process is not the one it
-/// should read. Phrased as a whole sentence of the error's detail.
+/// What the proof saw that shows the root may have run. Phrased as a whole sentence of the error's detail.
 fn saw(what: String) -> NotProved {
     NotProved {
         reason: Reason::Observed(what),

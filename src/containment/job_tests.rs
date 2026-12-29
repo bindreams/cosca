@@ -276,7 +276,7 @@ fn wait_tree_timeout_zero_reports_members_remain() {
 fn a_jobs_member_ids_name_the_roots_child_and_leave_out_the_root() {
     use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
 
-    use crate::containment::windows::fault::{force_next_for_thread, Step};
+    use crate::containment::windows::fault::{force_next_for_pid, Step};
     use crate::test_child::ctrl_break::{kill_release_reap, spawn_member, Handler};
 
     let (child, sock, grand) = spawn_member(
@@ -288,7 +288,7 @@ fn a_jobs_member_ids_name_the_roots_child_and_leave_out_the_root() {
     assert_eq!(child.containment(), crate::Containment::JobObject);
     let grand = grand.expect("a grandchild was asked for");
     let root = child.id().expect("the root's identity").pid();
-    let failed = force_next_for_thread(Step::Identity, ERROR_ACCESS_DENIED.0, root);
+    let failed = force_next_for_pid(Step::Identity, ERROR_ACCESS_DENIED.0, root);
 
     let members = child.tree.member_ids(root).expect("the job lists its members");
 

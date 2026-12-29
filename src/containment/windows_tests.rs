@@ -1,39 +1,54 @@
 //! Unit tests for Windows Job Object containment helpers.
 //! Substantive runtime coverage is in the integration tests (tests/spawn_io.rs).
 
-use crate::test_child::{let_member_exit, spawn_job_member, spawn_job_with_two_members, Console};
+use std::os::windows::io::OwnedHandle;
 
-/// The id of the initial thread of the live process `pid`, by the product's rule
-/// (`initial_thread_among`). Panics with the walk's error when the product cannot pick one.
-pub(crate) fn initial_thread_id_of(pid: u32) -> u32 {
-    let entries = super::thread_entries().expect("the thread snapshot");
-    let mut walk = super::Walk::default();
-    match super::initial_thread_among(&entries, pid, &mut walk) {
-        Some(tid) => tid,
-        None => {
-            let err = super::walk_verdict(pid, walk).expect_err("a walk that found no initial thread is a failure");
-            panic!("the product cannot tell pid {pid}'s initial thread: {err}")
-        }
+use crate::test_child::{let_member_exit, spawn_job_member, spawn_job_with_two_members};
+
+/// A handle with suspend and query rights on the initial thread of the live process `pid`: its thread that was
+/// created first. Panics when two were created at the same clock reading.
+pub(crate) fn open_initial_thread(pid: u32) -> OwnedHandle {
+    let mut threads: Vec<_> = super::thread_entries()
+        .expect("the thread snapshot")
+        .iter()
+        .filter(|entry| entry.th32OwnerProcessID == pid)
+        .filter_map(|entry| open_thread_of(pid, entry.th32ThreadID))
+        .collect();
+    threads.sort_by_key(|(created, _)| *created);
+    if let [(first, _), (second, _), ..] = &threads[..] {
+        assert_ne!(
+            first, second,
+            "the first two threads of pid {pid} have one creation time"
+        );
     }
+    let (_, initial) = threads.into_iter().next().expect("a live process has a thread");
+    initial
 }
 
-/// A handle with suspend and query rights on the initial thread of the live process `pid`, owned
-/// by the caller (close it once). The product's rule picks the id; the handle is held while the
-/// product's owner read (`owner_of`) and the pick are checked again, so an id the OS reissued
-/// between the pick and the open is a panic naming both pids, not another process's thread.
-pub(crate) fn open_initial_thread(pid: u32) -> windows::Win32::Foundation::HANDLE {
-    let tid = initial_thread_id_of(pid);
-    let thread = super::open_for_resume(tid)
-        .unwrap_or_else(|e| panic!("open thread {tid}, the initial thread of pid {pid}: {e}"));
-    let owner = super::owner_of(&thread).unwrap_or_else(|e| panic!("the owner of thread {tid}: {e}"));
-    assert_eq!(
-        owner, pid,
-        "thread {tid} belongs to pid {owner}, not to pid {pid} it was picked for"
-    );
-    let again = initial_thread_id_of(pid);
-    assert_eq!(again, tid, "the initial thread of pid {pid} was {tid}, now {again}");
-    // The guard would close the handle; the caller owns it from here.
-    std::mem::ManuallyDrop::new(thread).0
+/// The thread `tid` and its creation time, or `None` when it has exited and its id is no thread's of `pid`.
+fn open_thread_of(pid: u32, tid: u32) -> Option<(u64, OwnedHandle)> {
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
+    use windows::Win32::Foundation::{FILETIME, HANDLE};
+    use windows::Win32::System::Threading::{
+        GetProcessIdOfThread, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
+    };
+
+    // SAFETY: a plain open, whose handle is owned below.
+    let opened = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, false, tid) }.ok()?;
+    // SAFETY: just opened, and owned by nothing else.
+    let thread = unsafe { OwnedHandle::from_raw_handle(opened.0) };
+    let handle = HANDLE(thread.as_raw_handle());
+    // SAFETY: `handle` is live, with query rights.
+    if unsafe { GetProcessIdOfThread(handle) } != pid {
+        return None;
+    }
+    let mut created = FILETIME::default();
+    let mut other = [FILETIME::default(); 3];
+    let [exited, kernel, user] = &mut other;
+    // SAFETY: `handle` is live, with query rights; the out-parameters are valid.
+    unsafe { GetThreadTimes(handle, &mut created, exited, kernel, user) }.expect("GetThreadTimes");
+    let created = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    Some((created, thread))
 }
 
 #[skuld::test]
@@ -958,7 +973,7 @@ fn a_snapshot_member_whose_identity_cannot_be_read_is_an_error() {
     let job = super::JobHandle::create_empty_for_test();
     job.assign_for_test(member.handle().0)
         .expect("assign the restricted member to the job");
-    let _failed = super::fault::force_next_for_thread(super::fault::Step::Identity, ERROR_ACCESS_DENIED.0, pid);
+    let _failed = super::fault::force_next_for_pid(super::fault::Step::Identity, ERROR_ACCESS_DENIED.0, pid);
     let forced = super::fault::force_job_pid_list(Vec::new());
 
     let verdict = super::wait_drained_raw(&job, None);
@@ -994,7 +1009,7 @@ fn a_member_a_send_cannot_name_is_not_asked_and_the_error_says_so() {
     let job = super::JobHandle::create_empty_for_test();
     job.assign_for_test(member.handle().0)
         .expect("assign the restricted member to the job");
-    let _failed = super::fault::force_next_for_thread(super::fault::Step::Identity, ERROR_ACCESS_DENIED.0, pid);
+    let _failed = super::fault::force_next_for_pid(super::fault::Step::Identity, ERROR_ACCESS_DENIED.0, pid);
 
     // The member is not the root: this process is.
     let listed = job.member_ids(std::process::id()).expect("the listing is made");
@@ -1080,7 +1095,7 @@ fn a_kill_wait_reports_a_member_whose_identity_cannot_be_read_once() {
             source: None,
         },
     );
-    let _failed = super::fault::force_next_for_thread(super::fault::Step::Identity, ERROR_ACCESS_DENIED.0, pid);
+    let _failed = super::fault::force_next_for_pid(super::fault::Step::Identity, ERROR_ACCESS_DENIED.0, pid);
     let forced = super::fault::force_job_pid_list(Vec::new());
     let (_, wait) = TreeKill::listed(
         TreeKillOutcome::Ran(Ok(())),
@@ -1133,7 +1148,7 @@ fn a_member_whose_identity_cannot_be_read_is_reported_though_another_still_runs_
         .expect("assign the unreadable member to the job");
     job.assign_for_test(running.as_raw_handle())
         .expect("assign the running member to the job");
-    let _failed = super::fault::force_next_for_thread(super::fault::Step::Identity, ERROR_ACCESS_DENIED.0, pid);
+    let _failed = super::fault::force_next_for_pid(super::fault::Step::Identity, ERROR_ACCESS_DENIED.0, pid);
     let forced = super::fault::force_job_pid_list(Vec::new());
     let zero = crate::wait::deadline_from(std::time::Duration::ZERO);
 
@@ -1177,7 +1192,7 @@ fn a_kill_wait_reports_a_member_it_waited_for_once_when_the_snapshot_cannot_read
     let job = super::JobHandle::create_empty_for_test();
     job.assign_for_test(member.handle().0)
         .expect("assign the restricted member to the job");
-    let _failed = super::fault::force_next_for_thread(super::fault::Step::Identity, ERROR_ACCESS_DENIED.0, pid);
+    let _failed = super::fault::force_next_for_pid(super::fault::Step::Identity, ERROR_ACCESS_DENIED.0, pid);
     let forced = super::fault::force_job_pid_list(Vec::new());
     let (_, wait) = TreeKill::listed(
         TreeKillOutcome::Ran(Ok(())),
@@ -1572,7 +1587,7 @@ fn a_refused_wait_open_of_a_pid_a_waitable_member_holds_now_is_that_member() {
     use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
 
     let (child, job) = spawn_job_member();
-    let refused = super::fault::force_next_for_thread(super::fault::Step::WaitOpen, ERROR_ACCESS_DENIED.0, child.id());
+    let refused = super::fault::force_next_for_pid(super::fault::Step::WaitOpen, ERROR_ACCESS_DENIED.0, child.id());
     // The job may already hold the root's own children, and the refusal is of the root's pid only.
     let forced = super::fault::force_job_pid_list(vec![child.id()]);
 
@@ -1907,7 +1922,7 @@ fn list_members_reports_a_member_the_second_look_cannot_identify() {
 
     let (child, mut job) = spawn_job_member();
     let pid = child.id();
-    let identity = super::fault::force_next_for_thread(super::fault::Step::Identity, ERROR_ACCESS_DENIED.0, pid);
+    let identity = super::fault::force_next_for_pid(super::fault::Step::Identity, ERROR_ACCESS_DENIED.0, pid);
     let kernel = Arc::new(
         FakeKernel::new()
             .on_in_job(pid, Err(HRESULT::from_win32(ERROR_GEN_FAILURE.0)))
@@ -2043,9 +2058,8 @@ fn assert_the_failed_root_is_the_one_error(done: &crate::test_own_process::Compl
     let job = super::JobHandle::create_empty_for_test();
     job.assign_for_test(member.handle().0)
         .expect("assign the restricted member to the job");
-    let _failed = unreadable.then(|| {
-        super::fault::force_next_for_thread(super::fault::Step::Identity, ERROR_ACCESS_DENIED.0, member.pid())
-    });
+    let _failed = unreadable
+        .then(|| super::fault::force_next_for_pid(super::fault::Step::Identity, ERROR_ACCESS_DENIED.0, member.pid()));
     let forced = super::fault::force_job_pid_list(Vec::new());
     let (_, wait) = TreeKill::listed(
         TreeKillOutcome::Ran(Ok(())),
@@ -2629,704 +2643,91 @@ fn fixture_reports_job_breakaway_probe() {
     }
 }
 
-// ===== initial-thread resume ownership =====
+// ===== frozen release =====
 
-/// A suspended process this test made itself, holding its main thread. It sits in a
-/// kill-on-close job, so the OS kills it however the test process exits; `RawChild`'s `Drop` kills
-/// it sooner.
-struct SuspendedHelper {
-    child: crate::test_spawn::raw_spawn::RawChild,
-    _job: super::JobHandle,
-}
+/// The release of a frozen child whose initial thread was suspended other than once fails, naming the thread and
+/// the count it found, and what the count means.
+///
+/// Mutants: the count is not checked; the counts' meanings are swapped.
+#[skuld::test]
+fn release_fails_naming_the_count_when_the_initial_thread_was_not_suspended_once() {
+    for (suspended_twice, said) in [
+        (
+            false,
+            "the previous suspend count was 0, not 1: the thread was not suspended, so the child had already run",
+        ),
+        (
+            true,
+            "the previous suspend count was 2, not 1: the thread is still suspended",
+        ),
+    ] {
+        let child = crate::test_frozen::spawn_suspended_blocker();
+        let thread = crate::test_frozen::InitialThread::of(child.id());
+        if suspended_twice {
+            thread.suspend_once();
+        } else {
+            thread.release_one();
+        }
 
-impl SuspendedHelper {
-    fn new() -> Self {
-        use crate::test_spawn::console_flags::Console;
-        use crate::test_spawn::raw_spawn::{spawn_locked_raw_with, RawOptions, RawStdio};
-        use std::os::windows::io::AsRawHandle as _;
-        use windows::Win32::System::Threading::CREATE_SUSPENDED;
-        let options = RawOptions {
-            stdio: RawStdio::Null,
-            ..Default::default()
-        };
-        let child = spawn_locked_raw_with(
-            "cmd",
-            &["/C", "more"],
-            &[],
-            CREATE_SUSPENDED.0,
-            Console::Hidden,
-            options,
-        )
-        .expect("spawn the suspended helper");
-        let job = super::assign_to_kill_on_close_job(
-            child.process().as_raw_handle(),
-            crate::identity::spawn_kernel(crate::identity::HostKernel),
-        )
-        .expect("assign the helper to a job");
-        Self { child, _job: job }
+        let err = crate::test_frozen::kept_thread(&child)
+            .release()
+            .expect_err("the thread was not suspended once");
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "ResumeThread failed for thread {} of pid {}: {said}",
+                thread.tid(),
+                child.id()
+            )
+        );
+        assert_eq!(crate::error::first_os_code(&err), None, "no OS call failed: {err:?}");
     }
 }
 
-/// Spawn a contained blocker. Whatever is injected or forced on this thread applies to it.
-fn spawn_contained_blocker() -> Result<crate::Child, crate::error::Error> {
-    let mut cmd = crate::test_child::command(Console::Hidden);
-    cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
-    cmd.stdin(crate::Stdio::pipe()).expect("set stdin pipe");
-    cmd.stdout(crate::Stdio::null()).expect("set stdout");
-    cmd.contain();
-    cmd.spawn()
-}
-
-/// Spawn with an extra snapshot entry for `tid`, owned by `owner` (`None`: the child).
-/// Returns the spawn result and what the walk did with the entry.
-fn spawn_with_injected_tid(
-    tid: u32,
-    owner: Option<u32>,
-) -> (
-    Result<crate::Child, crate::error::Error>,
-    Option<Option<crate::containment::windows::Visit>>,
-) {
-    let injected = crate::containment::windows::fault::inject_snapshot_tid(tid, owner);
-    let spawned = spawn_contained_blocker();
-    let visit = crate::containment::windows::fault::take_injected_visit();
-    drop(injected);
-    (spawned, visit)
-}
-
-fn finish_child(spawned: Result<crate::Child, crate::error::Error>) {
-    let mut child = spawned.expect("a stale snapshot entry must not fail the spawn");
-    assert_eq!(
-        child.containment(),
-        crate::Containment::JobObject,
-        "the walk under test only runs for a Job Object spawn"
-    );
-    drop(child.stdin().expect("piped stdin"));
-    child.wait().expect("wait for the contained child");
-}
-
-/// A thread id the snapshot lists under the child (owner = the child's pid) but that belongs to
-/// another process (a reused id) must not be resumed, and must not fail the spawn. The helper's
-/// main thread has suspend count 1; suspending it again returns the previous count, so 1 proves
-/// nothing resumed it and 0 proves something did.
-#[skuld::test]
-fn windows_resume_initial_threads_never_resumes_a_foreign_thread() {
-    use crate::containment::windows::Visit;
-    use std::os::windows::io::AsRawHandle as _;
-    use windows::Win32::System::Threading::{ResumeThread, SuspendThread};
-
-    let helper = SuspendedHelper::new();
-    let thread = windows::Win32::Foundation::HANDLE(helper.child.thread().as_raw_handle());
-    let (spawned, visit) = spawn_with_injected_tid(helper.child.thread_id(), None);
-    assert!(
-        spawned.is_ok(),
-        "a snapshot entry for another process's thread must not fail the spawn: {:?}",
-        spawned.as_ref().err()
-    );
-    assert_eq!(
-        visit,
-        Some(Some(Visit::Foreign {
-            owner: helper.child.id()
-        })),
-        "the injected entry must be walked and identified as the helper's"
-    );
-
-    // SAFETY: `thread` is the helper's live thread handle with suspend rights.
-    let previous = unsafe { SuspendThread(thread) };
-    assert_eq!(
-        previous, 1,
-        "the helper's thread is another process's: the spawn must not have resumed it"
-    );
-    // SAFETY: as above; restore the count this test added.
-    unsafe { ResumeThread(thread) };
-
-    finish_child(spawned);
-}
-
-/// The owner filter drops a snapshot entry listed under another pid before any thread is opened.
-#[skuld::test]
-fn windows_resume_initial_threads_drops_an_entry_owned_by_another_pid() {
-    use std::os::windows::io::AsRawHandle as _;
-    use windows::Win32::System::Threading::{ResumeThread, SuspendThread};
-
-    let helper = SuspendedHelper::new();
-    let thread = windows::Win32::Foundation::HANDLE(helper.child.thread().as_raw_handle());
-    let (spawned, visit) = spawn_with_injected_tid(helper.child.thread_id(), Some(helper.child.id()));
-    assert_eq!(visit, Some(None), "an entry owned by another pid must be filtered out");
-    // SAFETY: `thread` is the helper's live thread handle with suspend rights.
-    let previous = unsafe { SuspendThread(thread) };
-    assert_eq!(previous, 1, "a filtered entry must not be touched");
-    // SAFETY: as above.
-    unsafe { ResumeThread(thread) };
-    finish_child(spawned);
-}
-
-/// A listed thread that exited and whose id was not reused makes `OpenThread` fail with
-/// `ERROR_INVALID_PARAMETER`, and must not fail the spawn. The kernel masks an id's low two bits
-/// before the lookup, so id 1 resolves to CID 0, which is never allocated to any thread or
-/// process: the lookup always fails, whatever ids are live or reused.
-#[skuld::test]
-fn windows_resume_initial_threads_skips_a_thread_id_that_no_longer_exists() {
-    use crate::containment::windows::Visit;
-
-    let (spawned, visit) = spawn_with_injected_tid(1, None);
-    assert!(
-        spawned.is_ok(),
-        "a snapshot entry for a nonexistent thread must not fail the spawn: {:?}",
-        spawned.as_ref().err()
-    );
-    assert_eq!(
-        visit,
-        Some(Some(Visit::Gone)),
-        "the entry must be walked and found gone"
-    );
-    finish_child(spawned);
-}
-
-/// `ERROR_ACCESS_DENIED` on the query-only open marks the id as someone else's: the child's own
-/// threads are openable by its creator. Forced onto the child's first thread, that leaves nothing
-/// resumed, and the spawn fails with the stale-walk error rather than an open failure.
-#[skuld::test]
-fn windows_resume_initial_threads_treats_a_denied_query_open_as_stale() {
-    use crate::containment::windows::fault::{force_next, Step};
-    const ERROR_ACCESS_DENIED: u32 = 5;
-
-    let _forced = force_next(Step::QueryOpen, ERROR_ACCESS_DENIED);
-    let spawned = spawn_contained_blocker();
-    assert!(spawned.is_err(), "no thread was resumed, so the spawn must fail");
-    let text = format!("{:?}", spawned.err());
-    assert!(
-        text.contains("was stale") && text.contains("access denied"),
-        "a denied query open must be reported as a stale skip: {text}"
-    );
-}
-
-/// Spawn with `step` forced to fail on the child's first thread; the spawn must fail with an
-/// error naming `call`, the thread and the pid.
+/// A failed `ResumeThread` reaches the caller with its Win32 code and the kind that code classifies to, and the
+/// message names the call, the thread and the pid.
 ///
-/// Mutant: the walk warns of the failure the error holds.
-fn assert_forced_failure_fails_the_spawn(step: crate::containment::windows::fault::Step, code: u32, call: &str) {
-    crate::log_capture::install();
-    let mark = crate::log_capture::mark();
-    let _forced = crate::containment::windows::fault::force_next(step, code);
-    let spawned = spawn_contained_blocker();
-    assert_eq!(
-        crate::log_capture::warns_since(mark, call),
-        Vec::<String>::new(),
-        "the error is the failure's one report"
-    );
-    assert!(
-        spawned.is_err(),
-        "a failure on the child's own thread must fail the spawn"
-    );
-    let text = format!("{:?}", spawned.err());
-    assert!(
-        text.contains(&format!("{call} failed for thread")) && text.contains("of pid"),
-        "the error must name the call, thread and pid ({call}): {text}"
-    );
-    assert!(!text.contains("was stale"), "a failure is not a stale skip: {text}");
-}
-
+/// Mutant: the error is `io::Error::other(..)` over the text, which has no code.
 #[skuld::test]
-fn windows_resume_initial_threads_fails_the_spawn_when_the_query_open_fails() {
-    use crate::containment::windows::fault::Step;
-    const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
-    assert_forced_failure_fails_the_spawn(Step::QueryOpen, ERROR_NOT_ENOUGH_MEMORY, "OpenThread(query)");
-}
+fn a_failed_resume_names_its_thread_and_carries_the_win32_code() {
+    use super::fault::{force_next, Step};
+    let child = crate::test_frozen::spawn_suspended_blocker();
+    let thread = crate::test_frozen::InitialThread::of(child.id());
+    let _forced = force_next(Step::Resume, ERROR_ACCESS_DENIED as u32);
 
-/// A denied suspend/resume open of a thread that IS the child's is a failure, not a skip.
-#[skuld::test]
-fn windows_resume_initial_threads_fails_the_spawn_when_the_resume_open_is_denied() {
-    use crate::containment::windows::fault::Step;
-    const ERROR_ACCESS_DENIED: u32 = 5;
-    assert_forced_failure_fails_the_spawn(Step::ResumeOpen, ERROR_ACCESS_DENIED, "OpenThread(suspend/resume)");
-}
+    let err = crate::test_frozen::kept_thread(&child)
+        .release()
+        .expect_err("the resume was forced to fail");
 
-#[skuld::test]
-fn windows_resume_initial_threads_fails_the_spawn_when_the_owner_is_unreadable() {
-    use crate::containment::windows::fault::Step;
-    const ERROR_INVALID_HANDLE: u32 = 6;
-    assert_forced_failure_fails_the_spawn(Step::Owner, ERROR_INVALID_HANDLE, "GetProcessIdOfThread");
-}
-
-#[skuld::test]
-fn windows_resume_initial_threads_fails_the_spawn_when_resume_thread_fails() {
-    use crate::containment::windows::fault::Step;
-    const ERROR_INVALID_HANDLE: u32 = 6;
-    assert_forced_failure_fails_the_spawn(Step::Resume, ERROR_INVALID_HANDLE, "ResumeThread");
-}
-
-/// The walk keeps the FIRST failure: it is the root cause, and later ones only follow from it. The error
-/// has no place for a later one, so each is warned of, once.
-///
-/// Mutants: the first failure is warned of too, where it is met or by the verdict; a later one is dropped.
-#[skuld::test]
-fn walk_verdict_returns_the_first_failure_and_each_later_one_is_warned_of_once() {
-    use super::{walk_verdict, Walk};
-    use windows::core::{Error, HRESULT};
-    crate::log_capture::install();
-    let mark = crate::log_capture::mark();
-    let mut walk = Walk::default();
-    walk.fail("ResumeThread", 1, 9, "first cause");
-    walk.fail("ResumeThread", 2, 9, "second cause");
-    let denied = Error::from_hresult(HRESULT::from_win32(ERROR_ACCESS_DENIED as u32));
-    walk.fail_win32("ResumeThread", 3, 9, denied);
-    let text = walk_verdict(9, walk).expect_err("a failure").to_string();
-    assert!(text.contains("thread 1") && text.contains("first cause"), "{text}");
-    assert!(
-        !text.contains("second cause"),
-        "the later failure replaced the first: {text}"
-    );
-    let warns = crate::log_capture::warns_since(mark, "");
-    assert!(
-        matches!(warns.as_slice(), [second, third]
-            if second.contains("thread 2 of pid 9: second cause")
-                && third.contains("thread 3 of pid 9")
-                && third.contains(&io_err(ERROR_ACCESS_DENIED).to_string())),
-        "{warns:?}"
-    );
-}
-
-/// A failed Win32 call on a thread reaches the caller with its plain Win32 code and the kind it
-/// classifies to, and the message still names the call, the thread and the pid.
-///
-/// Mutants: `fail_win32` builds `io::Error::other(msg)`, so the code is lost and the kind is `Other`; it
-/// warns of the failure the error holds.
-#[skuld::test]
-fn fail_win32_keeps_the_win32_code_and_kind() {
-    use super::{walk_verdict, Walk};
-    use windows::core::{Error, HRESULT};
-    crate::log_capture::install();
-    let mark = crate::log_capture::mark();
-    let mut walk = Walk::default();
-    let cause = Error::from_hresult(HRESULT::from_win32(ERROR_ACCESS_DENIED as u32));
-    walk.fail_win32("ResumeThread", 1, 9, cause);
-    let err = walk_verdict(9, walk).expect_err("a failure");
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err:?}");
-    assert_eq!(err.raw_os_error(), None, "{err:?}");
     assert_eq!(crate::error::first_os_code(&err), Some(ERROR_ACCESS_DENIED), "{err:?}");
-    assert_eq!(err.to_string(), "ResumeThread failed for thread 1 of pid 9");
-    assert_eq!(crate::log_capture::warns_since(mark, ""), Vec::<String>::new());
-}
-
-/// A tie in creation times is cosca's finding, not a failed call: no OS code.
-#[skuld::test]
-fn fail_unidentified_has_no_os_code() {
-    use super::{walk_verdict, Walk};
-    let mut walk = Walk::default();
-    walk.fail_unidentified(7, 12, 34);
-    let err = walk_verdict(7, walk).expect_err("a failure");
-    assert_eq!(err.raw_os_error(), None, "{err:?}");
-    assert_eq!(crate::error::first_os_code(&err), None, "{err:?}");
-}
-
-/// When every listed thread was stale the walk fails, and the error names the last skip.
-#[skuld::test]
-fn walk_verdict_with_only_skips_names_the_last_skip() {
-    use super::{walk_verdict, Walk};
-    let mut walk = Walk::default();
-    walk.skip("thread 7 no longer exists".to_owned());
-    let text = walk_verdict(4321, walk).expect_err("nothing was resumed").to_string();
-    assert!(
-        text.contains("4321") && text.contains("thread 7 no longer exists"),
-        "{text}"
-    );
-    let text = walk_verdict(4321, Walk::default())
-        .expect_err("nothing listed")
-        .to_string();
-    assert!(text.contains("listed no threads"), "{text}");
-}
-
-/// The tie error is one single-spaced sentence naming the pid and both threads, and its only report.
-///
-/// Mutant: `fail_unidentified` warns of it too.
-#[skuld::test]
-fn fail_unidentified_reports_the_whole_sentence() {
-    use super::{walk_verdict, Walk};
-    crate::log_capture::install();
-    let mark = crate::log_capture::mark();
-    let mut walk = Walk::default();
-    walk.fail_unidentified(7, 12, 34);
-    let text = walk_verdict(7, walk).expect_err("a failure").to_string();
     assert_eq!(
-        text,
-        "the initial thread of pid 7 cannot be identified: threads 12 and 34 have the same creation time"
-    );
-    assert_eq!(crate::log_capture::warns_since(mark, ""), Vec::<String>::new());
-}
-
-/// Every thread the snapshot listed for the child reads back as gone: the identification finds no
-/// initial thread, and the walk's error says the listed threads were stale, not that none were listed.
-/// An odd id is never a thread id (they are multiples of 4), so each of these is gone.
-#[skuld::test]
-fn initial_thread_id_records_a_skip_for_each_stale_thread() {
-    use super::{initial_thread_id, walk_verdict, Walk};
-    let mut walk = Walk::default();
-    let found = initial_thread_id(7, &[0xFFFF_FFFF, 0xFFFF_FFFD], &mut walk);
-    assert_eq!(
-        found, None,
-        "no listed thread is readable, so none is the initial thread"
-    );
-    let text = walk_verdict(7, walk).expect_err("nothing was resumed").to_string();
-    assert!(
-        text.contains("every thread the snapshot listed for pid 7 was stale")
-            && text.contains("thread 4294967293")
-            && !text.contains("listed no threads"),
-        "the error must say the listed threads were stale: {text}"
+        err.to_string(),
+        format!("ResumeThread failed for thread {} of pid {}", thread.tid(), child.id())
     );
 }
 
-#[skuld::test]
-fn walk_verdict_accepts_a_walk_that_resumed_a_thread() {
-    use super::{walk_verdict, Walk};
-    let mut walk = Walk {
-        resumed: 1,
-        ..Walk::default()
-    };
-    walk.skip("thread 7 no longer exists".to_owned());
-    walk_verdict(4321, walk).expect("a resumed thread with stale siblings is a success");
-}
-
-/// `GetProcessId` answers 0 for a handle that is not a process.
-#[skuld::test]
-fn process_pid_of_rejects_a_handle_that_names_no_process() {
-    let result = super::process_pid_of(windows::Win32::Foundation::HANDLE::default());
-    assert!(result.is_err(), "a null handle names no process: {result:?}");
-    let err = result.unwrap_err();
-    assert!(
-        err.to_string().contains("GetProcessId"),
-        "error must name the call: {err}"
-    );
-}
-
-/// `GetProcessId` failing reaches the caller with its Win32 code and the kind that code classifies
-/// to, and the message names the call: a null handle is `ERROR_INVALID_HANDLE`.
-///
-/// Mutant: `process_pid_of` builds `io::Error::other(format!(..))`, losing the code and the kind.
-#[skuld::test]
-fn process_pid_of_failure_carries_the_win32_code() {
-    let err = super::process_pid_of(windows::Win32::Foundation::HANDLE::default()).expect_err("a null handle");
-    assert_eq!(err.raw_os_error(), None, "{err:?}");
-    assert_eq!(crate::error::first_os_code(&err), Some(ERROR_INVALID_HANDLE), "{err:?}");
-    assert_eq!(
-        err.kind(),
-        std::io::Error::from_raw_os_error(ERROR_INVALID_HANDLE).kind(),
-        "{err:?}"
-    );
-    assert_eq!(err.to_string(), "GetProcessId failed on the child's handle");
-}
-
-/// A handle that names no process breaks the caller's contract. Debug builds assert it.
+/// A resume with no thread handle breaks the caller's contract. Debug builds assert it.
 #[cfg(debug_assertions)]
 #[skuld::test]
-#[should_panic(expected = "live process handle")]
-fn resume_initial_threads_asserts_its_handle_contract_in_debug() {
-    _ = super::resume_initial_threads(std::ptr::null_mut(), super::SuspendCount::Any);
+#[should_panic(expected = "a child to resume has its initial thread's handle")]
+fn a_resume_without_a_thread_handle_asserts_its_contract_in_debug() {
+    _ = super::ThreadHandle::kept(None);
 }
 
 /// Release builds return the error instead. No CI lane runs this.
 #[cfg(not(debug_assertions))]
 #[skuld::test]
-fn resume_initial_threads_reports_a_broken_handle_contract_in_release() {
-    let err = super::resume_initial_threads(std::ptr::null_mut(), super::SuspendCount::Any)
-        .expect_err("a null handle names no process");
-    assert!(err.to_string().contains("GetProcessId"), "{err}");
+fn a_resume_without_a_thread_handle_is_an_error_in_release() {
+    let err = super::ThreadHandle::kept(None).expect_err("there is no thread to resume");
+    assert!(err.to_string().contains("no handle to resume it through"), "{err}");
 }
 
-// ===== frozen release =====
-
-/// `resume_initial_threads` brings a frozen child's initial thread from suspend count 1 to 0: it runs.
-#[skuld::test]
-fn resume_initial_threads_leaves_no_thread_suspended() {
-    let mut child = crate::test_frozen::spawn_suspended_blocker();
-    let thread = crate::test_frozen::InitialThread::of(child.id());
-    assert_eq!(thread.suspend_count(), 1, "the child is created suspended");
-
-    super::resume_initial_threads(crate::test_frozen::raw(&child), super::SuspendCount::ExactlyOne)
-        .expect("resume a frozen child");
-
-    assert_eq!(thread.suspend_count(), 0, "the resumed child's initial thread must run");
-    drop(child.stdin.take());
-    child.wait().expect("the resumed blocker exits on stdin EOF");
-}
-
-/// Something suspended the initial thread a second time during the window (a debugger, an
-/// EDR agent): one resume leaves it suspended, and `Ok` there would hand out a frozen process.
-#[skuld::test]
-fn resume_initial_threads_fails_when_the_initial_thread_was_suspended_twice() {
-    let child = crate::test_frozen::spawn_suspended_blocker();
-    let thread = crate::test_frozen::InitialThread::of(child.id());
-    thread.suspend_once();
-
-    let err = super::resume_initial_threads(crate::test_frozen::raw(&child), super::SuspendCount::ExactlyOne)
-        .expect_err("the thread is still suspended");
-
-    let text = err.to_string();
-    assert!(
-        text.contains("previous suspend count was 2"),
-        "the error must name the count it found: {text}"
-    );
-    assert_eq!(
-        thread.suspend_count(),
-        1,
-        "the walk resumed once; the foreign suspend is still held, and the failure says so"
-    );
-}
-
-/// Something already ran the child (its count was 0): "ran no instruction" no longer holds, so a
-/// frozen child's resume must not report a clean success.
-#[skuld::test]
-fn resume_initial_threads_fails_when_the_initial_thread_was_already_running() {
-    let child = crate::test_frozen::spawn_suspended_blocker();
-    let thread = crate::test_frozen::InitialThread::of(child.id());
-    assert_eq!(thread.release_one(), 1);
-
-    let err = super::resume_initial_threads(crate::test_frozen::raw(&child), super::SuspendCount::ExactlyOne)
-        .expect_err("the child already ran");
-
-    let text = err.to_string();
-    assert!(
-        text.contains("previous suspend count was 0"),
-        "the error must name the count it found: {text}"
-    );
-}
-
-/// Another party (an EDR agent, a debugger) started a thread in the frozen child, and it runs: the
-/// child is still as its creator left it, because the INITIAL thread is suspended exactly once.
-#[skuld::test]
-fn resume_initial_threads_accepts_a_running_thread_someone_else_started() {
-    let mut child = crate::test_frozen::spawn_suspended_blocker();
-    let initial = crate::test_frozen::InitialThread::of(child.id());
-    let _injected = crate::test_frozen::inject_running_thread_into_std_child(&child);
-
-    super::resume_initial_threads(crate::test_frozen::raw(&child), super::SuspendCount::ExactlyOne)
-        .expect("a running second thread must not fail the release of a child whose initial thread is frozen");
-
-    assert_eq!(initial.suspend_count(), 0, "the initial thread must run");
-    drop(child.stdin.take());
-    child.wait().expect("the resumed blocker exits on stdin EOF");
-}
-
-/// A thread another party holds suspended is theirs: the frozen release resumes the initial thread,
-/// the only one its creator suspended, and leaves the other at the count it had.
-#[skuld::test]
-fn resume_initial_threads_leaves_a_thread_someone_else_suspended_suspended() {
-    let mut child = crate::test_frozen::spawn_suspended_blocker();
-    let initial = crate::test_frozen::InitialThread::of(child.id());
-    let held = crate::test_frozen::inject_suspended_thread_into_std_child(&child);
-
-    super::resume_initial_threads(crate::test_frozen::raw(&child), super::SuspendCount::ExactlyOne)
-        .expect("the initial thread is frozen exactly once");
-
-    assert_eq!(initial.suspend_count(), 0, "the initial thread must run");
-    assert_eq!(
-        held.suspend_count(),
-        1,
-        "the other party's suspension must still be held after the release"
-    );
-    drop(child.stdin.take());
-    child.wait().expect("the resumed blocker exits on stdin EOF");
-}
-
-/// The release's resume walk visits only the initial thread: another thread of the child is read
-/// for its creation time, but the walk's own `open_query` (`Step::QueryOpen`) is never made for it.
-/// The failure is armed for that thread alone, and the walk must leave it unconsumed.
-#[skuld::test]
-fn resume_initial_threads_visits_only_the_initial_thread() {
-    use crate::containment::windows::fault::{force_next_for_thread, forced_is_armed, Step};
-    const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
-
-    let mut child = crate::test_frozen::spawn_suspended_blocker();
-    let initial = crate::test_frozen::InitialThread::of(child.id());
-    let other = crate::test_frozen::inject_running_thread_into_std_child(&child);
-    let _forced = force_next_for_thread(Step::QueryOpen, ERROR_NOT_ENOUGH_MEMORY, other.tid());
-
-    super::resume_initial_threads(crate::test_frozen::raw(&child), super::SuspendCount::ExactlyOne)
-        .expect("the resume walk's open_query must not be made for a thread that is not the initial one");
-
-    assert!(forced_is_armed(), "the walk opened the other thread");
-    assert_eq!(initial.suspend_count(), 0, "the initial thread must run");
-    drop(child.stdin.take());
-    child.wait().expect("the resumed blocker exits on stdin EOF");
-}
-
-/// A child thread whose creation time cannot be read might be the earlier one, so the initial thread
-/// is not identifiable: the release fails, and resumes nothing.
-#[skuld::test]
-fn resume_initial_threads_resumes_nothing_when_a_childs_creation_time_cannot_be_read() {
-    use crate::containment::windows::fault::{force_next_for_thread, Step};
-    const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
-
-    let child = crate::test_frozen::spawn_suspended_blocker();
-    let initial = crate::test_frozen::InitialThread::of(child.id());
-    let other = crate::test_frozen::inject_running_thread_into_std_child(&child);
-    let _forced = force_next_for_thread(Step::CreationTime, ERROR_NOT_ENOUGH_MEMORY, other.tid());
-
-    let err = super::resume_initial_threads(crate::test_frozen::raw(&child), super::SuspendCount::ExactlyOne)
-        .expect_err("the initial thread cannot be identified");
-
-    let text = err.to_string();
-    assert!(
-        text.contains("GetThreadTimes failed") && text.contains(&format!("thread {} of pid", other.tid())),
-        "the error must name the call and the unreadable thread: {text}"
-    );
-    assert_eq!(
-        initial.suspend_count(),
-        1,
-        "nothing may be resumed when the initial thread is unknown"
-    );
-}
-
-/// Two threads created at the same clock reading: which came first is unknowable (thread ids carry
-/// no order), so the release fails and resumes nothing rather than guessing.
-#[skuld::test]
-fn resume_initial_threads_resumes_nothing_when_the_earliest_creation_times_are_equal() {
-    let child = crate::test_frozen::spawn_suspended_blocker();
-    let initial = crate::test_frozen::InitialThread::of(child.id());
-    let other = crate::test_frozen::inject_running_thread_into_std_child(&child);
-    let _equal = crate::containment::windows::fault::equal_creation_times();
-
-    let err = super::resume_initial_threads(crate::test_frozen::raw(&child), super::SuspendCount::ExactlyOne)
-        .expect_err("the initial thread cannot be identified");
-
-    // The listing order of the two threads is the snapshot's, so either order is the sentence.
-    let (a, b) = (initial.tid(), other.tid());
-    let sentence = |first: u32, second: u32| {
-        format!(
-            "the initial thread of pid {} cannot be identified: threads {first} and {second} have the same creation time",
-            child.id()
-        )
-    };
-    let text = err.to_string();
-    assert!(
-        text == sentence(a, b) || text == sentence(b, a),
-        "the error must say why the initial thread is unknown, in single-spaced words: {text}"
-    );
-    assert_eq!(
-        initial.suspend_count(),
-        1,
-        "nothing may be resumed when the initial thread is unknown"
-    );
-}
-
-/// `earliest_created`: the earliest time wins wherever it is listed; a tie for the earliest is a
-/// tie, whichever ids hold it; a tie among later times is irrelevant.
-#[skuld::test]
-fn earliest_created_answers_the_unique_earliest_and_reports_a_tie_for_it() {
-    use super::Earliest;
-
-    assert_eq!(super::earliest_created([]), Earliest::NoThread);
-    assert_eq!(super::earliest_created([(7, 1)]), Earliest::Unique(1));
-    assert_eq!(super::earliest_created([(9, 1), (7, 2), (8, 3)]), Earliest::Unique(2));
-    assert_eq!(super::earliest_created([(7, 5), (7, 2), (8, 3)]), Earliest::Tie(5, 2));
-    assert_eq!(super::earliest_created([(8, 5), (8, 2), (7, 3)]), Earliest::Unique(3));
-}
-
-/// The ordinary spawn's walk is unchanged: `Any` resumes every thread of the child, as `contain()`
-/// always has.
-#[skuld::test]
-fn resume_initial_threads_with_any_count_resumes_every_thread() {
-    let mut child = crate::test_frozen::spawn_suspended_blocker();
-    let initial = crate::test_frozen::InitialThread::of(child.id());
-    let second = crate::test_frozen::inject_suspended_thread_into_std_child(&child);
-
-    super::resume_initial_threads(crate::test_frozen::raw(&child), super::SuspendCount::Any)
-        .expect("resume every thread");
-
-    assert_eq!(initial.suspend_count(), 0, "the initial thread must run");
-    assert_eq!(second.suspend_count(), 0, "`Any` resumes the second thread too");
-    drop(child.stdin.take());
-    child.wait().expect("the resumed blocker exits on stdin EOF");
-}
-
-/// The initial thread ran while a second thread exists: still a failure, and it names the initial
-/// thread, not the other one.
-#[skuld::test]
-fn resume_initial_threads_names_the_initial_thread_when_it_was_already_running() {
-    let child = crate::test_frozen::spawn_suspended_blocker();
-    let initial = crate::test_frozen::InitialThread::of(child.id());
-    assert_eq!(initial.release_one(), 1);
-    let _injected = crate::test_frozen::inject_running_thread_into_std_child(&child);
-
-    let err = super::resume_initial_threads(crate::test_frozen::raw(&child), super::SuspendCount::ExactlyOne)
-        .expect_err("the initial thread already ran");
-
-    let text = err.to_string();
-    assert!(
-        text.contains(&format!("thread {} of pid", initial.tid())) && text.contains("previous suspend count was 0"),
-        "the error must name the initial thread and its count: {text}"
-    );
-}
-
-/// The initial thread was suspended twice while a second thread exists: still a failure naming the
-/// initial thread.
-#[skuld::test]
-fn resume_initial_threads_names_the_initial_thread_when_it_was_suspended_twice() {
-    let child = crate::test_frozen::spawn_suspended_blocker();
-    let initial = crate::test_frozen::InitialThread::of(child.id());
-    initial.suspend_once();
-    let _injected = crate::test_frozen::inject_running_thread_into_std_child(&child);
-
-    let err = super::resume_initial_threads(crate::test_frozen::raw(&child), super::SuspendCount::ExactlyOne)
-        .expect_err("the initial thread is still suspended");
-
-    let text = err.to_string();
-    assert!(
-        text.contains(&format!("thread {} of pid", initial.tid())) && text.contains("previous suspend count was 2"),
-        "the error must name the initial thread and its count: {text}"
-    );
-}
-
-/// The initial thread is the earliest created, wherever the snapshot lists it: a list that puts the
-/// later thread first must not make that one the initial.
-#[skuld::test]
-fn initial_thread_id_picks_the_earliest_created_thread_whatever_the_list_order() {
-    let child = crate::test_frozen::spawn_suspended_blocker();
-    let initial = crate::test_frozen::InitialThread::of(child.id());
-    let injected = crate::test_frozen::inject_running_thread_into_std_child(&child);
-
-    for tids in [[initial.tid(), injected.tid()], [injected.tid(), initial.tid()]] {
-        let mut walk = super::Walk::default();
-        let picked = super::initial_thread_id(child.id(), &tids, &mut walk);
-        assert_eq!(picked, Some(initial.tid()), "list {tids:?}");
-        assert!(walk.last_err.is_none(), "{:?}", walk.last_err);
-    }
-}
-
-/// A listed thread that is another process's, or gone, is nobody's initial thread, even when it is
-/// older than the child's own.
-#[skuld::test]
-fn initial_thread_id_ignores_a_thread_that_is_not_the_childs() {
-    let older = crate::test_frozen::spawn_suspended_blocker();
-    let older_thread = crate::test_frozen::InitialThread::of(older.id());
-    let child = crate::test_frozen::spawn_suspended_blocker();
-    let initial = crate::test_frozen::InitialThread::of(child.id());
-
-    // Thread id 1 resolves to CID 0, never allocated: the lookup always fails.
-    let mut walk = super::Walk::default();
-    let picked = super::initial_thread_id(child.id(), &[older_thread.tid(), 1, initial.tid()], &mut walk);
-
-    assert_eq!(picked, Some(initial.tid()));
-    assert!(
-        walk.last_err.is_none(),
-        "a foreign or vanished thread is a skip: {:?}",
-        walk.last_err
-    );
-}
-
-/// The ordinary spawn's resume does not ask that the child was suspended exactly once: a thread
-/// something else already ran (a debugger's break-in thread, an EDR agent's) must not fail a
-/// `contain()` spawn that has always accepted it.
-#[skuld::test]
-fn resume_initial_threads_with_any_count_accepts_a_thread_that_was_already_running() {
-    let child = crate::test_frozen::spawn_suspended_blocker();
-    let thread = crate::test_frozen::InitialThread::of(child.id());
-    assert_eq!(thread.release_one(), 1);
-
-    super::resume_initial_threads(crate::test_frozen::raw(&child), super::SuspendCount::Any)
-        .expect("the ordinary resume accepts a running thread");
-}
-
-/// The ordinary `contain()` attach, end to end: the same tolerance as above, through `attach_job`.
+/// The ordinary `contain()` attach does not ask that the child was suspended exactly once: a thread
+/// something else already ran must not fail the spawn.
+///
+/// Mutant: `attach_job` releases the thread as a frozen child's.
 #[skuld::test]
 fn death_watch_attach_job_succeeds_when_the_initial_thread_was_already_running() {
     let mut child = crate::test_frozen::spawn_suspended_releasable();
@@ -3335,6 +2736,7 @@ fn death_watch_attach_job_succeeds_when_the_initial_thread_was_already_running()
 
     let job = super::attach_job(
         crate::test_frozen::raw(&child),
+        Some(crate::test_frozen::kept_thread(&child)),
         true,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
     )
@@ -3374,6 +2776,7 @@ fn attach_job_whose_resume_and_job_kill_both_fail_returns_the_kill_as_cleanup() 
 
     let failure = super::attach_job(
         crate::test_frozen::raw(&child),
+        Some(crate::test_frozen::kept_thread(&child)),
         true,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
     )

@@ -579,6 +579,8 @@ fn attach_trivial(
         ),
         #[cfg(windows)]
         frozen: false,
+        #[cfg(windows)]
+        initial_thread: None,
         kernel,
     };
     #[cfg(windows)]
@@ -4717,8 +4719,8 @@ mod frozen_attach {
     use crate::containment::{ContainMode, Containment};
     use crate::error::Error;
     use crate::test_frozen::{
-        assert_not_released, limit_flags, raw, release, spawn_suspended_blocker, spawn_suspended_releasable,
-        InitialThread,
+        assert_not_released, kept_thread, limit_flags, raw, release, spawn_suspended_blocker,
+        spawn_suspended_releasable, InitialThread,
     };
     use windows::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 
@@ -4731,15 +4733,33 @@ mod frozen_attach {
             is_root,
             console: crate::containment::windows::ConsoleFacts::of(0, true),
             frozen,
+            initial_thread: None,
             kernel: crate::identity::spawn_kernel(crate::identity::HostKernel),
         }
+    }
+
+    /// [`attach`] of `child` with its initial thread in `prepared`, as the spawn puts it there.
+    fn attach_with_thread(
+        child: &std::process::Child,
+        id: Result<crate::identity::ProcessId, Error>,
+        prepared: Prepared,
+    ) -> Result<Attachment, crate::containment::dispatch::AttachFailure> {
+        let initial_thread = Some(kept_thread(child));
+        attach(
+            id,
+            raw(child),
+            Prepared {
+                initial_thread,
+                ..prepared
+            },
+        )
     }
 
     fn attach_suspended(child: &std::process::Child, prepared: Prepared) -> Result<Attachment, Error> {
         let crate::identity::Resolved::Found(id) = crate::identity::ProcessId::of(child.id()) else {
             panic!("the suspended child must be readable");
         };
-        attach(Ok(id), raw(child), prepared).map_err(|failure| failure.cause)
+        attach_with_thread(child, Ok(id), prepared).map_err(|failure| failure.cause)
     }
 
     /// The identity read the OS refused, as the spawn hands it to the attach.
@@ -4758,7 +4778,7 @@ mod frozen_attach {
         let child = spawn_suspended_blocker();
         let prepared = prepared(Some(ContainMode::Strongest), true, false);
 
-        let attachment = attach(Err(refused_identity()), raw(&child), prepared).expect("attach");
+        let attachment = attach_with_thread(&child, Err(refused_identity()), prepared).expect("attach");
 
         assert_eq!(attachment.tree.containment(), Containment::JobObject);
         drop(attachment);
@@ -4771,9 +4791,9 @@ mod frozen_attach {
     fn attach_fails_a_tree_walk_root_with_the_identity_reads_error() {
         let child = spawn_suspended_blocker();
 
-        let err = attach(
+        let err = attach_with_thread(
+            &child,
             Err(refused_identity()),
-            raw(&child),
             prepared(Some(ContainMode::TreeWalk), true, false),
         )
         .err()
@@ -4892,7 +4912,7 @@ mod frozen_attach {
         let crate::identity::Resolved::Found(id) = crate::identity::ProcessId::of(child.id()) else {
             panic!("the suspended child must be readable");
         };
-        attach(Ok(id), raw(child), prepared)
+        attach_with_thread(child, Ok(id), prepared)
             .err()
             .expect("the attach was forced to fail")
     }

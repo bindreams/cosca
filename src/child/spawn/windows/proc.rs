@@ -8,7 +8,7 @@ use std::os::windows::process::ExitStatusExt;
 use std::process::ExitStatus;
 
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Diagnostics::Debug::{
     GetThreadErrorMode, SetThreadErrorMode, SEM_FAILCRITICALERRORS, THREAD_ERROR_MODE,
 };
@@ -17,6 +17,7 @@ use windows::Win32::System::Threading::{
     STARTUPINFOEXW,
 };
 
+use crate::containment::windows::ThreadHandle;
 use crate::error::{win32_io_error, Error};
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -101,7 +102,8 @@ pub(crate) fn without_error_box<R>(f: impl FnOnce(&ErrorBoxOff) -> R) -> R {
 /// The sole `CreateProcessW` call site. The caller
 /// pre-fills `si.StartupInfo` (`dwFlags`/`hStd*`) and `si.lpAttributeList`, and passes a mutable
 /// NUL-terminated `cmdline` (`CreateProcessW` may edit it in place). Sets `si.StartupInfo.cb` here
-/// so every caller gets the extended-struct size right. Returns the owned process handle + pid.
+/// so every caller gets the extended-struct size right. Returns the owned process handle, the pid
+/// and the initial thread.
 ///
 /// `bInheritHandles` is TRUE exactly when `si.lpAttributeList` (the HANDLE_LIST) is set, so the
 /// child inherits only the listed handles, never every inheritable handle of this process.
@@ -123,7 +125,7 @@ pub(crate) fn create_process(
     env: Option<&[u16]>,
     cwd: &Option<Vec<u16>>,
     flags: u32,
-) -> Result<(OwnedHandle, u32), Error> {
+) -> Result<(OwnedHandle, u32, ThreadHandle), Error> {
     si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
     let mut pi = PROCESS_INFORMATION::default();
     let app = app.map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr()));
@@ -154,10 +156,13 @@ pub(crate) fn create_process(
     .map_err(|e| Error::Io(win32_io_error(e)))?;
     // SAFETY: `CreateProcessW` succeeded, so `hProcess` is a valid handle we now own.
     let proc = unsafe { OwnedHandle::from_raw_handle(pi.hProcess.0) };
-    // SAFETY: as `hProcess`. The thread's handle is unneeded, so it is closed here, once.
-    let closed = unsafe { CloseHandle(pi.hThread) };
-    debug_assert!(closed.is_ok(), "closing the new thread's handle: {closed:?}");
-    Ok((proc, pi.dwProcessId))
+    // SAFETY: as `hProcess`.
+    let thread = unsafe { OwnedHandle::from_raw_handle(pi.hThread.0) };
+    Ok((
+        proc,
+        pi.dwProcessId,
+        ThreadHandle::new(thread, pi.dwThreadId, pi.dwProcessId),
+    ))
 }
 
 #[cfg(test)]

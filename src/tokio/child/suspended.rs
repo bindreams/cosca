@@ -134,7 +134,7 @@ impl SuspendedChild {
     /// Let the child run, returning the ordinary async [`Child`].
     ///
     /// The resume itself is bounded work on the calling thread that waits for no process exit (on
-    /// Windows a walk of one snapshot of the system's threads, on macOS one `SIGCONT` send, on Linux
+    /// Windows one resume of the child's initial thread, on macOS one `SIGCONT` send, on Linux
     /// one send of the release); so is the commit of `kill_on_drop`, which on Windows asks the job to
     /// disarm. On Linux the resume then waits for the `execve` (see Runtime). What can wait runs on
     /// the blocking pool, as [`spawn`](Command::spawn)'s work does: the teardown of a child whose

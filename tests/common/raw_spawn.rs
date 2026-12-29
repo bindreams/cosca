@@ -34,11 +34,6 @@ impl RawChild {
         self.pid
     }
 
-    /// The initial thread's id.
-    pub fn thread_id(&self) -> u32 {
-        self.tid
-    }
-
     /// Hands both handles over as the `PROCESS_INFORMATION` `CreateProcessW` would have filled in,
     /// for a harness that takes it and closes them itself. Nothing kills the process on the way.
     #[allow(dead_code, reason = "tests/ use it; the library's tests do not")]
@@ -116,6 +111,7 @@ pub enum RawStdio<'a> {
     #[default]
     Inherit,
     /// None: the child gets null handles and inherits nothing else either.
+    #[allow(dead_code, reason = "tests/ use it; the library's tests do not")]
     Null,
     /// Stdout and stderr both go to `output`, and stdin comes from `stdin` (null when `None`): one
     /// inheritable duplicate of each handle.

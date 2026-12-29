@@ -195,8 +195,8 @@ fn a_strict_spawn_whose_root_has_a_second_thread_may_have_started() {
     assert!(watch.into_child().is_dead_now(), "the child was torn down");
 }
 
-/// A strict spawn whose proof cannot be taken (the read of the root's thread, or of its loader's
-/// state, fails) cannot say the program did not run: it is `MayHaveStarted`, the child is torn down,
+/// A strict spawn whose proof cannot be taken (the read of the root's loader state
+/// fails) cannot say the program did not run: it is `MayHaveStarted`, the child is torn down,
 /// and the error says it could not be told whether the program ran, and why, with no logger
 /// installed: its cause holds the failed assignment first, as it does for a proved root, and the
 /// failed read beside it, each with its own OS code.
@@ -207,54 +207,49 @@ fn a_strict_spawn_whose_root_has_a_second_thread_may_have_started() {
 /// have run.
 #[skuld::test]
 fn a_strict_spawn_whose_proof_cannot_be_read_may_have_started_and_says_why() {
-    for (unreadable, call) in [
-        (Step::ResumeOpen, "OpenThread"),
-        (Step::LoaderRead, "the loader's state"),
-    ] {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let marker = dir.path().join("ran");
-        let watch = ChildWatch::arm();
-        let _assign = force_next(Step::Assign, ERROR_ACCESS_DENIED);
-        let _unreadable = force_next(unreadable, ERROR_READ_FAULT);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let marker = dir.path().join("ran");
+    let watch = ChildWatch::arm();
+    let _assign = force_next(Step::Assign, ERROR_ACCESS_DENIED);
+    let _unreadable = force_next(Step::LoaderRead, ERROR_READ_FAULT);
 
-        let Err(error) = writes_marker(&marker, ContainMode::Strongest).spawn() else {
-            panic!("{unreadable:?}: a failed Job assignment must fail a strict spawn");
-        };
+    let Err(error) = writes_marker(&marker, ContainMode::Strongest).spawn() else {
+        panic!("a failed Job assignment must fail a strict spawn");
+    };
 
-        let which = format!("{unreadable:?}: {error:?}");
-        let Error::MayHaveStarted { source, .. } = &error else {
-            panic!("not proved, so MayHaveStarted: {which}");
-        };
-        let said = crate::error::said(&error);
-        assert!(!said.contains("so the program did not run"), "{which}");
-        assert!(
-            said.contains("whether the program ran could not be told"),
-            "the error says so: {which}: {said}"
-        );
-        assert!(
-            said.contains(call),
-            "the error names the read that failed: {which}: {said}"
-        );
-        let [assignment, read] = source.failures_below()[..] else {
-            panic!("the failed assignment and the failed read: {which}");
-        };
-        assert_eq!(
-            crate::error::first_os_code(assignment),
-            Some(ERROR_ACCESS_DENIED as i32),
-            "{which}"
-        );
-        assert_eq!(
-            crate::error::first_os_code(read),
-            Some(ERROR_READ_FAULT as i32),
-            "{which}"
-        );
-        assert_eq!(
-            crate::error::first_os_code(&error),
-            Some(ERROR_ACCESS_DENIED as i32),
-            "the failed assignment stays the source: {which}"
-        );
-        assert!(watch.into_child().is_dead_now(), "{which}");
-    }
+    let which = format!("{error:?}");
+    let Error::MayHaveStarted { source, .. } = &error else {
+        panic!("not proved, so MayHaveStarted: {which}");
+    };
+    let said = crate::error::said(&error);
+    assert!(!said.contains("so the program did not run"), "{which}");
+    assert!(
+        said.contains("whether the program ran could not be told"),
+        "the error says so: {which}: {said}"
+    );
+    assert!(
+        said.contains("the loader's state"),
+        "the error names the read that failed: {which}: {said}"
+    );
+    let [assignment, read] = source.failures_below()[..] else {
+        panic!("the failed assignment and the failed read: {which}");
+    };
+    assert_eq!(
+        crate::error::first_os_code(assignment),
+        Some(ERROR_ACCESS_DENIED as i32),
+        "{which}"
+    );
+    assert_eq!(
+        crate::error::first_os_code(read),
+        Some(ERROR_READ_FAULT as i32),
+        "{which}"
+    );
+    assert_eq!(
+        crate::error::first_os_code(&error),
+        Some(ERROR_ACCESS_DENIED as i32),
+        "the failed assignment stays the source: {which}"
+    );
+    assert!(watch.into_child().is_dead_now(), "{which}");
 }
 
 /// A strict spawn whose proof cannot be read, and whose undo of the proof's suspend then fails too,
@@ -295,6 +290,65 @@ fn a_strict_spawn_whose_proof_cannot_be_read_or_undone_has_all_three_failures_in
         "the failed assignment stays the error's code: {which}"
     );
     assert!(watch.into_child().is_dead_now(), "{which}");
+}
+
+/// A contained spawn needs no open of its child's thread by id, which this process may be refused: the
+/// program runs.
+///
+/// Mutant: the attach finds the thread by its id.
+#[skuld::test]
+fn a_contained_spawn_runs_a_child_whose_thread_refuses_every_open_by_id() {
+    use crate::identity::windows_fixture::{deny_every_open_by_tid, drop_se_debug_privilege};
+
+    let Some(done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(a_contained_spawn_runs_a_child_whose_thread_refuses_every_open_by_id),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    drop_se_debug_privilege(&done);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let marker = dir.path().join("ran");
+    let watch = ChildWatch::arm_then(|pid| deny_every_open_by_tid(InitialThread::of(pid).tid()));
+
+    let child = writes_marker(&marker, ContainMode::Strongest)
+        .spawn()
+        .expect("the resume needs no open by id");
+
+    child.wait().expect("wait");
+    assert!(marker.exists(), "the program ran");
+    // The spawn reached the point at which the thread was closed to opens.
+    watch.into_child();
+}
+
+/// A contained spawn resumes the thread it created suspended, and no other: one that another party holds
+/// suspended in the child stays so.
+///
+/// Mutant: the attach resumes every thread of the child.
+#[skuld::test]
+fn a_contained_spawn_leaves_a_thread_another_party_holds_suspended() {
+    let injected = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let _watch = ChildWatch::arm_then({
+        let injected = std::rc::Rc::clone(&injected);
+        move |pid| *injected.borrow_mut() = Some(crate::test_frozen::inject_suspended_thread_into_pid(pid))
+    });
+    let (stdin, writer) = crate::test_child::held_writer_stdin();
+    let blocker: &[&str] = *crate::test_child::BLOCKER_ARGV;
+    let mut cmd = crate::test_child::command(Console::Hidden);
+    cmd.args(blocker)
+        .stdin(stdin)
+        .expect("stdin")
+        .contain_with(ContainMode::Strongest);
+
+    let child = cmd.spawn().expect("spawn");
+
+    let held = injected.take().expect("the spawn reached its attach");
+    let count = held.suspend_count();
+    // The child ends by its stdin's close or by the kill, whatever the count.
+    child.kill().expect("kill the child");
+    drop(writer);
+    child.wait().expect("reap the child");
+    assert_eq!(count, 1, "the other party's suspension");
 }
 
 /// The same failure under `BestEffort`: the spawn degrades to a tree walk, says so at `warn`, and

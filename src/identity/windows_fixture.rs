@@ -38,10 +38,10 @@ use windows::Win32::Security::{
     SE_DEBUG_NAME, SE_PRIVILEGE_REMOVED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, ResumeThread,
-    TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS, INFINITE,
-    PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    PROCESS_WRITE_DAC,
+    GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, OpenThread, QueryFullProcessImageNameW,
+    ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS,
+    INFINITE, PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    PROCESS_WRITE_DAC, THREAD_WRITE_DAC,
 };
 
 /// Remove `SeDebugPrivilege` from THIS process's token.
@@ -89,11 +89,23 @@ pub(crate) fn drop_se_debug_privilege(_alone: &Completion) {
 /// so the open for it is the one that is not refused. A token holding `SeDebugPrivilege` enabled
 /// opens it anyway: the caller first runs [`drop_se_debug_privilege`].
 pub(crate) fn deny_every_open_by_pid(pid: u32) {
+    with_empty_acl(|acl| set_dacl_by_pid(pid, Some(acl)));
+}
+
+/// [`deny_every_open_by_pid`] for the thread `tid` of a process we created: no open of it by id succeeds.
+pub(crate) fn deny_every_open_by_tid(tid: u32) {
+    // SAFETY: a plain open; `set_dacl` takes the handle.
+    let thread = unsafe { OpenThread(THREAD_WRITE_DAC, false, tid) }.expect("OpenThread(THREAD_WRITE_DAC)");
+    with_empty_acl(|acl| set_dacl(thread, Some(acl)));
+}
+
+/// Runs `f` with an ACL that grants nothing, live for the call.
+fn with_empty_acl(f: impl FnOnce(*const ACL)) {
     let mut acl_buf = vec![0u32; 2];
     let acl = acl_buf.as_mut_ptr().cast::<ACL>();
     // SAFETY: `acl_buf` is 8 bytes, DWORD-aligned, and an empty ACL needs only its 8-byte header.
     unsafe { InitializeAcl(acl, (acl_buf.len() * 4) as u32, ACL_REVISION) }.expect("InitializeAcl");
-    set_dacl_by_pid(pid, Some(acl));
+    f(acl);
 }
 
 /// Undoes [`deny_every_open_by_pid`]: the process `pid`, which we created, gets a NULL DACL, which grants every open.
@@ -103,18 +115,24 @@ pub(crate) fn allow_every_open_by_pid(pid: u32) {
 
 /// Sets the DACL of the process `pid`, which we created, to `acl` (`None`: a NULL DACL). `acl` is live for the call.
 fn set_dacl_by_pid(pid: u32, acl: Option<*const ACL>) {
-    // SAFETY: a plain open; the handle is closed below.
+    // SAFETY: a plain open; `set_dacl` takes the handle.
     let process = unsafe { OpenProcess(PROCESS_WRITE_DAC, false, pid) }.expect("OpenProcess(PROCESS_WRITE_DAC)");
+    set_dacl(process, acl);
+}
+
+/// Sets the DACL of the object behind `object`, a handle with `WRITE_DAC`, and closes the handle. `acl` is as for
+/// [`set_dacl_by_pid`].
+fn set_dacl(object: HANDLE, acl: Option<*const ACL>) {
     let mut sd = SECURITY_DESCRIPTOR::default();
     let psd = PSECURITY_DESCRIPTOR(&mut sd as *mut _ as *mut _);
     // SAFETY: `sd` is a stack SECURITY_DESCRIPTOR; 1 is the only defined revision.
     unsafe { InitializeSecurityDescriptor(psd, 1) }.expect("InitializeSecurityDescriptor");
     // SAFETY: `psd` is initialized; the caller's `acl` outlives the call below.
     unsafe { SetSecurityDescriptorDacl(psd, true, acl, false) }.expect("SetSecurityDescriptorDacl");
-    // SAFETY: `process` is a live handle with `WRITE_DAC`; `psd` holds a DACL.
-    let set = unsafe { SetKernelObjectSecurity(process, DACL_SECURITY_INFORMATION, psd) };
-    // SAFETY: `process` is an owned handle we are done with.
-    unsafe { CloseHandle(process) }.expect("CloseHandle(process)");
+    // SAFETY: `object` is a live handle with `WRITE_DAC`; `psd` holds a DACL.
+    let set = unsafe { SetKernelObjectSecurity(object, DACL_SECURITY_INFORMATION, psd) };
+    // SAFETY: `object` is an owned handle we are done with.
+    unsafe { CloseHandle(object) }.expect("CloseHandle(object)");
     set.expect("SetKernelObjectSecurity(DACL)");
 }
 
