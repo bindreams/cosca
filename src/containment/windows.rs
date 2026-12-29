@@ -13,7 +13,7 @@
 use std::io;
 use std::mem::size_of;
 use std::ops::ControlFlow;
-use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, OwnedHandle};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -1383,7 +1383,7 @@ fn thread_snapshot(created: windows::core::Result<HANDLE>) -> io::Result<HANDLE>
 }
 
 /// Every thread the system lists now, from one Toolhelp snapshot.
-fn thread_entries() -> io::Result<Vec<windows::Win32::System::Diagnostics::ToolHelp::THREADENTRY32>> {
+pub(crate) fn thread_entries() -> io::Result<Vec<windows::Win32::System::Diagnostics::ToolHelp::THREADENTRY32>> {
     use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD};
 
     // SAFETY: the snapshot is an owned handle, closed by `thread_entries_closing`.
@@ -2002,25 +2002,18 @@ impl ThreadHandle {
         ThreadHandle { handle, tid, pid }
     }
 
-    /// The thread to resume a child through, which cosca keeps for every child it creates suspended. `None` breaks that
-    /// contract.
-    pub(crate) fn kept(thread: Option<ThreadHandle>) -> io::Result<ThreadHandle> {
-        debug_assert!(thread.is_some(), "a child to resume has its initial thread's handle");
-        thread.ok_or_else(|| io::Error::other("the child's initial thread has no handle to resume it through"))
-    }
-
     fn raw(&self) -> HANDLE {
         HANDLE(self.handle.as_raw_handle())
     }
 
     /// Resume the thread once, whatever its suspend count, and answer the count it had. `process` is the thread's
-    /// process, by a handle with `SYNCHRONIZE` that the caller keeps open across the call.
+    /// process, by a handle with `SYNCHRONIZE`.
     ///
     /// An error for a child that has exited, whose ended thread `ResumeThread` answers with a count of 0 and no
     /// failure: something else killed it, or resumed it and it finished. The process is asked, not the thread:
     /// Windows can signal a killed process before its thread, and a process outlives an initial thread that ended
     /// alone.
-    fn resume(&self, process: RawHandle) -> io::Result<u32> {
+    fn resume(&self, process: BorrowedHandle<'_>) -> io::Result<u32> {
         let ThreadHandle { tid, pid, .. } = self;
         let previous = resume_thread(self).map_err(|e| {
             io_context(
@@ -2031,7 +2024,7 @@ impl ThreadHandle {
         if previous != 0 {
             return Ok(previous);
         }
-        match windows_exit_look(HANDLE(process.cast()), true) {
+        match windows_exit_look(HANDLE(process.as_raw_handle()), true) {
             Ok(Look::Running) => Ok(previous),
             Ok(Look::Exited) => Err(io::Error::other(format!(
                 "the child ended before it was resumed: thread {tid} of pid {pid} had ended"
@@ -2047,7 +2040,7 @@ impl ThreadHandle {
 
     /// Release a frozen child: resume the thread, which must have been suspended exactly once. An error for any
     /// other count: the child is not as its creator left it. `process` as for [`resume`](Self::resume).
-    pub(crate) fn release(&self, process: RawHandle) -> io::Result<()> {
+    pub(crate) fn release(&self, process: BorrowedHandle<'_>) -> io::Result<()> {
         let previous = self.resume(process)?;
         if previous == 1 {
             return Ok(());
@@ -2063,6 +2056,17 @@ impl ThreadHandle {
             }
         )))
     }
+}
+
+/// What an attach does with the initial thread of its child.
+#[derive(Debug)]
+pub(crate) enum ChildStart {
+    /// The child runs once it is attached: a root that was created suspended for its job is resumed through this
+    /// thread, and any other child runs already.
+    Resume(ThreadHandle),
+    /// The child was created suspended and stays so. The spawn keeps the thread for its resume (see
+    /// [`Command::spawn_suspended`](crate::Command::spawn_suspended)).
+    LeaveSuspended,
 }
 
 /// Fail with the Win32 error a test armed for `step`, if any.
@@ -2115,12 +2119,13 @@ pub(crate) enum JobEnd {
 /// job.
 ///
 /// `proc_handle` and `thread` are of one process, created suspended, and `proc_handle` stays open for
-/// the whole call. `thread` is `None` only for a child cosca did not create, which is not to be resumed: see
-/// [`ThreadHandle::kept`].
+/// the whole call.
 ///
-/// Returns `Ok(Some(JobHandle))` on full success (job assigned AND resumed).
-/// Returns `Ok(None)` when job assignment fails and the request is not `strict`: the child is
-/// resumed, the failure is logged at `warn`, and the caller falls back to the universal
+/// Returns `Ok(Some(JobHandle))` when the job is assigned and the thread was resumed once. A thread whose suspend
+/// count was not 1 is logged at `warn`: above 1 it is still suspended, and at 0 something else had resumed it, so the
+/// child may have run before it was in the job.
+/// Returns `Ok(None)` when job assignment fails and the request is not `strict`: the thread is
+/// resumed as above, the failure is logged at `warn`, and the caller falls back to the universal
 /// `Containment::TreeWalk` mechanism (identity teardown).
 /// Returns `Err` when job assignment fails and the request is `strict`: the child is left
 /// suspended, for the caller to terminate. The failure says the program never ran when
@@ -2135,7 +2140,7 @@ pub(crate) enum JobEnd {
 /// The caller sends the root nothing unless there was no job ([`JobEnd`]).
 pub(crate) fn attach_job(
     proc_handle: std::os::windows::io::RawHandle,
-    thread: Option<ThreadHandle>,
+    thread: ThreadHandle,
     strict: bool,
     kernel: SpawnKernel,
 ) -> Result<Option<JobHandle>, crate::containment::dispatch::AttachFailure> {
@@ -2145,8 +2150,7 @@ pub(crate) fn attach_job(
         detail: "the child's initial thread could not be resumed".to_owned(),
         source: Some(crate::error::Error::io_cause(cause)),
     };
-    let thread = ThreadHandle::kept(thread).map_err(not_resumed)?;
-    let pid = thread.pid;
+    let ThreadHandle { tid, pid, .. } = thread;
     debug_assert_eq!(
         // SAFETY: only reads the handle, which the caller holds open.
         unsafe { GetProcessId(HANDLE(proc_handle.cast())) },
@@ -2176,41 +2180,57 @@ pub(crate) fn attach_job(
         other => other,
     };
 
+    // SAFETY: the caller holds `proc_handle` open for the whole call.
+    let process = unsafe { BorrowedHandle::borrow_raw(proc_handle) };
     // Resume REGARDLESS of job assignment result: a frozen child is unacceptable.
-    if let Err(resume_err) = thread.resume(proc_handle) {
-        let (unassigned, cleanup, job_end) = match job_result {
-            // The job closes at the end of this arm.
-            Ok(job) => {
-                let sent = job.bare_kill();
-                let job_end = match root_reach(&sent) {
-                    RootReach::Reached => JobEnd::Killed,
-                    RootReach::NotReached | RootReach::Unknown => JobEnd::Closed,
-                };
-                let refused = sent.into_result().err().map(|unkilled| {
-                    let child = crate::os_process::child_named(Some(pid));
-                    std::sync::Arc::new(crate::error::Error::Containment {
-                        detail: format!("the kill of {child} by its job failed"),
-                        source: Some(std::sync::Arc::new(unkilled.into_error())),
-                    })
-                });
-                (None, refused, job_end)
-            }
-            Err(e) => {
-                let unassigned = crate::error::Error::Containment {
-                    detail: UNASSIGNED.to_owned(),
-                    source: Some(crate::error::Error::io_cause(e)),
-                };
-                (Some(std::sync::Arc::new(unassigned)), None, JobEnd::NoJob)
-            }
-        };
-        return Err(crate::containment::dispatch::AttachFailure {
-            cause: not_resumed(resume_err).with_peers(unassigned),
-            cleanup: crate::error::Failures::collect(cleanup),
-            not_started: false,
-            needs_identity: false,
-            proven: None,
-            job_end,
-        });
+    let previous = match thread.resume(process) {
+        Ok(previous) => previous,
+        Err(resume_err) => {
+            let (unassigned, cleanup, job_end) = match job_result {
+                // The job closes at the end of this arm.
+                Ok(job) => {
+                    let sent = job.bare_kill();
+                    let job_end = match root_reach(&sent) {
+                        RootReach::Reached => JobEnd::Killed,
+                        RootReach::NotReached | RootReach::Unknown => JobEnd::Closed,
+                    };
+                    let refused = sent.into_result().err().map(|unkilled| {
+                        let child = crate::os_process::child_named(Some(pid));
+                        std::sync::Arc::new(crate::error::Error::Containment {
+                            detail: format!("the kill of {child} by its job failed"),
+                            source: Some(std::sync::Arc::new(unkilled.into_error())),
+                        })
+                    });
+                    (None, refused, job_end)
+                }
+                Err(e) => {
+                    let unassigned = crate::error::Error::Containment {
+                        detail: UNASSIGNED.to_owned(),
+                        source: Some(crate::error::Error::io_cause(e)),
+                    };
+                    (Some(std::sync::Arc::new(unassigned)), None, JobEnd::NoJob)
+                }
+            };
+            return Err(crate::containment::dispatch::AttachFailure {
+                cause: not_resumed(resume_err).with_peers(unassigned),
+                cleanup: crate::error::Failures::collect(cleanup),
+                not_started: false,
+                needs_identity: false,
+                proven: None,
+                job_end,
+            });
+        }
+    };
+    match previous {
+        1 => {}
+        0 => log::warn!(
+            "containment: something else had already resumed the initial thread {tid} of pid {pid}, so the program \
+             may have run before its containment was in place"
+        ),
+        _ => log::warn!(
+            "containment: the initial thread {tid} of pid {pid} is still suspended (its suspend count was \
+             {previous}, not 1): something else suspended it too, and the program does not run until that is undone"
+        ),
     }
 
     match job_result {

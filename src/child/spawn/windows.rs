@@ -77,7 +77,7 @@ use crate::child::spawn::{
 };
 use crate::child::Child;
 use crate::command::{Arguments, Command, ExecutableSpec};
-use crate::containment::windows::ThreadHandle;
+use crate::containment::windows::{ChildStart, ThreadHandle};
 use crate::error::{win32_io_error, Error};
 use crate::lookup::env::{debug_assert_no_nul_wide, ensure_no_nul_wide, read_block, to_wide_nul, Env};
 use crate::lookup::windows::{
@@ -85,6 +85,7 @@ use crate::lookup::windows::{
 };
 use crate::lookup::NameKind;
 use crate::os_process::windows::WindowsProcess;
+use crate::pipe::ParentEnd;
 use crate::stdio::{Fd, ResolvedStdio};
 
 /// The Windows spawn of `cmd`, elevated or not.
@@ -93,44 +94,34 @@ pub(super) fn spawn(
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
 ) -> Result<Child, SpawnFailure> {
-    spawn_reported(cmd, policy, kernel).map(|(child, _)| child)
-}
-
-/// [`spawn_uncommitted`](super::spawn_uncommitted) of `cmd`, whose suspended request leaves the child
-/// suspended. Returns the child with the initial thread that a resume goes through; the child is still
-/// uncommitted.
-pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
-    cmd: &mut Command,
-    policy: SpawnPolicy,
-    kernel: K,
-) -> Result<(Child, Option<ThreadHandle>), SpawnFailure> {
-    super::assert_spawn_lock_not_held();
-    debug_assert!(!cmd.get_elevate(), "a held spawn is never elevated");
-    spawn_reported(cmd, policy, crate::identity::spawn_kernel(kernel))
-}
-
-/// [`spawn`], with the initial thread of a child left suspended ([`Attachment::initial_thread`]).
-///
-/// [`Attachment::initial_thread`]: crate::containment::Attachment::initial_thread
-fn spawn_reported(
-    cmd: &mut Command,
-    policy: SpawnPolicy,
-    kernel: crate::identity::SpawnKernel,
-) -> Result<(Child, Option<ThreadHandle>), SpawnFailure> {
     // Once, before the routes split (elevated or not).
     ensure_env_deliverable(cmd).not_started()?;
     // One reading before the routes split; see [`SpawnEnv`].
     let env = spawn_env(cmd).not_started()?;
-    // Elevation runs BEFORE `spawn_unelevated`'s std::mem::take(cmd.fds_mut()), so the reject gate sees cmd's
+    // Elevation runs BEFORE `create_child`'s std::mem::take(cmd.fds_mut()), so the reject gate sees cmd's
     // descriptors while they are still there.
     if cmd.get_elevate() {
-        // An elevated spawn leaves no child suspended.
-        return Ok((
-            crate::elevation::windows::spawn_elevated(cmd, &env, policy, kernel)?,
-            None,
-        ));
+        return crate::elevation::windows::spawn_elevated(cmd, &env, policy, kernel);
     }
     spawn_unelevated(cmd, &env, policy, kernel)
+}
+
+/// [`spawn_uncommitted`](super::spawn_uncommitted) of `cmd`, which is not elevated and whose suspended request
+/// leaves the child suspended. Returns the child with the initial thread that a resume goes through; the child is
+/// still uncommitted.
+pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
+    cmd: &mut Command,
+    policy: SpawnPolicy,
+    kernel: K,
+) -> Result<(Child, ThreadHandle), SpawnFailure> {
+    super::assert_spawn_lock_not_held();
+    debug_assert!(!cmd.get_elevate(), "a held spawn is never elevated");
+    ensure_env_deliverable(cmd).not_started()?;
+    let env = spawn_env(cmd).not_started()?;
+    let (created, thread) = create_child(cmd, &env)?;
+    let kernel = crate::identity::spawn_kernel(kernel);
+    let child = attach_child(cmd, &env, created, ChildStart::LeaveSuspended, policy, kernel)?;
+    Ok((child, thread))
 }
 
 /// The spawn that asks for no elevation, whatever this process already has: `cmd` via `CreateProcessW`,
@@ -139,14 +130,29 @@ fn spawn_reported(
 ///
 /// Everything up to `CreateProcessW` fails before the program could start; everything after may
 /// come after it started. The child carries `cmd`'s elevation report, which an already-elevated
-/// continuation has. Beside it comes the initial thread of a child left suspended.
+/// continuation has.
 pub(crate) fn spawn_unelevated(
     cmd: &mut Command,
     spawn_env: &SpawnEnv,
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
-) -> Result<(Child, Option<ThreadHandle>), SpawnFailure> {
-    let elevation = cmd.elevation_report().cloned();
+) -> Result<Child, SpawnFailure> {
+    let (created, thread) = create_child(cmd, spawn_env)?;
+    attach_child(cmd, spawn_env, created, ChildStart::Resume(thread), policy, kernel)
+}
+
+/// A process `CreateProcessW` made, before its identity is read and its containment attached.
+struct NewProcess {
+    proc: OwnedHandle,
+    pid: u32,
+    console: crate::containment::windows::ConsoleFacts,
+    /// This process's ends of the child's pipes.
+    parent_ends: BTreeMap<Fd, ParentEnd>,
+}
+
+/// [`spawn_unelevated`] up to `CreateProcessW`. The child is returned with its initial thread, and is suspended if
+/// its containment or `cmd`'s suspended request needs it to be.
+fn create_child(cmd: &mut Command, spawn_env: &SpawnEnv) -> Result<(NewProcess, ThreadHandle), SpawnFailure> {
     // Taken, not borrowed, so the caller's file closes in this process once the child has its copy.
     let fds = std::mem::take(cmd.fds_mut());
     let cmd = &*cmd;
@@ -158,8 +164,8 @@ pub(crate) fn spawn_unelevated(
     cmdline.push(0);
 
     // A Strongest root is spawned CREATE_SUSPENDED, then job-assigned and resumed in `attach_or_fault`.
-    let req = cmd.contain_request();
-    let plan = crate::command::flags::windows_spawn(&req, *cmd.flags_request(), spawn_env.is_root()).not_started()?;
+    let plan = crate::command::flags::windows_spawn(&cmd.contain_request(), *cmd.flags_request(), spawn_env.is_root())
+        .not_started()?;
 
     let cwd_w = target
         .dir
@@ -213,23 +219,55 @@ pub(crate) fn spawn_unelevated(
         )
     });
     let (proc, pid, thread) = spawned.not_started()?;
+    let created = NewProcess {
+        proc,
+        pid,
+        console,
+        parent_ends,
+    };
+    Ok((created, thread))
+}
+
+/// [`spawn_unelevated`] after `CreateProcessW`: the [`Child`] of `created`, which [`create_child`] made of `cmd`,
+/// started as `start` says.
+fn attach_child(
+    cmd: &Command,
+    spawn_env: &SpawnEnv,
+    created: NewProcess,
+    start: ChildStart,
+    policy: SpawnPolicy,
+    kernel: crate::identity::SpawnKernel,
+) -> Result<Child, SpawnFailure> {
+    debug_assert_eq!(
+        matches!(start, ChildStart::LeaveSuspended),
+        cmd.flags_request().suspended.is_some(),
+        "a child is left suspended exactly when its command asks for it"
+    );
+    let NewProcess {
+        proc,
+        pid,
+        console,
+        parent_ends,
+    } = created;
 
     // Identity read + attach BEFORE building `Child`, with a kill+reap teardown on failure (dropping
     // the OwnedHandle alone neither kills nor reaps on Windows). The `Prepared` carries the REAL
-    // mode + is_root computed above, so `attach_or_fault` assigns the Job Object (Strongest root) or
+    // mode + is_root the child was created with, so `attach_or_fault` assigns the Job Object (Strongest root) or
     // the TreeWalk/Delegated mechanism.
     let prepared = crate::containment::Prepared {
-        mode: req.mode,
+        mode: cmd.contain_request().mode,
         is_root: spawn_env.is_root(),
         // From the COMPOSED word, which carries the caller's flags as well as the containment
         // decision: a derivation reading only the containment half would report an in-process
         // route for a child this spawn deliberately put in another console.
         console,
-        frozen: cmd.flags_request().suspended.is_some(),
-        initial_thread: Some(thread),
+        start,
         kernel: std::sync::Arc::clone(&kernel),
     };
-    let owned = OwnedChild::new(Box::new(WindowsProcess::for_child(kernel, proc, pid)), elevation);
+    let owned = OwnedChild::new(
+        Box::new(WindowsProcess::for_child(kernel, proc, pid)),
+        cmd.elevation_report().cloned(),
+    );
     let raw_handle = owned.os_handle().as_raw_handle();
     #[cfg(test)]
     crate::child::spawn::fault::run_at(crate::child::spawn::fault::SpawnPoint::BeforeIdentity, pid);
@@ -238,7 +276,7 @@ pub(crate) fn spawn_unelevated(
     let id_read = id.as_ref().ok().copied();
     #[cfg(test)]
     crate::child::spawn::fault::run_at(crate::child::spawn::fault::SpawnPoint::BeforeAttach, pid);
-    let mut attachment = match attach_or_fault(id, raw_handle, prepared) {
+    let attachment = match attach_or_fault(id, raw_handle, prepared) {
         Ok(v) => v,
         Err(failure) => {
             log::debug!("attach failed: {report}", report = crate::error::Report(&failure.cause));
@@ -248,8 +286,7 @@ pub(crate) fn spawn_unelevated(
         }
     };
 
-    let initial_thread = attachment.initial_thread.take();
-    let child = Child::from_parts(
+    Ok(Child::from_parts(
         owned,
         id_read,
         parent_ends,
@@ -257,8 +294,7 @@ pub(crate) fn spawn_unelevated(
         policy,
         cmd.stop_action(),
         cmd.ctrl_proxy_setting(),
-    );
-    Ok((child, initial_thread))
+    ))
 }
 
 /// Reject a descriptor set whose dense MSVCRT fd-table would exceed the WORD-sized `cbReserved2`

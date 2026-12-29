@@ -578,9 +578,7 @@ fn attach_trivial(
             true,
         ),
         #[cfg(windows)]
-        frozen: false,
-        #[cfg(windows)]
-        initial_thread: None,
+        start: crate::containment::windows::ChildStart::LeaveSuspended,
         kernel,
     };
     #[cfg(windows)]
@@ -4716,6 +4714,7 @@ fn occupied_leaf_for_test(dir: &std::path::Path, name: &str) -> std::path::PathB
 mod frozen_attach {
     use crate::containment::dispatch::{attach, Attachment, Prepared};
     use crate::containment::windows::fault::{force_next, Step};
+    use crate::containment::windows::ChildStart;
     use crate::containment::{ContainMode, Containment};
     use crate::error::Error;
     use crate::test_frozen::{
@@ -4727,39 +4726,27 @@ mod frozen_attach {
     const ERROR_ACCESS_DENIED: u32 = 5;
     const ERROR_INVALID_HANDLE: u32 = 6;
 
-    fn prepared(mode: Option<ContainMode>, is_root: bool, frozen: bool) -> Prepared {
+    /// The `Prepared` of the suspended `child`, with the start its spawn asks for: left suspended when `frozen`, else
+    /// resumed.
+    fn prepared(child: &std::process::Child, mode: Option<ContainMode>, is_root: bool, frozen: bool) -> Prepared {
         Prepared {
             mode,
             is_root,
             console: crate::containment::windows::ConsoleFacts::of(0, true),
-            frozen,
-            initial_thread: None,
+            start: if frozen {
+                ChildStart::LeaveSuspended
+            } else {
+                ChildStart::Resume(kept_thread(child))
+            },
             kernel: crate::identity::spawn_kernel(crate::identity::HostKernel),
         }
-    }
-
-    /// [`attach`] of `child` with its initial thread in `prepared`, as the spawn puts it there.
-    fn attach_with_thread(
-        child: &std::process::Child,
-        id: Result<crate::identity::ProcessId, Error>,
-        prepared: Prepared,
-    ) -> Result<Attachment, crate::containment::dispatch::AttachFailure> {
-        let initial_thread = Some(kept_thread(child));
-        attach(
-            id,
-            raw(child),
-            Prepared {
-                initial_thread,
-                ..prepared
-            },
-        )
     }
 
     fn attach_suspended(child: &std::process::Child, prepared: Prepared) -> Result<Attachment, Error> {
         let crate::identity::Resolved::Found(id) = crate::identity::ProcessId::of(child.id()) else {
             panic!("the suspended child must be readable");
         };
-        attach_with_thread(child, Ok(id), prepared).map_err(|failure| failure.cause)
+        attach(Ok(id), raw(child), prepared).map_err(|failure| failure.cause)
     }
 
     /// The identity read the OS refused, as the spawn hands it to the attach.
@@ -4776,9 +4763,9 @@ mod frozen_attach {
     #[skuld::test]
     fn attach_assigns_a_strongest_roots_job_though_its_identity_could_not_be_read() {
         let child = spawn_suspended_blocker();
-        let prepared = prepared(Some(ContainMode::Strongest), true, false);
+        let prepared = prepared(&child, Some(ContainMode::Strongest), true, false);
 
-        let attachment = attach_with_thread(&child, Err(refused_identity()), prepared).expect("attach");
+        let attachment = attach(Err(refused_identity()), raw(&child), prepared).expect("attach");
 
         assert_eq!(attachment.tree.containment(), Containment::JobObject);
         drop(attachment);
@@ -4791,10 +4778,10 @@ mod frozen_attach {
     fn attach_fails_a_tree_walk_root_with_the_identity_reads_error() {
         let child = spawn_suspended_blocker();
 
-        let err = attach_with_thread(
-            &child,
+        let err = attach(
             Err(refused_identity()),
-            prepared(Some(ContainMode::TreeWalk), true, false),
+            raw(&child),
+            prepared(&child, Some(ContainMode::TreeWalk), true, false),
         )
         .err()
         .expect("a tree walk without an identity must fail the attach")
@@ -4809,7 +4796,8 @@ mod frozen_attach {
         let mut child = spawn_suspended_releasable();
         let thread = InitialThread::of(child.id());
 
-        let attachment = attach_suspended(&child, prepared(Some(ContainMode::Strongest), true, true)).expect("attach");
+        let attachment =
+            attach_suspended(&child, prepared(&child, Some(ContainMode::Strongest), true, true)).expect("attach");
 
         assert_eq!(attachment.tree.containment(), Containment::JobObject);
         let Some(job) = attachment.tree.job_for_test() else {
@@ -4836,9 +4824,9 @@ mod frozen_attach {
     fn a_job_root_holds_the_kernel_its_prepared_carries() {
         for frozen in [true, false] {
             let kernel = crate::identity::spawn_kernel(crate::identity::HostKernel);
-            let mut prepared = prepared(Some(ContainMode::Strongest), true, frozen);
-            prepared.kernel = std::sync::Arc::clone(&kernel);
             let child = spawn_suspended_blocker();
+            let mut prepared = prepared(&child, Some(ContainMode::Strongest), true, frozen);
+            prepared.kernel = std::sync::Arc::clone(&kernel);
 
             let attachment = attach_suspended(&child, prepared).expect("attach");
 
@@ -4865,7 +4853,7 @@ mod frozen_attach {
         let child = spawn_suspended_blocker();
         let _forced = force_next(Step::Assign, ERROR_ACCESS_DENIED);
 
-        let err = attach_suspended(&child, prepared(Some(ContainMode::Strongest), true, true))
+        let err = attach_suspended(&child, prepared(&child, Some(ContainMode::Strongest), true, true))
             .err()
             .expect("a frozen attach with no job must fail");
 
@@ -4888,7 +4876,7 @@ mod frozen_attach {
         let child = spawn_suspended_blocker();
         let _forced = force_next(Step::Resume, ERROR_INVALID_HANDLE);
 
-        let err = attach_suspended(&child, prepared(Some(ContainMode::Strongest), true, false))
+        let err = attach_suspended(&child, prepared(&child, Some(ContainMode::Strongest), true, false))
             .err()
             .expect("an attach whose resume fails must fail");
 
@@ -4912,7 +4900,7 @@ mod frozen_attach {
         let crate::identity::Resolved::Found(id) = crate::identity::ProcessId::of(child.id()) else {
             panic!("the suspended child must be readable");
         };
-        attach_with_thread(child, Ok(id), prepared)
+        attach(Ok(id), raw(child), prepared)
             .err()
             .expect("the attach was forced to fail")
     }
@@ -4933,7 +4921,7 @@ mod frozen_attach {
             let thread = InitialThread::of(child.id());
             let _forced = force_next(Step::Assign, ERROR_ACCESS_DENIED);
 
-            let failure = attach_failure_of(&child, prepared(Some(mode), true, false));
+            let failure = attach_failure_of(&child, prepared(&child, Some(mode), true, false));
 
             assert!(failure.not_started, "{mode:?}: the program never ran: {failure:?}");
             assert!(failure.cleanup.is_none(), "{mode:?}: {failure:?}");
@@ -4977,7 +4965,7 @@ mod frozen_attach {
         assert_eq!(thread.release_one(), 1);
         let _forced = force_next(Step::Assign, ERROR_ACCESS_DENIED);
 
-        let failure = attach_failure_of(&child, prepared(Some(ContainMode::Strongest), true, false));
+        let failure = attach_failure_of(&child, prepared(&child, Some(ContainMode::Strongest), true, false));
 
         assert!(!failure.not_started, "{failure:?}");
         assert!(failure.proven.is_none(), "{failure:?}");
@@ -5001,7 +4989,7 @@ mod frozen_attach {
         let mark = crate::log_capture::mark();
 
         let attachment =
-            attach_suspended(&child, prepared(Some(ContainMode::BestEffort), true, false)).expect("attach");
+            attach_suspended(&child, prepared(&child, Some(ContainMode::BestEffort), true, false)).expect("attach");
 
         assert_eq!(attachment.tree.containment(), Containment::TreeWalk);
         assert_eq!(thread.suspend_count(), 0, "the ordinary attach resumes the child");
@@ -5041,7 +5029,7 @@ mod frozen_attach {
             let child = spawn_suspended_blocker();
             let thread = InitialThread::of(child.id());
 
-            let attachment = attach_suspended(&child, prepared(mode, is_root, true)).expect(name);
+            let attachment = attach_suspended(&child, prepared(&child, mode, is_root, true)).expect(name);
 
             assert_eq!(attachment.tree.containment(), expected, "{name}");
             assert!(attachment.tree.job_for_test().is_none(), "{name}: no job of its own");

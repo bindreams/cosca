@@ -686,8 +686,7 @@ fn spawn_already_elevated(
         cmd.get_current_dir().map(ToOwned::to_owned),
         crate::elevation::already_elevated_report(ElevatedStdio::Passthrough),
     );
-    // The child runs: a suspended spawn refuses `elevate()`, so there is no thread to hand on.
-    crate::child::spawn::windows::spawn_unelevated(&mut derived, env, policy, kernel).map(|(child, _)| child)
+    crate::child::spawn::windows::spawn_unelevated(&mut derived, env, policy, kernel)
 }
 
 #[cfg(test)]

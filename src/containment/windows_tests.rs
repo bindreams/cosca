@@ -1,57 +1,9 @@
 //! Unit tests for Windows Job Object containment helpers.
 //! Substantive runtime coverage is in the integration tests (tests/spawn_io.rs).
 
-use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
+use std::os::windows::io::AsHandle as _;
 
 use crate::test_child::{let_member_exit, spawn_job_member, spawn_job_with_two_members};
-
-/// A handle with suspend, query and wait rights on the initial thread of the live process `pid`: its thread that was
-/// created first. Panics when two were created at the same clock reading.
-pub(crate) fn open_initial_thread(pid: u32) -> OwnedHandle {
-    let mut threads: Vec<_> = super::thread_entries()
-        .expect("the thread snapshot")
-        .iter()
-        .filter(|entry| entry.th32OwnerProcessID == pid)
-        .filter_map(|entry| open_thread_of(pid, entry.th32ThreadID))
-        .collect();
-    threads.sort_by_key(|(created, _)| *created);
-    if let [(first, _), (second, _), ..] = &threads[..] {
-        assert_ne!(
-            first, second,
-            "the first two threads of pid {pid} have one creation time"
-        );
-    }
-    let (_, initial) = threads.into_iter().next().expect("a live process has a thread");
-    initial
-}
-
-/// The thread `tid` and its creation time, or `None` when it has exited and its id is no thread's of `pid`.
-fn open_thread_of(pid: u32, tid: u32) -> Option<(u64, OwnedHandle)> {
-    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
-    use windows::Win32::Foundation::{FILETIME, HANDLE};
-    use windows::Win32::System::Threading::{
-        GetProcessIdOfThread, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
-        THREAD_SYNCHRONIZE,
-    };
-
-    let rights = THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE;
-    // SAFETY: a plain open, whose handle is owned below.
-    let opened = unsafe { OpenThread(rights, false, tid) }.ok()?;
-    // SAFETY: just opened, and owned by nothing else.
-    let thread = unsafe { OwnedHandle::from_raw_handle(opened.0) };
-    let handle = HANDLE(thread.as_raw_handle());
-    // SAFETY: `handle` is live, with query rights.
-    if unsafe { GetProcessIdOfThread(handle) } != pid {
-        return None;
-    }
-    let mut created = FILETIME::default();
-    let mut other = [FILETIME::default(); 3];
-    let [exited, kernel, user] = &mut other;
-    // SAFETY: `handle` is live, with query rights; the out-parameters are valid.
-    unsafe { GetThreadTimes(handle, &mut created, exited, kernel, user) }.expect("GetThreadTimes");
-    let created = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-    Some((created, thread))
-}
 
 #[skuld::test]
 fn job_handle_debug_does_not_panic() {
@@ -2673,7 +2625,7 @@ fn release_fails_naming_the_count_when_the_initial_thread_was_not_suspended_once
         }
 
         let err = crate::test_frozen::kept_thread(&child)
-            .release(crate::test_frozen::raw(&child))
+            .release(child.as_handle())
             .expect_err("the thread was not suspended once");
 
         assert_eq!(
@@ -2698,7 +2650,7 @@ fn a_resume_of_a_suspended_thread_does_not_wait_on_the_process() {
     let unwaitable = crate::test_child::unwaitable::unwaitable_handle();
 
     crate::test_frozen::kept_thread(&child)
-        .release(unwaitable.as_raw_handle())
+        .release(unwaitable.as_handle())
         .expect("the thread was suspended once");
 }
 
@@ -2714,7 +2666,7 @@ fn a_resume_whose_look_at_the_process_fails_is_an_error() {
     let unwaitable = crate::test_child::unwaitable::unwaitable_handle();
 
     let err = crate::test_frozen::kept_thread(&child)
-        .resume(unwaitable.as_raw_handle())
+        .resume(unwaitable.as_handle())
         .expect_err("the handle cannot be waited on");
 
     assert_eq!(crate::error::first_os_code(&err), Some(ERROR_ACCESS_DENIED), "{err:?}");
@@ -2740,7 +2692,7 @@ fn a_failed_resume_names_its_thread_and_carries_the_win32_code() {
     let _forced = force_next(Step::Resume, ERROR_ACCESS_DENIED as u32);
 
     let err = crate::test_frozen::kept_thread(&child)
-        .release(crate::test_frozen::raw(&child))
+        .release(child.as_handle())
         .expect_err("the resume was forced to fail");
 
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err:?}");
@@ -2751,40 +2703,27 @@ fn a_failed_resume_names_its_thread_and_carries_the_win32_code() {
     );
 }
 
-/// A resume with no thread handle breaks the caller's contract. Debug builds assert it.
-#[cfg(debug_assertions)]
-#[skuld::test]
-#[should_panic(expected = "a child to resume has its initial thread's handle")]
-fn a_resume_without_a_thread_handle_asserts_its_contract_in_debug() {
-    _ = super::ThreadHandle::kept(None);
-}
-
-/// Release builds return the error instead. No CI lane runs this.
-#[cfg(not(debug_assertions))]
-#[skuld::test]
-fn a_resume_without_a_thread_handle_is_an_error_in_release() {
-    let err = super::ThreadHandle::kept(None).expect_err("there is no thread to resume");
-    assert!(err.to_string().contains("no handle to resume it through"), "{err}");
-}
-
 /// The ordinary `contain()` attach does not ask that the child was suspended exactly once: a thread
-/// something else already ran must not fail the spawn.
+/// something else already ran must not fail the spawn, which warns of it.
 ///
-/// Mutant: `attach_job` releases the thread as a frozen child's.
+/// Mutants: `attach_job` releases the thread as a frozen child's; the count is dropped unsaid.
 #[skuld::test]
 fn death_watch_attach_job_succeeds_when_the_initial_thread_was_already_running() {
     let mut child = crate::test_frozen::spawn_suspended_releasable();
     let thread = crate::test_frozen::InitialThread::of(child.id());
     assert_eq!(thread.release_one(), 1);
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
 
     let job = super::attach_job(
         crate::test_frozen::raw(&child),
-        Some(crate::test_frozen::kept_thread(&child)),
+        crate::test_frozen::kept_thread(&child),
         true,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
     )
     .expect("an ordinary attach must not fail on a running thread")
     .expect("the job was assigned");
+    assert_warns_of_an_early_resume(mark, child.id(), thread.tid());
 
     // KILL_ON_JOB_CLOSE ends the child. `wait` closes its stdin, so a close that killed nothing
     // lets it run to its end.
@@ -2792,10 +2731,59 @@ fn death_watch_attach_job_succeeds_when_the_initial_thread_was_already_running()
     crate::test_frozen::assert_not_released("the child", child.wait().expect("reap the child"));
 }
 
-/// A child whose initial thread has ended and that runs on in another is a running child: something else
-/// resumed it, so the attach succeeds.
+/// The attach since `mark` warned once: something else had resumed the initial thread `tid` of `pid`.
+fn assert_warns_of_an_early_resume(mark: usize, pid: u32, tid: u32) {
+    assert_eq!(
+        crate::log_capture::warns_since(mark, ""),
+        [format!(
+            "containment: something else had already resumed the initial thread {tid} of pid {pid}, so the program \
+             may have run before its containment was in place"
+        )]
+    );
+}
+
+/// The attach resumes the thread once and succeeds, whatever the thread's count. It warns of a thread that
+/// another party suspended too, which stays suspended, and not of one suspended once.
 ///
-/// Mutant: the resume looks at the thread, not the process.
+/// Mutants: the count is dropped unsaid; a count of 1 is warned of; the thread is resumed until it runs.
+#[skuld::test]
+fn attach_job_warns_of_a_thread_that_stays_suspended_and_not_of_one_it_let_run() {
+    crate::log_capture::install();
+    for suspended_twice in [false, true] {
+        let child = crate::test_frozen::spawn_suspended_blocker();
+        let thread = crate::test_frozen::InitialThread::of(child.id());
+        if suspended_twice {
+            thread.suspend_once();
+        }
+        let mark = crate::log_capture::mark();
+
+        let _job = super::attach_job(
+            crate::test_frozen::raw(&child),
+            crate::test_frozen::kept_thread(&child),
+            true,
+            crate::identity::spawn_kernel(crate::identity::HostKernel),
+        )
+        .expect("the thread's count does not fail the attach")
+        .expect("the job was assigned");
+
+        let warns = crate::log_capture::warns_since(mark, "");
+        assert_eq!(thread.suspend_count(), u32::from(suspended_twice), "resumed once");
+        let expected = suspended_twice.then(|| {
+            format!(
+                "containment: the initial thread {} of pid {} is still suspended (its suspend count was 2, not 1): \
+                 something else suspended it too, and the program does not run until that is undone",
+                thread.tid(),
+                child.id()
+            )
+        });
+        assert_eq!(warns, Vec::from_iter(expected), "suspended twice: {suspended_twice}");
+    }
+}
+
+/// A child whose initial thread has ended and that runs on in another is a running child: something else
+/// resumed it, so the attach succeeds, with a warning.
+///
+/// Mutants: the resume looks at the thread, not the process; the count is dropped unsaid.
 #[skuld::test]
 fn attach_job_succeeds_when_the_initial_thread_ended_and_the_child_runs_on() {
     use std::io::{BufRead as _, Write as _};
@@ -2815,15 +2803,18 @@ fn attach_job_succeeds_when_the_initial_thread_ended_and_the_child_runs_on() {
     let thread = crate::test_frozen::InitialThread::of(child.id());
     assert_eq!(thread.release_one(), 1);
     thread.wait_until_ended();
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
 
     let _job = super::attach_job(
         crate::test_frozen::raw(&child),
-        Some(kept),
+        kept,
         true,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
     )
     .expect("the child is running")
     .expect("the job was assigned");
+    assert_warns_of_an_early_resume(mark, child.id(), thread.tid());
 
     let mut stdin = child.stdin.take().expect("piped stdin");
     writeln!(stdin, "still here").expect("write to the child");
@@ -2861,7 +2852,7 @@ fn attach_job_whose_resume_and_job_kill_both_fail_returns_the_kill_as_cleanup() 
 
     let failure = super::attach_job(
         crate::test_frozen::raw(&child),
-        Some(crate::test_frozen::kept_thread(&child)),
+        crate::test_frozen::kept_thread(&child),
         true,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
     )

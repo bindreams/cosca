@@ -25,8 +25,6 @@ fn a_child_without_a_process() -> Child {
         tree: Tree::none(),
         #[cfg(windows)]
         console: Default::default(),
-        #[cfg(windows)]
-        initial_thread: None,
     };
     let mut child = crate::Child::from_parts(
         OwnedChild::new(Box::new(FakeProcess::new([]).with_pid(1)), None),

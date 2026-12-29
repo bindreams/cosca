@@ -615,8 +615,7 @@ mod on_windows {
     /// Release a frozen child's stdin and let its initial thread run, once the code under test has
     /// torn it down. A frozen child runs nothing, so the release alone cannot end it; with the thread
     /// resumed, a kill that sent nothing lets the blocker exit 0 and fail the exit-code assertion
-    /// instead of leaving the wait for its death to hang. After a real kill the resume fails, and is
-    /// ignored.
+    /// instead of leaving the wait for its death to hang. After a real kill the resume does nothing.
     fn release_and_expect_it_killed(thread: &InitialThread, writer: crate::PipeWriter, remote: &Remote, what: &str) {
         drop(writer);
         thread.resume_whatever_the_outcome();

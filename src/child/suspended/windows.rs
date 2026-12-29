@@ -1,6 +1,6 @@
 //! The Windows frozen spawn: the ordinary spawn with a suspended request, and the token it leaves.
 
-use std::os::windows::io::{AsHandle, AsRawHandle as _, BorrowedHandle};
+use std::os::windows::io::{AsHandle, BorrowedHandle};
 
 use super::{ResumeFailure, SuspendMode, Suspension};
 use crate::child::spawn::policy::SpawnPolicy;
@@ -72,7 +72,7 @@ pub(crate) use super::loaded::ExecWait;
 
 /// The child's initial thread, as the start returned it, closed once `release` has resumed it.
 #[derive(Debug)]
-pub(crate) struct Hold(Option<ThreadHandle>);
+pub(crate) struct Hold(ThreadHandle);
 
 /// The uncommitted spawn of `cmd`, whose suspended request creates the child suspended.
 pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
@@ -85,8 +85,6 @@ pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
 
 /// Resume the child's initial thread, which must have been suspended exactly once.
 pub(crate) fn release(child: &Child, Hold(thread): Hold) -> Result<ExecWait, ResumeFailure> {
-    ThreadHandle::kept(thread)
-        .and_then(|thread| thread.release(child.as_handle().as_raw_handle()))
-        .map_err(ResumeFailure::Release)?;
+    thread.release(child.as_handle()).map_err(ResumeFailure::Release)?;
     Ok(ExecWait)
 }

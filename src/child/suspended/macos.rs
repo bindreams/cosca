@@ -45,7 +45,11 @@ pub(crate) fn resolve(cmd: &Command, mode: SuspendMode) -> Result<Suspension, Er
     Ok(suspension)
 }
 
-pub(crate) use super::loaded::{ExecWait, Hold};
+pub(crate) use super::loaded::ExecWait;
+
+/// A frozen macOS child carries nothing beyond its handle, which `release` acts through.
+#[derive(Debug)]
+pub(crate) struct Hold;
 
 /// The uncommitted spawn of `cmd`, which carries the start-suspended request, returned once the
 /// child is seen stopped ([`await_frozen`]). A child that ended first, or is seen running, is torn

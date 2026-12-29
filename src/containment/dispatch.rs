@@ -43,13 +43,9 @@ pub(crate) struct Prepared {
     /// what the OS was actually given.
     #[cfg(windows)]
     pub console: crate::containment::windows::ConsoleFacts,
-    /// Whether the child is created suspended and `attach` must leave it so (see
-    /// [`Command::spawn_suspended`](crate::Command::spawn_suspended)).
+    /// What the attach does with the child's initial thread.
     #[cfg(windows)]
-    pub frozen: bool,
-    /// The child's initial thread, which the attach resumes it through. `None` for a child cosca did not create.
-    #[cfg(windows)]
-    pub initial_thread: Option<crate::containment::windows::ThreadHandle>,
+    pub start: crate::containment::windows::ChildStart,
     /// The kernel the spawn started with: the single source for whatever consumes a `Prepared`.
     pub kernel: crate::identity::SpawnKernel,
 }
@@ -348,10 +344,6 @@ pub(crate) struct Attachment {
     pub tree: Tree,
     #[cfg(windows)]
     pub console: crate::containment::windows::ConsoleFacts,
-    /// The initial thread of a child the attach left suspended ([`Prepared::frozen`]), for its resume. The
-    /// spawn takes it out before the [`Child`](crate::Child) is built.
-    #[cfg(windows)]
-    pub initial_thread: Option<crate::containment::windows::ThreadHandle>,
 }
 
 #[cfg(windows)]
@@ -367,7 +359,6 @@ impl Attachment {
         Attachment {
             tree: Tree::none(),
             console: crate::containment::windows::ConsoleFacts::uac_elevated(),
-            initial_thread: None,
         }
     }
 }
@@ -2278,11 +2269,7 @@ pub(crate) fn attach(
     prepared: Prepared,
 ) -> Result<Attachment, AttachFailure> {
     #[cfg(windows)]
-    let mut prepared = prepared;
-    #[cfg(windows)]
     let console = prepared.console;
-    #[cfg(windows)]
-    let initial_thread = prepared.initial_thread.take_if(|_| prepared.frozen);
     let tree = attach_tree(
         #[cfg(unix)]
         pid,
@@ -2297,8 +2284,6 @@ pub(crate) fn attach(
         tree,
         #[cfg(windows)]
         console,
-        #[cfg(windows)]
-        initial_thread,
     })
 }
 
@@ -2462,6 +2447,7 @@ fn attach_tree(
     // Windows: a Job Object, or for a request that accepts less, TreeWalk.
     #[cfg(windows)]
     {
+        use crate::containment::windows::ChildStart;
         if prepared.mode.is_some() && prepared.is_root {
             // TreeWalk root: no job; identity teardown, with CTRL_BREAK to the group as cooperative
             // term when the root leads one (the default for a contained spawn).
@@ -2471,22 +2457,25 @@ fn attach_tree(
                     prepared.kernel,
                 ))));
             }
-            // A frozen root is assigned its job and left suspended. It gets no `TreeWalk` fallback:
-            // a frozen root without a job would have nothing to kill it if its owner died.
-            if prepared.frozen {
-                return match crate::containment::windows::assign_held(proc_handle, prepared.kernel) {
-                    Ok(job) => Ok(Tree::contained(Mechanism::Job(job))),
-                    Err(e) => Err(Error::Containment {
-                        detail: "the frozen child could not be put in its Job Object".to_owned(),
-                        source: Some(Error::io_cause(e)),
-                    }
-                    .into()),
-                };
-            }
+            let thread = match prepared.start {
+                ChildStart::Resume(thread) => thread,
+                // A frozen root is assigned its job and left suspended. It gets no `TreeWalk` fallback:
+                // a frozen root without a job would have nothing to kill it if its owner died.
+                ChildStart::LeaveSuspended => {
+                    return match crate::containment::windows::assign_held(proc_handle, prepared.kernel) {
+                        Ok(job) => Ok(Tree::contained(Mechanism::Job(job))),
+                        Err(e) => Err(Error::Containment {
+                            detail: "the frozen child could not be put in its Job Object".to_owned(),
+                            source: Some(Error::io_cause(e)),
+                        }
+                        .into()),
+                    };
+                }
+            };
             let strict = prepared.mode.is_some_and(ContainMode::is_strict);
             match crate::containment::windows::attach_job(
                 proc_handle,
-                prepared.initial_thread,
+                thread,
                 strict,
                 std::sync::Arc::clone(&prepared.kernel),
             ) {

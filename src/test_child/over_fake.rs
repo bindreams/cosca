@@ -38,8 +38,6 @@ fn child_reported(fake: &FakeProcess, report: Option<crate::elevation::Elevation
             tree: Tree::none(),
             #[cfg(windows)]
             console: Default::default(),
-            #[cfg(windows)]
-            initial_thread: None,
         },
         SpawnPolicy::SYNC,
         stop_over_a_fake(),

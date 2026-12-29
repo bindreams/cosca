@@ -1,8 +1,11 @@
 //! The proof that a strict Windows root never ran, against real suspended children.
 
-use windows::Win32::Foundation::HANDLE;
+use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
 
-use super::{loader_started, prove_not_started, unproved, NotProved, Reason};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Threading::{OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+
+use super::{loader_started, prove_not_started, unproved, NotProved, Reason, ThreadHandle};
 use crate::containment::windows::fault::{force_next, Step};
 use crate::error::{first_os_code, said, Error};
 use crate::test_frozen::{
@@ -138,6 +141,32 @@ fn a_root_whose_state_cannot_be_read_is_not_proved() {
     assert_eq!(first_os_code(why), Some(ERROR_ACCESS_DENIED as i32), "{why:?}");
     assert!(not_proved.undo.is_none(), "the undo worked");
     assert_eq!(thread.suspend_count(), 1, "the read's suspend was undone");
+}
+
+/// A thread the proof cannot suspend proves nothing. The reason names the call, the thread and the pid, and holds
+/// the OS error as its source; nothing was suspended, so nothing is undone.
+///
+/// Mutants: a failed suspend is taken as proof; it is worded as an observation; its OS error is dropped.
+#[skuld::test]
+fn a_root_whose_thread_cannot_be_suspended_is_not_proved() {
+    let child = spawn_suspended_blocker();
+    let thread = InitialThread::of(child.id());
+    let tid = thread.tid();
+    // SAFETY: a plain open, whose handle is owned below.
+    let opened = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) }
+        .expect("open the thread without THREAD_SUSPEND_RESUME");
+    // SAFETY: just opened, and owned by nothing else.
+    let unsuspendable = unsafe { OwnedHandle::from_raw_handle(opened.0) };
+
+    let not_proved = prove_not_started(raw(&child), ThreadHandle::new(unsuspendable, tid, child.id()))
+        .expect_err("a thread that cannot be suspended proves nothing");
+
+    let why = unread(&not_proved);
+    let named = format!("SuspendThread for thread {tid} of pid {} failed", child.id());
+    assert!(said(why).contains(&named), "{why:?}");
+    assert_eq!(first_os_code(why), Some(ERROR_ACCESS_DENIED as i32), "{why:?}");
+    assert!(not_proved.undo.is_none(), "nothing to undo: {not_proved:?}");
+    assert_eq!(thread.suspend_count(), 1, "the root is left as it was found");
 }
 
 /// The failed read of the state the proof needs, from a `NotProved`; panics when it is an observation.

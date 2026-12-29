@@ -20,7 +20,6 @@ use windows::Win32::System::Threading::{
 use crate::test_child::{blocker_with_flags, StdChild, StdTree};
 use crate::test_spawn::console_flags::Console;
 
-use crate::containment::windows::windows_tests::open_initial_thread;
 use crate::containment::windows::{JobHandle, ThreadHandle};
 
 /// A blocker child created `CREATE_SUSPENDED` through std, with piped stdin; closing it lets the
@@ -51,8 +50,7 @@ pub(crate) fn spawn_suspended_releasable() -> StdTree {
 }
 
 /// Lets a [`spawn_suspended_releasable`] child run to its end by itself: closes its stdin and
-/// resumes its initial thread. Call it after the kill under test. A killed child's thread is gone
-/// and the resume's outcome is ignored.
+/// resumes its initial thread. Call it after the kill under test, which leaves the resume nothing to do.
 pub(crate) fn release(child: &mut std::process::Child, thread: &InitialThread) {
     drop(child.stdin.take());
     thread.resume_whatever_the_outcome();
@@ -66,6 +64,59 @@ pub(crate) fn assert_not_released(who: &str, status: std::process::ExitStatus) {
         Some(RELEASED_EXIT_CODE),
         "{who} must be killed, not run to its end when released: {status:?}"
     );
+}
+
+/// A handle with suspend, query and wait rights on the initial thread of the live process `pid`: its thread that was
+/// created first. Panics when two were created at the same clock reading.
+fn open_initial_thread(pid: u32) -> OwnedHandle {
+    let mut threads: Vec<_> = crate::containment::windows::thread_entries()
+        .expect("the thread snapshot")
+        .iter()
+        .filter(|entry| entry.th32OwnerProcessID == pid)
+        .filter_map(|entry| open_thread_of(pid, entry.th32ThreadID))
+        .collect();
+    threads.sort_by_key(|(created, _)| *created);
+    if let [(first, _), (second, _), ..] = &threads[..] {
+        assert_ne!(
+            first, second,
+            "the first two threads of pid {pid} have one creation time"
+        );
+    }
+    let (_, initial) = threads.into_iter().next().expect("a live process has a thread");
+    initial
+}
+
+/// The thread `tid` and its creation time, or `None` when it has exited and its id is no thread's of `pid`. Panics
+/// when the open is refused: the thread may be the one asked for.
+fn open_thread_of(pid: u32, tid: u32) -> Option<(u64, OwnedHandle)> {
+    use std::os::windows::io::FromRawHandle as _;
+    use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME};
+    use windows::Win32::System::Threading::{
+        GetProcessIdOfThread, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
+        THREAD_SYNCHRONIZE,
+    };
+
+    let rights = THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE;
+    // SAFETY: a plain open, whose handle is owned below.
+    let opened = match unsafe { OpenThread(rights, false, tid) } {
+        Ok(opened) => opened,
+        Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return None,
+        Err(e) => panic!("open thread {tid} of pid {pid}: {e}"),
+    };
+    // SAFETY: just opened, and owned by nothing else.
+    let thread = unsafe { OwnedHandle::from_raw_handle(opened.0) };
+    let handle = HANDLE(thread.as_raw_handle());
+    // SAFETY: `handle` is live, with query rights.
+    if unsafe { GetProcessIdOfThread(handle) } != pid {
+        return None;
+    }
+    let mut created = FILETIME::default();
+    let mut other = [FILETIME::default(); 3];
+    let [exited, kernel, user] = &mut other;
+    // SAFETY: `handle` is live, with query rights; the out-parameters are valid.
+    unsafe { GetThreadTimes(handle, &mut created, exited, kernel, user) }.expect("GetThreadTimes");
+    let created = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    Some((created, thread))
 }
 
 /// The initial thread of a process that is still alive, by a handle of the test's own with suspend rights
@@ -136,9 +187,9 @@ impl InitialThread {
     /// `ResumeThread` with its outcome ignored. A frozen child's drop releases the child's holders
     /// with this, so a drop whose kill sent nothing lets the child run to its natural exit (code 0)
     /// and fail the test's exit-code assertion rather than hang on a child that never runs. After a
-    /// kill the thread is gone and the call fails, which is the expected case.
+    /// kill the thread has ended: the call answers a count of 0 and does nothing.
     pub(crate) fn resume_whatever_the_outcome(&self) {
-        // SAFETY: the handle is live, with resume rights; a terminated thread only makes the call fail.
+        // SAFETY: the handle is live, with resume rights; resuming an ended thread does nothing.
         unsafe { _ = ResumeThread(self.raw()) };
     }
 }

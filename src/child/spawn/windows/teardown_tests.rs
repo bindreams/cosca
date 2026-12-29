@@ -791,7 +791,7 @@ fn a_failed_resume_whose_job_kill_landed_and_whose_wait_fails_hands_the_child_ba
     let _resume = force_next(Step::Resume, ERROR_ACCESS_DENIED.0);
     let failure = crate::containment::windows::attach_job(
         owner.handle().0,
-        owner.thread.take(),
+        owner.thread.take().expect("the thread of the suspended child"),
         true,
         crate::identity::spawn_kernel(HostKernel),
     )
