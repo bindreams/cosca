@@ -35,6 +35,33 @@ fn a_tree_call_given_no_owner_sends_the_roots_kill_by_identity() {
     drop(stdin);
 }
 
+/// A walk's root with no handle records the exit its look saw, and does not look for one it has recorded.
+///
+/// Mutants: a look records nothing; a look does not ask the record.
+#[cfg(any(unix, windows))]
+#[skuld::test]
+fn a_root_by_identity_records_the_exit_it_saw_and_looks_no_more() {
+    use crate::containment::Root as _;
+
+    let (child, _stdin) = crate::test_child::held_uncontained_blocker(true);
+    let id = child.id().expect(crate::test_child::IDENTITY_READ);
+    let root = super::ByIdentity::new(&crate::identity::HostKernel, id);
+    let recorded = super::ByIdentity::new(&crate::identity::HostKernel, id);
+    recorded.exit().record_seen();
+
+    assert!(!root.exited().expect("look at the live root"));
+    assert!(!root.exit().is_seen(), "it runs");
+    assert!(
+        recorded.exited().expect("no look"),
+        "the record answers for a root that runs"
+    );
+
+    child.kill().expect("kill the root");
+    child.wait().expect("the root exits");
+    assert!(root.exited().expect("look at the exited root"));
+    assert!(root.exit().is_seen(), "the look saw the exit");
+}
+
 /// [`a_tree_call_given_no_owner_sends_the_roots_kill_by_identity`], for the `SIGTERM`.
 ///
 /// Mutant: a call given no owner answers an error and sends nothing.

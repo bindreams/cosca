@@ -26,7 +26,7 @@ impl Process {
     /// no such problem: it created its group, so the pid can only ever name that child's own
     /// group.
     pub fn terminate(&self) -> Result<(), Error> {
-        crate::os_process::terminate(&*self.os)
+        crate::os_process::terminate(self.os())
     }
 
     /// Cooperative-then-forced lone shutdown of the process: `SIGTERM`, wait up to
@@ -187,18 +187,21 @@ impl Process {
     ) -> (Result<(), Error>, crate::containment::KillWait<'a>) {
         let (report, mut wait) = crate::containment::treewalk::hard_kill(kernel, self.id, self).split();
         let landed = wait.root_reach().landed();
+        if landed {
+            self.exit.record_certain();
+        }
         // The root is left as any member is, and the error holds every member.
         let answer = match call {
             Some(Settling { tree, walks, .. }) => {
                 // A foreign handle has no retry of its own to keep anything for.
-                let report = report.in_call(Some(walks)).root_ended(landed);
-                let settled = tree.settle_for_kill_tree(report, Keeping::Nothing);
+                let report = report.in_call(Some(walks));
+                let settled = tree.settle_for_kill_tree(report, Keeping::Nothing, Some(&self.exit));
                 wait.reaching(settled.killed_again);
                 settled.answer
             }
             None => report.outcome.into_result().or_else(|left| left.unsettled(false)),
         };
-        (answer, wait.with_root(&*self.os, self.id.pid(), Some(self.id), landed))
+        (answer, wait.with_root(self.os(), self.id.pid(), Some(self.id), landed))
     }
 
     /// Best-effort graceful (`SIGTERM`) sweep of the foreign process's tree (identity-walk, root
@@ -390,7 +393,7 @@ impl Process {
 
         let call = format!("graceful_shutdown_tree({})", self.id.pid());
         let grace_end = Deadline::grace_end(deadline, grace, ClockKind::Real);
-        let watch = crate::os_process::drive::exited_until(&*self.os, grace_end);
+        let watch = crate::os_process::drive::exited_until(self.os(), grace_end);
         crate::graceful::after_tree_grace(&call, refusal, watch, || {
             self.kill_tree_settling("graceful_shutdown_tree", &settling, deadline)
         })

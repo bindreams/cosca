@@ -269,7 +269,7 @@ impl Tree {
         } else {
             Keeping::Nothing
         };
-        let exit = root.and_then(Root::exit);
+        let exit = root.map(Root::exit);
         let landed = killed.root_reach().landed();
         #[cfg(unix)]
         let root_tried = landed || killed.root_reach() == RootReach::SendFailed;
@@ -351,7 +351,7 @@ impl Tree {
     /// mechanism, with the root through `root`: the wait places nothing.
     fn earlier(&self, mechanism: &Mechanism, root: Option<&dyn Root>) -> Earlier {
         let remainder = self.killed.remainder();
-        let exit = root.and_then(Root::exit);
+        let exit = root.map(Root::exit);
         let root_unplaced = remainder.root_unplaced(exit);
         debug_assert!(
             root.is_some() || !root_unplaced,
@@ -593,15 +593,16 @@ impl Tree {
     }
 
     /// [`TreeKilled::settle_for_kill_tree`], for a kill this tree's own [`kill`](Self::kill) did not make: a
-    /// foreign `Process`'s walk, whose root has no record, and the kill of a holders-only shutdown, whose tree no walk
-    /// listed and which words its own answer.
+    /// foreign `Process`'s walk, whose root's record is `exit`, and the kill of a holders-only shutdown, whose tree no
+    /// walk listed, so that it needs no record, and which words its own answer.
     pub(crate) fn settle_for_kill_tree(
         &self,
         report: impl Into<KillReport>,
         keeping: Keeping,
+        exit: Option<&RootExit>,
     ) -> Settled<Result<(), Error>> {
         self.killed
-            .settle_for_kill_tree(self.named_by(), report, keeping, None, None)
+            .settle_for_kill_tree(self.named_by(), report, keeping, None, exit)
     }
 }
 

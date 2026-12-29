@@ -1178,11 +1178,16 @@ fn left_behind(id: ProcessId, outcome: KillOutcome) -> Option<MemberLeft> {
 pub(crate) struct ByIdentity<'k> {
     kernel: &'k dyn Kernel,
     id: ProcessId,
+    exit: crate::containment::RootExit,
 }
 
 impl<'k> ByIdentity<'k> {
     pub(crate) fn new(kernel: &'k dyn Kernel, id: ProcessId) -> ByIdentity<'k> {
-        ByIdentity { kernel, id }
+        ByIdentity {
+            kernel,
+            id,
+            exit: crate::containment::RootExit::default(),
+        }
     }
 }
 
@@ -1191,8 +1196,8 @@ impl Root for ByIdentity<'_> {
         self.id.pid()
     }
 
-    fn exit(&self) -> Option<&crate::containment::RootExit> {
-        None
+    fn exit(&self) -> &crate::containment::RootExit {
+        &self.exit
     }
 
     fn signal(&self, sig: Sig) -> Result<Sent, Error> {
@@ -1203,7 +1208,15 @@ impl Root for ByIdentity<'_> {
     }
 
     fn exited(&self) -> Result<bool, Error> {
-        open_by_identity(self.kernel, self.id)?.map_or(Ok(true), |os| crate::os_process::has_exited(&*os))
+        if self.exit.is_seen() {
+            return Ok(true);
+        }
+        let exited =
+            open_by_identity(self.kernel, self.id)?.map_or(Ok(true), |os| crate::os_process::has_exited(&*os))?;
+        if exited {
+            self.exit.record_seen();
+        }
+        Ok(exited)
     }
 
     /// No handle is held, so none says whether the root was reaped.

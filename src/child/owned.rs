@@ -581,8 +581,8 @@ impl crate::containment::Root for RootHandle<'_> {
     }
 
     /// [`OwnedChild::exit`].
-    fn exit(&self) -> Option<&crate::containment::RootExit> {
-        Some(self.child.exit())
+    fn exit(&self) -> &crate::containment::RootExit {
+        self.child.exit()
     }
 
     /// [`OwnedChild::signal`].
@@ -627,7 +627,7 @@ impl crate::containment::Root for ForcedRoot<'_> {
         self.0.pid
     }
 
-    fn exit(&self) -> Option<&crate::containment::RootExit> {
+    fn exit(&self) -> &crate::containment::RootExit {
         crate::containment::Root::exit(&self.0)
     }
 

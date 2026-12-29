@@ -81,7 +81,9 @@ OsProcess>` or `Box<dyn OsChild>`: the kernel's type stops at the OS layer.
 The public types follow the same line:
 
 - `ProcessId` is an identity;
-- `Process` is an open handle on any process;
+- `Process` is an open handle on any process. It keeps the one record of the exit its looks saw
+  (`RootExit`), and is itself the `OsProcess` that its calls and the tree walks ask, so no call goes
+  past the record;
 - `Child` is a process you are the parent of.
 
 `OsProcess` exposes something platform-specific in one of three ways, and no other:

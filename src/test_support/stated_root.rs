@@ -13,6 +13,7 @@ pub(crate) struct StatedRoot<'a> {
     exited: Box<dyn Fn() -> Result<bool, crate::error::Error> + 'a>,
     /// The signals sent through the handle.
     signals: std::cell::RefCell<Vec<crate::signal::Sig>>,
+    exit: crate::containment::RootExit,
     #[cfg(target_os = "linux")]
     pidfd: Option<crate::containment::RootPidfd<'a>>,
     /// The pidfd [`unreaped_leading`](Self::unreaped_leading) opened, and its kernel.
@@ -47,6 +48,7 @@ impl<'a> StatedRoot<'a> {
             answer: crate::signal::Sent::Gone,
             exited: Box::new(|| Ok(false)),
             signals: std::cell::RefCell::default(),
+            exit: crate::containment::RootExit::default(),
             #[cfg(target_os = "linux")]
             pidfd: None,
             #[cfg(target_os = "linux")]
@@ -87,8 +89,8 @@ impl Root for StatedRoot<'_> {
         self.pid
     }
 
-    fn exit(&self) -> Option<&crate::containment::RootExit> {
-        None
+    fn exit(&self) -> &crate::containment::RootExit {
+        &self.exit
     }
 
     /// A stated root holds no process: its handle answers as stated, that the root is gone unless told

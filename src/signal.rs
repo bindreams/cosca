@@ -72,7 +72,8 @@ pub(crate) enum Sent {
     /// names it (macOS: a signal answered `ESRCH`, which begins before the process is a zombie, or `EPERM` with
     /// `P_WEXIT` set; Windows: a `TerminateProcess` refused because the process is exiting or has exited, whose
     /// handle still names it; every platform: the refused kill of an elevation front found exited). A kill waits for its
-    /// exit as after a delivered one.
+    /// exit as after a delivered one. Also the answer for a foreign [`Process`](crate::Process) whose exit its own
+    /// handle has already seen, reaped since or not, which is sent nothing.
     Exited,
     /// Nothing was delivered because the child is gone: reaped, or its pid no longer names it; logged at
     /// `debug`. Also the answer for a child whose exit its own handle has already recorded, reaped or not,

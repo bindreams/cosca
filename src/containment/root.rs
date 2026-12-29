@@ -5,15 +5,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::Error;
 use crate::identity::RawPid;
+use crate::os_process::drive::{Step, Waitable};
+use crate::os_process::ExitWait;
 #[cfg(unix)]
 use crate::signal::RootState;
 use crate::signal::{Sent, Sig};
 
-/// What is known of a root's exit, in the root's own handle ([`OwnedChild`](crate::child::owned::OwnedChild)): set and
-/// never cleared, since an ended root does not run again.
+/// What is known of a root's exit, in the root's own handle ([`OwnedChild`](crate::child::owned::OwnedChild),
+/// [`Process`](crate::Process), or the walk's own [`ByIdentity`](crate::containment::treewalk::ByIdentity)): two facts,
+/// neither of which implies the other, each set and never cleared, since an ended root does not run again.
 #[derive(Debug, Default)]
 pub(crate) struct RootExit {
     certain: AtomicBool,
+    seen: AtomicBool,
 }
 
 impl RootExit {
@@ -29,6 +33,44 @@ impl RootExit {
     pub(crate) fn is_certain(&self) -> bool {
         self.certain.load(Ordering::SeqCst)
     }
+
+    /// A look through the root's handle found that it has exited, reaped or not. An exit that has only begun is not
+    /// seen: the root may run on for a while, and is still waited for.
+    pub(crate) fn record_seen(&self) {
+        self.seen.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a look found the root exited, so that nobody looks again and it is sent nothing. A zombie may still be
+    /// held by its tracer.
+    pub(crate) fn is_seen(&self) -> bool {
+        self.seen.load(Ordering::SeqCst)
+    }
+}
+
+/// A wait for the exit of the process that `exit` is the record of: `wait`, the process's own, unless the exit is
+/// recorded as seen. It records the exit it sees.
+pub(crate) struct RecordedExitWait<'a> {
+    pub(crate) exit: &'a RootExit,
+    pub(crate) wait: ExitWait<'a>,
+}
+
+impl Waitable for RecordedExitWait<'_> {
+    type Output = ();
+
+    fn look(&mut self) -> Result<Step<'_, ()>, Error> {
+        if self.exit.is_seen() {
+            return Ok(Step::Done(()));
+        }
+        let step = self.wait.look()?;
+        if matches!(step, Step::Done(())) {
+            self.exit.record_seen();
+        }
+        Ok(step)
+    }
+
+    fn block_failed(&mut self, e: Error) -> Result<(), Error> {
+        self.wait.block_failed(e)
+    }
 }
 
 /// The root of a tree, asked right before each send by its pid: the answer serves that send alone,
@@ -39,8 +81,8 @@ impl RootExit {
 pub(crate) trait Root {
     fn pid(&self) -> u32;
 
-    /// The record of the root's exit. `None`: the root is not a child this process spawned, and its handle keeps none.
-    fn exit(&self) -> Option<&RootExit>;
+    /// The record of the root's exit.
+    fn exit(&self) -> &RootExit;
 
     /// Send `sig` to the root through the handle that holds it, the one route a walk sends the root
     /// its own signal by, with no second open of its identity. [`Sent::Gone`] when the root is no
@@ -51,10 +93,10 @@ pub(crate) trait Root {
     /// already saw the exit.
     fn exited(&self) -> Result<bool, Error>;
 
-    /// Whether the call that holds this root already saw it exited, which stays true. No read.
+    /// Whether the root's handle, or the call that holds it, already saw it exited, which stays true. No read.
     #[cfg(unix)]
     fn exit_seen(&self) -> bool {
-        false
+        self.exit().is_seen()
     }
 
     /// What the root's own handle shows now ([`RootState`]), read live: right before each send by
@@ -165,7 +207,7 @@ impl Root for Seen<'_> {
         self.root.pid()
     }
 
-    fn exit(&self) -> Option<&RootExit> {
+    fn exit(&self) -> &RootExit {
         self.root.exit()
     }
 

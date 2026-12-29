@@ -3662,7 +3662,7 @@ fn a_drop_over_an_unvouched_tree_warns_of_what_settle_found() {
         let tree = tree_answering([1, 2].map(|_| skipped_kill("walk the process table", None)));
         let answer = settled.map(|(outcome, root_ended)| {
             let report = super::KillReport::from(outcome).root_ended(root_ended);
-            tree.settle_for_kill_tree(report, Keeping::Nothing).answer
+            tree.settle_for_kill_tree(report, Keeping::Nothing, None).answer
         });
         (tree, answer)
     };

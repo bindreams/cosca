@@ -26,7 +26,7 @@ impl Root for ExitsRefusing<'_> {
         self.root.pid()
     }
 
-    fn exit(&self) -> Option<&crate::containment::RootExit> {
+    fn exit(&self) -> &crate::containment::RootExit {
         self.root.exit()
     }
 

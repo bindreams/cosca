@@ -759,7 +759,7 @@ mod call {
             let Settled {
                 answer: settled,
                 killed_again,
-            } = tree.settle_for_kill_tree(kill, Keeping::Nothing);
+            } = tree.settle_for_kill_tree(kill, Keeping::Nothing, None);
             let name = self.signal;
             // A failure is only named here: its error is the answer or a peer of it.
             let holders_failure = skip.holders.as_ref().and_then(|h| h.as_ref().err());

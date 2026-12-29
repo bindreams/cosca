@@ -454,7 +454,7 @@ pub(crate) use root::RootPidfd;
 pub(crate) use root::Seen;
 #[cfg(unix)]
 pub(crate) use root::{check_number, NotItsGroup};
-pub(crate) use root::{Root, RootExit};
+pub(crate) use root::{RecordedExitWait, Root, RootExit};
 #[cfg(windows)]
 pub(crate) use skip::earlier_of;
 pub(crate) use skip::{SendAnswer, Skip, TerminateOutcome, TreeStop, UnsentKind};

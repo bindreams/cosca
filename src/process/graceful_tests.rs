@@ -779,6 +779,7 @@ fn process_graceful_shutdown_tree_timeout_cuts_the_grace_to_the_timeout() {
     let held = crate::Process {
         id,
         os: Box::new(fake.clone()),
+        exit: Default::default(),
     };
     let (_clock, _) = FrozenClockGuard::install();
     let _blocks = block_probe::on_each_block(|block| {
@@ -836,6 +837,7 @@ async fn tokio_process_graceful_shutdown_tree_timeout_cuts_the_grace_to_the_time
     let held = crate::tokio::Process::from(crate::Process {
         id,
         os: Box::new(fake.clone()),
+        exit: Default::default(),
     });
     let (tx, rx) = std::sync::mpsc::channel();
     let _seam = install(tx);
@@ -947,10 +949,11 @@ fn process_graceful_shutdown_tree_timeout_equal_to_the_grace_sends_the_kill_and_
 }
 
 /// A root that exits within the grace ends the call `Ok`, and the grace was waited for as the grace, not the
-/// timeout. The sweep still runs, as for `graceful_shutdown_tree`, and a kill sent to the exited root is answered
-/// `Gone`.
+/// timeout. The sweep still runs, as for `graceful_shutdown_tree`, and neither looks at the root nor sends it a
+/// kill: the grace saw its exit.
 ///
-/// Mutants: the timeout is read as passed (the grace is not waited: no block); the grace is cut to nothing.
+/// Mutants: the timeout is read as passed (the grace is not waited: no block); the grace is cut to nothing; the exit
+/// the grace saw is not recorded.
 #[skuld::test]
 fn process_graceful_shutdown_tree_timeout_over_a_root_that_exits_in_the_grace_is_ok() {
     use crate::os_process::fake::{Answer, FakeProcess};
@@ -968,8 +971,10 @@ fn process_graceful_shutdown_tree_timeout_over_a_root_that_exits_in_the_grace_is
     assert_eq!(crate::wait::block_probe::take(), [Some(grace)]);
     assert_eq!(
         fake.signal_calls(),
-        [Sig::Graceful(crate::signal::Signal::Term), Sig::Kill]
+        [Sig::Graceful(crate::signal::Signal::Term)],
+        "the sweep sends the exited root nothing"
     );
+    assert_eq!(fake.looks(), 2, "the grace's two looks, and none after");
 }
 
 /// [`process_graceful_shutdown_tree_timeout_leaves_the_sweep_what_the_grace_left`] for
@@ -1082,7 +1087,8 @@ async fn tokio_process_graceful_shutdown_tree_timeout_equal_to_the_grace_sends_t
 /// [`process_graceful_shutdown_tree_timeout_over_a_root_that_exits_in_the_grace_is_ok`] for
 /// [`tokio::Process`](crate::tokio::Process), on a paused runtime.
 ///
-/// Mutants: the timeout is read as passed (no timer is armed for the grace); the grace is cut to nothing.
+/// Mutants: the timeout is read as passed (no timer is armed for the grace); the grace is cut to nothing; the exit
+/// the grace saw is not recorded.
 #[cfg(feature = "tokio")]
 #[skuld::test(runtime = crate::tokio::test_runtime::paused)]
 async fn tokio_process_graceful_shutdown_tree_timeout_over_a_root_that_exits_in_the_grace_is_ok() {
@@ -1106,6 +1112,68 @@ async fn tokio_process_graceful_shutdown_tree_timeout_over_a_root_that_exits_in_
     assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Armed::At(start + grace)]);
     assert_eq!(
         fake.signal_calls(),
-        [Sig::Graceful(crate::signal::Signal::Term), Sig::Kill]
+        [Sig::Graceful(crate::signal::Signal::Term)],
+        "the sweep sends the exited root nothing"
     );
+    assert_eq!(fake.looks(), 2, "the grace's two looks, and none after");
+}
+
+/// A root whose exit the kernel's flag shows begun has not been seen to exit: the walk that read the flag kills the
+/// member it found, and the call still waits for the root.
+///
+/// Mutant: the walk records the exit it read the flag of as seen (no look).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_foreign_kill_tree_waits_for_a_root_whose_exit_flag_is_set() {
+    use crate::containment::treewalk::treewalk_exiting_tests::with_exiting_root;
+    use crate::identity::{FakeKernel, HostKernel, ProcessId};
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::{Sent, Sig};
+
+    let tree = foreign::blocked_tree();
+    let id = ProcessId::of(tree.root.id()).found().expect("the root runs");
+    let kernel = with_exiting_root(FakeKernel::over(&HostKernel), id);
+    let fake = FakeProcess::new([Answer::Running, Answer::Exited]).signals([Ok(Sent::Exited)]);
+    let held = crate::Process {
+        id,
+        os: Box::new(fake.clone()),
+        exit: Default::default(),
+    };
+
+    let answer = held.kill_tree_with("kill_tree", &kernel, None);
+
+    assert!(
+        matches!(answer, Err(crate::error::Error::Unassessable { .. })),
+        "the exit may have moved members out of the walk: {answer:?}"
+    );
+    assert_eq!(fake.signal_calls(), [Sig::Kill]);
+    assert_eq!(fake.looks(), 2, "the call waited until the root's exit showed");
+}
+
+/// A tree call over a root that an earlier call saw exit does not ask the kernel whether that exit has begun: here the
+/// read would fail, and the answer would say so.
+///
+/// Mutant: the walk does not ask the handle's record.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_foreign_tree_call_after_the_exit_was_seen_does_not_read_the_exit_flag() {
+    use crate::identity::{FakeKernel, HostKernel};
+    use crate::os_process::fake::{Answer, FakeProcess};
+
+    let fake = FakeProcess::new([Answer::Exited]);
+    let (held, _child, _stdin) = held_root(&fake);
+    let kernel = FakeKernel::over(&HostKernel).on_tids_failing_after_open(held.id().pid(), libc::EIO);
+    held.wait().expect("it has exited");
+
+    let killed = held.kill_tree_with("kill_tree", &kernel, None);
+    let terminated = held.terminate_tree_with(&kernel).map_err(crate::error::Error::from);
+
+    for (call, answer) in [("kill_tree", killed), ("terminate_tree", terminated)] {
+        let err = answer.expect_err("the walk says nothing of an exited root's tree");
+        assert!(
+            matches!(err, crate::error::Error::Unassessable { .. }),
+            "{call}: {err:?}"
+        );
+        assert_eq!(crate::error::first_os_code(&err), None, "{call} read the flag: {err:?}");
+    }
 }

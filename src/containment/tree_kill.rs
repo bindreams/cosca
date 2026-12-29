@@ -597,8 +597,8 @@ impl<'a> KillWait<'a> {
     }
 
     /// Whether the mechanism's kill reached the root, as the mechanism reported it
-    /// ([`TreeKill::root_reach`]). Read by the code that records it ([`Tree::kill`](crate::containment::Tree::kill)),
-    /// and by a foreign `Process`'s walk, which has no record of its own.
+    /// ([`TreeKill::root_reach`]). Read by the code that records it: [`Tree::kill`](crate::containment::Tree::kill),
+    /// and a foreign `Process`'s sweep.
     pub(crate) fn root_reach(&self) -> RootReach {
         match self.root {
             RootEnd::NotWaited(reach) => reach,
