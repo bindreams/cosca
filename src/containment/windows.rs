@@ -13,7 +13,7 @@
 use std::io;
 use std::mem::size_of;
 use std::ops::ControlFlow;
-use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, OwnedHandle, RawHandle};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -1997,7 +1997,7 @@ pub(crate) struct ThreadHandle {
 }
 
 impl ThreadHandle {
-    /// `handle` is the thread `tid` of the process `pid`, with `THREAD_SUSPEND_RESUME` and `SYNCHRONIZE`.
+    /// `handle` is the thread `tid` of the process `pid`, with `THREAD_SUSPEND_RESUME`.
     pub(crate) fn new(handle: OwnedHandle, tid: u32, pid: u32) -> ThreadHandle {
         ThreadHandle { handle, tid, pid }
     }
@@ -2013,10 +2013,14 @@ impl ThreadHandle {
         HANDLE(self.handle.as_raw_handle())
     }
 
-    /// Resume the thread once, whatever its suspend count, and answer the count it had. An error for a thread
-    /// that has ended, which `ResumeThread` answers with a count of 0 and no failure: something else killed
-    /// the child, or resumed it and it finished.
-    fn resume(&self) -> io::Result<u32> {
+    /// Resume the thread once, whatever its suspend count, and answer the count it had. `process` is the thread's
+    /// process, by a handle with `SYNCHRONIZE` that the caller keeps open across the call.
+    ///
+    /// An error for a child that has exited, whose ended thread `ResumeThread` answers with a count of 0 and no
+    /// failure: something else killed it, or resumed it and it finished. The process is asked, not the thread:
+    /// Windows can signal a killed process before its thread, and a process outlives an initial thread that ended
+    /// alone.
+    fn resume(&self, process: RawHandle) -> io::Result<u32> {
         let ThreadHandle { tid, pid, .. } = self;
         let previous = resume_thread(self).map_err(|e| {
             io_context(
@@ -2027,22 +2031,24 @@ impl ThreadHandle {
         if previous != 0 {
             return Ok(previous);
         }
-        match windows_exit_look(self.raw(), true) {
+        match windows_exit_look(HANDLE(process.cast()), true) {
             Ok(Look::Running) => Ok(previous),
             Ok(Look::Exited) => Err(io::Error::other(format!(
                 "the child ended before it was resumed: thread {tid} of pid {pid} had ended"
             ))),
             Err(e) => Err(io_context(
-                format!("WaitForSingleObject failed for thread {tid} of pid {pid}, whose previous suspend count was 0"),
+                format!(
+                    "WaitForSingleObject failed for pid {pid}, whose thread {tid} had a previous suspend count of 0"
+                ),
                 win32_io_error(e),
             )),
         }
     }
 
     /// Release a frozen child: resume the thread, which must have been suspended exactly once. An error for any
-    /// other count: the child is not as its creator left it.
-    pub(crate) fn release(&self) -> io::Result<()> {
-        let previous = self.resume()?;
+    /// other count: the child is not as its creator left it. `process` as for [`resume`](Self::resume).
+    pub(crate) fn release(&self, process: RawHandle) -> io::Result<()> {
+        let previous = self.resume(process)?;
         if previous == 1 {
             return Ok(());
         }
@@ -2171,7 +2177,7 @@ pub(crate) fn attach_job(
     };
 
     // Resume REGARDLESS of job assignment result: a frozen child is unacceptable.
-    if let Err(resume_err) = thread.resume() {
+    if let Err(resume_err) = thread.resume(proc_handle) {
         let (unassigned, cleanup, job_end) = match job_result {
             // The job closes at the end of this arm.
             Ok(job) => {

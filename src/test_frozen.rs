@@ -4,17 +4,17 @@
 //! The suspend count is a kernel fact, so "this child ran nothing yet" is asserted from it and never
 //! from the absence of an event.
 
-use std::os::windows::io::{AsRawHandle, FromRawHandle as _, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows::Win32::System::JobObjects::JOB_OBJECT_LIMIT;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows::Win32::System::Memory::{VirtualAllocEx, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
 use windows::Win32::System::Threading::{
-    CreateRemoteThread, GetThreadId, OpenProcess, OpenThread, ResumeThread, SuspendThread, TerminateProcess,
-    WaitForSingleObject, CREATE_SUSPENDED, INFINITE, LPTHREAD_START_ROUTINE, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
+    CreateRemoteThread, GetThreadId, OpenProcess, ResumeThread, SuspendThread, TerminateProcess, WaitForSingleObject,
+    CREATE_SUSPENDED, INFINITE, LPTHREAD_START_ROUTINE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE,
 };
 
 use crate::test_child::{blocker_with_flags, StdChild, StdTree};
@@ -85,6 +85,18 @@ impl InitialThread {
     pub(crate) fn tid(&self) -> u32 {
         // SAFETY: the handle is live.
         unsafe { GetThreadId(self.raw()) }
+    }
+
+    /// Block until the thread has ended.
+    pub(crate) fn wait_until_ended(&self) {
+        // SAFETY: the handle is live, with `SYNCHRONIZE`.
+        let waited = unsafe { WaitForSingleObject(self.raw(), INFINITE) };
+        assert_eq!(
+            waited,
+            WAIT_OBJECT_0,
+            "wait for the thread: {}",
+            std::io::Error::last_os_error()
+        );
     }
 
     /// The suspend count, read by suspending and resuming once. Only meaningful while the thread
@@ -269,16 +281,6 @@ pub(crate) fn kept_thread(child: &std::process::Child) -> ThreadHandle {
     let thread = InitialThread::of(child.id());
     let tid = thread.tid();
     ThreadHandle::new(thread.0, tid, child.id())
-}
-
-/// [`kept_thread`], by a handle that cannot be waited on.
-pub(crate) fn kept_thread_without_synchronize(child: &std::process::Child) -> ThreadHandle {
-    let tid = InitialThread::of(child.id()).tid();
-    // SAFETY: a plain open, whose handle is owned below. The live child keeps `tid` its initial thread's.
-    let opened = unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, tid) }.expect("open the initial thread");
-    // SAFETY: just opened, and owned by nothing else.
-    let handle = unsafe { OwnedHandle::from_raw_handle(opened.0) };
-    ThreadHandle::new(handle, tid, child.id())
 }
 
 /// The limit flags `job` holds now.

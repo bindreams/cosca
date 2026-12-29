@@ -183,22 +183,22 @@ pub(crate) fn terminate_held(kernel: &dyn Kernel, handle: HANDLE, granted: PROCE
     }
 }
 
-/// What one look at a process or thread handle found.
+/// What one look at a process handle found.
 pub(crate) enum Look {
     Exited,
     Running,
 }
 
-/// One look at whether the process or thread `handle` names has exited, without blocking. `has_synchronize`
-/// says whether the handle was granted `SYNCHRONIZE`. A thread handle must have it.
+/// One look at whether the process `handle` names has exited, without blocking. `has_synchronize`
+/// says whether the handle was granted `SYNCHRONIZE`.
 ///
-/// With it, a zero-timeout wait reads the object's signalled state. Without it, only
+/// With it, a zero-timeout wait reads the process's signalled state. Without it, only
 /// `GetExitCodeProcess` is left: an exit code other than `STILL_ACTIVE` proves an exit, but
 /// `STILL_ACTIVE` cannot be told from a process that exited with code 259, so a running process
 /// reads as `Err(ERROR_ACCESS_DENIED)`: the look is refused, not answered.
 pub(crate) fn exit_look(handle: HANDLE, has_synchronize: bool) -> windows::core::Result<Look> {
     if has_synchronize {
-        // SAFETY: the caller's live process or thread handle; a zero-timeout wait only reads its state.
+        // SAFETY: the caller's live process handle; a zero-timeout wait only reads its state.
         return match unsafe { WaitForSingleObject(handle, 0) } {
             WAIT_OBJECT_0 => Ok(Look::Exited),
             WAIT_TIMEOUT => Ok(Look::Running),

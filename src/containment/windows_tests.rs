@@ -1,7 +1,7 @@
 //! Unit tests for Windows Job Object containment helpers.
 //! Substantive runtime coverage is in the integration tests (tests/spawn_io.rs).
 
-use std::os::windows::io::OwnedHandle;
+use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
 
 use crate::test_child::{let_member_exit, spawn_job_member, spawn_job_with_two_members};
 
@@ -2673,7 +2673,7 @@ fn release_fails_naming_the_count_when_the_initial_thread_was_not_suspended_once
         }
 
         let err = crate::test_frozen::kept_thread(&child)
-            .release()
+            .release(crate::test_frozen::raw(&child))
             .expect_err("the thread was not suspended once");
 
         assert_eq!(
@@ -2688,39 +2688,42 @@ fn release_fails_naming_the_count_when_the_initial_thread_was_not_suspended_once
     }
 }
 
-/// A thread is looked at only when its previous count is 0: a resume that found it suspended needs no right
-/// to wait on it.
+/// The process is looked at only when the thread's previous count is 0: a resume that found it suspended needs no
+/// right to wait on the process.
 ///
-/// Mutant: the thread is looked at for every count.
+/// Mutant: the process is looked at for every count.
 #[skuld::test]
-fn a_resume_of_a_suspended_thread_does_not_wait_on_it() {
+fn a_resume_of_a_suspended_thread_does_not_wait_on_the_process() {
     let child = crate::test_frozen::spawn_suspended_blocker();
+    let unwaitable = crate::test_child::unwaitable::unwaitable_handle();
 
-    crate::test_frozen::kept_thread_without_synchronize(&child)
-        .release()
+    crate::test_frozen::kept_thread(&child)
+        .release(unwaitable.as_raw_handle())
         .expect("the thread was suspended once");
 }
 
-/// A resume that found a count of 0 and cannot look at the thread is an error: the thread may have ended.
+/// A resume that found a count of 0 and cannot look at the process is an error: the child may have exited.
 ///
 /// Mutant: a failed look is read as a live thread.
 #[skuld::test]
-fn a_resume_whose_look_at_the_thread_fails_is_an_error() {
+fn a_resume_whose_look_at_the_process_fails_is_an_error() {
     let child = crate::test_frozen::spawn_suspended_blocker();
     let thread = crate::test_frozen::InitialThread::of(child.id());
     assert_eq!(thread.release_one(), 1, "frozen until now");
 
-    let err = crate::test_frozen::kept_thread_without_synchronize(&child)
-        .resume()
+    let unwaitable = crate::test_child::unwaitable::unwaitable_handle();
+
+    let err = crate::test_frozen::kept_thread(&child)
+        .resume(unwaitable.as_raw_handle())
         .expect_err("the handle cannot be waited on");
 
     assert_eq!(crate::error::first_os_code(&err), Some(ERROR_ACCESS_DENIED), "{err:?}");
     assert_eq!(
         err.to_string(),
         format!(
-            "WaitForSingleObject failed for thread {} of pid {}, whose previous suspend count was 0",
-            thread.tid(),
-            child.id()
+            "WaitForSingleObject failed for pid {}, whose thread {} had a previous suspend count of 0",
+            child.id(),
+            thread.tid()
         )
     );
 }
@@ -2737,7 +2740,7 @@ fn a_failed_resume_names_its_thread_and_carries_the_win32_code() {
     let _forced = force_next(Step::Resume, ERROR_ACCESS_DENIED as u32);
 
     let err = crate::test_frozen::kept_thread(&child)
-        .release()
+        .release(crate::test_frozen::raw(&child))
         .expect_err("the resume was forced to fail");
 
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err:?}");
@@ -2787,6 +2790,48 @@ fn death_watch_attach_job_succeeds_when_the_initial_thread_was_already_running()
     // lets it run to its end.
     drop(job);
     crate::test_frozen::assert_not_released("the child", child.wait().expect("reap the child"));
+}
+
+/// A child whose initial thread has ended and that runs on in another is a running child: something else
+/// resumed it, so the attach succeeds.
+///
+/// Mutant: the resume looks at the thread, not the process.
+#[skuld::test]
+fn attach_job_succeeds_when_the_initial_thread_ended_and_the_child_runs_on() {
+    use std::io::{BufRead as _, Write as _};
+    use std::process::Stdio;
+
+    let mut cmd = std::process::Command::new(crate::test_child::testbin("cosca_testbin"));
+    cmd.arg("end-initial-thread")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = crate::test_child::StdTree::spawn_with(
+        &mut cmd,
+        windows::Win32::System::Threading::CREATE_SUSPENDED.0,
+        crate::test_child::Console::Hidden,
+    );
+    let kept = crate::test_frozen::kept_thread(&child);
+    let thread = crate::test_frozen::InitialThread::of(child.id());
+    assert_eq!(thread.release_one(), 1);
+    thread.wait_until_ended();
+
+    let _job = super::attach_job(
+        crate::test_frozen::raw(&child),
+        Some(kept),
+        true,
+        crate::identity::spawn_kernel(crate::identity::HostKernel),
+    )
+    .expect("the child is running")
+    .expect("the job was assigned");
+
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    writeln!(stdin, "still here").expect("write to the child");
+    let mut answer = String::new();
+    std::io::BufReader::new(child.stdout.take().expect("piped stdout"))
+        .read_line(&mut answer)
+        .expect("read from the child");
+    assert_eq!(answer, "still here\n", "the child must still run");
 }
 
 /// A frozen child whose initial thread cannot be resumed fails the attach with that failure as the

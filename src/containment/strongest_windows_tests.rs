@@ -385,7 +385,7 @@ fn a_best_effort_spawn_whose_job_assignment_fails_degrades_to_a_tree_walk_and_wa
 /// a tree walk took it over. Windows refuses to assign an ended process to a job: `BestEffort` goes on to
 /// the resume, which finds the child ended, and `Strongest` fails at the assignment.
 ///
-/// Mutant: the thread is not looked at, so the resume of an ended child succeeds.
+/// Mutant: nothing is looked at, so the resume of an ended child succeeds.
 #[skuld::test]
 fn a_contained_spawn_whose_child_ended_before_the_resume_fails() {
     crate::log_capture::install();

@@ -1224,6 +1224,21 @@ fn main() {
             f.write_all(token.as_bytes()).unwrap();
             f.flush().unwrap();
         }
+        // The initial thread ends by `ExitThread` while a second one echoes stdin until EOF, then ends the process.
+        #[cfg(windows)]
+        "end-initial-thread" => {
+            std::thread::spawn(|| {
+                quiet_io::copy(
+                    &mut std::io::stdin().lock(),
+                    &mut std::io::stdout().lock(),
+                    "end-initial-thread: read stdin",
+                    "end-initial-thread: write stdout",
+                );
+                exit(0);
+            });
+            // SAFETY: this thread holds no lock, and the other one borrows nothing from its stack.
+            unsafe { windows::Win32::System::Threading::ExitThread(0) };
+        }
         "nested-chain" => nested_chain::root(&args[2], &args[3], &args[4]),
         "nested-chain-middle" => nested_chain::middle(&args[2], &args[3], &args[4]),
         "report-nested-kill-tree" => {
