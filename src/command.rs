@@ -1135,16 +1135,18 @@ impl Command {
     /// - the default stop of a child on another console fails, with nothing sent: the console-event proxy cannot
     ///   open the child;
     /// - under a job, [`kill_tree`](crate::Child::kill_tree) kills the tree and still answers an error that names the
-    ///   members it cannot open, and [`wait_tree`](crate::Child::wait_tree) answers one while they run. The console
-    ///   host is a member, so a child with a console of its own gets these errors even if it starts nothing;
+    ///   members it cannot open besides the child. The console host is one, so a child with a console of its own gets
+    ///   the error even if it starts nothing. [`wait_tree`](crate::Child::wait_tree) answers an error while any
+    ///   member runs, the child itself included;
     /// - under `TreeWalk`, `kill_tree` answers an error and kills nothing, and the drop ends the child but not its
     ///   descendants. `kill` still ends the child; what it started can then be ended only by a process the DACL
     ///   admits. [`contain`](Self::contain) ends the whole tree.
     ///
-    /// To avoid all of this, before the spawn give the token's default DACL an entry that grants this process's
-    /// account `GENERIC_ALL` (`SetTokenInformation` with `TokenDefaultDacl`, on a handle with
-    /// `TOKEN_ADJUST_DEFAULT`). The entry then applies to every object the child creates without a security
-    /// descriptor of its own.
+    /// To avoid all of this, before the spawn add an entry to the token's default DACL that grants this process's
+    /// account `GENERIC_ALL`: read the DACL (`GetTokenInformation` with `TokenDefaultDacl`), add the entry
+    /// (`SetEntriesInAclW`) and set the result (`SetTokenInformation`, on a handle with `TOKEN_ADJUST_DEFAULT`).
+    /// Setting a DACL replaces the old one: without its entries the child may not start. The new entry applies to
+    /// every object the child creates without a security descriptor of its own.
     #[cfg(windows)]
     pub fn token(&mut self, token: impl Into<std::os::windows::io::OwnedHandle>) -> &mut Command {
         self.token = Some(token.into());
