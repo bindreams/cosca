@@ -198,8 +198,10 @@ impl Contains for Walker {
             Err(left) => left
                 .members
                 .iter()
-                .filter_map(|member| member.id)
-                .map(Left::Resolved)
+                .filter_map(|member| match member {
+                    MemberLeft::Refused { id, .. } => Some(Left::Resolved(*id)),
+                    MemberLeft::Unread { .. } | MemberLeft::NotLookedBelow { .. } | MemberLeft::Other(_) => None,
+                })
                 .collect(),
         };
         KillLeftOutcome {
@@ -905,11 +907,13 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
     };
     #[cfg(test)]
     fault::note_walk(root.pid());
-    let process_unread = !unassessed.is_empty();
     // A candidate that could not be read is not killed, and nor is anything under it: left behind.
     let mut left: Vec<MemberLeft> = unassessed
         .into_iter()
-        .map(|(pid, why)| not_killed(pid, why).into())
+        .map(|(pid, why)| MemberLeft::Unread {
+            pid,
+            why: Arc::new(why),
+        })
         .collect();
     let mut root_left: Option<Error> = None;
     // Forced-incomplete seam: fabricates a refused member.
@@ -956,12 +960,13 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
     #[cfg(any(unix, windows))]
     let root_reach = {
         let outcome = KillOutcome::of(crate::containment::root::kill_root(held, begun));
-        let reach = match outcome {
-            KillOutcome::NotOpened(_) | KillOutcome::Refused(_) => RootReach::NotReached,
+        match outcome {
+            KillOutcome::NotOpened(why) | KillOutcome::Refused(why) => {
+                root_left = Some(not_killed(root.pid(), why));
+                RootReach::NotReached
+            }
             KillOutcome::Terminated | KillOutcome::Exited | KillOutcome::AlreadyGone => RootReach::Reached,
-        };
-        root_left = left_behind(root, outcome).map(|root| root.error).or(root_left);
-        reach
+        }
     };
     #[cfg(any(unix, windows))]
     {
@@ -998,7 +1003,6 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
         TreeKillOutcome::Ran(Err(Unkilled {
             members: left,
             root: root_left.map(Box::new),
-            process_unread,
         }))
     };
     TreeKill::of(outcome, kernel)
@@ -1074,9 +1078,9 @@ impl Left {
 ///
 /// One pid names one process at a time. So where an earlier member is there for its kill, or cannot be told to
 /// be gone, a process the walk could not read under the same pid is not a second member left
-/// ([`not_looked_below`]). Where the earlier member is gone, the walk's process may be another that has the pid
-/// now, and stays an entry of its own. The pid decides what the error lists, never the tree's state, what is
-/// killed, or whether the call is `Ok`: [`Unkilled::process_unread`] stays as the walk set it.
+/// ([`MemberLeft::NotLookedBelow`]). Where the earlier member is gone, the walk's process may be another that
+/// has the pid now, and stays an entry of its own. The pid decides what the error lists, never the tree's
+/// state, what is killed, or whether the call is `Ok`: [`Unkilled::process_unread`] counts both entries.
 pub(crate) fn with_earlier(
     kernel: &dyn Kernel,
     earlier: Vec<Left>,
@@ -1086,7 +1090,6 @@ pub(crate) fn with_earlier(
         Ok(()) => Unkilled {
             members: Vec::new(),
             root: None,
-            process_unread: false,
         },
         Err(left) => left,
     };
@@ -1112,23 +1115,11 @@ pub(crate) fn with_earlier(
         return (Ok(()), killed);
     }
     members.extend(walked.members.into_iter().map(|member| match member {
-        MemberLeft {
-            error: Error::MemberNotKilled { pid, source },
-            id: None,
-        } if not_gone.contains(&pid) => not_looked_below(pid, source).into(),
+        MemberLeft::Unread { pid, why } if not_gone.contains(&pid) => MemberLeft::NotLookedBelow { pid, why },
         other => other,
     }));
     walked.members = members;
     (Err(walked), killed)
-}
-
-/// What is left of a walk's failure to read `pid`, for `why`, once an earlier member accounts for the process
-/// itself: the walk looked for nothing below it ([`Walk`]).
-fn not_looked_below(pid: RawPid, why: Arc<Error>) -> Error {
-    Error::Unassessable {
-        detail: format!("the walk could not read pid {pid}, so whether what it started still runs is unknown"),
-        source: Some(why),
-    }
 }
 
 /// What a call that kills nothing still owes of `held`: each member an earlier kill refused and that
@@ -1166,10 +1157,7 @@ fn not_killed(pid: RawPid, source: Error) -> Error {
 #[cfg(any(unix, windows))]
 fn left_behind(id: ProcessId, outcome: KillOutcome) -> Option<MemberLeft> {
     match outcome {
-        KillOutcome::NotOpened(source) | KillOutcome::Refused(source) => Some(MemberLeft {
-            error: not_killed(id.pid(), source),
-            id: Some(id),
-        }),
+        KillOutcome::NotOpened(why) | KillOutcome::Refused(why) => Some(MemberLeft::Refused { id, why: Arc::new(why) }),
         KillOutcome::Terminated | KillOutcome::Exited | KillOutcome::AlreadyGone => None,
     }
 }

@@ -1473,11 +1473,11 @@ fn hard_kill_of_a_descendant_that_refuses_the_signal_is_an_error_naming_it_with_
 
     assert!(left.root.is_none(), "the root was killed: {:?}", left.root);
     assert_eq!(left.members.len(), 1, "{:?}", left.members);
-    match &left.members[0].error {
+    match left.into_error() {
         crate::error::Error::MemberNotKilled { pid, source, .. } => {
-            assert_ne!(*pid, child.pid(), "the helper, not the root");
+            assert_ne!(pid, child.pid(), "the helper, not the root");
             assert!(
-                matches!(**source, crate::error::Error::Io(ref e) if e.raw_os_error() == Some(libc::EPERM)),
+                matches!(*source, crate::error::Error::Io(ref e) if e.raw_os_error() == Some(libc::EPERM)),
                 "{source:?}"
             );
         }
