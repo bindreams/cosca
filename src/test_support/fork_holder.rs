@@ -14,7 +14,7 @@ thread_local! {
 }
 
 /// A fork that first makes a child which never execs and holds a copy of every descriptor the spawn
-/// has made so far, the status pipe's write end among them: another thread's fork-without-exec.
+/// has made so far, the status channel's write end among them: another thread's fork-without-exec.
 pub(crate) unsafe fn holder_then_fork(kind: CloneKind) -> Result<Fork, i32> {
     // SAFETY: the caller's contract; the holder pauses for ever, which is async-signal-safe.
     match unsafe { platform_fork(CloneKind::Plain) }? {

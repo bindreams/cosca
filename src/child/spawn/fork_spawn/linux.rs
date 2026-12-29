@@ -266,7 +266,7 @@ pub(super) fn not_spawned(error: SpawnError) -> Error {
             )))),
         },
         SpawnError::Mask(errno) => mask_not_blocked(errno),
-        SpawnError::Fork(errno) | SpawnError::Pipe(errno) => Error::Io(io::Error::from_raw_os_error(errno)),
+        SpawnError::Fork(errno) | SpawnError::Channel(errno) => Error::Io(io::Error::from_raw_os_error(errno)),
     }
 }
 

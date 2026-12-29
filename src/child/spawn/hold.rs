@@ -20,9 +20,7 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
 
-use rustix::io::Errno;
-
-use super::fork_exec::{errno, Reporter, Status};
+use super::fork_exec::{errno, nobody_reads, Reporter, Status};
 use super::moved_channel::{ExecWait, SEND_FLAGS};
 use crate::error::{io_context, Error};
 
@@ -167,13 +165,14 @@ impl Hold {
     }
 
     /// Sends the release byte and closes the gate: the child goes on to its `execve`. A send that finds
-    /// the child's end gone (`EPIPE`, `ECONNRESET`, `ECONNREFUSED`) still gives the wait: the child has
-    /// ended, and the channel says why. `Err` is any other failure of the send; the child is still held,
+    /// the child's end gone ([`nobody_reads`]) still gives the wait: the child has ended, and the channel
+    /// says why. `Err` is any other failure of the send; the child is still held,
     /// or has ended.
     pub(crate) fn release(self) -> io::Result<ExecWait> {
         let Hold { gate, status, pid } = self;
         match rustix::io::retry_on_intr(|| rustix::net::send(&gate, &[RELEASE], SEND_FLAGS)) {
-            Ok(1) | Err(Errno::PIPE | Errno::CONNRESET | Errno::CONNREFUSED) => {}
+            Ok(1) => {}
+            Err(e) if nobody_reads(e.raw_os_error()) => {}
             // A one-byte message is whole or not sent.
             Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
             Err(e) => return Err(e.into()),

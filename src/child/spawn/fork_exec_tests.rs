@@ -2,7 +2,9 @@ use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, OwnedFd};
 
 use super::test_support::{held_until_released, nonblocking_pipe, reset, start_with, ReporterSteps, STEP_EXIT};
-use super::{channel, Failure, Progress, Record, RefusalKind, Reporter, SpawnError, Spawned, Status, StepFailure};
+use super::{
+    channel, nobody_reads, Failure, Progress, Record, RefusalKind, Reporter, SpawnError, Spawned, Status, StepFailure,
+};
 use crate::child::spawn::program::Program;
 use crate::os_process::linux::fork::{fails_with, fork_with_pidfd, CloneKind, ForkFn};
 pub(crate) use crate::test_child::signal_state::signal_mask;
@@ -54,6 +56,19 @@ fn assert_nonblocking(status: &Status) {
         flags.contains(rustix::fs::OFlags::NONBLOCK),
         "the status read end must not block"
     );
+}
+
+/// Each errno a send to a closed end answers says that nobody reads, and a refusal or a bad descriptor does not.
+///
+/// Mutant: one of the first row's is a failure of the write, which costs the child its `execve`.
+#[skuld::test]
+fn only_the_errnos_of_a_closed_end_say_that_nobody_reads() {
+    for errno in [libc::EPIPE, libc::ECONNRESET, libc::ECONNREFUSED, libc::ENOTCONN] {
+        assert!(nobody_reads(errno), "errno {errno}");
+    }
+    for errno in [libc::EPERM, libc::EBADF, libc::EAGAIN, libc::EMFILE, libc::EIO] {
+        assert!(!nobody_reads(errno), "errno {errno}");
+    }
 }
 
 /// The records come out in the order they went in, a failure ends the reading and stays the answer,
@@ -327,7 +342,7 @@ fn the_vfork_kind_returns_only_after_the_child_ran_its_steps() {
     assert_eq!(rustix::io::read(&witness_read, &mut byte), Ok(1));
 }
 
-/// A copy of the status pipe's write end in a process that never execs keeps the pipe from ending, so
+/// A copy of the status channel's write end in a process that never execs keeps the pipe from ending, so
 /// the spawn does not wait for the end: it reads what is there, without blocking. The ready record is
 /// there, and that is "started".
 ///
@@ -402,13 +417,13 @@ fn the_child_gets_exactly_the_env_block_built_in_the_parent() {
 }
 
 /// With no descriptor to spare the channel cannot be made, and that is its own answer: no child
-/// exists, and the errno is the pipe's.
+/// exists, and the errno is the failed call's.
 ///
-/// Mutant: the pipe's failure is reported as a fork failure.
+/// Mutant: the channel's failure is reported as a fork failure.
 #[skuld::test]
-fn a_full_fd_table_is_a_pipe_error() {
+fn a_full_fd_table_is_a_channel_error() {
     let Some(done) = crate::test_own_process::own_process(
-        crate::test_own_process::test_path!(a_full_fd_table_is_a_pipe_error),
+        crate::test_own_process::test_path!(a_full_fd_table_is_a_channel_error),
         crate::test_spawn::spawn,
     ) else {
         return;
@@ -416,10 +431,13 @@ fn a_full_fd_table_is_a_pipe_error() {
     let program = tool("/bin/true");
     let _restore = crate::test_child::exhaust_fds(&done);
     let refused = start(CloneKind::Plain, fork_with_pidfd, &program, &|| Ok(())).err();
-    assert!(matches!(refused, Some(SpawnError::Pipe(libc::EMFILE))), "{refused:?}");
+    assert!(
+        matches!(refused, Some(SpawnError::Channel(libc::EMFILE))),
+        "{refused:?}"
+    );
 }
 
-/// The signal a program died of reaches the pidfd's `waitid`, not the status pipe: a program killed
+/// The signal a program died of reaches the pidfd's `waitid`, not the status channel: a program killed
 /// after its exec has a ready record and an end, and no failure.
 ///
 /// Mutant: a child's death by signal is reported as a failure record.

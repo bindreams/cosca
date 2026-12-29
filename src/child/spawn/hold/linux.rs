@@ -222,7 +222,7 @@ pub(super) unsafe fn ready(step: &super::HoldStep, reporter: Reporter) -> Result
                 moved_channel::send_part(gate, &HELD, Some(read))
             })
             .map_err(|failed| match failed {
-                MoveFailure::Pipe(errno) => Call::Pipe2.failed(errno),
+                MoveFailure::Channel(errno) => Call::Pipe2.failed(errno),
                 MoveFailure::Send(errno) => Call::Sendmsg.failed(errno),
             })?;
     }

@@ -127,7 +127,11 @@ pub(in crate::elevation::shim) fn spawn(
 /// What a spawn that made no child says: the report, what failed, and the errno.
 pub(in crate::elevation::shim) fn not_spawned(error: SpawnError) -> (NotExecuted, &'static str, i32) {
     match error {
-        SpawnError::Pipe(errno) => (NotExecuted::SetupFailed(Errno(errno)), "cannot create a pipe", errno),
+        SpawnError::Channel(errno) => (
+            NotExecuted::SetupFailed(Errno(errno)),
+            "cannot create the status channel",
+            errno,
+        ),
         SpawnError::Mask(errno) => (
             NotExecuted::SetupFailed(Errno(errno)),
             "cannot block the signal mask",

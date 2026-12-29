@@ -145,7 +145,7 @@ fn t_after_an_owner_exit_stays_a_kill() {
 }
 
 #[skuld::test]
-fn status_pipe_eof_and_report_clear_exec_pending() {
+fn status_channel_eof_and_report_clear_exec_pending() {
     for exec in [ExecEvent::Eof, ExecEvent::Report] {
         let mut st = state();
         let events = Events { exec, ..Events::NONE };

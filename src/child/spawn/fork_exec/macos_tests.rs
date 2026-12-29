@@ -58,7 +58,7 @@ fn move_over(reporter: Reporter, gate: RawFd) -> Result<(), StepFailure> {
 }
 
 fn move_failed(failed: MoveFailure) -> StepFailure {
-    let (MoveFailure::Pipe(errno) | MoveFailure::Send(errno)) = failed;
+    let (MoveFailure::Channel(errno) | MoveFailure::Send(errno)) = failed;
     StepFailure {
         kind: MOVE,
         value: errno as u16,

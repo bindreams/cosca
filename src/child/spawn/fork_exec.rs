@@ -123,9 +123,9 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use rustix::io::Errno;
 
 #[cfg(target_os = "linux")]
-pub(super) use platform::errno;
-#[cfg(target_os = "linux")]
 pub(crate) use platform::RefusalKind;
+#[cfg(target_os = "linux")]
+pub(super) use platform::{errno, socket_pair};
 use platform::{write_record, SignalPlan};
 
 use super::program::Program;
@@ -200,6 +200,15 @@ enum Record {
     Step(StepFailure),
     /// The `execve` failed with this errno.
     Exec(u16),
+}
+
+/// Whether `errno`, a write's to a pipe or a stream socket, says that the other end is gone. Which of the four a
+/// socket answers depends on when the other end closed, and on what it had left unread.
+pub(super) fn nobody_reads(errno: i32) -> bool {
+    matches!(
+        errno,
+        libc::EPIPE | libc::ECONNRESET | libc::ECONNREFUSED | libc::ENOTCONN
+    )
 }
 
 /// The kinds the core reserves; a caller's [`StepFailure::kind`] is a `u8`, so it cannot collide.
@@ -387,7 +396,7 @@ pub(crate) enum SpawnError {
     /// The kernel refused the fork with this errno.
     Fork(i32),
     /// The status channel could not be made, with this errno.
-    Pipe(i32),
+    Channel(i32),
     /// The calling thread's signal mask could not be blocked across the clone, with this errno.
     Mask(i32),
     /// macOS: the thread that accepts signals during the fork could not be started.
@@ -501,8 +510,8 @@ unsafe fn reset_handlers(kind: CloneKind) -> Result<(), i32> {
 /// Why [`Reporter::move_channel`] failed before its send: the old channel is intact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MoveFailure {
-    /// The new pipe, with this errno.
-    Pipe(i32),
+    /// The new channel could not be made, with this errno.
+    Channel(i32),
     /// The send, with its errno.
     Send(i32),
 }
@@ -572,7 +581,7 @@ impl Reporter {
     ) -> Result<(), MoveFailure> {
         // SAFETY: raw system calls on descriptors this child owns.
         unsafe {
-            let [read, write] = platform::moved_pipe().map_err(MoveFailure::Pipe)?;
+            let [read, write] = platform::moved_pipe().map_err(MoveFailure::Channel)?;
             let sent = send(read);
             libc::close(read);
             if let Err(e) = sent {
@@ -590,8 +599,8 @@ impl Reporter {
     }
 
     /// Linux: writes a report record, which the parent reads as [`Status::reported`]. The write never kills the
-    /// child with `SIGPIPE` and leaves its signal state as it found it (see the module docs); a broken
-    /// pipe is `Ok`: nobody reads, and the program runs, as with the ready record. `Err` is the errno of
+    /// child with `SIGPIPE` and leaves its signal state as it found it (see the module docs). Where nobody
+    /// reads it is `Ok`, and the program runs, as with the ready record. `Err` is the errno of
     /// any other failure, with the report lost: a step whose report must reach the parent fails on it.
     ///
     /// # Safety
@@ -600,10 +609,7 @@ impl Reporter {
     #[cfg(target_os = "linux")]
     pub(crate) unsafe fn report(self, value: u16) -> Result<(), i32> {
         // SAFETY: the caller's contract; `fd` is the child's open write end until its `execve`.
-        match unsafe { write_record(self.fd, Record::Reported(value)) } {
-            Err(libc::EPIPE) => Ok(()),
-            written => written,
-        }
+        unsafe { write_record(self.fd, Record::Reported(value)) }
     }
 }
 
@@ -637,7 +643,7 @@ pub(crate) unsafe fn spawn(
         parent_end,
     } = options;
     let (status, write) =
-        channel(kind, keep_off).map_err(|e| SpawnError::Pipe(e.raw_os_error().unwrap_or(libc::EIO)))?;
+        channel(kind, keep_off).map_err(|e| SpawnError::Channel(e.raw_os_error().unwrap_or(libc::EIO)))?;
     let signals = SignalPlan::before_fork(kind, handlers)?;
     // SAFETY: the caller's contract.
     match unsafe { fork(kind) } {
@@ -704,12 +710,10 @@ unsafe fn run_child(
         if let Err(failure) = steps(reporter) {
             reporter.fail(Record::Step(failure))
         }
-        // A broken pipe means nobody reads the records: the program runs, and its parent learns of it
-        // by its wait. Any other failure leaves no ready record, which reads as "not started", so the
-        // program must not start.
-        match write_record(write, Record::Ready) {
-            Ok(()) | Err(libc::EPIPE) => {}
-            Err(_) => libc::_exit(step_exit),
+        // Where nobody reads, the program runs, and its parent learns of it by its wait. A failure leaves no
+        // ready record, which reads as "not started", so the program must not start.
+        if write_record(write, Record::Ready).is_err() {
+            reporter.end_step()
         }
         let errno = program.exec();
         write_record(write, Record::Exec(errno as u16)).unwrap_or(());

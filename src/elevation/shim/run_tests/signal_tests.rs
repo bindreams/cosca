@@ -9,7 +9,7 @@ use rustix::process::{pidfd_send_signal, Signal};
 /// A started shim whose program blocks until the test lets go of its stdin.
 fn blocked(rig: &ShimRig) -> rig::Run {
     let mut run = rig.spawn(Spec::new("cat", &[]).stdin_held());
-    run.wait_for("status pipe: EOF");
+    run.wait_for("status channel: EOF");
     run
 }
 
@@ -153,7 +153,7 @@ fn stop_signals_leave_the_shim_serving_control() {
 fn signal_ignored_by_the_caller_stays_ignored_by_the_shim() {
     let rig = ShimRig::new();
     let mut run = rig.spawn(Spec::new("cat", &[]).stdin_held().ignoring(libc::SIGHUP));
-    run.wait_for("status pipe: EOF");
+    run.wait_for("status channel: EOF");
     assert_ne!(
         run.signal_mask("SigIgn:") & bit(libc::SIGHUP),
         0,
@@ -190,7 +190,7 @@ fn exit_racing_kill_reports_the_programs_own_status() {
 fn lost_after_exec_is_l_not_f() {
     let rig = ShimRig::new();
     let mut run = rig.spawn(Spec::new("cat", &[]).stdin_held().loop_failure());
-    run.wait_for("status pipe: EOF");
+    run.wait_for("status channel: EOF");
     run.fail_loop();
     // The program had exec'd, so there is no evidence it never ran: the shim killed it, and says so.
     assert_eq!(

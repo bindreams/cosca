@@ -178,7 +178,7 @@ fn cosca_with_ruid_ne_euid_starts(#[fixture(uid_switch)] _group: &Group) {
 fn traced_zombie_waits_for_the_tracer_and_reports_the_exact_status(#[fixture(tracer_group)] _group: &Group) {
     let rig = ShimRig::new();
     let mut run = rig.spawn(Spec::new("cat", &[]).stdin_held());
-    run.wait_for("status pipe: EOF");
+    run.wait_for("status channel: EOF");
     let pid = run.program_pid();
     // This thread traces the program, as a debugger would: a descendant, so Yama allows it.
     let null = std::ptr::null_mut::<libc::c_void>;

@@ -79,7 +79,7 @@ fn drained(progress: std::io::Result<Progress>, log: &Log) -> Drained {
 
 /// A status channel that said what it cannot say: logged, and nothing to act on.
 fn unreadable(e: &std::io::Error, log: &Log) -> Drained {
-    log.warn(format_args!("reading the status pipe: {}", crate::error::Report(e)));
+    log.warn(format_args!("reading the status channel: {}", crate::error::Report(e)));
     Drained::Nothing
 }
 
@@ -151,18 +151,18 @@ impl Loop<'_> {
                 match drain_status(self.status, self.log) {
                     Drained::Report(r) => {
                         events.exec = ExecEvent::Report;
-                        self.log.line(format_args!("status pipe: report {r:?}"));
+                        self.log.line(format_args!("status channel: report {r:?}"));
                         report = Some(r);
                     }
                     Drained::Eof => {
                         events.exec = ExecEvent::Eof;
-                        self.log.line(format_args!("status pipe: EOF"));
+                        self.log.line(format_args!("status channel: EOF"));
                     }
                     Drained::Died => {
                         // The report is made after the reap, which names how the child died.
                         events.exec = ExecEvent::Eof;
                         self.log
-                            .line(format_args!("status pipe: ended before the ready record"));
+                            .line(format_args!("status channel: ended before the ready record"));
                     }
                     Drained::Nothing => {}
                 }

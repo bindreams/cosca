@@ -88,7 +88,7 @@ fn a_reaping_host_thread_gives_status_lost() {
 
 #[skuld::test]
 fn exec_failure_with_a_stolen_reap_is_not_started() {
-    // The positive evidence of the status pipe wins over a status that was reaped elsewhere.
+    // The positive evidence of the status channel wins over a status that was reaped elsewhere.
     let rig = ShimRig::new();
     let mut run = rig.spawn(Spec::new("/nonexistent/tool", &[]).inject(Inject::StealReap));
     run.wait_for("first byte: A");

@@ -12,7 +12,7 @@ pub(crate) struct LoopState {
     pub(crate) armed: bool,
     pub(crate) conn_open: bool,
     pub(crate) owner_watched: bool,
-    /// The child may not have reached `exec` yet: the status pipe has said nothing.
+    /// The child may not have reached `exec` yet: the status channel has said nothing.
     pub(crate) exec_pending: bool,
     /// Test hooks are installed: `P` is a valid byte.
     pub(crate) test_hooks: bool,
@@ -39,11 +39,11 @@ pub(crate) enum Control {
     Eof,
 }
 
-/// What the status pipe gave this round.
+/// What the status channel gave this round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExecEvent {
     Nothing,
-    /// The child's `exec` succeeded: the pipe closed with no report.
+    /// The child's `exec` succeeded: the channel closed with no report.
     Eof,
     Report,
 }
@@ -147,9 +147,9 @@ pub(crate) struct Verdict {
 }
 
 /// Chooses the frame from what the shim knows at the end. The precedence is F, U, L, S: a report
-/// from the status pipe is positive evidence the program never ran, whatever the reap gave.
+/// from the status channel is positive evidence the program never ran, whatever the reap gave.
 ///
-/// - `report`: the status pipe's report.
+/// - `report`: the status channel's report.
 /// - `reaped`: the child's wait status; `None` when someone else collected it.
 /// - `lost`: supervision failed, and the shim killed the child itself.
 pub(crate) fn conclude(report: Option<NotExecuted>, reaped: Option<i32>, lost: bool) -> Verdict {

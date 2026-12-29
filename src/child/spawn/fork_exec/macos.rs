@@ -28,7 +28,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
-use super::{reset_handlers, Handlers, Record, SpawnError};
+use super::{nobody_reads, reset_handlers, Handlers, Record, SpawnError};
 use crate::os_process::fork::CloneKind;
 
 /// The errno of the calling thread.
@@ -309,8 +309,8 @@ pub(super) unsafe fn put_on(write: RawFd, fd: RawFd) -> Result<(), i32> {
     }
 }
 
-/// One `write` of `record`, retried on `EINTR`. `Err` is the errno, or `EIO` for a write that took less than
-/// the whole record (a pipe's four-byte write is whole or fails).
+/// One `write` of `record`, retried on `EINTR`. A record nobody reads is `Ok`. `Err` is the errno, or `EIO` for a
+/// write that took less than the whole record (a pipe's four-byte write is whole or fails).
 ///
 /// # Safety
 ///
@@ -323,6 +323,7 @@ pub(super) unsafe fn write_record(fd: RawFd, record: Record) -> Result<(), i32> 
         match n {
             4 => return Ok(()),
             -1 if e == libc::EINTR => {}
+            -1 if nobody_reads(e) => return Ok(()),
             -1 => return Err(e),
             _ => return Err(libc::EIO),
         }

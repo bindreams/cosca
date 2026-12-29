@@ -138,7 +138,7 @@ impl MoveStep {
         // SAFETY: the caller's contract, and as above.
         unsafe { reporter.move_channel(StartCall::Dup2.kind(), &mut |read| send_part(gate, &[0], Some(read))) }.map_err(
             |failed| match failed {
-                MoveFailure::Pipe(errno) => (StartCall::Pipe, errno),
+                MoveFailure::Channel(errno) => (StartCall::Pipe, errno),
                 MoveFailure::Send(errno) => (StartCall::Sendmsg, errno),
             },
         )
@@ -433,6 +433,6 @@ pub(super) fn not_spawned(error: SpawnError) -> Error {
             "starting the thread that accepts signals while the child is forked",
             error,
         )),
-        SpawnError::Fork(errno) | SpawnError::Pipe(errno) => Error::Io(io::Error::from_raw_os_error(errno)),
+        SpawnError::Fork(errno) | SpawnError::Channel(errno) => Error::Io(io::Error::from_raw_os_error(errno)),
     }
 }

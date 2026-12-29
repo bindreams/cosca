@@ -121,11 +121,11 @@ pub(crate) fn settled(status: &mut crate::child::spawn::fork_exec::Status) -> cr
     use crate::child::spawn::fork_exec::Progress;
 
     loop {
-        match status.progress().expect("the status pipe reads") {
+        match status.progress().expect("the status channel reads") {
             Progress::Pending | Progress::Ready => {
                 let fd = status.as_fd();
                 let mut fds = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
-                crate::wait::poll_ready(&mut fds).expect("poll the status pipe");
+                crate::wait::poll_ready(&mut fds).expect("poll the status channel");
             }
             settled => return settled,
         }

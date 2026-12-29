@@ -35,7 +35,7 @@ fn logged(reader: &OwnedFd) -> String {
     String::from_utf8_lossy(&text).into_owned()
 }
 
-// The status pipe -----
+// The status channel -----
 
 /// Nothing yet, and a ready record, leave the `exec` pending.
 ///
@@ -118,7 +118,7 @@ fn a_child_that_died_before_exec_is_reported_by_how_it_died() {
 /// `Unsupported` of principle 4, not a fork failure, and an exhausted descriptor table or a refused
 /// mask block is a setup failure with its errno.
 ///
-/// Mutants: `Unsupported` is reported as `ForkFailed`; `Pipe` or `Mask` as `ForkFailed`.
+/// Mutants: `Unsupported` is reported as `ForkFailed`; `Channel` or `Mask` as `ForkFailed`.
 #[skuld::test]
 fn a_spawn_that_made_no_child_reports_its_own_cause() {
     let (unsupported, what, errno) = not_spawned(SpawnError::Unsupported(RefusalKind::Eperm));
@@ -132,7 +132,7 @@ fn a_spawn_that_made_no_child_reports_its_own_cause() {
         NotExecuted::ForkFailed(Errno(libc::EAGAIN))
     );
     assert_eq!(
-        not_spawned(SpawnError::Pipe(libc::EMFILE)).0,
+        not_spawned(SpawnError::Channel(libc::EMFILE)).0,
         NotExecuted::SetupFailed(Errno(libc::EMFILE))
     );
     assert_eq!(
@@ -147,7 +147,7 @@ fn a_status_read_error_is_logged_and_says_nothing() {
     let failed = std::io::Error::from_raw_os_error(libc::EBADF);
     assert!(matches!(drained(Err(failed), &log), Drained::Nothing));
     let text = logged(&lines);
-    assert!(text.contains("reading the status pipe"), "{text:?}");
+    assert!(text.contains("reading the status channel"), "{text:?}");
 }
 
 /// A step failure whose kind the shim never gives its child is the channel being wrong, not a report

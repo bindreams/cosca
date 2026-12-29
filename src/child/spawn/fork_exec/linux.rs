@@ -3,7 +3,10 @@
 use std::io;
 use std::os::fd::{OwnedFd, RawFd};
 
-use super::{reset_handlers, Handlers, Record, SpawnError};
+use rustix::io::Errno;
+use rustix::net::{AddressFamily, SocketFlags, SocketType};
+
+use super::{nobody_reads, reset_handlers, Handlers, Record, SpawnError};
 use crate::os_process::linux::fork::CloneKind;
 
 /// The errno of the calling thread.
@@ -46,6 +49,14 @@ pub(super) fn fork_error(errno: i32) -> SpawnError {
         libc::EPERM => SpawnError::Unsupported(RefusalKind::Eperm),
         errno => SpawnError::Fork(errno),
     }
+}
+
+/// A close-on-exec stream socket pair: the gate. This process's end is first.
+///
+/// A stream, because a non-blocking read of a `SOCK_SEQPACKET` socket can answer the end while a message is
+/// still queued.
+pub(in crate::child::spawn) fn socket_pair() -> Result<(OwnedFd, OwnedFd), Errno> {
+    rustix::net::socketpair(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None)
 }
 
 /// Nothing: [`write_record`] keeps `SIGPIPE` from the child.
@@ -158,8 +169,8 @@ const SIGPIPE_SET: KernelSigSet = 1 << (libc::SIGPIPE - 1);
 /// One `write` of `record`, retried on `EINTR`, that never kills the child with `SIGPIPE` and leaves
 /// the child's signal state as it found it: `SIGPIPE` is blocked for the write, and the one a broken
 /// pipe raised is taken off the queue before the mask is put back. The disposition is never touched:
-/// the program inherits it. A `SIGPIPE` that was already pending is the program's and stays. `Err` is
-/// the errno, or `EIO` for a write that took less than the whole record (a pipe's four-byte write is
+/// the program inherits it. A `SIGPIPE` that was already pending is the program's and stays. A record nobody
+/// reads is `Ok`. `Err` is the errno, or `EIO` for a write that took less than the whole record (a pipe's four-byte write is
 /// whole or fails).
 ///
 /// # Safety
@@ -196,7 +207,10 @@ pub(super) unsafe fn write_record(fd: RawFd, record: Record) -> Result<(), i32> 
             );
         }
         _ = set_thread_mask(libc::SIG_SETMASK, mask);
-        written
+        match written {
+            Err(errno) if nobody_reads(errno) => Ok(()),
+            written => written,
+        }
     }
 }
 
