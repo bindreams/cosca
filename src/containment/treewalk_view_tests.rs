@@ -263,12 +263,7 @@ fn terminate_over_an_exited_root_with_an_unreadable_candidate_sends_nothing() {
     let (child, root, descendant, kernel) = root_with_an_unreadable_descendant();
     let kernel = super::treewalk_exiting_tests::with_exiting_root(kernel, root);
 
-    let (answer, sighting) = super::terminate(
-        &kernel,
-        root,
-        &super::ByIdentity::new(&kernel, root),
-        crate::containment::TreeStop::default(),
-    );
+    let (answer, sighting) = super::terminate(&kernel, root, None, crate::containment::TreeStop::default());
 
     assert!(matches!(sighting, super::Sighting::ProcessUnread), "{sighting:?}");
     let err = assert_sent_nothing_and_names_the_unread(answer, descendant);
@@ -327,7 +322,7 @@ fn a_live_root_missing_from_the_table_still_has_its_descendant_walked_and_killed
         let pids: Vec<u32> = members.iter().map(ProcessId::pid).collect();
         assert_eq!(pids, [descendant.pid()], "{recursive:?}");
     }
-    super::hard_kill(&kernel, root, &super::ByIdentity::new(&kernel, root))
+    super::hard_kill(&kernel, root, None)
         .outcome()
         .into_result()
         .expect("the walk ran");
@@ -647,7 +642,7 @@ fn root_with_an_unreadable_descendant() -> (StdChild, ProcessId, ProcessId, Fake
 fn a_descendant_that_cannot_be_read_makes_hard_kill_and_kill_tree_err_naming_it() {
     let (child, root, descendant, kernel) = root_with_an_unreadable_descendant();
     let cause = format!("pid {} identity could not be read", descendant.pid());
-    let left = super::hard_kill(&kernel, root, &super::ByIdentity::new(&kernel, root))
+    let left = super::hard_kill(&kernel, root, None)
         .outcome()
         .into_result()
         .expect_err("a descendant was left");
@@ -729,7 +724,7 @@ fn a_descendant_that_cannot_be_read_is_reported_once() {
 
     let (child, root, descendant, kernel) = root_with_an_unreadable_descendant();
     let mark = crate::log_capture::mark();
-    super::hard_kill(&kernel, root, &super::ByIdentity::new(&kernel, root))
+    super::hard_kill(&kernel, root, None)
         .outcome()
         .into_result()
         .expect_err("a descendant was left");
@@ -753,15 +748,10 @@ fn a_descendant_that_cannot_be_read_is_reported_once() {
 
     let (child, root, descendant, kernel) = root_with_an_unreadable_descendant();
     let mark = crate::log_capture::mark();
-    super::terminate(
-        &kernel,
-        root,
-        &super::ByIdentity::new(&kernel, root),
-        crate::containment::TreeStop::default(),
-    )
-    .0
-    .into_tree_result()
-    .expect_err("a descendant was not read");
+    super::terminate(&kernel, root, None, crate::containment::TreeStop::default())
+        .0
+        .into_tree_result()
+        .expect_err("a descendant was not read");
     assert_eq!(
         warns_naming(mark, descendant),
         Vec::<String>::new(),
@@ -782,7 +772,7 @@ fn every_member_left_behind_is_returned_and_none_is_warned_of() {
     let second = root.pid().wrapping_add(1);
     let mark = crate::log_capture::mark();
     fault::force_incomplete_once(LeftBehind::Descendant);
-    let left = super::hard_kill(&kernel, root, &super::ByIdentity::new(&kernel, root))
+    let left = super::hard_kill(&kernel, root, None)
         .outcome()
         .into_result()
         .expect_err("two members were left");
@@ -840,11 +830,11 @@ fn a_complete_kill_after_one_that_met_a_process_unread_is_unassessable() {
     let tree = Tree::contained(Mechanism::Walk(super::Walker::over(root, HostKernel)));
 
     let first = tree
-        .settle(super::hard_kill(&kernel, root, &owner).outcome(), None)
+        .settle(super::hard_kill(&kernel, root, Some(&owner)).outcome(), None)
         .answer;
     assert_not_killed(first.map(drop), descendant.pid(), &["identity could not be read"]);
     let root = ProcessId::of(root.pid()).found().expect("the root runs on");
-    let (report, wait) = super::hard_kill(&HostKernel, root, &super::ByIdentity::new(&HostKernel, root)).split();
+    let (report, wait) = super::hard_kill(&HostKernel, root, None).split();
     assert!(
         matches!(report.outcome, TreeKillOutcome::Ran(Ok(()))),
         "premise: the later walk is complete: {report:?}"
@@ -882,7 +872,7 @@ fn a_held_member_the_kills_walk_could_not_open_is_one_process_of_the_answer() {
             None,
         );
 
-        let settled = tree.settle(super::hard_kill(&kernel, root, &owner).outcome(), None);
+        let settled = tree.settle(super::hard_kill(&kernel, root, Some(&owner)).outcome(), None);
 
         let answer = settled.answer.expect_err("what the walk met was never looked below");
         if opens_again {
@@ -924,7 +914,7 @@ fn a_member_gone_when_its_kill_comes_is_not_waited_for() {
         .on_read_after(&stat, 2, Ok(new_owner.as_slice()))
         .on_pidfd_open_after_reads(descendant.pid(), &stat, 3, Err(rustix::io::Errno::MFILE));
 
-    let (report, wait) = super::hard_kill(&kernel, root, &super::ByIdentity::new(&kernel, root)).split();
+    let (report, wait) = super::hard_kill(&kernel, root, None).split();
 
     report.outcome.into_result().expect("nothing is left");
     wait.wait(None).expect("nothing is waited for");
@@ -946,12 +936,7 @@ fn a_member_that_could_not_be_opened_for_its_signal_is_listed_as_read() {
         .on_read_after(&format!("{}/stat", descendant.pid()), 2, Err(libc::EACCES));
     let read = ticks_id(descendant.pid());
 
-    let walked = super::terminate(
-        &kernel,
-        root,
-        &super::ByIdentity::new(&kernel, root),
-        crate::containment::TreeStop::default(),
-    );
+    let walked = super::terminate(&kernel, root, None, crate::containment::TreeStop::default());
 
     let (super::SendAnswer::Sent(Err(unsent)), super::Sighting::Listing(listing)) = walked else {
         panic!("the root was signalled and the descendant was not");

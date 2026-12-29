@@ -34,6 +34,7 @@ A question about a _pid_ and a question about a _process you hold_ go to differe
 | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | identity module (`ProcessId`) | who a process is: pid plus key (Linux 6.9+: the pidfd's inode; macOS: the unique id; else the start time). `Copy`, serializable     | questions about a number at the time of the read: `exists`, `is_alive`, `created_at`, `parent`, `children` |
 | `OsProcess`                   | one black box per OS: any process, named so that pid reuse cannot misdirect an act on it (pidfd, process handle, macOS audit token) | signal, "has it exited, and if not, what to wait on". Never blocks, never caches                           |
+| `ProcessHandle`               | an `OsProcess` held open, with what is known of its exit (`ExitFacts`)                                                              | the same questions, from the record once an exit was seen: it then asks and sends nothing                  |
 | `OsChild: OsProcess`          | a process this process is the parent of                                                                                             | what only the parent gets: the exit status, the reap, the process group (Linux)                            |
 | `OwnedChild`                  | the parent's policy, written once                                                                                                   | observe the exit (a wait reaps nothing), reap once when the handle drops, whether the root is still ours   |
 | drivers                       | sync and async                                                                                                                      | the one wait loop: look, else wait on what the look returned                                               |
@@ -75,13 +76,15 @@ Job's pid list and the drain's other reads still read the host. The
 spawn's own reads ask it as `&dyn Kernel`. A foreign
 `Process`'s graceful call makes one kernel for the call and every read of it goes through that. A
 borrow, a `Box` and an `Arc` of a kernel are kernels, so the walks, which open one process per
-member from one borrowed kernel, pass `&dyn Kernel`, and tests move a `FakeKernel` in. `Process` and `OwnedChild` hold a `Box<dyn
-OsProcess>` or `Box<dyn OsChild>`: the kernel's type stops at the OS layer.
+member from one borrowed kernel, pass `&dyn Kernel`, and tests move a `FakeKernel` in. `Process` holds a
+`ProcessHandle<dyn OsProcess>` and `OwnedChild` a `Box<dyn OsChild>`: the kernel's type stops at the OS layer.
 
 The public types follow the same line:
 
 - `ProcessId` is an identity;
-- `Process` is an open handle on any process;
+- `Process` is an open handle on any process. It holds a `ProcessHandle`, which owns the OS process
+  and the one record of its exit (`ExitFacts`), lends only the record, and is the `OsProcess` that its
+  calls and the tree walks ask, so no call goes past the record;
 - `Child` is a process you are the parent of.
 
 `OsProcess` exposes something platform-specific in one of three ways, and no other:

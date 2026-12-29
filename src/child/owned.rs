@@ -151,7 +151,7 @@ pub(crate) struct OwnedChild {
     /// What the spawn's elevation achieved, `None` if none was requested. Who the tracked process is
     /// follows from it ([`tracked_kind`](OwnedChild::tracked_kind)).
     elevation: Option<ElevationReport>,
-    exit: crate::containment::RootExit,
+    exit: crate::os_process::ExitFacts,
     inner: Mutex<Inner>,
     condvar: Condvar,
     /// The thread that holds `inner`, for [`OwnedChild::lock`]'s self-deadlock check.
@@ -167,7 +167,7 @@ impl OwnedChild {
         OwnedChild {
             os,
             elevation,
-            exit: crate::containment::RootExit::default(),
+            exit: crate::os_process::ExitFacts::default(),
             inner: Mutex::new(Inner {
                 state: State::N,
                 next_token: 0,
@@ -290,7 +290,7 @@ impl OwnedChild {
     }
 
     /// The record that the child's exit is certain.
-    pub(crate) fn exit(&self) -> &crate::containment::RootExit {
+    pub(crate) fn exit(&self) -> &crate::os_process::ExitFacts {
         &self.exit
     }
 
@@ -581,8 +581,8 @@ impl crate::containment::Root for RootHandle<'_> {
     }
 
     /// [`OwnedChild::exit`].
-    fn exit(&self) -> Option<&crate::containment::RootExit> {
-        Some(self.child.exit())
+    fn exit(&self) -> &crate::os_process::ExitFacts {
+        self.child.exit()
     }
 
     /// [`OwnedChild::signal`].
@@ -632,7 +632,7 @@ impl crate::containment::Root for ForcedRoot<'_> {
         self.0.pid
     }
 
-    fn exit(&self) -> Option<&crate::containment::RootExit> {
+    fn exit(&self) -> &crate::os_process::ExitFacts {
         crate::containment::Root::exit(&self.0)
     }
 

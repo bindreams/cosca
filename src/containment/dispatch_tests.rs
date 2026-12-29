@@ -2765,7 +2765,7 @@ fn another_kill_settles(
     mechanism: &crate::containment::mechanism::Mechanism,
     report: impl Into<super::KillReport>,
     root_left: Option<crate::error::Error>,
-    exit: Option<&crate::containment::RootExit>,
+    exit: Option<&crate::os_process::ExitFacts>,
 ) -> crate::error::Error {
     killed
         .settle_for_kill_tree(Some(mechanism), report, super::Keeping::Nothing, root_left, exit)
@@ -2835,7 +2835,7 @@ fn a_calls_walk_vouches_for_the_tree_after_a_member_it_listed_refused_another_ki
         let killed = TreeKilled::default();
         killed.hold(whole_listing(vec![killable_id, refusing_id]), Some(&call));
 
-        let exit = crate::containment::RootExit::default();
+        let exit = crate::os_process::ExitFacts::default();
         exit.record_certain();
         let answer = another_kill_settles(
             &killed,
@@ -2930,12 +2930,12 @@ fn a_graceful_shutdown_leaves_the_calls_that_listed_the_tree_when_it_ends() {
 fn a_calls_walk_does_not_vouch_for_a_tree_with_a_process_it_did_not_list() {
     use super::{TreeKillOutcome, TreeKilled, Unkilled};
     use crate::containment::treewalk::WalkToken;
-    use crate::containment::RootExit;
     use crate::identity::ProcessId;
+    use crate::os_process::ExitFacts;
     // What happens between the walk of the call, which listed the first member, and its sweep. The second
     // member is not in that list. Where a kill's walk killed the root, or something else ended one that it left,
     // the row records the root's end, as its handle does.
-    type Between = fn(&TreeKilled, ProcessId, ProcessId, &WalkToken, &RootExit);
+    type Between = fn(&TreeKilled, ProcessId, ProcessId, &WalkToken, &ExitFacts);
     #[rustfmt::skip]
     let rows: [(&str, Between); 12] = [
         ("another call's walk found a member", |killed, listed, new, _, exit| {
@@ -3008,7 +3008,7 @@ fn a_calls_walk_does_not_vouch_for_a_tree_with_a_process_it_did_not_list() {
         let killed = TreeKilled::default();
         killed.hold(whole_listing(vec![listed_id]), Some(&call));
 
-        between(&killed, listed_id, new_id, &call, &RootExit::default());
+        between(&killed, listed_id, new_id, &call, &ExitFacts::default());
         let swept = swept_by(&killed, &call);
 
         drop((listed_stdin, new_stdin));
@@ -3039,7 +3039,7 @@ fn a_calls_walk_vouches_for_the_tree_after_another_kills_walk_met_only_members_i
         let killed = TreeKilled::default();
         killed.hold(whole_listing(vec![id]), Some(&call));
 
-        let exit = crate::containment::RootExit::default();
+        let exit = crate::os_process::ExitFacts::default();
         if root_recorded {
             exit.record_certain();
         }
@@ -3162,7 +3162,7 @@ fn a_calls_walk_vouches_for_the_tree_after_a_listed_member_that_a_kill_ended_is_
         }),
         ("a kill's walk that could not read the root's exit flag", |killed, listed, call| {
             let report = KillReport::from(TreeKillOutcome::ExitUnread(unnamed_left())).handling(vec![listed]);
-            let exit = crate::containment::RootExit::default();
+            let exit = crate::os_process::ExitFacts::default();
             exit.record_certain();
             another_kill_settles(killed, &walker(), report, None, Some(&exit));
             swept_by(killed, call).answer.map(drop)
@@ -3224,7 +3224,7 @@ fn a_kill_that_made_no_walk_takes_a_call_out_only_when_it_ended_a_member_under_a
             let call = crate::containment::treewalk::WalkToken::new();
             let killed = TreeKilled::default();
             killed.hold(whole_listing(holds.then_some(id).into_iter().collect()), Some(&call));
-            let exit = crate::containment::RootExit::default();
+            let exit = crate::os_process::ExitFacts::default();
             if recorded {
                 exit.record_certain();
             }
@@ -3260,7 +3260,7 @@ fn a_root_that_ends_while_a_kill_ends_the_held_members_takes_a_call_out() {
     let call = crate::containment::treewalk::WalkToken::new();
     let killed = TreeKilled::default();
     killed.hold(whole_listing(vec![listed]), Some(&call));
-    let exit = std::sync::Arc::new(crate::containment::RootExit::default());
+    let exit = std::sync::Arc::new(crate::os_process::ExitFacts::default());
     let (fake, _) = crate::containment::fake::FakeContains::new(crate::containment::Containment::TreeWalk, false);
     let mechanism =
         crate::containment::Mechanism::Fake(fake.killing_again([listed]).ending_the_root_at_kill_left(exit.clone()));
@@ -3637,7 +3637,7 @@ fn a_drop_over_an_unvouched_tree_warns_of_what_settle_found() {
         let tree = tree_answering([1, 2].map(|_| skipped_kill("walk the process table", None)));
         let answer = settled.map(|(outcome, root_ended)| {
             let report = super::KillReport::from(outcome).root_ended(root_ended);
-            tree.settle_for_kill_tree(report, Keeping::Nothing).answer
+            tree.settle_for_kill_tree(report, Keeping::Nothing, None).answer
         });
         (tree, answer)
     };

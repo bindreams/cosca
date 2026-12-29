@@ -432,7 +432,7 @@ pub(crate) async fn shutdown_tree<W: Waits>(
 
 /// The call's one look at the root, `child`'s, after `sweep` failed. It does not wait. An exit it sees is kept by the
 /// handle, for its `wait` and its drop. A root it finds running joins a [`Error::TimedOut`]'s `members`, and `detail`
-/// says so, when its exit is not certain ([`RootExit`](crate::containment::RootExit))
+/// says so, when its exit is not certain ([`ExitFacts`](crate::os_process::ExitFacts))
 /// and the grace did not see it exit (`seen`): one it saw exit is a zombie whose status cannot be collected yet.
 /// A root the sweep's wait waited for is named by that wait, or was seen to exit. Any other error of the sweep stays
 /// as it is: the untimed call does not name a root it did not wait for. Returns the answer, and the look's own

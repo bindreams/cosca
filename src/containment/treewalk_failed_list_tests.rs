@@ -28,7 +28,7 @@ fn every_walk_over_a_failed_list_errors_and_terminates_nothing() {
     type Walk = fn(&dyn Kernel, &crate::Process) -> Result<(), Error>;
     let walks: [(&str, Walk); 2] = [
         ("hard_kill", |k, p| {
-            super::hard_kill(k, p.id(), &super::ByIdentity::new(k, p.id()))
+            super::hard_kill(k, p.id(), None)
                 .outcome()
                 .into_result()
                 .map_err(crate::containment::dispatch::Unkilled::into_error)
@@ -122,12 +122,7 @@ fn a_walk_from_a_root_that_lost_its_pid_terminates_nothing() {
     let (child, _) = live_member();
     assert!(
         matches!(
-            super::hard_kill(
-                &crate::identity::HostKernel,
-                stale,
-                &super::ByIdentity::new(&crate::identity::HostKernel, stale)
-            )
-            .outcome(),
+            super::hard_kill(&crate::identity::HostKernel, stale, None).outcome(),
             crate::containment::dispatch::TreeKillOutcome::NoRoot(..)
         ),
         "a root that lost its pid is nothing to do"

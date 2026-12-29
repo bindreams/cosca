@@ -101,7 +101,7 @@ fn every_walk_from_a_root_that_lost_its_pid_signals_nothing_and_a_kill_is_unasse
 
     let (child, _) = live_member();
     let kernel = crate::identity::HostKernel;
-    let result = super::hard_kill(&kernel, stale, &super::ByIdentity::new(&kernel, stale))
+    let result = super::hard_kill(&kernel, stale, None)
         .outcome()
         .into_result()
         .map_err(crate::containment::dispatch::Unkilled::into_error);
@@ -109,12 +109,7 @@ fn every_walk_from_a_root_that_lost_its_pid_signals_nothing_and_a_kill_is_unasse
     release(child);
 
     let (child, _) = live_member();
-    let result = super::terminate(
-        &kernel,
-        stale,
-        &super::ByIdentity::new(&kernel, stale),
-        crate::containment::TreeStop::default(),
-    );
+    let result = super::terminate(&kernel, stale, None, crate::containment::TreeStop::default());
     assert!(
         matches!(result, (super::SendAnswer::RootExited(_), super::Sighting::Nothing)),
         "terminate sends nothing: {result:?}"

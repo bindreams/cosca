@@ -77,11 +77,15 @@ impl std::fmt::Display for Sig {
 pub(crate) enum Sent {
     /// The signal was handed to the OS for the child.
     Delivered,
-    /// Nothing was delivered: the process's exit has begun or finished and it is not reaped, so its pid still
-    /// names it (macOS: a signal answered `ESRCH`, which begins before the process is a zombie, or `EPERM` with
-    /// `P_WEXIT` set; Windows: a `TerminateProcess` refused because the process is exiting or has exited, whose
-    /// handle still names it; every platform: the refused kill of an elevation front found exited). A kill waits for its
-    /// exit as after a delivered one.
+    /// Nothing was delivered: the process's exit has begun or finished. One of two found it:
+    ///
+    /// - the send: the process is not reaped, so its pid still names it (macOS: a signal answered `ESRCH`, which
+    ///   begins before the process is a zombie, or `EPERM` with `P_WEXIT` set; Windows: a `TerminateProcess` refused
+    ///   because the process is exiting or has exited, whose handle still names it; every platform: the refused kill
+    ///   of an elevation front found exited). A kill waits for its exit as after a delivered one;
+    /// - the handle of a foreign [`Process`](crate::Process), which saw the exit before
+    ///   ([`ExitFacts::is_seen`](crate::os_process::ExitFacts::is_seen)): nothing was sent, whether or not the
+    ///   process was reaped since.
     Exited,
     /// Nothing was delivered because the child is gone: reaped, or its pid no longer names it; logged at
     /// `debug`. Also the answer for a child whose exit its own handle has already recorded, reaped or not,

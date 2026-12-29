@@ -18,6 +18,9 @@ use super::treewalk_walks_tests::walks;
 /// The flags of a thread inside `do_exit`, as measured on Linux 6.12.113: `PF_EXITING`, and `0x8` with it.
 const EXITING: u32 = 0x40_014c;
 
+/// The flags of the same thread before `do_exit`.
+const RUNNING: u32 = 0x40_0140;
+
 /// A kernel in which `root`, whose only thread is its own, has begun to exit.
 fn exiting_root(root: ProcessId) -> FakeKernel<'static> {
     with_exiting_root(FakeKernel::over(&HostKernel), root)
@@ -31,8 +34,13 @@ pub(crate) fn with_exiting_root(kernel: FakeKernel<'static>, root: ProcessId) ->
 
 /// [`with_exiting_root`] after the kernel is shared.
 fn state_exiting_root(kernel: &FakeKernel<'static>, root: ProcessId) {
+    state_root_flags(kernel, root, EXITING);
+}
+
+/// `kernel` shows `flags` for `root`, whose only thread is its own.
+fn state_root_flags(kernel: &FakeKernel<'static>, root: ProcessId, flags: u32) {
     let pid = root.pid();
-    let stat = format!("{pid} (sh) S 1 {pid} {pid} 0 -1 {EXITING} 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0");
+    let stat = format!("{pid} (sh) S 1 {pid} {pid} 0 -1 {flags} 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0");
     kernel.state_tids(pid, Ok(&[pid]));
     kernel.state_read(&format!("{pid}/task/{pid}/stat"), Ok(stat.as_bytes()));
 }
@@ -80,7 +88,7 @@ fn a_kill_refused_by_a_root_that_has_begun_to_exit_does_not_leave_the_root() {
     let kernel = exiting_root(root);
     let refusing = crate::signal::seams::refuse_kills();
 
-    let left = super::hard_kill(&kernel, root, &super::ByIdentity::new(&kernel, root))
+    let left = super::hard_kill(&kernel, root, None)
         .outcome()
         .into_result()
         .expect_err("the descendant refused its kill");
@@ -99,6 +107,105 @@ fn a_kill_refused_by_a_root_that_has_begun_to_exit_does_not_leave_the_root() {
     release(child);
 }
 
+/// A root with no handle that refuses its signal, and has exited since the walk read its flag, refused nothing. It is
+/// opened once: the look after the refusal is at the process the send held.
+///
+/// Mutants: the look opens the root again; the refusal is taken as a running root's.
+#[skuld::test]
+fn a_root_by_identity_that_exits_as_it_refuses_its_signal_is_opened_once_and_is_not_left() {
+    type Walk = fn(&FakeKernel<'static>, ProcessId);
+    let walks: [(&str, Walk); 2] = [
+        ("kill_tree", |kernel, root| {
+            super::kill_tree(kernel, root, None)
+                .outcome()
+                .into_result()
+                .expect("the root had exited");
+        }),
+        ("terminate_tree", |kernel, root| {
+            let (answer, _) = super::terminate_tree(kernel, root, None, crate::containment::TreeStop::default());
+            assert!(
+                matches!(
+                    answer,
+                    crate::containment::TerminateOutcome::NoneReached { result: Ok(()), .. }
+                ),
+                "the root had exited: {answer:?}"
+            );
+        }),
+    ];
+    for (name, walk) in walks {
+        let (mut child, root) = live_member();
+        let root = crate::identity::ticks_id(root.pid());
+        let pidfd = crate::child::front_cgroup_tests::pidfd_of(root.pid());
+        drop(child.stdin.take());
+        crate::test_child::wait_until_zombie(root.pid());
+        // The flag is from before the exit. A `starttime` id is proved by `/proc`, so only a send opens it.
+        let kernel = FakeKernel::over(&HostKernel)
+            .on_pids(Ok(&[]))
+            .live_without_pidfs(root.pid(), pidfd);
+        state_root_flags(&kernel, root, RUNNING);
+        let refusing = crate::signal::seams::refuse_kills();
+
+        walk(&kernel, root);
+
+        drop(refusing);
+        assert_eq!(
+            kernel.pidfds_opened(),
+            1,
+            "{name}: one open for the send and the look after it"
+        );
+        assert_eq!(child.wait().expect("reap the root").code(), Some(0), "{name}");
+    }
+}
+
+/// A root with no handle that cannot be opened for its signal is left, as a member is, and its descendant is signalled
+/// all the same. It refused nothing, so the `SIGTERM`'s error is that it could not be assessed.
+///
+/// Mutants: the root is opened before the walk, or its failed open ends the call; the failed open is a refusal.
+#[skuld::test]
+fn a_root_by_identity_that_cannot_be_opened_for_its_signal_is_left_and_its_descendant_is_signalled() {
+    let unopenable = |root: ProcessId| {
+        FakeKernel::over(&HostKernel)
+            .live_without_pidfs(root.pid(), crate::child::front_cgroup_tests::pidfd_of(root.pid()))
+            .on_pidfd_open(root.pid(), Err(rustix::io::Errno::MFILE))
+    };
+    // The descendant was signalled, so it prints nothing; the root was not, and exits once it has reaped it.
+    let assert_only_the_descendant_was_signalled = |name: &str, mut child: StdChild| {
+        drop(child.stdin.take());
+        let mut printed = String::new();
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        stdout.read_to_string(&mut printed).expect("read to EOF");
+        assert_eq!(printed, "", "{name}: the descendant must have been signalled");
+        assert_eq!(child.wait().expect("reap the root").signal(), None, "{name}");
+    };
+
+    let (child, root, descendant) = live_member_with_descendant();
+    let root = crate::identity::ticks_id(root.pid());
+    let kernel = unopenable(root).live_without_pidfs(
+        descendant.pid(),
+        crate::child::front_cgroup_tests::pidfd_of(descendant.pid()),
+    );
+    let left = super::kill_tree(&kernel, root, None)
+        .outcome()
+        .into_result()
+        .expect_err("the root was not killed");
+    assert!(left.members.is_empty() && left.root.is_some(), "{left:?}");
+    assert_only_the_descendant_was_signalled("kill_tree", child);
+
+    let (child, root, descendant) = live_member_with_descendant();
+    let root = crate::identity::ticks_id(root.pid());
+    let kernel = unopenable(root).live_without_pidfs(
+        descendant.pid(),
+        crate::child::front_cgroup_tests::pidfd_of(descendant.pid()),
+    );
+    match super::terminate_tree(&kernel, root, None, crate::containment::TreeStop::default()) {
+        (crate::containment::TerminateOutcome::Sent { result: Err(error), .. }, super::Sighting::Listing(_)) => {
+            assert!(matches!(error, crate::error::Error::Unassessable { .. }), "{error:?}");
+        }
+        other => panic!("the descendant was signalled: {other:?}"),
+    }
+    assert_only_the_descendant_was_signalled("terminate_tree", child);
+}
+
 /// The `SIGTERM` walk signals the root and its members, and its listing says it cannot vouch for the
 /// tree, so the sweep that follows does not take the members for the whole of it. Mutant: the listing
 /// is `complete`.
@@ -106,12 +213,7 @@ fn a_kill_refused_by_a_root_that_has_begun_to_exit_does_not_leave_the_root() {
 fn a_terminate_of_a_root_that_has_begun_to_exit_signals_its_members_and_lists_them_incomplete() {
     let (child, root, descendant) = live_member_with_descendant();
     let kernel = exiting_root(root);
-    let walked = super::terminate(
-        &kernel,
-        root,
-        &super::ByIdentity::new(&kernel, root),
-        crate::containment::TreeStop::default(),
-    );
+    let walked = super::terminate(&kernel, root, None, crate::containment::TreeStop::default());
     let (super::SendAnswer::Sent(Ok(())), super::Sighting::Listing(listing)) = walked else {
         panic!("the members were walked");
     };
@@ -132,17 +234,12 @@ fn a_root_that_has_begun_to_exit_with_no_member_is_no_root_and_nothing_is_sent()
     let kernel = exiting_root(id);
     assert!(
         matches!(
-            super::hard_kill(&kernel, id, &super::ByIdentity::new(&kernel, id)).outcome(),
+            super::hard_kill(&kernel, id, None).outcome(),
             TreeKillOutcome::NoRoot(..)
         ),
         "the root has no tree to walk"
     );
-    let termed = super::terminate(
-        &kernel,
-        id,
-        &super::ByIdentity::new(&kernel, id),
-        crate::containment::TreeStop::default(),
-    );
+    let termed = super::terminate(&kernel, id, None, crate::containment::TreeStop::default());
     assert!(
         matches!(termed, (super::SendAnswer::RootExited(_), super::Sighting::Nothing)),
         "nothing is sent"
@@ -184,15 +281,15 @@ fn a_kill_of_a_root_whose_exit_was_seen_does_not_read_its_exit_flag() {
 
     let (child, root) = live_member();
     let kernel = flag_unreadable(root);
-    let by_identity = super::ByIdentity::new(&kernel, root);
-    let outcome = super::hard_kill(&kernel, root, &Seen::new(&by_identity, RootState::Reaped)).outcome();
+    let held = crate::test_child::open_live(root);
+    let outcome = super::hard_kill(&kernel, root, Some(&Seen::new(&held, RootState::Reaped))).outcome();
     assert!(matches!(outcome, TreeKillOutcome::NoRoot(..)), "{outcome:?}");
     release(child);
 
     let (child, root, _descendant) = live_member_with_descendant();
     let kernel = flag_unreadable(root);
-    let by_identity = super::ByIdentity::new(&kernel, root);
-    let outcome = super::hard_kill(&kernel, root, &Seen::new(&by_identity, RootState::Reaped)).outcome();
+    let held = crate::test_child::open_live(root);
+    let outcome = super::hard_kill(&kernel, root, Some(&Seen::new(&held, RootState::Reaped))).outcome();
     assert!(matches!(outcome, TreeKillOutcome::RootExiting(..)), "{outcome:?}");
     assert_both_signalled("hard_kill", child, libc::SIGKILL);
 }
@@ -212,12 +309,7 @@ fn a_terminate_whose_exit_flag_cannot_be_read_signals_its_members_and_lists_them
         let (child, root, descendant) = live_member_with_descendant();
         let kernel = flag_unreadable(root);
         let mark = crate::log_capture::mark();
-        let walked = super::terminate(
-            &kernel,
-            root,
-            &super::ByIdentity::new(&kernel, root),
-            crate::containment::TreeStop::of(signal),
-        );
+        let walked = super::terminate(&kernel, root, None, crate::containment::TreeStop::of(signal));
         let (super::SendAnswer::Sent(Ok(())), super::Sighting::Listing(listing)) = walked else {
             panic!("the members were walked");
         };
@@ -243,17 +335,12 @@ fn a_walk_with_no_member_whose_exit_flag_cannot_be_read_sends_nothing() {
     let kernel = flag_unreadable(root);
     assert!(
         matches!(
-            super::hard_kill(&kernel, root, &super::ByIdentity::new(&kernel, root)).outcome(),
+            super::hard_kill(&kernel, root, None).outcome(),
             TreeKillOutcome::Unwalked(crate::error::Error::Unassessable { .. })
         ),
         "no member was found and the flag is unread"
     );
-    let termed = super::terminate(
-        &kernel,
-        root,
-        &super::ByIdentity::new(&kernel, root),
-        crate::containment::TreeStop::default(),
-    );
+    let termed = super::terminate(&kernel, root, None, crate::containment::TreeStop::default());
     assert!(
         matches!(
             termed,
@@ -277,12 +364,7 @@ fn a_terminate_that_sends_nothing_for_an_unread_flag_tells_of_a_process_it_could
     let (child, root, descendant) = live_member_with_descendant();
     let kernel = flag_unreadable(root).on_pidfd_open(descendant.pid(), Err(rustix::io::Errno::MFILE));
 
-    let (answer, sighting) = super::terminate(
-        &kernel,
-        root,
-        &super::ByIdentity::new(&kernel, root),
-        crate::containment::TreeStop::default(),
-    );
+    let (answer, sighting) = super::terminate(&kernel, root, None, crate::containment::TreeStop::default());
 
     assert!(matches!(answer, super::SendAnswer::NotSent(..)), "{answer:?}");
     assert!(matches!(sighting, super::Sighting::ProcessUnread), "{sighting:?}");
@@ -309,9 +391,7 @@ fn a_kill_of_a_root_that_has_begun_to_exit_with_only_unread_candidates_says_so()
         FakeKernel::over(&HostKernel).on_pidfd_open(descendant.pid(), Err(rustix::io::Errno::MFILE)),
         root,
     );
-    let TreeKillOutcome::Ran(Err(left)) =
-        super::hard_kill(&kernel, root, &super::ByIdentity::new(&kernel, root)).outcome()
-    else {
+    let TreeKillOutcome::Ran(Err(left)) = super::hard_kill(&kernel, root, None).outcome() else {
         panic!("the unread candidate is left");
     };
     let said = left
@@ -370,7 +450,7 @@ fn a_begun_root_whose_own_kill_was_left_is_not_ok_once_a_later_kill_ends_it() {
     let kernel = exiting_root(root);
     force_incomplete_once(LeftBehind::Root);
 
-    let outcome = super::hard_kill(&kernel, root, &super::ByIdentity::new(&kernel, root)).outcome();
+    let outcome = super::hard_kill(&kernel, root, None).outcome();
     let answer = TreeKilled::default()
         .settle_for_kill_tree(
             Some(&walker(root)),
@@ -397,9 +477,7 @@ fn a_kill_of_a_begun_root_that_leaves_a_member_says_the_exit_had_begun() {
     let kernel = exiting_root(root);
     force_incomplete_once(LeftBehind::Descendant);
 
-    let TreeKillOutcome::Ran(Err(left)) =
-        super::hard_kill(&kernel, root, &super::ByIdentity::new(&kernel, root)).outcome()
-    else {
+    let TreeKillOutcome::Ran(Err(left)) = super::hard_kill(&kernel, root, None).outcome() else {
         panic!("a member is left");
     };
 
@@ -418,7 +496,7 @@ fn an_unreadable_exit_flag_with_everything_killed_is_not_something_left_running(
     let kernel = flag_unreadable(root);
     let killed = TreeKilled::default();
 
-    let outcome = super::hard_kill(&kernel, root, &super::ByIdentity::new(&kernel, root)).outcome();
+    let outcome = super::hard_kill(&kernel, root, None).outcome();
     let first = killed.settle(Some(&walker(root)), outcome, None).answer;
     assert!(
         matches!(&first, Err(crate::error::Error::Unassessable { detail, .. }) if detail.contains("could not be read")),

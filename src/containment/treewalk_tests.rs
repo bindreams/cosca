@@ -1313,7 +1313,7 @@ fn a_root_that_exited_while_its_handle_is_held_is_walked_and_its_child_killed() 
         children.iter().any(|id| id.pid() == held),
         "{held} not among {children:?}"
     );
-    super::hard_kill(&HostKernel, root, &super::ByIdentity::new(&HostKernel, root))
+    super::hard_kill(&HostKernel, root, None)
         .outcome()
         .into_result()
         .expect("an exited root whose handle is held is walked completely");
@@ -1357,15 +1357,83 @@ fn a_walk_kills_each_descendant_through_its_kernel_on_windows() {
             on_reads_of(kernel, descendant, 2).on_terminate(Ok(()))
         });
 
-    let outcome = super::hard_kill(&kernel, root, &super::ByIdentity::new(&HostKernel, root))
-        .outcome()
-        .into_result();
+    let held = crate::test_child::open_live(root);
+    let outcome = super::hard_kill(&kernel, root, Some(&held)).outcome().into_result();
 
     outcome.expect("every descendant's kill was answered");
     assert!(
         kernel.all_rows_taken(),
         "a descendant's kill did not ask the walk's kernel"
     );
+}
+
+/// A root with no handle whose kill is refused is opened once: the look after the refusal is at the process the send
+/// held.
+///
+/// Mutant: the look opens the root again.
+#[cfg(windows)]
+#[skuld::test]
+fn a_root_by_identity_that_refuses_its_kill_is_opened_once() {
+    use crate::identity::{FakeKernel, HostKernel};
+
+    let Some(done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(a_root_by_identity_that_refuses_its_kill_is_opened_once),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    // Readable by pid, but not terminable.
+    let child = crate::identity::windows_fixture::spawn_query_only(&done);
+    let id = crate::identity::windows_identity_from_handle_result(&HostKernel, child.handle(), child.pid())
+        .expect("the owned handle always yields an identity");
+    // No process is listed, so the only identity reads are the root's: one for each open of it.
+    let kernel = FakeKernel::over(&HostKernel).on_processes(Ok(Vec::new()));
+
+    let left = super::kill_tree(&kernel, id, None)
+        .outcome()
+        .into_result()
+        .expect_err("the root refuses its kill");
+
+    assert!(left.root.is_some(), "the root is left: {left:?}");
+    assert_eq!(
+        kernel.creation_token_handles().len(),
+        2,
+        "the walk's proof of the root, and one open for the kill and the look after it"
+    );
+    assert!(child.is_running(), "a refused kill leaves the root running");
+}
+
+/// A root with no handle that cannot be opened for its kill is left, and its descendants are killed all the same.
+///
+/// Mutant: the root is opened before the walk, or its failed open ends the kill (no descendant's kill is asked).
+#[cfg(windows)]
+#[skuld::test]
+fn a_root_by_identity_that_cannot_be_opened_for_its_kill_is_left_and_its_descendants_are_killed() {
+    use windows::core::HRESULT;
+    use windows::Win32::Foundation::ERROR_INVALID_FUNCTION;
+
+    use crate::identity::{FakeKernel, HostKernel};
+    use crate::Recursive;
+
+    let (_shell, _stdin, root) = shell_over_more();
+    let descendants = root.children(Recursive::Yes).expect("the root's descendants");
+    assert!(!descendants.is_empty(), "precondition: the root has descendants");
+    // The walk proves the root; the kill's open then cannot read who it opened.
+    let kernel = on_reads_of(FakeKernel::over(&HostKernel), root, 1)
+        .on_creation_token(root.pid(), Err(HRESULT::from_win32(ERROR_INVALID_FUNCTION.0)));
+    let kernel = descendants.iter().fold(kernel, |kernel, _| kernel.on_terminate(Ok(())));
+
+    let left = super::kill_tree(&kernel, root, None)
+        .outcome()
+        .into_result()
+        .expect_err("the root was not killed");
+
+    assert!(
+        matches!(left.root.as_deref(), Some(Error::MemberNotKilled { pid, .. }) if *pid == root.pid()),
+        "the root is left: {left:?}"
+    );
+    assert!(left.members.is_empty(), "no descendant is left: {left:?}");
+    assert!(kernel.all_rows_taken(), "a descendant's kill was not asked");
 }
 
 /// `TerminateProcess` refuses a member whose exit has begun before the member is signalled. The kill waits for
@@ -1488,10 +1556,7 @@ fn hard_kill_of_a_root_it_may_read_but_not_terminate_is_an_error_naming_it() {
             .expect("the owned handle always yields an identity");
     assert!(child.is_running(), "precondition: the subject must be live");
     let kernel = crate::identity::HostKernel;
-    match super::hard_kill(&kernel, id, &super::ByIdentity::new(&kernel, id))
-        .outcome()
-        .into_result()
-    {
+    match super::hard_kill(&kernel, id, None).outcome().into_result() {
         Err(super::Unkilled {
             members,
             root: Some(root),
@@ -1530,7 +1595,7 @@ fn hard_kill_of_a_root_that_exits_as_it_refuses_the_kill_leaves_nothing() {
     let held = child.proc.hold(child.pid());
     let root = crate::test_support::exits_refusing::ExitsRefusing::new(&held, stdin);
 
-    super::hard_kill(&crate::identity::HostKernel, id, &root)
+    super::hard_kill(&crate::identity::HostKernel, id, Some(&root))
         .outcome()
         .into_result()
         .expect("the root had exited");
@@ -1547,7 +1612,7 @@ fn hard_kill_of_a_root_that_refuses_the_signal_is_an_error_carrying_the_errno(
     let (child, stdin) = crate::test_privilege::spawn_setuid_blocker();
     let id = child.id().expect(crate::test_child::IDENTITY_READ);
     let kernel = crate::identity::HostKernel;
-    let left = super::hard_kill(&kernel, id, &super::ByIdentity::new(&kernel, id))
+    let left = super::hard_kill(&kernel, id, None)
         .outcome()
         .into_result()
         .expect_err("the kill is refused");
@@ -1589,7 +1654,7 @@ fn hard_kill_of_a_descendant_that_refuses_the_signal_is_an_error_naming_it_with_
 
     let id = child.id().expect(crate::test_child::IDENTITY_READ);
     let kernel = crate::identity::HostKernel;
-    let left = super::hard_kill(&kernel, id, &super::ByIdentity::new(&kernel, id))
+    let left = super::hard_kill(&kernel, id, None)
         .outcome()
         .into_result()
         .expect_err("the helper refuses the kill");
@@ -1737,7 +1802,7 @@ fn terminate_of_a_root_that_exits_as_it_refuses_the_signal_is_ok_and_reached_nob
     let (answer, _) = super::terminate(
         &crate::identity::HostKernel,
         id,
-        &root,
+        Some(&root),
         crate::containment::TreeStop::default(),
     );
 
@@ -1865,7 +1930,7 @@ fn a_terminate_whose_every_send_found_its_process_gone_sent_to_nobody() {
             crate::test_support::stated_root::StatedRoot::with_state(id.pid(), || crate::signal::RootState::Unreaped)
                 .answering(answered);
 
-        let (answer, sighting) = super::terminate(&kernel, id, &held, crate::containment::TreeStop::default());
+        let (answer, sighting) = super::terminate(&kernel, id, Some(&held), crate::containment::TreeStop::default());
 
         assert_eq!(
             answer.outcome(),

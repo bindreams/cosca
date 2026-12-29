@@ -260,7 +260,7 @@ fn kill_tree_sends_the_roots_kill_through_the_held_handle() {
     let fake = FakeProcess::new([Answer::Exited]).signals([Ok(Sent::Delivered)]);
     let held = Process {
         id,
-        os: Box::new(fake.clone()),
+        os: crate::os_process::ProcessHandle::new(Box::new(fake.clone())),
     };
 
     #[cfg(unix)]
@@ -299,7 +299,7 @@ fn send_kill_tree_sends_the_roots_kill_and_waits_for_nothing() {
     let fake = FakeProcess::new([]).signals([Ok(Sent::Delivered)]);
     let held = Process {
         id,
-        os: Box::new(fake.clone()),
+        os: crate::os_process::ProcessHandle::new(Box::new(fake.clone())),
     };
 
     held.send_kill_tree_with(&crate::identity::HostKernel)
@@ -324,7 +324,7 @@ fn a_tokio_send_kill_tree_sends_the_roots_kill_and_waits_for_nothing() {
     let fake = FakeProcess::new([]).signals([Ok(Sent::Delivered)]);
     let held = crate::tokio::Process::from(Process {
         id,
-        os: Box::new(fake.clone()),
+        os: crate::os_process::ProcessHandle::new(Box::new(fake.clone())),
     });
 
     held.send_kill_tree()
@@ -351,7 +351,7 @@ fn process_kill_tree_timeout_with_time_left_waits_for_what_the_kill_reached() {
     let fake = FakeProcess::new([Answer::Running, Answer::Exited]).signals([Ok(Sent::Delivered)]);
     let held = Process {
         id,
-        os: Box::new(fake.clone()),
+        os: crate::os_process::ProcessHandle::new(Box::new(fake.clone())),
     };
     crate::wait::block_probe::take();
 
@@ -386,7 +386,7 @@ async fn tokio_process_kill_tree_timeout_with_time_left_waits_for_what_the_kill_
     let fake = FakeProcess::new([Answer::Running, Answer::Exited]).signals([Ok(Sent::Delivered)]);
     let held = crate::tokio::Process::from(Process {
         id,
-        os: Box::new(fake.clone()),
+        os: crate::os_process::ProcessHandle::new(Box::new(fake.clone())),
     });
     let (tx, rx) = std::sync::mpsc::channel();
     #[cfg(unix)]
@@ -436,7 +436,7 @@ pub(super) fn held_root(fake: &crate::os_process::fake::FakeProcess) -> (Process
     let id = child.id().expect(crate::test_child::IDENTITY_READ);
     let held = Process {
         id,
-        os: Box::new(fake.clone()),
+        os: crate::os_process::ProcessHandle::new(Box::new(fake.clone())),
     };
     (held, child, stdin)
 }
@@ -648,4 +648,191 @@ async fn tokio_process_kill_tree_timeout_too_large_for_the_clock_is_no_bound() {
         );
     }
     assert_eq!(fake.looks(), 2);
+}
+
+const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// A fake that has exited at every look and takes every signal: only the code under test decides how many of each
+/// it makes.
+fn exited_at_every_look() -> crate::os_process::fake::FakeProcess {
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::Sent;
+
+    FakeProcess::new([Answer::Exited; 32]).signals((0..32).map(|_| Ok(Sent::Delivered)))
+}
+
+/// The exit one call saw through the handle is not looked for by the next call, which sends the root nothing. What a
+/// tree call answers over an exited root is not asserted: the walk decides it.
+///
+/// Mutants: a look records nothing; a wait records nothing; a send, a look or a wait does not ask the record.
+#[skuld::test]
+fn the_exit_one_call_saw_is_not_looked_for_and_nothing_is_sent_by_the_next() {
+    type Call = (&'static str, fn(&Process));
+    let sees: [Call; 4] = [
+        ("wait", |p| p.wait().expect("wait")),
+        ("a zero wait_timeout", |p| {
+            assert!(p.wait_timeout(std::time::Duration::ZERO).expect("wait_timeout"))
+        }),
+        ("is_alive", |p| assert_eq!(p.is_alive(), Liveness::Dead)),
+        ("kill_tree", |p| {
+            p.kill_tree().expect("the root took its kill and exited")
+        }),
+    ];
+    let after: [Call; 11] = [
+        ("wait", |p| p.wait().expect("it has exited")),
+        ("wait_timeout", |p| {
+            assert!(p.wait_timeout(HOUR).expect("it has exited"))
+        }),
+        ("a zero wait_timeout", |p| {
+            assert!(p.wait_timeout(std::time::Duration::ZERO).expect("it has exited"))
+        }),
+        ("is_alive", |p| assert_eq!(p.is_alive(), Liveness::Dead)),
+        ("kill", |p| p.kill().expect("it has exited")),
+        ("terminate", |p| drop(p.terminate())),
+        ("graceful_shutdown", |p| drop(p.graceful_shutdown(HOUR))),
+        ("kill_tree", |p| drop(p.kill_tree())),
+        ("send_kill_tree", |p| drop(p.send_kill_tree())),
+        ("terminate_tree", |p| drop(p.terminate_tree())),
+        ("graceful_shutdown_tree", |p| drop(p.graceful_shutdown_tree(HOUR))),
+    ];
+    for (seen_by, see) in sees {
+        let fake = exited_at_every_look();
+        let (held, _child, _stdin) = held_root(&fake);
+
+        see(&held);
+
+        assert_eq!(fake.looks(), 1, "{seen_by} looks once");
+        let signals = fake.signal_calls();
+        for (call, make) in after {
+            make(&held);
+            assert_eq!(fake.looks(), 1, "{call} after {seen_by}: looked again");
+            assert_eq!(fake.signal_calls(), signals, "{call} after {seen_by}: sent a signal");
+        }
+    }
+}
+
+/// [`the_exit_one_call_saw_is_not_looked_for_and_nothing_is_sent_by_the_next`] for the awaited calls of
+/// [`tokio::Process`](crate::tokio::Process).
+///
+/// Mutants: the awaited waits go past the handle's record to the process below it.
+#[cfg(feature = "tokio")]
+#[skuld::test]
+async fn tokio_the_exit_one_call_saw_is_not_looked_for_and_nothing_is_sent_by_the_next() {
+    for seen_by in ["wait", "a zero wait_timeout", "kill_tree"] {
+        let fake = exited_at_every_look();
+        let (held, _child, _stdin) = held_root(&fake);
+        let held = crate::tokio::Process::from(held);
+
+        match seen_by {
+            "wait" => held.wait().await.expect("wait"),
+            "kill_tree" => held.kill_tree().await.expect("the root took its kill and exited"),
+            _ => assert!(held
+                .wait_timeout(std::time::Duration::ZERO)
+                .await
+                .expect("wait_timeout")),
+        }
+
+        assert_eq!(fake.looks(), 1, "{seen_by} looks once");
+        let signals = fake.signal_calls();
+        let unchanged = |call: &str| {
+            assert_eq!(fake.looks(), 1, "{call} after {seen_by}: looked again");
+            assert_eq!(fake.signal_calls(), signals, "{call} after {seen_by}: sent a signal");
+        };
+        held.wait().await.expect("it has exited");
+        unchanged("wait");
+        assert!(held.wait_timeout(HOUR).await.expect("it has exited"));
+        unchanged("wait_timeout");
+        drop(held.graceful_shutdown(HOUR).await);
+        unchanged("graceful_shutdown");
+        drop(held.kill_tree().await);
+        unchanged("kill_tree");
+        drop(held.kill_tree_timeout(HOUR).await);
+        unchanged("kill_tree_timeout");
+        drop(held.graceful_shutdown_tree(HOUR).await);
+        unchanged("graceful_shutdown_tree");
+    }
+}
+
+/// A kill that finds the root's exit begun, and not finished, still waits for the root.
+///
+/// Mutant: a send answered `Exited` is recorded as an exit that was seen (no look).
+#[skuld::test]
+fn a_kill_tree_that_finds_the_exit_begun_still_waits_for_the_root() {
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::{Sent, Sig};
+
+    let fake = FakeProcess::new([Answer::Running, Answer::Exited]).signals([Ok(Sent::Exited)]);
+    let (held, _child, _stdin) = held_root(&fake);
+
+    held.kill_tree().expect("the root finished its exit");
+
+    assert_eq!(fake.signal_calls(), [Sig::Kill]);
+    assert_eq!(fake.looks(), 2, "the call waited until the root's exit showed");
+}
+
+/// [`a_kill_tree_that_finds_the_exit_begun_still_waits_for_the_root`] for
+/// [`tokio::Process`](crate::tokio::Process).
+#[cfg(feature = "tokio")]
+#[skuld::test]
+async fn tokio_a_kill_tree_that_finds_the_exit_begun_still_waits_for_the_root() {
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::{Sent, Sig};
+
+    let fake = FakeProcess::new([Answer::Running, Answer::Exited]).signals([Ok(Sent::Exited)]);
+    let (held, _child, _stdin) = held_root(&fake);
+    let held = crate::tokio::Process::from(held);
+
+    held.kill_tree().await.expect("the root finished its exit");
+
+    assert_eq!(fake.signal_calls(), [Sig::Kill]);
+    assert_eq!(fake.looks(), 2, "the call waited until the root's exit showed");
+}
+
+/// What a kill records of the root's exit: certain once a `SIGKILL` was delivered or found the exit begun, or a tree's
+/// kill found the root ended, and seen only by a look. A `SIGTERM` makes nothing certain.
+///
+/// Mutants: a kill records nothing; every signal records; a sweep records nothing of its own; a kill records the exit
+/// as seen.
+#[skuld::test]
+fn a_kill_records_the_exit_as_certain_and_only_a_look_records_it_as_seen() {
+    use std::io::ErrorKind::PermissionDenied;
+
+    use crate::os_process::fake::{Answer, FakeProcess, SignalAnswer};
+    use crate::signal::Sent;
+
+    let kill: fn(&Process) = |p| drop(p.kill());
+    let send_kill_tree: fn(&Process) = |p| drop(p.send_kill_tree());
+    let terminate: fn(&Process) = |p| drop(p.terminate());
+    // The call, what its send is answered, whether the exit is then certain, and whether it was seen.
+    type Row = (&'static str, fn(&Process), SignalAnswer, bool, bool);
+    let rows: [Row; 7] = [
+        ("a delivered kill", kill, Ok(Sent::Delivered), true, false),
+        ("a kill that found the exit begun", kill, Ok(Sent::Exited), true, false),
+        ("a kill that found it gone", kill, Ok(Sent::Gone), false, false),
+        ("a refused kill", kill, Err(PermissionDenied.into()), false, false),
+        (
+            "a tree kill that found it gone",
+            send_kill_tree,
+            Ok(Sent::Gone),
+            true,
+            false,
+        ),
+        (
+            "a refused tree kill whose look found it exited",
+            send_kill_tree,
+            Err(PermissionDenied.into()),
+            true,
+            true,
+        ),
+        ("a terminate", terminate, Ok(Sent::Delivered), false, false),
+    ];
+    for (row, call, answer, certain, seen) in rows {
+        let fake = FakeProcess::new([Answer::Exited]).signals([answer]);
+        let (held, _child, _stdin) = held_root(&fake);
+
+        call(&held);
+
+        assert_eq!(held.os.exit().is_certain(), certain, "{row}: certain");
+        assert_eq!(held.os.exit().is_seen(), seen, "{row}: seen");
+    }
 }

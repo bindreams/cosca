@@ -143,8 +143,6 @@ use crate::error::Failures;
 use crate::identity::Resolved;
 use crate::identity::{resolution_of, Kernel, OrderKey, ProcessId, RawPid, Resolution, SpawnKernel};
 use crate::os_process::OsProcess;
-#[cfg(unix)]
-use crate::signal::RootState;
 use crate::signal::{Sent, Sig};
 use crate::Recursive;
 use std::sync::Arc;
@@ -296,7 +294,7 @@ impl Contains for Walker {
 pub(crate) enum KillOutcome {
     /// The signal reached the verified identity.
     Terminated,
-    /// The verified identity's exit has begun or finished and it is not reaped ([`Sent::Exited`]): nothing was
+    /// The verified identity's exit has begun or finished ([`Sent::Exited`]): nothing was
     /// delivered. A kill treats it as [`Terminated`](KillOutcome::Terminated), its exit being what the kill
     /// asks for and waits on; a cooperative walk's record does not count it as a send that reached a process.
     Exited,
@@ -760,11 +758,17 @@ fn unproved(pid: RawPid, error: Error) -> Error {
     }
 }
 
-/// The one send to a walked member, through `opened`'s handle: nothing is sent to a process that is
-/// gone, or that another process's pid names now. A member that refused and has exited refused nothing
-/// ([`settle_refusal`](crate::containment::root::settle_refusal)).
+/// The one send to a walked member, or to a root that the caller holds no handle on, through `opened`'s handle:
+/// nothing is sent to a process that is gone, or that another process's pid names now. A process that refused and has
+/// exited refused nothing ([`settle_refusal`](crate::containment::root::settle_refusal)): one look through the same
+/// handle says so, unless the caller saw its exit begin (`begun`).
 #[cfg(any(unix, windows))]
-fn kill_opened(id: ProcessId, opened: Result<Option<Box<dyn OsProcess + '_>>, Error>, sig: Sig) -> KillOutcome {
+fn kill_opened(
+    id: ProcessId,
+    opened: Result<Option<Box<dyn OsProcess + '_>>, Error>,
+    sig: Sig,
+    begun: bool,
+) -> KillOutcome {
     match opened {
         Ok(Some(os)) => {
             // Test seam: makes the member exit between its open and its send.
@@ -773,7 +777,13 @@ fn kill_opened(id: ProcessId, opened: Result<Option<Box<dyn OsProcess + '_>>, Er
             KillOutcome::of(crate::containment::root::settle_refusal(
                 id.pid(),
                 os.signal(sig),
-                || crate::os_process::has_exited(&*os),
+                || {
+                    if begun {
+                        Ok(true)
+                    } else {
+                        crate::os_process::has_exited(&*os)
+                    }
+                },
             ))
         }
         Ok(None) => {
@@ -794,14 +804,14 @@ fn kill_opened(id: ProcessId, opened: Result<Option<Box<dyn OsProcess + '_>>, Er
 /// `NotOpened`. Best-effort.
 #[cfg(unix)]
 pub(crate) fn kill_by_identity(kernel: &dyn Kernel, id: ProcessId, signal: Sig) -> KillOutcome {
-    kill_opened(id, open_by_identity(kernel, id), signal)
+    kill_opened(id, open_by_identity(kernel, id), signal, false)
 }
 
 /// Terminate `id` through a handle opened by identity ([`open_by_identity`]). Already gone
 /// (unresolvable), or exiting when the call came, is success. Best-effort.
 #[cfg(windows)]
 pub(crate) fn kill_by_identity(kernel: &dyn Kernel, id: ProcessId) -> KillOutcome {
-    kill_opened(id, open_by_identity(kernel, id), Sig::Kill)
+    kill_opened(id, open_by_identity(kernel, id), Sig::Kill, false)
 }
 
 /// Whether `root`'s exit has begun, as the kernel's exit flag shows (see the module doc), read through
@@ -809,15 +819,15 @@ pub(crate) fn kill_by_identity(kernel: &dyn Kernel, id: ProcessId) -> KillOutcom
 /// beginning. Always `false` on Windows. Asked after a walk and before the root is signalled, for a root
 /// cosca itself killed would show the flag.
 ///
-/// On Unix, a root whose exit the call already saw (`held`, [`Root::exit_seen`]) answers `true` with its flag unread.
+/// On Unix, a root already seen exited (`held`, [`Root::exit_seen`]) answers `true` with its flag unread.
 ///
 /// # Errors
 ///
 /// [`Error::Unassessable`] when the flag cannot be read.
-fn exit_begun(kernel: &dyn Kernel, table: &Table, root: ProcessId, held: &dyn Root) -> Result<bool, Error> {
+fn exit_begun(kernel: &dyn Kernel, table: &Table, root: ProcessId, held: Option<&dyn Root>) -> Result<bool, Error> {
     #[cfg(unix)]
     {
-        if held.exit_seen() {
+        if held.is_some_and(Root::exit_seen) {
             return Ok(true);
         }
         let (read, cause) = table.exit_begun(kernel, root);
@@ -862,19 +872,22 @@ fn exit_begun(kernel: &dyn Kernel, table: &Table, root: ProcessId, held: &dyn Ro
 /// whose kill sent nothing, in the order they were tried. It reports none of them: the caller does,
 /// once, after the root's death by its handle has had its say (`Tree::settle`).
 ///
-/// The root's kill goes through `held` ([`kill_root`](crate::containment::root::kill_root)), which must name `root`
-/// ([`ByIdentity`] where the caller holds no handle on it). Each descendant is killed through a
-/// handle opened by its identity. The [`TreeKill`] names every descendant whose kill was sent
-/// (each re-opened by identity, through `kernel`, when a caller waits), whether the root's landed, and
-/// every descendant tried, whatever its kill came to
+/// The root's kill goes through `held` ([`kill_root`](crate::containment::root::kill_root)), which must name `root`.
+/// Each descendant is killed through a handle opened by its identity, and so is the root where the caller holds no
+/// handle on it: opened after the walk, so that a refused open leaves only the root. The
+/// [`TreeKill`] names every descendant whose kill was sent (each re-opened by identity, through `kernel`, when a
+/// caller waits), whether the root's landed, and every descendant tried, whatever its kill came to
 /// ([`KillReport`](crate::containment::dispatch::KillReport)).
 ///
 /// A root whose exit has begun, or whose exit flag cannot be read, answers as the module doc says
 /// ([`TreeKillOutcome::NoRoot`], [`RootExiting`](TreeKillOutcome::RootExiting),
 /// [`ExitUnread`](TreeKillOutcome::ExitUnread), or an [`Unkilled`] that holds an [`Error::Unassessable`]
 /// naming no member beside what is left).
-pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn Root) -> TreeKill<'a> {
-    debug_assert_eq!(held.pid(), root.pid(), "the held root is not the walk's root");
+pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: Option<&dyn Root>) -> TreeKill<'a> {
+    debug_assert!(
+        held.is_none_or(|held| held.pid() == root.pid()),
+        "the held root is not the walk's root"
+    );
     let table = match crate::containment::enumerate::process_table(kernel) {
         Ok(table) => table,
         Err(error) => return TreeKill::of(TreeKillOutcome::Unwalked(error), kernel),
@@ -941,7 +954,10 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
     let root_reach = RootReach::NotReached;
     #[cfg(any(unix, windows))]
     let root_reach = {
-        let outcome = KillOutcome::of(crate::containment::root::kill_root(held, begun));
+        let outcome = match held {
+            Some(held) => KillOutcome::of(crate::containment::root::kill_root(held, begun)),
+            None => kill_opened(root, open_by_identity(kernel, root), Sig::Kill, begun),
+        };
         match outcome {
             KillOutcome::NotOpened(why) | KillOutcome::Refused(why) => {
                 root_left = Some(not_killed(root.pid(), why));
@@ -1146,56 +1162,6 @@ fn left_behind(id: ProcessId, outcome: KillOutcome) -> Option<MemberLeft> {
     }
 }
 
-/// A walk's root for a caller that holds no handle on it: opened by its identity through `kernel`
-/// for each send, as a member is.
-pub(crate) struct ByIdentity<'k> {
-    kernel: &'k dyn Kernel,
-    id: ProcessId,
-}
-
-impl<'k> ByIdentity<'k> {
-    pub(crate) fn new(kernel: &'k dyn Kernel, id: ProcessId) -> ByIdentity<'k> {
-        ByIdentity { kernel, id }
-    }
-}
-
-impl Root for ByIdentity<'_> {
-    fn pid(&self) -> u32 {
-        self.id.pid()
-    }
-
-    fn exit(&self) -> Option<&crate::containment::RootExit> {
-        None
-    }
-
-    fn signal(&self, sig: Sig) -> Result<Sent, Error> {
-        match open_by_identity(self.kernel, self.id)? {
-            Some(os) => os.signal(sig),
-            None => Ok(Sent::Gone),
-        }
-    }
-
-    fn exited(&self) -> Result<bool, Error> {
-        open_by_identity(self.kernel, self.id)?.map_or(Ok(true), |os| crate::os_process::has_exited(&*os))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn is_front(&self) -> bool {
-        false
-    }
-
-    /// No handle is held, so none says whether the root was reaped.
-    #[cfg(unix)]
-    fn state(&self) -> RootState {
-        RootState::unheld()
-    }
-
-    #[cfg(target_os = "linux")]
-    fn pidfd(&self) -> Option<crate::containment::RootPidfd<'_>> {
-        None
-    }
-}
-
 /// Test-only faults of the walk, each armed on one thread and taken by the next walk there.
 #[cfg(test)]
 pub(crate) mod fault {
@@ -1316,7 +1282,7 @@ pub(crate) mod fault {
 /// Not on Windows, where the caller's stop function sends the event and [`terminate_tree`] takes its
 /// answer from `how`: the walk lists no member there.
 ///
-/// The root's signal goes through [`Root::signal`] of `held`, as [`hard_kill`]'s kill does.
+/// The root's signal goes through `held`, or a handle opened by its identity, as [`hard_kill`]'s kill does.
 ///
 /// The members it found, the root apart, are the [`Listing`] of its [`Sighting`]: once the root exits
 /// they are reparented out of every later walk, so a later kill can reach them only by these
@@ -1334,10 +1300,13 @@ pub(crate) mod fault {
 pub(crate) fn terminate(
     kernel: &dyn Kernel,
     root: ProcessId,
-    held: &dyn Root,
+    held: Option<&dyn Root>,
     how: TreeStop,
 ) -> (SendAnswer, Sighting) {
-    debug_assert_eq!(held.pid(), root.pid(), "the held root is not the walk's root");
+    debug_assert!(
+        held.is_none_or(|held| held.pid() == root.pid()),
+        "the held root is not the walk's root"
+    );
     #[cfg(unix)]
     {
         let not_sent = |error, sighting| (SendAnswer::NotSent(error, UnsentKind::NotSent), sighting);
@@ -1401,11 +1370,16 @@ pub(crate) fn terminate(
             KillOutcome::NotOpened(why) => unassessed.push((id.pid(), why)),
             KillOutcome::Refused(why) => refused.push((id.pid(), why)),
         };
-        let to_root = crate::containment::root::settle_refusal(root.pid(), held.signal(sig), || match begun {
-            Some(true) => Ok(true),
-            Some(false) | None => held.exited(),
-        });
-        note(root, KillOutcome::of(to_root));
+        let exit_begun = begun == Some(true);
+        let to_root = match held {
+            Some(held) => KillOutcome::of(crate::containment::root::settle_refusal(
+                root.pid(),
+                held.signal(sig),
+                || if exit_begun { Ok(true) } else { held.exited() },
+            )),
+            None => kill_opened(root, open_by_identity(kernel, root), sig, exit_begun),
+        };
+        note(root, to_root);
         for id in &members {
             note(*id, kill_by_identity(kernel, *id, sig));
         }
@@ -1574,10 +1548,9 @@ fn skipped_walk(root: Option<&dyn crate::containment::Root>) -> Option<Skip> {
 /// one, else by its identity: skipped where the root's number cannot be trusted ([`skipped_walk`]),
 /// else walked.
 pub(crate) fn kill_tree<'a>(kernel: &'a dyn Kernel, root: ProcessId, owner: Option<&dyn Root>) -> TreeKill<'a> {
-    match (skipped_walk(owner), owner) {
-        (Some(skip), _) => TreeKill::of(TreeKillOutcome::Skipped(skip), kernel),
-        (None, Some(owner)) => hard_kill(kernel, root, owner),
-        (None, None) => hard_kill(kernel, root, &ByIdentity::new(kernel, root)),
+    match skipped_walk(owner) {
+        Some(skip) => TreeKill::of(TreeKillOutcome::Skipped(skip), kernel),
+        None => hard_kill(kernel, root, owner),
     }
 }
 
@@ -1614,7 +1587,7 @@ pub(crate) fn terminate_tree(
             // `NoneReached` when no process took it.
             #[cfg(not(windows))]
             {
-                let (sent, sighting) = terminate(kernel, root, owner.unwrap_or(&ByIdentity::new(kernel, root)), how);
+                let (sent, sighting) = terminate(kernel, root, owner, how);
                 (TerminateOutcome::of(sent, Some(earlier)), sighting)
             }
         }

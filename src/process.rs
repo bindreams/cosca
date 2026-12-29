@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use crate::error::Error;
 use crate::identity::{Liveness, ProcessId, RawPid};
-use crate::os_process::OsProcess;
+use crate::os_process::{ExitFacts, OsProcess, ProcessHandle};
+use crate::signal::{Sent, Sig};
 
 #[path = "process/graceful.rs"]
 mod graceful;
@@ -28,7 +29,7 @@ mod graceful;
 #[derive(Debug)]
 pub struct Process {
     id: ProcessId,
-    os: Box<dyn OsProcess>,
+    os: ProcessHandle<dyn OsProcess>,
 }
 
 impl Process {
@@ -59,7 +60,10 @@ impl Process {
     ) -> Result<Option<Process>, Error> {
         Ok(crate::os_process::open_with(kernel, id)
             .map_err(crate::os_process::OpenFailure::into_open_error)?
-            .map(|os| Process { id, os }))
+            .map(|os| Process {
+                id,
+                os: ProcessHandle::new(os),
+            }))
     }
 
     /// [`open`](Self::open) the process holding `pid` now. `Ok(None)` if no process has the pid;
@@ -79,7 +83,10 @@ impl Process {
     ) -> Result<Option<Process>, Error> {
         Ok(crate::os_process::open_pid_with(kernel, pid)
             .map_err(crate::os_process::OpenFailure::into_open_error)?
-            .map(|(id, os)| Process { id, os }))
+            .map(|(id, os)| Process {
+                id,
+                os: ProcessHandle::new(os),
+            }))
     }
 
     /// An open handle on this process itself. Errors as for [`open`](Self::open).
@@ -97,7 +104,7 @@ impl Process {
     /// Windows, a handle without `SYNCHRONIZE` on a process that has not exited; on macOS, a refused
     /// read of its unique id or state, or a failed `poll` of its exit watch).
     pub fn is_alive(&self) -> Liveness {
-        match self.os.exited() {
+        match self.os().exited() {
             Ok(exit) => exit.liveness(),
             Err(e) => {
                 log::debug!(
@@ -127,7 +134,7 @@ impl Process {
     /// it or exits. [`is_alive`](Self::is_alive), a new `wait` and the end of a
     /// [`wait_timeout`](Self::wait_timeout) read the zombie themselves.
     pub fn wait(&self) -> Result<(), Error> {
-        let exited = crate::os_process::drive::exited_held(&*self.os, None)?;
+        let exited = crate::os_process::drive::exited_held(self.os(), None)?;
         debug_assert!(exited);
         Ok(())
     }
@@ -135,11 +142,12 @@ impl Process {
     /// Block up to `timeout` for the process to exit. `Ok(true)` = exited; `Ok(false)` =
     /// still alive at expiry. `Duration::ZERO` polls once. Errors as for [`wait`](Self::wait).
     pub fn wait_timeout(&self, timeout: Duration) -> Result<bool, Error> {
-        crate::os_process::drive::exited_held(&*self.os, Some(timeout))
+        crate::os_process::drive::exited_held(self.os(), Some(timeout))
     }
 
     /// Hard-kill the process (`SIGKILL` / `TerminateProcess`). Already-dead ⇒ `Ok`; a real
-    /// failure (no rights / `EPERM` / access-denied on a live process) ⇒ `Err`.
+    /// failure (no rights / `EPERM` / access-denied on a live process) ⇒ `Err`. Once a call through this
+    /// handle has seen the exit, nothing is sent.
     /// A process that reused the pid is never signalled, by a different mechanism per OS:
     /// Linux uses `pidfd_send_signal` on the pidfd opened with this handle and Windows pins the
     /// kernel object via its handle. macOS (14.4 and later) has no pidfd; it signals with
@@ -149,13 +157,12 @@ impl Process {
     /// if it wrapped by a multiple of 2^32 between the read and the call while the pid was
     /// reused.
     pub fn kill(&self) -> Result<(), Error> {
-        crate::os_process::kill(&*self.os)
+        crate::os_process::kill(self.os())
     }
 
-    /// The held OS process, for the async wrapper.
-    #[cfg(feature = "tokio")]
+    /// What every send, look and wait of this handle goes through.
     pub(crate) fn os(&self) -> &dyn OsProcess {
-        &*self.os
+        &self.os
     }
 }
 
@@ -166,16 +173,16 @@ impl crate::containment::Root for Process {
         self.id.pid()
     }
 
-    fn exit(&self) -> Option<&crate::containment::RootExit> {
-        None
+    fn exit(&self) -> &ExitFacts {
+        self.os.exit()
     }
 
-    fn signal(&self, sig: crate::signal::Sig) -> Result<crate::signal::Sent, Error> {
-        self.os.signal(sig)
+    fn signal(&self, sig: Sig) -> Result<Sent, Error> {
+        self.os().signal(sig)
     }
 
     fn exited(&self) -> Result<bool, Error> {
-        crate::os_process::has_exited(&*self.os)
+        crate::os_process::has_exited(self.os())
     }
 
     #[cfg(unix)]

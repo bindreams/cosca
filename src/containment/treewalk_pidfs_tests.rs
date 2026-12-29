@@ -352,12 +352,7 @@ fn a_root_whose_proof_finds_another_process_walks_nothing() {
     let walks = super::fault::record_walks();
     assert!(
         matches!(
-            super::hard_kill(
-                &root_changed_hands(),
-                root(),
-                &super::ByIdentity::new(&root_changed_hands(), root())
-            )
-            .outcome(),
+            super::hard_kill(&root_changed_hands(), root(), None).outcome(),
             crate::containment::dispatch::TreeKillOutcome::NoRoot(..)
         ),
         "a gone root has no tree to walk"
@@ -365,7 +360,7 @@ fn a_root_whose_proof_finds_another_process_walks_nothing() {
     let termed = super::terminate(
         &root_changed_hands(),
         root(),
-        &super::ByIdentity::new(&root_changed_hands(), root()),
+        None,
         crate::containment::TreeStop::default(),
     );
     assert!(
@@ -389,18 +384,14 @@ fn a_root_whose_proof_cannot_be_made_is_unassessable_and_signals_nothing() {
     let sends = crate::send_log::Capture::start();
     let walks = super::fault::record_walks();
     let results = [
-        super::hard_kill(
-            &root_proof_fails(),
-            root(),
-            &super::ByIdentity::new(&root_proof_fails(), root()),
-        )
-        .outcome()
-        .into_result()
-        .map_err(crate::containment::dispatch::Unkilled::into_error),
+        super::hard_kill(&root_proof_fails(), root(), None)
+            .outcome()
+            .into_result()
+            .map_err(crate::containment::dispatch::Unkilled::into_error),
         match super::terminate(
             &root_proof_fails(),
             root(),
-            &super::ByIdentity::new(&root_proof_fails(), root()),
+            None,
             crate::containment::TreeStop::default(),
         ) {
             (super::SendAnswer::NotSent(not_sent, _), _) => Err(not_sent),

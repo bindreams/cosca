@@ -3,8 +3,8 @@
 use std::collections::hash_map::{Entry, HashMap};
 
 use crate::containment::tree_kill::{Earlier, Listed, Placing, Unnamed, Unobservable};
-use crate::containment::RootExit;
 use crate::identity::ProcessId;
+use crate::os_process::ExitFacts;
 
 /// What a later waiting kill of the tree answers for besides the drain edge, whatever that edge proves: the edge can say
 /// that the tree is empty before a member's own exit shows, and it says nothing of a member the kill could not name.
@@ -73,8 +73,8 @@ impl Remainder {
     }
 
     /// Whether the root is to be placed: one whose exit is certain by its record, `exit`, is settled.
-    fn root_unplaced(&self, exit: Option<&RootExit>) -> bool {
-        self.root && !exit.is_some_and(RootExit::is_certain)
+    fn root_unplaced(&self, exit: Option<&ExitFacts>) -> bool {
+        self.root && !exit.is_some_and(ExitFacts::is_certain)
     }
 
     /// Whether no kill left anything it could not observe.
@@ -130,7 +130,7 @@ impl KillRemainder {
     }
 
     /// [`Remainder::root_unplaced`], under the lock.
-    pub(crate) fn root_unplaced(&self, exit: Option<&RootExit>) -> bool {
+    pub(crate) fn root_unplaced(&self, exit: Option<&ExitFacts>) -> bool {
         self.lock().root_unplaced(exit)
     }
 
@@ -138,7 +138,7 @@ impl KillRemainder {
     /// with. One that another call took out, or showed reached, meanwhile stays as that call left it, and is no failure
     /// of this call, though it could not place it. If `placing` says that the root does not run, the caller has
     /// recorded it in `exit`.
-    pub(crate) fn placed(&self, placing: Placing, exit: Option<&RootExit>) -> Earlier {
+    pub(crate) fn placed(&self, placing: Placing, exit: Option<&ExitFacts>) -> Earlier {
         let mut held = self.lock();
         for member in &placing.reached {
             if let Some((_, standing)) = held.members.get_mut(member) {

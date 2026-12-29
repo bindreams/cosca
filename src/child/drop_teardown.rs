@@ -202,7 +202,7 @@ impl Child {
 
     /// The first half of [`tear_down`](Self::tear_down), which never blocks. A contained child's one kill
     /// is its tree's ([`Tree::kill`](crate::containment::Tree::kill)); the root is then reaped if its
-    /// exit is certain ([`RootExit`](crate::containment::RootExit)), and
+    /// exit is certain ([`ExitFacts`](crate::os_process::ExitFacts)), and
     /// looked at once, never waited for, if not. On Windows a root in a job whose kill failed is not
     /// looked at: it counts as killed, since the job's close ends it. An uncontained root's one kill is
     /// its own handle's. An unreaped root stays a zombie, pinning its number, until its teardown

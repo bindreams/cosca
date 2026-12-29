@@ -1,32 +1,12 @@
 //! The root of a tree whose mechanism sends by the root's pid (a process group, a macOS fd marker's
 //! group), and what such a mechanism does about the number from one look at it.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use crate::error::Error;
 use crate::identity::RawPid;
+use crate::os_process::ExitFacts;
 #[cfg(unix)]
 use crate::signal::RootState;
 use crate::signal::{Sent, Sig};
-
-/// Whether a root's exit is certain: set and never cleared, since an ended root does not run again.
-#[derive(Debug, Default)]
-pub(crate) struct RootExit {
-    certain: AtomicBool,
-}
-
-impl RootExit {
-    /// Records that the root's exit has happened or is already caused.
-    pub(crate) fn record_certain(&self) {
-        self.certain.store(true, Ordering::SeqCst);
-    }
-
-    /// Whether the root's exit is recorded as certain, so that a wait for it is for an exit already caused. A root with
-    /// no such record may run for ever.
-    pub(crate) fn is_certain(&self) -> bool {
-        self.certain.load(Ordering::SeqCst)
-    }
-}
 
 /// The root of a tree, asked right before each send by its pid: the answer serves that send alone,
 /// so no checked pid outlives the send it was checked for. Every call that takes one takes
@@ -36,22 +16,23 @@ impl RootExit {
 pub(crate) trait Root {
     fn pid(&self) -> u32;
 
-    /// The record of the root's exit; `None` from a root that keeps none.
-    fn exit(&self) -> Option<&RootExit>;
+    /// What the root's own handle knows of its exit.
+    fn exit(&self) -> &ExitFacts;
 
     /// Send `sig` to the root through the handle that holds it, the one route a walk sends the root
     /// its own signal by, with no second open of its identity. [`Sent::Gone`] when the root is no
-    /// longer the process held.
+    /// longer the process held. A foreign [`Process`](crate::Process) whose exit its handle has seen is sent
+    /// nothing: [`Sent::Exited`], reaped since or not.
     fn signal(&self, sig: Sig) -> Result<Sent, Error>;
 
-    /// Whether the root has exited, reaped or not: one look, with no wait, unless the call that holds this root
-    /// already saw the exit.
+    /// Whether the root has exited, reaped or not: one look, with no wait, unless the root's handle, or the
+    /// call that holds it, already saw the exit.
     fn exited(&self) -> Result<bool, Error>;
 
-    /// Whether the call that holds this root already saw it exited, which stays true. No read.
+    /// Whether the root's handle, or the call that holds it, already saw it exited, which stays true. No read.
     #[cfg(unix)]
     fn exit_seen(&self) -> bool {
-        false
+        self.exit().is_seen()
     }
 
     /// Whether this is an elevation front. While it lives, the elevation rule alone reads whether a kill reached it
@@ -167,7 +148,7 @@ impl Root for Seen<'_> {
         self.root.pid()
     }
 
-    fn exit(&self) -> Option<&RootExit> {
+    fn exit(&self) -> &ExitFacts {
         self.root.exit()
     }
 

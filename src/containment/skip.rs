@@ -409,8 +409,9 @@ pub(crate) use call::{SkipCall, SkippedKill};
 mod call {
     use super::{Skip, Why};
     use crate::containment::dispatch::{Keeping, KillReport, SettleOutcome, Settled, TreeKillOutcome};
-    use crate::containment::{RootExit, Tree};
+    use crate::containment::Tree;
     use crate::error::Error;
+    use crate::os_process::ExitFacts;
     use crate::signal::{Sent, Sig};
     use std::sync::Arc;
 
@@ -473,7 +474,7 @@ mod call {
             signal: Sig,
             mut skip: Skip,
             root: Option<Result<Sent, Error>>,
-            exit: Option<&RootExit>,
+            exit: Option<&ExitFacts>,
         ) -> (Settled<Result<(), Error>>, SkippedKill) {
             let swept = skip.holders.is_some();
             let went = SkipCall::went(signal, &skip.holders, skip.no_holder_reached, &root);
@@ -612,7 +613,7 @@ mod call {
             signal: Sig,
             holders: Option<Result<(), Error>>,
             root_ended: bool,
-            exit: Option<&RootExit>,
+            exit: Option<&ExitFacts>,
         ) -> (Settled<Result<(), Error>>, bool) {
             match signal {
                 Sig::Kill => {
@@ -763,7 +764,7 @@ mod call {
             let Settled {
                 answer: settled,
                 killed_again,
-            } = tree.settle_for_kill_tree(kill, Keeping::Nothing);
+            } = tree.settle_for_kill_tree(kill, Keeping::Nothing, None);
             let name = self.signal;
             // A failure is only named here: its error is the answer or a peer of it.
             let holders_failure = skip.holders.as_ref().and_then(|h| h.as_ref().err());

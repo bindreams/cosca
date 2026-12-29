@@ -14,8 +14,9 @@ use crate::containment::tree_kill::{Earlier, Placing};
 use crate::containment::treewalk::{Sighting, WalkToken};
 #[cfg(unix)]
 use crate::containment::RootReach;
-use crate::containment::{Containment, Root, RootExit, TerminateOutcome, TreeStop, UnrootedWait};
+use crate::containment::{Containment, Root, TerminateOutcome, TreeStop, UnrootedWait};
 use crate::error::Error;
+use crate::os_process::ExitFacts;
 #[cfg(unix)]
 use crate::signal::Sig;
 
@@ -200,7 +201,7 @@ impl Tree {
     /// [`TreeKilled::claim`](crate::containment::TreeKilled::claim). A kill that kills again waits for what they
     /// left too, besides what it reaches. `wait` says whether the members the kill reaches are read for a wait. The
     /// wait is never for the root, which is its owner's to wait for. Records in `root` that its exit
-    /// is certain ([`RootExit`]) where the mechanism reached it or found it ended
+    /// is certain ([`ExitFacts`]) where the mechanism reached it or found it ended
     /// ([`TreeKill::root_reach`](crate::containment::TreeKill::root_reach)), or where the kill through `root` answers
     /// [`Sent::Exited`](crate::signal::Sent::Exited); a delivered send through `root` records itself. A kill that
     /// failed, the root's through `root` included, leaves the tree not `Killed`, so a later kill kills again.
@@ -269,7 +270,7 @@ impl Tree {
         } else {
             Keeping::Nothing
         };
-        let exit = root.and_then(Root::exit);
+        let exit = root.map(Root::exit);
         let landed = killed.root_reach().landed();
         #[cfg(unix)]
         let root_tried = landed || killed.root_reach() == RootReach::SendFailed;
@@ -349,14 +350,14 @@ impl Tree {
         kill: crate::containment::TreeKill<'t>,
         root: Option<&dyn Root>,
     ) -> crate::containment::TreeKill<'t> {
-        kill.recorded_in(self.killed.remainder(), root.and_then(Root::exit))
+        kill.recorded_in(self.killed.remainder(), root.map(Root::exit))
     }
 
     /// What the earlier kills left for a call that waits. What they could not place is placed here, once, by the
     /// mechanism, with the root through `root`: the wait places nothing.
     fn earlier(&self, mechanism: &Mechanism, root: Option<&dyn Root>) -> Earlier {
         let remainder = self.killed.remainder();
-        let exit = root.and_then(Root::exit);
+        let exit = root.map(Root::exit);
         let root_unplaced = remainder.root_unplaced(exit);
         debug_assert!(
             root.is_some() || !root_unplaced,
@@ -593,20 +594,21 @@ impl Tree {
     /// What a tree kill's `report` comes to once the root's own handle has had its say
     /// ([`TreeKilled::settle`]). `exit` is the root's record.
     #[cfg_attr(not(unix), allow(dead_code, reason = "only a Unix cleanup reads the answer itself"))]
-    pub(crate) fn settle(&self, report: impl Into<KillReport>, exit: Option<&RootExit>) -> Settled {
+    pub(crate) fn settle(&self, report: impl Into<KillReport>, exit: Option<&ExitFacts>) -> Settled {
         self.killed.settle(self.named_by(), report, exit)
     }
 
     /// [`TreeKilled::settle_for_kill_tree`], for a kill this tree's own [`kill`](Self::kill) did not make: a
-    /// foreign `Process`'s walk, whose root has no record, and the kill of a holders-only shutdown, whose tree no walk
-    /// listed and which words its own answer.
+    /// foreign `Process`'s walk, whose root's record is `exit`, and the kill of a holders-only shutdown, which
+    /// words its own answer and, with no walk to list its tree, passes no record.
     pub(crate) fn settle_for_kill_tree(
         &self,
         report: impl Into<KillReport>,
         keeping: Keeping,
+        exit: Option<&ExitFacts>,
     ) -> Settled<Result<(), Error>> {
         self.killed
-            .settle_for_kill_tree(self.named_by(), report, keeping, None, None)
+            .settle_for_kill_tree(self.named_by(), report, keeping, None, exit)
     }
 }
 

@@ -15,20 +15,15 @@ pub(super) type Walk = fn(&dyn Kernel, ProcessId) -> Result<(), Error>;
 pub(super) fn id_walks() -> [(&'static str, Walk); 2] {
     [
         ("hard_kill", |k, id| {
-            super::hard_kill(k, id, &super::ByIdentity::new(k, id))
+            super::hard_kill(k, id, None)
                 .outcome()
                 .into_result()
                 .map_err(Unkilled::into_error)
         }),
         ("terminate", |k, id| {
-            super::terminate(
-                k,
-                id,
-                &super::ByIdentity::new(k, id),
-                crate::containment::TreeStop::default(),
-            )
-            .0
-            .into_tree_result()
+            super::terminate(k, id, None, crate::containment::TreeStop::default())
+                .0
+                .into_tree_result()
         }),
     ]
 }
