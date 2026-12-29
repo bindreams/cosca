@@ -289,7 +289,7 @@
 //!
 //! | Route | Taken when | The child inherits |
 //! | --- | --- | --- |
-//! | `CreateProcessW` with a handle list | The command is not elevated, or the caller already is | Only the handles cosca lists: its stdio ends and its descriptors >= 3 |
+//! | `CreateProcessW` (`CreateProcessAsUserW` with a token) and a handle list | The command is not elevated, or the caller already is | Only the handles cosca lists: its stdio ends and its descriptors >= 3 |
 //! | `ShellExecuteEx(runas)` | The command is elevated and the caller is not | None: the child is created by a system service |
 //!
 //! An `.elevate()` spawn from an already-elevated process takes no UAC prompt. Elevation refuses

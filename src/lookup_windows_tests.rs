@@ -55,6 +55,7 @@ use super::*;
 use crate::lookup::env::env_of;
 use crate::lookup::lookup_tests::assert_unexamined;
 use crate::lookup::windows::{find_with, Host};
+use crate::test_child::token::{self, open_process_token};
 use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 
@@ -66,15 +67,12 @@ use ::windows::Win32::Security::Authorization::{
 };
 use ::windows::Win32::Security::{
     AdjustTokenPrivileges, DuplicateTokenEx, GetTokenInformation, LookupPrivilegeValueW, SecurityImpersonation,
-    TokenImpersonation, TokenPrivileges, TokenUser, ACL, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
-    NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SE_BACKUP_NAME, SE_CHANGE_NOTIFY_NAME, SE_PRIVILEGE_REMOVED,
-    SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_PRIVILEGES, TOKEN_QUERY,
-    TOKEN_USER,
+    TokenImpersonation, TokenUser, ACL, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, NO_INHERITANCE,
+    PSECURITY_DESCRIPTOR, PSID, SE_BACKUP_NAME, SE_CHANGE_NOTIFY_NAME, SE_PRIVILEGE_REMOVED, SE_RESTORE_NAME,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
 use ::windows::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY, FILE_TRAVERSE};
-use ::windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken, SetThreadToken,
-};
+use ::windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken, SetThreadToken};
 
 /// `program` found under `policy`, with no system directories.
 fn find_on(program: &OsStr, path_var: &OsStr, policy: &ErrorPolicy) -> Result<Option<PathBuf>, Error> {
@@ -95,20 +93,6 @@ fn search_tool(dirs: &[&Path], policy: &ErrorPolicy) -> Result<Option<PathBuf>, 
     // needs it, matching how this crate's own splitter reads a quoted entry back.
     let path_var = std::env::join_paths(dirs).unwrap();
     find_on(OsStr::new("tool"), &path_var, policy)
-}
-
-/// [`OpenProcessToken`] wrapped to return the handle by value instead of through an out-param,
-/// so its caller can hand the result straight to [`Owned::new`] without an intermediate
-/// `HANDLE::default()` binding of its own.
-///
-/// Safe: an invalid `TOKEN_ACCESS_MASK` is rejected by the kernel (surfaced as `Err`, not
-/// undefined behaviour) — there is no precondition on `access` for a caller to uphold.
-fn open_process_token(access: ::windows::Win32::Security::TOKEN_ACCESS_MASK) -> ::windows::core::Result<HANDLE> {
-    let mut token = HANDLE::default();
-    // SAFETY: `GetCurrentProcess` returns a pseudo-handle needing no close; `token` is a valid
-    // `&mut` out-param.
-    unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) }?;
-    Ok(token)
 }
 
 /// [`CurrentUserSid`] in its own module so its one field is private to more than just the type:
@@ -270,7 +254,7 @@ impl ImpersonationGuard {
             unsafe { AdjustTokenPrivileges(*dup, false, Some(&privileges), 0, None, None) }
                 .unwrap_or_else(|e| panic!("AdjustTokenPrivileges({label}, SE_PRIVILEGE_REMOVED): {e}"));
             assert!(
-                !token_has_privilege(*dup, luid),
+                !token::privileges(*dup).contains(&luid),
                 "AdjustTokenPrivileges(SE_PRIVILEGE_REMOVED) reported success, but \
                  {label} is still present on the duplicate token"
             );
@@ -321,49 +305,6 @@ impl Drop for ImpersonationGuard {
             panic_or_eprint(format!("could not revert thread impersonation: {e}"));
         }
     }
-}
-
-/// Whether `token` currently holds the privilege named by `luid`, read back via
-/// `GetTokenInformation(TokenPrivileges)` — see [`ImpersonationGuard::without_bypass_privileges`]'s
-/// call site for why this is checked directly rather than inferred from `AdjustTokenPrivileges`'s
-/// own return value.
-fn token_has_privilege(token: HANDLE, luid: LUID) -> bool {
-    let mut needed = 0u32;
-    // SAFETY: a null buffer with length 0 is the documented size query; it fails with
-    // ERROR_INSUFFICIENT_BUFFER and writes the required size.
-    _ = unsafe { GetTokenInformation(token, TokenPrivileges, None, 0, &mut needed) };
-    // u32-backed so the `TOKEN_PRIVILEGES` cast below is 4-aligned, as it requires.
-    let mut buf = vec![0u32; (needed as usize).div_ceil(4).max(1)];
-    // SAFETY: `buf` is at least `needed` bytes.
-    unsafe {
-        GetTokenInformation(
-            token,
-            TokenPrivileges,
-            Some(buf.as_mut_ptr().cast()),
-            (buf.len() * 4) as u32,
-            &mut needed,
-        )
-    }
-    .expect("GetTokenInformation(TokenPrivileges)");
-    // SAFETY: the kernel wrote a `TOKEN_PRIVILEGES` — a `u32` count followed by that many
-    // `LUID_AND_ATTRIBUTES`, both 4-byte types — at the head of a 4-aligned buffer.
-    let count = unsafe { *buf.as_ptr().cast::<u32>() } as usize;
-    // A hard `assert!`, not `debug_assert!`, and checked against `buf.len()` — the buffer's own,
-    // guaranteed real size — rather than `needed`, which is merely what the kernel REPORTED
-    // needing: `from_raw_parts` below reads past `buf` if this does not hold, which is undefined
-    // behaviour, not merely a wrong answer, exactly like `CurrentUserSid::sid`'s own hard assert.
-    assert!(
-        std::mem::size_of::<u32>() + count * std::mem::size_of::<LUID_AND_ATTRIBUTES>()
-            <= buf.len() * std::mem::size_of::<u32>(),
-        "GetTokenInformation(TokenPrivileges) reported PrivilegeCount {count} that does not fit \
-         in the {}-byte buffer actually allocated",
-        buf.len() * std::mem::size_of::<u32>()
-    );
-    // SAFETY: `count` is exactly how many `LUID_AND_ATTRIBUTES` the same call just wrote
-    // immediately after the leading `u32` count, in the same buffer — the assertion just above
-    // confirms that fits within `buf`'s own real length.
-    let privileges = unsafe { std::slice::from_raw_parts(buf.as_ptr().add(1).cast::<LUID_AND_ATTRIBUTES>(), count) };
-    privileges.iter().any(|p| p.Luid == luid)
 }
 
 /// Denies `FILE_TRAVERSE`/`FILE_LIST_DIRECTORY` on a single Windows DIRECTORY object for the

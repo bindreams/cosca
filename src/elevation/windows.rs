@@ -186,6 +186,13 @@ pub(crate) fn reject_unsupported_config(cmd: &Command) -> Result<(), Error> {
              without pseudoconsole(), or spawn unelevated.",
         );
     }
+    if cmd.get_token().is_some() {
+        return unsupported(
+            "token() + elevate on Windows",
+            "the runas launch starts the child with the token the consent gives, so no other token can be named. \
+             Elevate without token(), or spawn unelevated.",
+        );
+    }
     if cmd.get_breakaway_from_job() {
         return unsupported(
             "breakaway_from_job() + elevate on Windows",

@@ -21,6 +21,9 @@ pub(crate) mod desktop;
 #[cfg(windows)]
 pub(crate) mod pseudoconsole;
 
+#[cfg(windows)]
+pub(crate) mod token;
+
 /// The handle a spawn's parent end holds, for a test that inspects it.
 #[cfg(windows)]
 pub(crate) fn parent_handle(end: &crate::pipe::ParentEnd) -> std::os::windows::io::BorrowedHandle<'_> {

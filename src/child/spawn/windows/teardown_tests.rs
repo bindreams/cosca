@@ -56,6 +56,7 @@ impl Suspended {
             create_process(
                 off,
                 None,
+                None,
                 &mut cmdline,
                 &mut si,
                 None,

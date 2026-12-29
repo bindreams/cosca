@@ -109,14 +109,14 @@ const CHILD_TEST: &str = "test_child::pseudoconsole::fixture_pseudoconsole_child
 /// What the child says when its handler receives Ctrl+C.
 pub(crate) const CTRL_C: &str = "ctrl-c";
 
-/// What the child `pid` prints on its stdout.
+/// What the child `pid` prints on its stdout and its stderr.
 pub(crate) fn mark(pid: u32) -> String {
     format!("mark-of-{pid}-end")
 }
 
-/// Prints its [`mark`], and reports over its control socket, a line each: which of its three standard streams are
-/// consoles; whether it ignores Ctrl+C; what it read from descriptor 3; the file the stray handle names. Then the
-/// line it reads from its stdin. [`CTRL_C`] comes whenever its handler runs. It leaves when the test releases it.
+/// Prints its [`mark`] on stdout and stderr, and reports over its control socket, a line each: which of its three
+/// standard streams are consoles; whether it ignores Ctrl+C; the privileges of its token; what it read from
+/// descriptor 3; the file the stray handle names. Then the line it reads from its stdin. [`CTRL_C`] comes whenever its handler runs. It leaves when the test releases it.
 #[skuld::test]
 fn fixture_pseudoconsole_child() {
     use std::io::IsTerminal as _;
@@ -127,14 +127,16 @@ fn fixture_pseudoconsole_child() {
     let mut sock = ack::connect_control(addr.to_str().expect("utf8 addr")).expect("connect the control socket");
     install_handler(&sock);
     println!("\r\n{}", mark(std::process::id()));
+    eprintln!("\r\n{}", mark(std::process::id()));
 
     let kind = |console: bool| if console { "console" } else { "other" };
     let report = format!(
-        "{} {} {}\n{}\n{}\n{}\n",
+        "{} {} {}\n{}\n{}\n{}\n{}\n",
         kind(std::io::stdin().is_terminal()),
         kind(std::io::stdout().is_terminal()),
         kind(std::io::stderr().is_terminal()),
         crate::ctrl_c_ignored::ignores_ctrl_c(),
+        super::token::own_privileges(),
         std::env::var_os(READ_FD3_ENV).map_or(String::new(), |_| read_fd3()),
         std::env::var(STRAY_ENV).map_or(String::new(), |value| file_of(&value)),
     );
@@ -212,6 +214,8 @@ pub(crate) struct Report {
     /// `console` or `other` for stdin, stdout and stderr.
     pub(crate) streams: String,
     pub(crate) ignores_ctrl_c: bool,
+    /// As [`own_privileges`](super::token::own_privileges) gives them.
+    pub(crate) privileges: String,
     pub(crate) fd3: String,
     pub(crate) stray: String,
 }
@@ -254,11 +258,13 @@ impl Report {
         let mut sock = BufReader::new(accept_or_die(listener, child));
         let streams = line(&mut sock);
         let ignores_ctrl_c = line(&mut sock).parse().expect("true or false");
+        let privileges = line(&mut sock);
         let (fd3, stray) = (line(&mut sock), line(&mut sock));
         Report {
             sock,
             streams,
             ignores_ctrl_c,
+            privileges,
             fd3,
             stray,
         }

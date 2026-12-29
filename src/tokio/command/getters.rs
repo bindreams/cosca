@@ -106,6 +106,12 @@ impl Command {
         self.inner.get_pseudoconsole()
     }
 
+    /// As [`Command::get_token`](crate::Command::get_token).
+    #[cfg(windows)]
+    pub fn get_token(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+        self.inner.get_token()
+    }
+
     /// As [`Command::get_new_process_group`](crate::Command::get_new_process_group).
     #[cfg(windows)]
     pub fn get_new_process_group(&self) -> Option<bool> {

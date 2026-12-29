@@ -133,6 +133,13 @@ impl Command {
             .map(|console| console as crate::RawPseudoConsole)
     }
 
+    /// The token set with [`token`](Self::token).
+    #[cfg(windows)]
+    pub fn get_token(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+        use std::os::windows::io::AsHandle as _;
+        self.token.as_ref().map(|token| token.as_handle())
+    }
+
     /// What [`new_process_group`](Self::new_process_group) was last given. `None` if it was not called: a
     /// contained child then leads a group, unless it is on a pseudoconsole, and an uncontained one does not.
     #[cfg(windows)]

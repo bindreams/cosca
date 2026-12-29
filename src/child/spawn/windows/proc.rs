@@ -1,9 +1,9 @@
-//! The `CreateProcessW` FFI primitives of the Windows spawn. [`create_process`] is the sole
-//! `CreateProcessW` call site.
+//! The `CreateProcessW` FFI primitives of the Windows spawn. [`create_process`] is the sole call site of
+//! `CreateProcessW`, and of `CreateProcessAsUserW`, which makes a child with a token of the caller's.
 
 use std::io;
 use std::marker::PhantomData;
-use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
 use std::process::ExitStatus;
 
@@ -13,8 +13,8 @@ use windows::Win32::System::Diagnostics::Debug::{
     GetThreadErrorMode, SetThreadErrorMode, SEM_FAILCRITICALERRORS, THREAD_ERROR_MODE,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessW, GetExitCodeProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW,
+    CreateProcessAsUserW, CreateProcessW, GetExitCodeProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
 use crate::containment::windows::ThreadHandle;
@@ -99,8 +99,9 @@ pub(crate) fn without_error_box<R>(f: impl FnOnce(&ErrorBoxOff) -> R) -> R {
     out
 }
 
-/// The sole `CreateProcessW` call site. The caller
-/// pre-fills `si.StartupInfo` (`dwFlags`/`hStd*`) and `si.lpAttributeList`, and passes a mutable
+/// The sole call site of `CreateProcessW`, and of `CreateProcessAsUserW`, which makes the child when there is a
+/// `token`. The two take the same arguments beside it, and a refusal of the one is never tried on the other. The
+/// caller pre-fills `si.StartupInfo` (`dwFlags`/`hStd*`) and `si.lpAttributeList`, and passes a mutable
 /// NUL-terminated `cmdline` (`CreateProcessW` may edit it in place). Sets `si.StartupInfo.cb` here
 /// so every caller gets the extended-struct size right. Returns the owned process handle, the pid
 /// and the initial thread.
@@ -117,8 +118,13 @@ pub(crate) fn without_error_box<R>(f: impl FnOnce(&ErrorBoxOff) -> R) -> R {
 ///
 /// [`UpdateProcThreadAttribute`]: https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute
 /// [`STARTUPINFOW`]: https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/ns-processthreadsapi-startupinfow
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors the parameter list of the two calls it makes"
+)]
 pub(crate) fn create_process(
     _off: &ErrorBoxOff,
+    token: Option<BorrowedHandle<'_>>,
     app: Option<&[u16]>,
     cmdline: &mut [u16],
     si: &mut STARTUPINFOEXW,
@@ -136,25 +142,35 @@ pub(crate) fn create_process(
         si.StartupInfo.dwFlags.0 & STARTF_USESTDHANDLES.0 == 0 || inherit,
         "STARTF_USESTDHANDLES requires a HANDLE_LIST"
     );
+    // The one list of the arguments the two calls share.
+    macro_rules! create {
+        ($call:ident $(, $token:expr)?) => {
+            $call(
+                $($token,)?
+                app,
+                Some(PWSTR(cmdline.as_mut_ptr())),
+                None,
+                None,
+                inherit,
+                PROCESS_CREATION_FLAGS(flags),
+                env_ptr,
+                cwd,
+                &si.StartupInfo,
+                &mut pi,
+            )
+        };
+    }
     // SAFETY: all pointers are valid for the call; `cmdline` is a mutable NUL-terminated buffer
-    // `CreateProcessW` may edit in place; `&si.StartupInfo` is backed by the full `STARTUPINFOEXW`
-    // (cb set above, EXTENDED_STARTUPINFO_PRESENT in `flags`).
+    // the call may edit in place; `&si.StartupInfo` is backed by the full `STARTUPINFOEXW`
+    // (cb set above, EXTENDED_STARTUPINFO_PRESENT in `flags`); `token` is open for the call.
     unsafe {
-        CreateProcessW(
-            app,
-            Some(PWSTR(cmdline.as_mut_ptr())),
-            None,
-            None,
-            inherit,
-            PROCESS_CREATION_FLAGS(flags),
-            env_ptr,
-            cwd,
-            &si.StartupInfo,
-            &mut pi,
-        )
+        match token {
+            Some(token) => create!(CreateProcessAsUserW, Some(HANDLE(token.as_raw_handle()))),
+            None => create!(CreateProcessW),
+        }
     }
     .map_err(|e| Error::Io(win32_io_error(e)))?;
-    // SAFETY: `CreateProcessW` succeeded, so `hProcess` is a valid handle we now own.
+    // SAFETY: the call succeeded, so `hProcess` is a valid handle we now own.
     let proc = unsafe { OwnedHandle::from_raw_handle(pi.hProcess.0) };
     // SAFETY: as `hProcess`.
     let thread = unsafe { OwnedHandle::from_raw_handle(pi.hThread.0) };

@@ -77,6 +77,7 @@ fn setting_getters_answer_what_was_set() {
 #[skuld::test]
 fn windows_getters_answer_what_was_set() {
     use crate::CtrlProxy;
+    use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
     let mut cmd = unconfigured();
     assert!(!cmd.get_detached());
     assert!(!cmd.get_new_console());
@@ -86,6 +87,12 @@ fn windows_getters_answer_what_was_set() {
     // SAFETY: the command is never spawned.
     unsafe { cmd.pseudoconsole(console) };
     assert_eq!(cmd.get_pseudoconsole(), Some(console));
+    assert!(cmd.get_token().is_none());
+    // Any handle: the command is never spawned.
+    let handle = OwnedHandle::from(tempfile::tempfile().expect("tempfile"));
+    let raw = handle.as_raw_handle();
+    cmd.token(handle);
+    assert_eq!(cmd.get_token().map(|token| token.as_raw_handle()), Some(raw));
     cmd.detached()
         .new_console()
         .breakaway_from_job()

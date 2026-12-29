@@ -65,6 +65,9 @@ pub struct Command {
     /// Which program the child's stop starts as the console-event proxy ([`Command::ctrl_proxy`]).
     #[cfg(windows)]
     ctrl_proxy: std::sync::Arc<crate::stop::proxy::CtrlProxy>,
+    /// The primary token the child starts with ([`Command::token`]).
+    #[cfg(windows)]
+    token: Option<std::os::windows::io::OwnedHandle>,
     /// Files the spawn needs open until it runs: a pinned elevation backend exec'd through
     /// `/proc/self/fd/N`.
     held: Vec<std::sync::Arc<std::fs::File>>,
@@ -121,6 +124,8 @@ impl Default for Command {
             stop: crate::stop::StopAction::default(),
             #[cfg(windows)]
             ctrl_proxy: Default::default(),
+            #[cfg(windows)]
+            token: None,
         }
     }
 }
@@ -1080,6 +1085,36 @@ impl Command {
         self
     }
 
+    /// Start the child with `token`, a primary token, in place of this process's own (`CreateProcessAsUserW`).
+    ///
+    /// The command keeps the handle, so every spawn of it starts with the token. The handle needs the rights
+    /// `TOKEN_QUERY`, `TOKEN_DUPLICATE` and `TOKEN_ASSIGN_PRIMARY`. Every other setting works as it does without a
+    /// token, except [`elevate`](Self::elevate): with it the spawn is [`Error::Unsupported`], whichever was called
+    /// first and whether or not this process is already elevated.
+    ///
+    /// # Which tokens
+    ///
+    /// A restricted copy of this process's own token (`CreateRestrictedToken`) starts from a standard user and from
+    /// an administrator. The token `LogonUserW` returns for another account needs a privilege that neither holds by
+    /// default, an elevated administrator included: without it the spawn fails with [`Error::Io`] and
+    /// `ERROR_PRIVILEGE_NOT_HELD` (1314). cosca enables no privilege and tries no other call.
+    ///
+    /// # What does not follow the token
+    ///
+    /// - **The environment** is still this process's with the [`env`](Self::env) calls applied, not that of the
+    ///   token's user.
+    /// - **The profile** of the token's user is not loaded.
+    /// - **The window station and the desktop** keep their permissions: cosca gives the token's user no access to
+    ///   them.
+    /// - **The program** is looked up with this process's rights.
+    ///
+    /// The token's own default DACL is used as it is.
+    #[cfg(windows)]
+    pub fn token(&mut self, token: impl Into<std::os::windows::io::OwnedHandle>) -> &mut Command {
+        self.token = Some(token.into());
+        self
+    }
+
     /// Whether the child is created with `CREATE_NEW_PROCESS_GROUP`, leading a console process group
     /// of its own.
     ///
@@ -1317,7 +1352,7 @@ impl Command {
     /// containment, `close_fds`, the creation flags and the lookup policy. It leaves the elevation request
     /// off, so spawning it cannot elevate again, and the executable, held files and fd-marker suppression
     /// at their defaults (an elevation refuses a caller's `executable`; only a wrapper's command is given the
-    /// other two). Kill-on-drop stays at its default too: the spawn's commit reads this command's.
+    /// other two). It has no `token`: an elevation refuses one. Kill-on-drop stays at its default too: the spawn's commit reads this command's.
     pub(crate) fn derive_for_elevation(
         &mut self,
         arguments: Option<Arguments>,
@@ -1325,6 +1360,8 @@ impl Command {
         cwd: Option<PathBuf>,
         report: crate::elevation::ElevationReport,
     ) -> Command {
+        #[cfg(windows)]
+        debug_assert!(self.token.is_none(), "the elevation gate refuses a token");
         Command {
             arguments: arguments.unwrap_or_else(|| self.arguments.clone()),
             executable: None,
@@ -1342,6 +1379,8 @@ impl Command {
             stop: self.stop.clone(),
             #[cfg(windows)]
             ctrl_proxy: std::sync::Arc::clone(&self.ctrl_proxy),
+            #[cfg(windows)]
+            token: None,
             held: Vec::new(),
         }
     }

@@ -109,6 +109,7 @@ fn a_refused_cwd_is_reported_as_its_win32_code() {
         create_process(
             off,
             None,
+            None,
             &mut cmdline,
             &mut si,
             None,

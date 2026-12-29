@@ -211,6 +211,20 @@ fn get_pseudoconsole_answers_the_value_that_was_set() {
     assert_eq!(cmd.get_pseudoconsole(), Some(console));
 }
 
+/// Mutant: the getter answers `None`.
+#[cfg(windows)]
+#[skuld::test]
+fn get_token_answers_the_handle_that_was_set() {
+    use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
+    let mut cmd = unconfigured();
+    assert!(cmd.get_token().is_none());
+    // Any handle: the command is never spawned.
+    let handle = OwnedHandle::from(tempfile::tempfile().expect("tempfile"));
+    let raw = handle.as_raw_handle();
+    cmd.token(handle);
+    assert_eq!(cmd.get_token().map(|token| token.as_raw_handle()), Some(raw));
+}
+
 /// Mutant: "not set" reads as `Some(false)`, or the value is not the one set.
 #[cfg(windows)]
 #[skuld::test]

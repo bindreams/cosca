@@ -208,6 +208,14 @@ impl Command {
         self
     }
 
+    /// Start the child with `token` in place of this process's own, as
+    /// [`Command::token`](crate::Command::token) does.
+    #[cfg(windows)]
+    pub fn token(&mut self, token: impl Into<std::os::windows::io::OwnedHandle>) -> &mut Command {
+        self.inner.token(token);
+        self
+    }
+
     /// Sets what the child's cooperative stop does, as [`Command::graceful_stop`](crate::Command::graceful_stop)
     /// does, with an async action: the function [`Child::terminate`](crate::tokio::Child::terminate),
     /// [`graceful_shutdown`](crate::tokio::Child::graceful_shutdown),

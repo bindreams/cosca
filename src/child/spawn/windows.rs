@@ -1,4 +1,5 @@
-//! The Windows spawn, on `CreateProcessW`.
+//! The Windows spawn, on `CreateProcessW`, or on `CreateProcessAsUserW` for a command with a token. What is said
+//! of the first here holds for both.
 //!
 //! [`spawn`] is the module's entry. Every spawn that is not launched through UAC goes through [`spawn_unelevated`],
 //! which loads an `executable()` file independently of `argv[0]`, and wires the child's std handles via
@@ -60,7 +61,7 @@ use proc::{long_paths_enabled, without_error_box};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{SetHandleInformation, ERROR_FILE_NOT_FOUND, HANDLE, HANDLE_FLAG_INHERIT};
@@ -135,8 +136,8 @@ fn spawn_reported(
     spawn_unelevated(cmd, &env, policy, kernel)
 }
 
-/// The spawn that asks for no elevation, whatever this process already has: `cmd` via `CreateProcessW`,
-/// for the ordinary path and an already elevated caller's. Handles descriptors 0/1/2 plus arbitrary fd >= 3
+/// The spawn that asks for no elevation, whatever this process already has: `cmd` via `CreateProcessW`
+/// (`CreateProcessAsUserW` with a [`token`](Command::token)), for the ordinary path and an already elevated caller's. Handles descriptors 0/1/2 plus arbitrary fd >= 3
 /// (wired through the MSVCRT `lpReserved2` table), contained (Job Object / TreeWalk) or uncontained.
 ///
 /// Everything up to `CreateProcessW` fails before the program could start; everything after may
@@ -205,6 +206,7 @@ pub(crate) fn spawn_unelevated(
         let (_child_ends, mut startup) = (child_ends, startup);
         spawn_step(
             off,
+            cmd.get_token(),
             &all_handles,
             &app,
             &mut cmdline,
@@ -449,6 +451,7 @@ impl ApplicationName {
 )]
 fn spawn_step(
     off: &proc::ErrorBoxOff,
+    token: Option<BorrowedHandle<'_>>,
     handles: &[HANDLE],
     app: &ApplicationName,
     cmdline: &mut [u16],
@@ -470,7 +473,7 @@ fn spawn_step(
     // an access-denied from `SetHandleInformation` is not a breakaway denial.
     // `env` is non-optional as `app` is: a NULL block would give the child this process's
     // environment as of NOW, not the snapshot its image was resolved against.
-    proc::create_process(off, Some(&app.0), cmdline, si, Some(env), cwd, flags)
+    proc::create_process(off, token, Some(&app.0), cmdline, si, Some(env), cwd, flags)
         .map_err(|e| crate::command::flags::classify_spawn_syscall_error(e, request))
 }
 
@@ -818,3 +821,7 @@ mod teardown_tests;
 #[cfg(test)]
 #[path = "windows/pseudoconsole_tests.rs"]
 mod pseudoconsole_tests;
+
+#[cfg(test)]
+#[path = "windows/token_tests.rs"]
+mod token_tests;
