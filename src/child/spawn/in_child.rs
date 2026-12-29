@@ -4,7 +4,7 @@
 //! (`fork_exec`, "Before the steps"), in a fixed order, whatever order they were added in:
 //!
 //! 1. the `dup2`s of stdio (0 to 2);
-//! 2. enter the child's directory (`child::spawn::enter_in_child`);
+//! 2. enter the child's directory (`child::spawn::unix::enter_in_child`);
 //! 3. the new process group (`setpgid`), then `SIGPIPE` back to its default, in std's order;
 //! 4. `setsid` (session containment);
 //! 5. cgroup self-placement (Linux), whose `cgroup.procs` descriptor a later `dup2` could replace: the
