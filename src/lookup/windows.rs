@@ -9,10 +9,9 @@
 //! A bare name is looked up in the system directories (System32, then the Windows directory) and then
 //! `PATH`, through `name.exe` alone; neither the app directory (the directory this process's own image
 //! loaded from) nor the current directory is ever searched. A name containing a separator is not
-//! searched: it is tried as written, then as `name.exe` only when it carries no extension. This is not
-//! `CreateProcessW`'s whole search: it keeps `.bat`/`.cmd` out of the lookup, so refusing a batch
-//! program stays a separate concern. Which directories count as system directories: see
-//! [`windows_system_dirs`].
+//! searched: it is tried as written, then as `name.exe` only when it carries no extension. The lookup
+//! judges no script: a spawn refuses a batch file it found (`batch_gate`). Which directories count as
+//! system directories: see [`windows_system_dirs`].
 
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -33,8 +32,8 @@ mod name;
 mod search;
 
 use drive_relative::DriveBase;
-use name::{name_kind, names_root, parse, refuse_nameless, refused};
-pub(crate) use name::{reject_unloadable_image, Name};
+use name::{name_kind, names_root, refuse_nameless, refused};
+pub(crate) use name::{parse, reject_unloadable_image, Name};
 use search::{check_base, is_read_in, rooted_on_device, search, ResolveInput};
 
 // The lookup =====
@@ -740,7 +739,7 @@ pub(crate) fn api_string(path: &Path, long_paths: bool) -> Result<PathBuf, Error
 }
 
 /// The checks on a `raw_executable()` token as written, before it is completed. The token holds no
-/// NUL: the spawn's batch gate refused one first, so the shape below is judged on the whole string.
+/// NUL: each launch path refused one first, so the shape below is judged on the whole string.
 fn check_exact(program: &Path) -> Result<(), Error> {
     debug_assert_no_nul_wide("raw_executable() path", program.as_os_str());
     // The shape is checked TWICE, on purpose, because the two checks catch different things.

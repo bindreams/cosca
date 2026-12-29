@@ -1,5 +1,5 @@
-//! The elevated path's program gate, beside the batch gate: the program must be a fully
-//! qualified `.exe`/`.com` path with no `"` or `%` in it, and the directory the child runs in
+//! The elevated path's program gate: the program must be a fully qualified `.exe`/`.com` path with no
+//! `"` or `%` in it, on no stream of a batch file, and the directory the child runs in
 //! (`current_dir()` as completed, which is what `lpDirectory` carries) must hold no `%`. What
 //! passes reaches `lpFile` as `raw_executable()` would load it
 //! (`lookup::windows::complete_exact`).
@@ -23,7 +23,27 @@
 
 use std::path::Path;
 
+use cosca_path::PurePath;
+
+use crate::child::spawn::{batch_refusal, is_batch_name};
 use crate::error::Error;
+
+/// Refuse a program whose file name, or any piece of it between `:`, names a `.bat`/`.cmd`, and one the
+/// path grammar cannot read.
+///
+/// [`reject_elevated_program`] admits no name that ends in either, but it admits a stream of a batch file,
+/// `C:\x.bat:y.exe`. `CreateProcessW` starts no cmd.exe on that (`tests/windows_batch_launch.rs`); what
+/// `ShellExecuteEx`'s consent launch does with it is unmeasured, so it is refused.
+pub(crate) fn reject_batch_piece(program: &Path) -> Result<(), Error> {
+    let path = crate::lookup::windows::parse(program.as_os_str())?;
+    if path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().split(':').any(is_batch_name))
+    {
+        return Err(batch_refusal(program));
+    }
+    Ok(())
+}
 
 /// Refuse an elevated program unless it is a fully qualified `.exe`/`.com` path with no `"` or `%`:
 /// [`reject_quote`], [`crate::lookup::windows::reject_unloadable_image`], [`reject_percent`] and

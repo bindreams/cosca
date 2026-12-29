@@ -60,7 +60,7 @@ impl Disagreements {
         assert!(
             self.broken.is_empty(),
             "The measured behaviour of {} has changed. Any code that models these facts (cosca's \
-             batch gate among it) must be re-derived from the new behaviour. Facts that changed:\n  {}",
+             program lookup among it) must be re-derived from the new behaviour. Facts that changed:\n  {}",
             self.subject,
             self.broken.join("\n  ")
         );

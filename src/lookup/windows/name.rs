@@ -39,7 +39,7 @@ impl Name {
         &self.path
     }
 
-    pub(super) fn kind(&self) -> NameKind {
+    pub(crate) fn kind(&self) -> NameKind {
         name_kind(&self.path)
     }
 }
@@ -59,7 +59,7 @@ pub(super) fn name_kind(path: &windows::Path) -> NameKind {
 /// `program` as a path. Refused: a verbatim name with a `/`, `.` or `..` in it, or an empty name that no
 /// local volume reads through. No launch loads one, with one gap: that Windows opens nothing on a server
 /// named `.` (`\\?\UNC\.\s\x.exe`) is not measured.
-pub(super) fn parse(program: &OsStr) -> Result<windows::PathBuf, Error> {
+pub(crate) fn parse(program: &OsStr) -> Result<windows::PathBuf, Error> {
     windows::PathBuf::from_std_path(Path::new(program))
         .map_err(|e| refused(format!("{program:?} cannot be read as a Windows path"), e))
 }
@@ -187,13 +187,8 @@ pub(super) fn same_root(a: &windows::Path, b: &windows::Path) -> bool {
 /// would turn `args(["more.com"])` into a search for the nonexistent `more.com.exe`, breaking
 /// resolution of a name the system-directory search makes work today.
 ///
-/// Script extensions (`.bat`/`.cmd`) are deliberately NOT in the allowlist — but NOT because this
-/// crate treats a script as an illegitimate target. Resolving a bare name to a script is a
-/// SEPARATE, CURRENTLY UNIMPLEMENTED feature: batch support needs its own `cmd.exe`
-/// metacharacter quoter (alongside the existing MSVCRT one) plus PATHEXT-based resolution. This
-/// is unrelated to — and does not weaken — this crate's existing, separate batch-path rejection
-/// (see `reject_batch_path`'s own message: "cmd.exe batch escaping is not implemented
-/// (CVE-2024-24576)").
+/// `.bat` and `.cmd` are not on the allowlist, so a bare `tool.bat` is searched for as `tool.bat.exe`. The
+/// lookup judges no script: a spawn refuses a batch file it found (`reject_batch_path`).
 ///
 /// # Why a bare name has one candidate
 ///
@@ -205,12 +200,7 @@ pub(super) fn same_root(a: &windows::Path, b: &windows::Path) -> bool {
 /// on `foo.bar`. Trimming the dot instead would search for `tool.exe`, which the caller did not write, and
 /// would refuse `...`, a name some filesystem holds.
 ///
-/// # Not a permanent rule
-///
-/// The one-candidate rule for a BARE name is expected to be superseded by proper PATHEXT-based
-/// resolution once batch support lands (see the `.bat`/`.cmd` note above) — a future reader should
-/// not assume it is permanent. The located behaviour is expected to survive that change
-/// unchanged, because PATHEXT is a search mechanism and the located axis does not search.
+/// PATHEXT itself is not read: `.exe` is the only extension a search adds.
 pub(super) fn located_filenames(name: &windows::OsStr) -> Vec<windows::OsString> {
     let mut filenames = vec![name.to_owned()];
     if takes_the_exe_fallback(name) {

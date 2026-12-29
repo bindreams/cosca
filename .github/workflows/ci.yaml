@@ -81,7 +81,9 @@ jobs:
 
   # cosca-path's Win32 conversions must hold under Windows 10's device-name rules as well as
   # Windows 11's (`a\com1` is COM1 under the old rules). The test matrix's Windows runners all
-  # have the new rules; Server 2022 (build 20348) still has the old ones.
+  # have the new rules; Server 2022 (build 20348) still has the old ones. cosca's `.bat`/`.cmd` gate rests on
+  # which names `CreateProcessW` starts cmd.exe on, so `windows_batch_launch` checks that here too.
+  # The name is a required status check: it stays although the job runs one test of cosca too.
   test-path-old-windows:
     name: Test (cosca-path, ${{ matrix.runner }})
     strategy:
@@ -113,6 +115,16 @@ jobs:
       - name: Run tests (cosca-path)
         timeout-minutes: 10
         run: ./.github/scripts/run-nextest.ps1 path cargo nextest run --locked -p cosca-path --target x86_64-pc-windows-msvc
+
+      - name: Build the batch-launch test (cosca)
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --locked --no-run -p cosca --test windows_batch_launch --target x86_64-pc-windows-msvc --profile ci
+
+      # `--no-capture`: what this Windows started for each name is the record, also when it passes.
+      - name: Run the batch-launch test (cosca)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: ./.github/scripts/run-nextest.ps1 batch-launch cargo nextest run --locked -p cosca --test windows_batch_launch --no-capture --no-tests=fail --target x86_64-pc-windows-msvc
 
       - name: Upload JUnit
         if: ${{ !cancelled() }}

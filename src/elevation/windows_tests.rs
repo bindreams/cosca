@@ -565,8 +565,8 @@ fn a_search_exe_or_com_program_plans_a_launch() {
     }
 }
 
-/// The batch gate applies to every arm, before the planner, and judges the name Win32 normalises
-/// the token to — a stream piece included, on a token ending in `.exe`/`.com`.
+/// Every arm refuses a batch name before the planner, trailing dots and spaces ignored, and in any
+/// `:` piece, on a token ending in `.exe`/`.com` too.
 #[skuld::test]
 fn a_search_batch_reached_through_normalisation_is_refused_regardless_of_privilege() {
     let probes = [
@@ -767,7 +767,7 @@ fn wide_nul_accepts_an_ordinary_value_and_terminates_it() {
 /// test exists to close. Each leg also asserts the detail names ITS field, not just `InvalidInput`
 /// — a swap that trips the right error kind but blames the wrong field would otherwise still pass.
 ///
-/// The `lpFile` leg lands on the batch gate and the `lpParameters` leg on the per-element check.
+/// The `lpFile` leg lands on the program's own check and the `lpParameters` leg on the per-element check.
 /// `verb_w` is the literal `"runas"`, so it has no leg.
 ///
 /// Run for both privilege levels because the check now sits above the short-circuit: an
@@ -870,9 +870,10 @@ fn launch_runas_refuses_an_absolute_argv0_batch_reached_through_normalisation_re
     }
 }
 
-/// A stream suffix whose last piece ends `.exe`/`.com` behind a batch-named piece passes
-/// `shell_file`, which reads the whole string's suffix, and is refused by the batch gate alone,
-/// which reads every stream piece. Why the elevated route keeps both gates.
+/// A stream suffix whose last piece ends `.exe`/`.com` behind a batch-named piece passes the
+/// allowlist, which reads the whole name's suffix, and is refused by `reject_batch_piece` alone.
+///
+/// Mutant: `plan_runas` does not call `reject_batch_piece`.
 #[skuld::test]
 fn a_batch_behind_a_stream_suffix_is_refused_by_the_batch_gate_the_allowlist_passes() {
     let probes = [
@@ -984,18 +985,11 @@ fn nul_bearing_batch_looking_path_is_diagnosed_as_a_nul_not_a_batch_refusal() {
             .collect::<Vec<u16>>(),
     );
     // `\0` is not a path separator, so `extension()` reads `bat` straight through it — the reason
-    // the gate refuses the NUL ahead of its batch rule. Derived in `reject_batch_path`'s doc.
+    // the NUL is refused ahead of the batch rule.
     assert_eq!(
         std::path::Path::new(&nul_bat).extension().map(|e| e.to_string_lossy()),
         Some("bat".into()),
         "premise: the token's extension is misleading"
-    );
-    assert!(
-        matches!(
-            crate::child::spawn::reject_batch_path(std::path::Path::new(&nul_bat)),
-            Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidInput
-        ),
-        "premise: the shared gate refuses this as a NUL too, never as a batch file"
     );
     for elevated in [false, true] {
         let mut c = crate::test_child::command(Console::Hidden);
@@ -1037,15 +1031,6 @@ fn a_nul_after_a_batch_extension_is_blamed_on_the_nul_not_the_batch_gate() {
             .chain([0])
             .chain("junk".encode_utf16())
             .collect::<Vec<u16>>(),
-    );
-    // Premise: the shared gate refuses this token too, as a NUL — so an `Unsupported` arriving
-    // below could only be the batch rule jumping the NUL it is ordered behind.
-    assert!(
-        matches!(
-            crate::child::spawn::reject_batch_path(std::path::Path::new(&bat_nul)),
-            Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidInput
-        ),
-        "premise: the shared gate refuses this as a NUL"
     );
     for elevated in [false, true] {
         let mut c = crate::test_child::command(Console::Hidden);
@@ -1109,7 +1094,9 @@ fn a_poisoned_program_path_is_named_before_a_poisoned_argument_or_directory() {
     }
 }
 
-/// The program is judged first, as by the `CreateProcessW` spawn.
+/// The elevated launch looks nothing up, so it refuses a script before it asks for the directory. The
+/// `CreateProcessW` spawn, whose lookup needs the directory, reports that first
+/// (`a_script_with_a_refused_directory_is_the_directorys_error`).
 #[skuld::test]
 fn the_batch_gate_is_named_before_a_poisoned_working_directory() {
     for elevated in [false, true] {

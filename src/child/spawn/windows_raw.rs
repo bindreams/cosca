@@ -71,8 +71,8 @@ use crate::child::owned::OwnedChild;
 use crate::child::spawn::held_teardown::tear_down_after_failed_windows_attach;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::{
-    attach_or_fault, child_env, null_end, reject_batch_path, resolve_identity, resolve_stdio, spawn_lock, ChildEnd,
-    Classify, ResolvedStdioEnds, SpawnFailure,
+    attach_or_fault, child_env, is_batch_name, null_end, reject_batch_path, resolve_identity, resolve_stdio,
+    spawn_lock, ChildEnd, Classify, ResolvedStdioEnds, SpawnFailure, BATCH,
 };
 use crate::child::Child;
 use crate::command::{Arguments, Command, ExecutableSpec};
@@ -81,6 +81,7 @@ use crate::lookup::env::{debug_assert_no_nul_wide, ensure_no_nul_wide, read_bloc
 use crate::lookup::windows::{
     api_string, complete_base, exact_in, find_in, windows_system_dirs, Completed, DriveDirs, DriveProbes, Found, Name,
 };
+use crate::lookup::NameKind;
 use crate::os_process::windows::WindowsProcess;
 use crate::stdio::{Fd, ResolvedStdio};
 
@@ -101,16 +102,11 @@ pub(crate) fn spawn_raw(
     let fds = std::mem::take(cmd.fds_mut());
     let cmd = &*cmd;
 
-    // .bat/.cmd rejected on the raw program token BEFORE resolution, so a bad/nonexistent batch
-    // path still errors loudly (CVE-2024-24576) rather than surfacing as a spawn failure.
-    reject_batch_program(cmd).not_started()?;
-
     let target = target(cmd, spawn_env).not_started()?;
-    debug_assert_no_nul_wide("program image", target.file.as_os_str());
+    let long_paths = long_paths_enabled();
+    let app = ApplicationName::new(&target.file, long_paths).not_started()?;
     let mut cmdline = raw_program_and_line(cmd).not_started()?; // each token NUL-checked
     cmdline.push(0);
-    let long_paths = long_paths_enabled();
-    let app_name = to_wide_nul(api_string(&target.file, long_paths).not_started()?.as_os_str());
 
     // A Strongest root is spawned CREATE_SUSPENDED, then job-assigned and resumed in `attach_or_fault`.
     let req = cmd.contain_request();
@@ -158,7 +154,7 @@ pub(crate) fn spawn_raw(
         spawn_step(
             off,
             &all_handles,
-            &app_name,
+            &app,
             &mut cmdline,
             &mut startup.si,
             &spawn_env.block,
@@ -263,8 +259,8 @@ pub(crate) struct SpawnEnv {
     pub(crate) child: Env,
     /// Where the child runs: `current_dir` completed by [`complete_base`] against `child`, else this
     /// process's cwd, from this spawn's one read of it. A refusal is reported by each route where it
-    /// judges the directory, after the program, so a request with several bad fields names the same
-    /// one on every route.
+    /// asks for the directory, after the program's NUL and shape checks. A script is refused after it by an
+    /// ordinary spawn, whose lookup needs the directory, and before it by the elevated launch.
     run_dir: Result<Completed, Refusal>,
     /// Whether `current_dir` is set.
     named: bool,
@@ -369,6 +365,24 @@ fn spawn_env_over(
     })
 }
 
+/// The `lpApplicationName` of a spawn, NUL-terminated: a name the batch gate has passed, and never NULL.
+///
+/// `proc::create_process` takes an `Option` because it is the thin, faithful Win32 wrapper; the policy
+/// that a spawn never passes NULL lives here. See [`target`] for why NULL is a security boundary and not
+/// a convenience.
+struct ApplicationName(Vec<u16>);
+
+impl ApplicationName {
+    /// The name `CreateProcessW` is handed for `file`, the program [`target`] found. The gate judges that
+    /// string, which names the file whatever the caller wrote.
+    fn new(file: &Path, long_paths: bool) -> Result<Self, Error> {
+        debug_assert_no_nul_wide("program image", file.as_os_str());
+        let name = api_string(file, long_paths)?;
+        reject_batch_path(&name)?;
+        Ok(Self(to_wide_nul(name.as_os_str())))
+    }
+}
+
 /// Mark each listed handle inheritable, then spawn. Returns a Result WITHOUT `?`-ing so the caller
 /// can close the child ends + attribute list before releasing the spawn lock on either arm.
 // `CreateProcessW`'s own parameter list, plus the request its failure is classified against.
@@ -380,7 +394,7 @@ fn spawn_env_over(
 fn spawn_step(
     off: &proc::ErrorBoxOff,
     handles: &[HANDLE],
-    app: &[u16],
+    app: &ApplicationName,
     cmdline: &mut [u16],
     si: &mut STARTUPINFOEXW,
     env: &[u16],
@@ -398,13 +412,9 @@ fn spawn_step(
     }
     // Only the syscall's own Result is classified — the inherit loop above stays outside, since
     // an access-denied from `SetHandleInformation` is not a breakaway denial.
-    // `Some`, never `None`: `app` is non-optional here precisely so a NULL `lpApplicationName`
-    // cannot be expressed at this layer. `proc::create_process` keeps the `Option` because it is
-    // the thin, faithful Win32 wrapper; the policy that a spawn never passes NULL lives here.
-    // See [`target`] for why NULL is a security boundary and not a convenience. `env` is
-    // non-optional for the same reason: a NULL block would give the child this process's
+    // `env` is non-optional as `app` is: a NULL block would give the child this process's
     // environment as of NOW, not the snapshot its image was resolved against.
-    proc::create_process(off, Some(app), cmdline, si, Some(env), cwd, flags)
+    proc::create_process(off, Some(&app.0), cmdline, si, Some(env), cwd, flags)
         .map_err(|e| crate::command::flags::classify_spawn_syscall_error(e, request))
 }
 
@@ -414,7 +424,8 @@ fn spawn_step(
 /// otherwise, a drive-relative name on another drive included.
 ///
 /// A command with no program (neither setter, and no `argv[0]` or command-line first token) is
-/// refused here, so `lpApplicationName` is never NULL. A NULL makes `CreateProcessW` search for
+/// refused here, so `lpApplicationName` is never NULL. So is an interior NUL in the program, before
+/// anything reads the name: Win32 would stop at it and load another file. A NULL makes `CreateProcessW` search for
 /// the image itself, the calling process's current directory included: the binary-planting hole
 /// (CWE-426/427) this lookup closes.
 ///
@@ -429,14 +440,17 @@ fn spawn_step(
 /// - neither setter — [`program_token`] supplies `argv[0]` or the command line's first token, and THAT
 ///   is looked up as `Search` is.
 ///
-/// No arm is batch-checked here: [`reject_batch_program`] has judged the token by the name Win32
-/// normalises it to; the lookup only adds a directory (and may append `.exe`), and Win32 normalises
-/// a verbatim result as it did the name, so it never turns an accepted name into a `.bat`/`.cmd`.
+/// The file may be a batch file: [`ApplicationName::new`] refuses it.
 pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<SpawnTarget, Error> {
+    let token = cmd
+        .get_executable()
+        .map(|exe| exe.path().to_path_buf())
+        .or_else(|| program_token(cmd))
+        .ok_or_else(|| no_program(cmd))?;
+    ensure_no_nul_wide("program path", token.as_os_str())?;
     let found = match cmd.get_executable() {
-        Some(ExecutableSpec::Search(p)) => search(p, cmd, env),
-        Some(ExecutableSpec::Exact(p)) => exact_in(p, || env.run_dir().map(Path::to_path_buf), &env.drive_dirs()),
-        None => search(&program_token(cmd).ok_or_else(|| no_program(cmd))?, cmd, env),
+        Some(ExecutableSpec::Exact(_)) => exact_in(&token, || env.run_dir().map(Path::to_path_buf), &env.drive_dirs()),
+        Some(ExecutableSpec::Search(_)) | None => search(&token, cmd, env),
     }?;
     // Asked whatever names the program: a refused `current_dir` fails the spawn.
     let dir = env.run_dir()?;
@@ -465,7 +479,8 @@ fn no_program(cmd: &Command) -> Error {
 }
 
 /// [`find_in`] of a `Search` program of `cmd`, in the child's environment, from the directory the
-/// child runs in: a miss is the spawn's `NotFound`.
+/// child runs in: a miss is the spawn's `NotFound`. A bare batch name is searched for with `.exe`
+/// appended, so the gate never sees a script of that name, and the miss carries its advice.
 fn search(program: &Path, cmd: &Command, env: &SpawnEnv) -> Result<Found, Error> {
     // Judged before the directory is asked for.
     let name = Name::new(program.as_os_str())?;
@@ -478,8 +493,12 @@ fn search(program: &Path, cmd: &Command, env: &SpawnEnv) -> Result<Found, Error>
         &windows_system_dirs,
     )?
     .ok_or_else(|| {
+        let mut message = format!("could not resolve executable: {}", program.display());
+        if name.kind() == NameKind::Bare && is_batch_name(&program.to_string_lossy()) {
+            message = format!("{message}: a bare name never finds a script; {BATCH}");
+        }
         Error::Io(crate::error::io_context(
-            format!("could not resolve executable: {}", program.display()),
+            message,
             std::io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND.0 as i32),
         ))
     })
@@ -577,20 +596,6 @@ fn set_inherit(h: HANDLE) -> Result<(), Error> {
     // SAFETY: `h` is a live child-end handle we own; SetHandleInformation only toggles its flags.
     unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
         .map_err(|e| Error::Io(win32_io_error(e)))
-}
-
-/// Reject a `.bat`/`.cmd` program by the token that determines the loaded image: `executable()` or
-/// `raw_executable()` if set, else the `argv[0]` / command-line first token. Runs before resolution.
-/// The shared gate refuses an interior NUL in the token too, first.
-pub(crate) fn reject_batch_program(cmd: &Command) -> Result<(), Error> {
-    let token = cmd
-        .get_executable()
-        .map(|exe| exe.path().to_path_buf())
-        .or_else(|| program_token(cmd));
-    if let Some(prog) = token {
-        reject_batch_path(&prog)?;
-    }
-    Ok(())
 }
 
 /// The program token (`argv[0]` / command-line first token) when `executable()` is unset. `None`
