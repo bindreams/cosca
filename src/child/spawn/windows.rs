@@ -122,6 +122,7 @@ fn spawn_reported(
 ) -> Result<(Child, Option<ThreadHandle>), SpawnFailure> {
     // Once, before the routes split (elevated or not).
     ensure_env_deliverable(cmd).not_started()?;
+    ensure_token_not_null(cmd).not_started()?;
     // One reading before the routes split; see [`SpawnEnv`].
     let env = spawn_env(cmd).not_started()?;
     // Elevation runs BEFORE `spawn_unelevated`'s std::mem::take(cmd.fds_mut()), so the reject gate sees cmd's
@@ -134,6 +135,18 @@ fn spawn_reported(
         ));
     }
     spawn_unelevated(cmd, &env, policy, kernel)
+}
+
+/// Refuses a null [`token`](Command::token), which an `OwnedHandle` may hold: `CreateProcessAsUserW` takes it for
+/// none.
+fn ensure_token_not_null(cmd: &Command) -> Result<(), Error> {
+    if cmd.get_token().is_some_and(|token| token.as_raw_handle().is_null()) {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the token's handle is null, and Windows would start the program with this process's own token",
+        )));
+    }
+    Ok(())
 }
 
 /// The spawn that asks for no elevation, whatever this process already has: `cmd` via `CreateProcessW`

@@ -3,14 +3,14 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
-use std::os::windows::io::AsRawHandle as _;
+use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 
 use windows::Win32::Foundation::{SetHandleInformation, ERROR_INVALID_HANDLE, HANDLE, HANDLE_FLAG_INHERIT};
 
 use crate::stdio::Stdio;
 use crate::test_child::pseudoconsole::{mark, prepare, start, Pseudoconsole, Questions, Report};
 use crate::test_child::token::{own_privileges, without_privileges};
-use crate::test_child::{command, Console, IDENTITY_READ};
+use crate::test_child::{command, expect_io, mark_with, Console, IDENTITY_READ};
 use crate::test_own_process::{own_process, test_path};
 
 /// What a child with [`without_privileges`] reports: `SeChangeNotifyPrivilege` alone.
@@ -32,6 +32,11 @@ fn unprivileged(questions: &Questions) -> (crate::Command, TcpListener) {
 /// Spawns `cmd` with an empty stdin, and answers the privileges its child reports.
 fn spawned_privileges(cmd: &mut crate::Command, listener: &TcpListener) -> String {
     let child = cmd.stdin(Stdio::null()).expect("null stdin").spawn().expect("spawn");
+    reported_privileges(child, listener)
+}
+
+/// The privileges `child`, started with an empty stdin, reports; then lets it end.
+fn reported_privileges(child: crate::Child, listener: &TcpListener) -> String {
     let report = Report::of(listener, child.id().expect(IDENTITY_READ));
     // Before the wait for the line, which a child on another stdin would not end.
     assert!(report.streams.starts_with("other "), "stdin: {}", report.streams);
@@ -55,6 +60,19 @@ fn every_spawn_of_a_command_starts_with_its_token() {
     for spawn in ["first", "second"] {
         assert_eq!(spawned_privileges(&mut cmd, &listener), NO_PRIVILEGES, "{spawn}");
     }
+}
+
+/// Mutant: the suspended create makes the child without the token.
+#[skuld::test]
+fn a_suspended_child_with_a_token_has_it_after_resume() {
+    let (mut cmd, listener) = unprivileged(&Questions::default());
+    cmd.stdin(Stdio::null()).expect("null stdin");
+    let child = cmd
+        .spawn_suspended()
+        .expect("spawn suspended")
+        .resume()
+        .expect("resume");
+    assert_eq!(reported_privileges(child, &listener), NO_PRIVILEGES);
 }
 
 /// The child is in the job, its three streams are the command's pipes, and it gets no inheritable handle that the
@@ -142,6 +160,34 @@ fn a_refused_token_fails_the_spawn() {
         panic!("a file as the token: {refused:?}");
     };
     assert_eq!(e.raw_os_error(), Some(ERROR_INVALID_HANDLE.0 as i32), "{e:?}");
+}
+
+/// `CreateProcessAsUserW` takes a null token for none, and would start the program with this process's own. So a
+/// null token is refused, and no program runs.
+///
+/// Mutant: the refusal removed.
+#[skuld::test]
+fn a_null_token_fails_the_spawn_before_the_program_runs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let marker = dir.path().join("ran");
+    let mut cmd = command(Console::Hidden);
+    mark_with(&mut cmd, &marker);
+    // SAFETY: a null handle, which an `OwnedHandle` may hold: it owns nothing, and closing it does nothing.
+    cmd.token(unsafe { OwnedHandle::from_raw_handle(std::ptr::null_mut()) });
+    for suspended in [false, true] {
+        let spawned = if suspended {
+            cmd.spawn_suspended().and_then(|held| held.resume())
+        } else {
+            cmd.spawn()
+        };
+        // Waits for a child that did start, so that the marker says whether its program ran.
+        let spawned = spawned.map(|child| child.wait().expect("reap"));
+        let what = if suspended { "spawn_suspended" } else { "spawn" };
+        assert!(!marker.exists(), "{what}: the program ran: {spawned:?}");
+        let refused = spawned.expect_err(what);
+        let e = expect_io(&refused, std::io::ErrorKind::InvalidInput, what);
+        assert!(e.to_string().contains("token's handle is null"), "{what}: {e}");
+    }
 }
 
 /// Mutant: the async setter does not pass the token on.

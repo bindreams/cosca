@@ -1088,9 +1088,12 @@ impl Command {
     /// Start the child with `token`, a primary token, in place of this process's own (`CreateProcessAsUserW`).
     ///
     /// The command keeps the handle, so every spawn of it starts with the token. The handle needs the rights
-    /// `TOKEN_QUERY`, `TOKEN_DUPLICATE` and `TOKEN_ASSIGN_PRIMARY`. Every other setting works as it does without a
-    /// token, except [`elevate`](Self::elevate): with it the spawn is [`Error::Unsupported`], whichever was called
-    /// first and whether or not this process is already elevated.
+    /// `TOKEN_QUERY`, `TOKEN_DUPLICATE` and `TOKEN_ASSIGN_PRIMARY`. With a null handle the spawn is [`Error::Io`]
+    /// (`InvalidInput`): Windows would start the program with this process's own token.
+    ///
+    /// With [`elevate`](Self::elevate) the spawn is [`Error::Unsupported`], whichever was called first and whether
+    /// or not this process is already elevated. Every other setting works as it does without a token, within the
+    /// limits the last two sections below give.
     ///
     /// # Which tokens
     ///
@@ -1108,7 +1111,33 @@ impl Command {
     ///   them.
     /// - **The program** is looked up with this process's rights.
     ///
-    /// The token's own default DACL is used as it is.
+    /// # A token of another session
+    ///
+    /// Microsoft documents that handles are not inherited across sessions
+    /// ([`CreateProcessAsUserW`, `bInheritHandles`](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessasuserw)),
+    /// and that all processes of a job are in the job's session
+    /// ([`AssignProcessToJobObject`](https://learn.microsoft.com/windows/win32/api/jobapi2/nf-jobapi2-assignprocesstojobobject)).
+    /// cosca hands the child its standard streams ([`Stdio::null`](crate::Stdio::null) ones included) and its
+    /// [`fd`](Self::fd) descriptors as inherited handles, as it does a `NUL` handle of its own on a
+    /// [`pseudoconsole`](Self::pseudoconsole), and [`contain`](Self::contain) puts the child in a job. cosca does not
+    /// check the token's session, and what Windows does with such a spawn is untested.
+    ///
+    /// # The token's default DACL
+    ///
+    /// The child's process object gets the token's default DACL, which
+    /// [may not let this process open it again](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessasuserw).
+    /// [`kill`](crate::Child::kill), [`wait`](crate::Child::wait) and the job's kill go by handles cosca holds, and
+    /// work. An open by pid, such as [`Process::open`](crate::Process::open) of the child's [`id`](crate::Child::id),
+    /// is refused unless the DACL grants this process `PROCESS_QUERY_LIMITED_INFORMATION`. For the processes of the
+    /// child's tree, cosca also needs `PROCESS_SYNCHRONIZE` to wait, and `PROCESS_TERMINATE` to kill under
+    /// [`TreeWalk`](crate::ContainMode::TreeWalk). Without them:
+    ///
+    /// - the default stop of a child on another console fails, with nothing sent: the console-event proxy cannot
+    ///   open the child;
+    /// - under a job, [`kill_tree`](crate::Child::kill_tree) kills the tree and still answers an error that names the
+    ///   members it cannot open, and [`wait_tree`](crate::Child::wait_tree) answers one while they run;
+    /// - under `TreeWalk`, `kill_tree` answers an error and kills nothing, and the drop ends the child but not its
+    ///   descendants.
     #[cfg(windows)]
     pub fn token(&mut self, token: impl Into<std::os::windows::io::OwnedHandle>) -> &mut Command {
         self.token = Some(token.into());

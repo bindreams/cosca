@@ -134,14 +134,20 @@ pub(crate) fn tokio_command(console: Console) -> crate::tokio::Command {
     cmd
 }
 
-/// An async command whose program makes `marker`, so that its absence says the program never ran.
-#[cfg(feature = "tokio")]
-pub(crate) fn marking_command(marker: &std::path::Path) -> crate::tokio::Command {
-    let mut cmd = tokio_command(Console::Hidden);
+/// Gives `cmd` a program that makes `marker`, so that the marker's absence says the program never ran.
+#[cfg(any(windows, feature = "tokio"))]
+pub(crate) fn mark_with(cmd: &mut crate::Command, marker: &std::path::Path) {
     #[cfg(unix)]
     cmd.arg("/usr/bin/touch").arg(marker);
     #[cfg(windows)]
     cmd.args(["cmd", "/C", "mkdir"]).arg(marker);
+}
+
+/// An async command whose program makes `marker` ([`mark_with`]).
+#[cfg(feature = "tokio")]
+pub(crate) fn marking_command(marker: &std::path::Path) -> crate::tokio::Command {
+    let mut cmd = tokio_command(Console::Hidden);
+    mark_with(cmd.as_sync_mut(), marker);
     cmd
 }
 

@@ -142,6 +142,10 @@ pub(crate) fn create_process(
         si.StartupInfo.dwFlags.0 & STARTF_USESTDHANDLES.0 == 0 || inherit,
         "STARTF_USESTDHANDLES requires a HANDLE_LIST"
     );
+    debug_assert!(
+        token.is_none_or(|token| !token.as_raw_handle().is_null()),
+        "CreateProcessAsUserW takes a null token for none: the spawn refuses it at its entry"
+    );
     // The one list of the arguments the two calls share.
     macro_rules! create {
         ($call:ident $(, $token:expr)?) => {
