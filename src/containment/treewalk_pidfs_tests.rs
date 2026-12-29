@@ -232,7 +232,7 @@ fn a_child_whose_parent_cannot_be_proved_again_is_dropped() {
 }
 
 /// That child is not a gone one: the walk lists it as unassessed, with the parent's proof as the
-/// reason, in both filters. A child whose pid is gone is listed in neither. Mutants: "an `Unknown`
+/// reason, at both depths. A child whose pid is gone is listed at neither. Mutants: "an `Unknown`
 /// read is dropped as `Gone`"; "a gone read is counted".
 #[skuld::test]
 fn a_child_whose_parent_cannot_be_proved_again_is_unassessed_and_a_gone_child_is_not() {

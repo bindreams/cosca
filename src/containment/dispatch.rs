@@ -1029,7 +1029,7 @@ pub(crate) enum MemberLeft {
     Other(Error),
 }
 
-/// Handed on as it is, also a [`Error::MemberNotKilled`]: it says nothing of a process unread.
+/// Always [`MemberLeft::Other`], so even a [`Error::MemberNotKilled`] does not count as a process unread.
 impl From<Error> for MemberLeft {
     fn from(error: Error) -> MemberLeft {
         MemberLeft::Other(error)

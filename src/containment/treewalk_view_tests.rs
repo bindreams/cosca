@@ -787,16 +787,16 @@ fn every_member_left_behind_is_returned_and_none_is_warned_of() {
         .into_result()
         .expect_err("two members were left");
     let warned = crate::log_capture::warns_since(mark, "treewalk:");
-    let pids: Vec<u32> =
-        left.members
-            .iter()
-            .map(|member| match member {
-                super::MemberLeft::Unread { pid, .. }
-                | super::MemberLeft::Other(Error::MemberNotKilled { pid, .. }) => *pid,
-                other => panic!("expected a member not killed, got {other:?}"),
-            })
-            .collect();
-    assert_eq!(pids, [descendant.pid(), second], "{left:?}");
+    assert!(
+        matches!(
+            &left.members[..],
+            [
+                super::MemberLeft::Unread { pid: unread, .. },
+                super::MemberLeft::Other(Error::MemberNotKilled { pid: forced, .. }),
+            ] if *unread == descendant.pid() && *forced == second
+        ),
+        "{left:?}"
+    );
     assert!(left.root.is_none(), "{left:?}");
     assert_eq!(warned, Vec::<String>::new(), "the caller reports");
     release_with_a_signalled_root("hard_kill", child, libc::SIGKILL);

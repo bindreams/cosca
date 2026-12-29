@@ -1900,7 +1900,7 @@ fn member_left(pid: u32) -> crate::error::Error {
     }
 }
 
-/// Why [`member_left`] and the two below it were left.
+/// Why a test's member was left.
 fn unreadable() -> std::sync::Arc<crate::error::Error> {
     std::sync::Arc::new(crate::error::Error::Unassessable {
         detail: "its identity could not be read".into(),
