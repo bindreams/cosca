@@ -65,7 +65,7 @@
 //!
 //! | Send | The event reaches |
 //! |---|---|
-//! | direct (`send_ctrl_break_to_group`) | when the child is on this process's console, every process in its console process group: the child, and the descendants that stayed in the group, by default not a nested contained one, which leads a group of its own or, on a `pseudoconsole`, is on another console. Nothing reaches a child with a console of its own, or with none: the send refuses one that leads no group (by default an uncontained child, and any on a `pseudoconsole`), and answers `Ok` for one that leads a group |
+//! | direct (`send_ctrl_break_to_group`) | when the child is on this process's console, every process in its console process group: the child, and the descendants that stayed in the group, by default not a nested contained one, which leads a group of its own or, on a `pseudoconsole`, is on another console. A child on another console, or on none, is not reached (see `send_ctrl_break_to_group`) |
 //! | through the proxy (`send_console_event_via_proxy`) | every process on the child's console, in whatever process group: the child, its descendants that share the console, and any other process attached to it |
 //! | `WM_CLOSE` (`send_wm_close`) | a root target: the visible unowned windows of the child. A tree target: the child's, asked by its handle, and those of every other member of the contained tree, as the mechanism lists them (a job's members, or the descendants a tree walk finds from the root's identity) |
 //!
@@ -228,7 +228,8 @@ use crate::error::Error;
 ///   [`NotYet`](SendOutcome::NotYet), and asking again can succeed.
 /// - Case 3, cosca could not tell which of the two (a child of a layout that was not measured, a failed
 ///   read): the outcome is `NotSent`, and the error names `Child::kill` too.
-/// - Case 3, the child's console is also this process's own (one changed console after the spawn): an event
+/// - Case 3, the child's console is also this process's own (one changed console after the spawn, or this
+///   process was attached to the `pseudoconsole` it started the child on): an event
 ///   sent there would reach this process too. The error names `stop::send_ctrl_break_to_group`, and
 ///   `Command::new_process_group` for a child that leads no group.
 ///
@@ -243,6 +244,10 @@ use crate::error::Error;
 /// leads no group, and sends one that leads a group a break that reaches nobody (see
 /// `send_ctrl_break_to_group`). It stays reachable through an explicit
 /// `graceful_stop(|t| stop::send_console_event_via_proxy(t, CtrlEvent::CtrlBreak))`.
+///
+/// A pseudoconsole is taken to be another console than this process's, also where this process is attached to it.
+/// The default then asks the proxy, which refuses the child as above: such a caller gives the child
+/// `new_process_group(true)` and sets `graceful_stop(stop::send_ctrl_break_to_group)`.
 ///
 /// # Panics
 ///
@@ -489,14 +494,13 @@ fn send_signal_now(target: &StopTarget<'_>, signal: crate::Signal) -> Result<(),
 /// Windows: sends `CTRL_BREAK` to the child's console process group from this process, and does not wait.
 ///
 /// The event reaches every process in the group, so a descendant that stayed in the group is told to stop
-/// too. By default a nested contained descendant is not: it leads a group of its own or, on a `pseudoconsole`,
-/// is on another console. Windows reports success for an event aimed at a group in another console and delivers
-/// nothing, and this process cannot rule that case out.
+/// too. A descendant with a group or console of its own is not; a nested contained one has one by default.
+/// Windows reports success for an event aimed at a group in another console and delivers nothing, and this
+/// process cannot rule that case out.
 ///
-/// A child created with `no_window`, `new_console` or `pseudoconsole` is on another console, and one created
-/// with `detached` has none. Such a child is refused when it leads no group (by default: uncontained, or on a
-/// `pseudoconsole` even when contained). When it leads one (by default: contained and not on a `pseudoconsole`;
-/// or given `new_process_group(true)`), the send answers `Ok` and reaches nobody.
+/// A child created with `no_window`, `new_console` or `pseudoconsole`, or with no console (`detached`), is refused
+/// if it leads no group. If it leads one, the send answers `Ok` and reaches nobody, unless this process is
+/// attached to that console, as it can be to a pseudoconsole.
 ///
 /// Each call also leaves a dead entry in the caller's console process list.
 ///
@@ -510,11 +514,8 @@ fn send_signal_now(target: &StopTarget<'_>, signal: crate::Signal) -> Result<(),
 /// # Errors
 ///
 /// [`Error::Unsupported`] for a child created without the process-group flag, which can be sent no console
-/// event alone: the error names [`send_console_event_via_proxy`] for one created with `no_window`,
-/// `new_console`, `detached` or `pseudoconsole`, and
-/// [`Command::new_process_group`](crate::Command::new_process_group) for any other. Also for a child a system
-/// service created on a UAC consent (cosca cannot know whether it leads a group of its own);
-/// [`Error::NoConsole`] as above.
+/// event alone, and for a child a system service created on a UAC consent (cosca cannot know whether it leads a
+/// group of its own); [`Error::NoConsole`] as above.
 #[cfg(windows)]
 pub fn send_ctrl_break_to_group(target: &StopTarget<'_>) -> Result<(), Error> {
     let child = target.child();
@@ -523,9 +524,10 @@ pub fn send_ctrl_break_to_group(target: &StopTarget<'_>) -> Result<(), Error> {
         Some(ELEVATED_REFUSAL)
     } else if !console.group && console.own_console {
         Some(
-            "this child was not put on this process's console, and a direct send cannot reach a child \
-             on another console or on none. Use stop::send_console_event_via_proxy, which sends to the \
-             child's own console, if it has one, or use kill() for a hard teardown.",
+            "this child leads no console process group of its own, which a direct send needs on any \
+             console, and it was started on a pseudoconsole, on a console of its own, or on none. Use \
+             stop::send_console_event_via_proxy, which sends to the child's own console, if it has one, \
+             or use kill() for a hard teardown.",
         )
     } else if !console.group {
         Some(

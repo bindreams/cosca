@@ -1,5 +1,4 @@
-//! Children on a real pseudoconsole. The refusals are in `command/flags_tests.rs` and
-//! `elevation/windows_tests.rs`, and the stop through the proxy in `child/ctrl_break_proxy_tests.rs`.
+//! Children on a real pseudoconsole.
 
 use std::io::{Read as _, Write as _};
 use std::os::windows::io::AsRawHandle as _;

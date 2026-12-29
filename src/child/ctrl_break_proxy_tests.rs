@@ -66,7 +66,7 @@ fn a_no_window_contained_root_is_stopped_through_the_proxy(#[fixture(ctrl_proxy)
     assert_default_stops_through_the_proxy(ContainMode::Strongest, |cmd| _ = cmd.no_window());
 }
 
-/// A contained root on a pseudoconsole is stopped by the default through the proxy, in every call. It leads no
+/// A contained root on a pseudoconsole is stopped by the default through the proxy. It leads no
 /// group, so nothing but the record of its console tells it from a child the default refuses.
 ///
 /// Mutant: `ConsoleFacts` ignores the setter.

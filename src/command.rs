@@ -941,7 +941,7 @@ impl Command {
     ///
     /// A child that would not have had a console anyway — a windows-subsystem image, for
     /// instance — needs no suppression and is not an error; the request is already satisfied. Nor does one on a
-    /// pseudoconsole (`Command::pseudoconsole`), which has no window: no flag is added.
+    /// pseudoconsole (`Command::pseudoconsole`), which has no window.
     ///
     /// # Consequence for cooperative shutdown
     ///
@@ -1061,6 +1061,13 @@ impl Command {
     /// The child is on another console than this process, so the default stop asks the console-event proxy, which
     /// attaches to the pseudoconsole and sends Ctrl+Break to every process on it. That needs
     /// [`cosca::init_helpers()`](crate::init_helpers); see [`stop::default`](crate::stop::default#panics).
+    ///
+    /// This holds while this process is not itself attached to `console`. If it is (`AttachConsole` to a child on it),
+    /// the default stop is refused with nothing sent, because the event would reach this process too. A child given
+    /// `new_process_group(true)` can then be stopped with
+    /// [`graceful_stop(stop::send_ctrl_break_to_group)`](crate::stop::send_ctrl_break_to_group);
+    /// [`kill`](crate::Child::kill) always works.
+    ///
     /// [`graceful_stop`](Self::graceful_stop) can ask in another way: write `\x03` (Ctrl+C) to the pseudoconsole's
     /// input, or [close the pseudoconsole](https://learn.microsoft.com/windows/console/closepseudoconsole), which
     /// sends `CTRL_CLOSE_EVENT` to every process on it.
@@ -1076,7 +1083,7 @@ impl Command {
     /// [`Error::Unsupported`], whichever was called first and whether or not this process is already elevated.
     #[cfg(windows)]
     pub unsafe fn pseudoconsole(&mut self, console: RawPseudoConsole) -> &mut Command {
-        self.flags.pseudoconsole = Some(console as isize);
+        self.flags.pseudoconsole = Some(windows::Win32::System::Console::HPCON(console as isize));
         self
     }
 

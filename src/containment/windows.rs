@@ -17,6 +17,7 @@ use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, OwnedHandle};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::System::Console::HPCON;
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
@@ -521,20 +522,26 @@ impl crate::containment::Contains for JobHandle {
 ///
 /// Fixed at the child's creation, from the flag word the spawn actually passed to `CreateProcessW`, from the
 /// pseudoconsole it named, and from this process's own console at that moment. The word is a sound negative and an
-/// unsound positive: a detaching or window-suppressing flag, or a pseudoconsole, being present is enough to know
-/// the child is not on this process's console, but no flag can establish that it is. A GUI-subsystem image never
-/// attaches to its spawner's console whatever the flags say, and any child may `FreeConsole`/`AllocConsole`/
-/// `AttachConsole` after it starts. So the facts say which event could be sent and whether this process has a route
-/// to send it, never that a given send will arrive.
+/// unsound positive: a detaching or window-suppressing flag being present is enough to know the child is not on this
+/// process's console, but no flag can establish that it is. A GUI-subsystem image never attaches to its spawner's
+/// console whatever the flags say, and any child may `FreeConsole`/`AllocConsole`/`AttachConsole` after it starts. So
+/// the facts say which event could be sent and whether this process has a route to send it, never that a given send
+/// will arrive.
+///
+/// A pseudoconsole is no sound negative: this process may be attached to the one it names. That it is not is the
+/// limit [`Command::pseudoconsole`](crate::Command::pseudoconsole) states. `GetConsoleProcessList` is not asked
+/// instead, because it proves nothing either way (measured; see [`terminate`]): a child just spawned on this
+/// process's console is not listed yet, and a direct send lists its target, on whatever console that is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ConsoleFacts {
     /// The child leads a console process group of its own (`CREATE_NEW_PROCESS_GROUP`). Absent, it sits in
     /// its spawner's group, so no console event can ever be addressed to it alone, by any process, and
     /// group leadership cannot be changed after creation.
     pub(crate) group: bool,
-    /// The spawn put the child on another console than this process's, or on none: a pseudoconsole, or a flag of the
-    /// word (`DETACHED_PROCESS`, `CREATE_NEW_CONSOLE`, `CREATE_NO_WINDOW`). Its group is not on this process's
-    /// console. Not "unreachable": a process attached to the child's own console can deliver an event.
+    /// The spawn put the child on another console than this process's, or on none, by a flag of the word
+    /// (`DETACHED_PROCESS`, `CREATE_NEW_CONSOLE`, `CREATE_NO_WINDOW`), or on a pseudoconsole, which is taken to be
+    /// another console (see [`ConsoleFacts`]). Not "unreachable": a process attached to the child's own console can
+    /// deliver an event.
     pub(crate) own_console: bool,
     /// This process had a console when it created the child. Read once before the create; `false` when
     /// the probe failed.
@@ -549,7 +556,7 @@ impl ConsoleFacts {
     /// The facts of a child created with `creation_flags`, on `pseudoconsole` if one was named, by a process that
     /// had a console (`caller_had_console`). The one place that reads the four bits: any future creation-flag surface
     /// extends this function rather than deriving a fact of its own.
-    pub(crate) fn of(creation_flags: u32, pseudoconsole: Option<isize>, caller_had_console: bool) -> ConsoleFacts {
+    pub(crate) fn of(creation_flags: u32, pseudoconsole: Option<HPCON>, caller_had_console: bool) -> ConsoleFacts {
         use windows::Win32::System::Threading::{CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, DETACHED_PROCESS};
 
         let out_of_console = DETACHED_PROCESS.0 | CREATE_NEW_CONSOLE.0 | CREATE_NO_WINDOW.0;
@@ -563,7 +570,7 @@ impl ConsoleFacts {
 
     /// [`after_probe`](Self::after_probe) for a spawn about to create the child, which reads this
     /// process's console now.
-    pub(crate) fn at_spawn(creation_flags: u32, pseudoconsole: Option<isize>) -> ConsoleFacts {
+    pub(crate) fn at_spawn(creation_flags: u32, pseudoconsole: Option<HPCON>) -> ConsoleFacts {
         ConsoleFacts::after_probe(creation_flags, pseudoconsole, caller_has_console())
     }
 
@@ -571,7 +578,7 @@ impl ConsoleFacts {
     /// as no console, and logged.
     pub(crate) fn after_probe(
         creation_flags: u32,
-        pseudoconsole: Option<isize>,
+        pseudoconsole: Option<HPCON>,
         probe: io::Result<bool>,
     ) -> ConsoleFacts {
         let caller_had_console = probe.unwrap_or_else(|e| {
@@ -797,6 +804,10 @@ pub(crate) fn probe_job_breakaway() -> JobBreakaway {
 /// exit, where this function's contract is "already-dead ⇒ `Ok`". The genuinely-elsewhere target
 /// is the third, and separating it needs the TARGET's console rather than ours — a broker, not
 /// a probe.
+///
+/// **Presence in the list is not proof either.** This call itself lists its target: measured for a GUI child and for
+/// one created with `DETACHED_PROCESS`, `CREATE_NEW_CONSOLE` or `CREATE_NO_WINDOW`, the pid is absent before the
+/// send and present after it, and the entry outlives the child, so a process that reuses the pid is listed too.
 pub(crate) fn terminate(pid: u32) -> Result<(), crate::error::Error> {
     use windows::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
     debug_assert!(

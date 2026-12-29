@@ -85,9 +85,9 @@ impl Child {
     /// **What it reaches on Windows.** The proxy reaches every process on the child's console: the
     /// child, its descendants that share the console (a nested *contained* one too, which by default
     /// leads a group of its own), and any other process attached to it. The direct send reaches every
-    /// member of the child's console process group: a descendant that stayed in the group, and not one
-    /// that leads a group of its own, as a nested contained descendant does by default. Neither reaches a descendant that has a console of its own or was
-    /// started detached.
+    /// member of the child's console process group: a descendant that stayed in the group (a nested
+    /// contained one leads its own by default). Neither reaches a descendant that has a console of its own
+    /// or was started detached.
     ///
     /// **The proxy waits.** The default blocks the calling thread until the proxy answers, with no cap
     /// unless the call was given a timeout ([`terminate_timeout`](Child::terminate_timeout),

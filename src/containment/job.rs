@@ -1,7 +1,7 @@
 //! The public Job Object primitive, for a caller that must construct the child process itself
-//! and cannot go through [`crate::Command`] — e.g. one that needs a process attribute `Command` does
-//! not set, on its own `CreateProcessW` call. (A child on a pseudoconsole needs no such call:
-//! [`Command::pseudoconsole`](crate::Command::pseudoconsole) with `contain()`.) See
+//! and cannot go through [`crate::Command`] — e.g. to set a process attribute `Command` does not, in its
+//! own `CreateProcessW` call. (For a pseudoconsole, use
+//! [`Command::pseudoconsole`](crate::Command::pseudoconsole).) See
 //! [cosca#131](https://github.com/bindreams/cosca/issues/131). It also takes a child cosca spawned
 //! as a [`SuspendedChild`](crate::SuspendedChild), for a caller that wants a job of its own around
 //! it: assign its [`as_handle`](std::os::windows::io::AsHandle::as_handle), then

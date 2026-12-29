@@ -1078,8 +1078,10 @@ fn a_prepared_send_on_a_child_without_the_group_flag_is_unsupported() {
 }
 
 /// The refusal for a contained child on a pseudoconsole, which leads no group and is on another console, names
-/// the proxy and not `new_process_group`: a group there would make the direct send answer `Ok` and reach nobody.
-/// Mutant: the branch on `own_console` is dropped.
+/// the proxy and not `new_process_group`: a group there would make the direct send answer `Ok` and reach nobody. It
+/// says where the child was started, and not that this process is on another console, which the record cannot tell
+/// for a pseudoconsole.
+/// Mutants: the branch on `own_console` is dropped; the refusal says that the child is not on this process's console.
 #[cfg(windows)]
 #[skuld::test]
 fn a_prepared_send_on_a_child_on_another_console_names_the_proxy() {
@@ -1097,9 +1099,14 @@ fn a_prepared_send_on_a_child_on_another_console_names_the_proxy() {
         panic!("{err:?}");
     };
     assert!(
-        detail.contains("another console"),
+        detail.contains("leads no console process group"),
         "the refusal says why a direct send cannot reach it: {detail}"
     );
+    assert!(
+        detail.contains("on a pseudoconsole, on a console of its own, or on none"),
+        "the refusal says where the child was started: {detail}"
+    );
+    assert!(!detail.contains("this process's console"), "{detail}");
     assert!(
         detail.contains("send_console_event_via_proxy"),
         "the refusal names the send that reaches it: {detail}"

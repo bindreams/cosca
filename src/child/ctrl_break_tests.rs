@@ -513,7 +513,8 @@ fn an_uncontained_child_on_our_console_is_refused_by_the_direct_send_without_the
 /// (`no_window`) or none (`detached`), answers `Ok` and reaches nobody, as its doc says: Windows reports
 /// success for an event aimed at a group in another console, and this process cannot rule the case out.
 /// The default never takes this route for such a child; this is the one test of what a caller who chose
-/// the direct send gets.
+/// the direct send gets. The send does not refuse on the record, which is no proof for a child on a pseudoconsole:
+/// where this process is attached to that one, the direct send to a group leader is the send that works.
 ///
 /// The root has no handler, so a delivered break would end it with [`STATUS_CONTROL_C_EXIT`]. It is
 /// released through its own socket after the call, and must then leave with `0`: it ended on the release,

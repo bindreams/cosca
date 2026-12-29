@@ -26,6 +26,8 @@ use crate::containment::ContainRequest;
 #[cfg(windows)]
 use crate::error::Error;
 #[cfg(windows)]
+use windows::Win32::System::Console::HPCON;
+#[cfg(windows)]
 use windows::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
     CREATE_UNICODE_ENVIRONMENT, DEBUG_ONLY_THIS_PROCESS, DEBUG_PROCESS, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT,
@@ -46,9 +48,9 @@ pub(crate) struct FlagsRequest {
     /// The child gets a console of its own with a visible window (`CREATE_NEW_CONSOLE`).
     #[cfg(windows)]
     pub new_console: bool,
-    /// The `HPCON` of the pseudoconsole the child is attached to. A number, so that the request stays `Send`.
+    /// The pseudoconsole the child is attached to.
     #[cfg(windows)]
-    pub pseudoconsole: Option<isize>,
+    pub pseudoconsole: Option<HPCON>,
     #[cfg(windows)]
     pub breakaway_from_job: bool,
     /// Whether the child leads a console process group of its own (`CREATE_NEW_PROCESS_GROUP`).

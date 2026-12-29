@@ -2513,7 +2513,7 @@ mod console_facts_tests {
     /// Mutant: the pseudoconsole is ignored.
     #[skuld::test]
     fn console_facts_report_a_pseudoconsole_as_a_console_of_its_own_with_and_without_a_group() {
-        let facts = |word| ConsoleFacts::of(word, Some(0x1129), true);
+        let facts = |word| ConsoleFacts::of(word, Some(windows::Win32::System::Console::HPCON(0x1129)), true);
         assert!(facts(0).own_console && !facts(0).group);
         assert!(facts(group_flags()).own_console && facts(group_flags()).group);
     }

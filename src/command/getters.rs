@@ -130,7 +130,7 @@ impl Command {
     pub fn get_pseudoconsole(&self) -> Option<crate::RawPseudoConsole> {
         self.flags
             .pseudoconsole
-            .map(|console| console as crate::RawPseudoConsole)
+            .map(|console| console.0 as crate::RawPseudoConsole)
     }
 
     /// What [`new_process_group`](Self::new_process_group) was last given. `None` if it was not called: a

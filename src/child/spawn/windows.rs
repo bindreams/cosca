@@ -64,6 +64,7 @@ use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{SetHandleInformation, ERROR_FILE_NOT_FOUND, HANDLE, HANDLE_FLAG_INHERIT};
+use windows::Win32::System::Console::HPCON;
 use windows::Win32::System::Threading::{
     DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, UpdateProcThreadAttribute,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
@@ -603,7 +604,7 @@ fn listed_handles<'a>(filler: &'a Option<Filler>, table: &'a crt_fds::FdTable) -
 /// stream. An inheriting slot's handle is non-null exactly where its end is, except under `new_console()`,
 /// where a console handle of this process becomes an absent end and all three ends can be absent while
 /// this process has three live handles: no flag is set then. `replaced_std_live` answers
-/// for the other std slots. Under `pseudoconsole` (its `HPCON`) the flag is always set: without it the child gets
+/// for the other std slots. Under `pseudoconsole` the flag is always set: without it the child gets
 /// this process's redirected streams in place of the pseudoconsole's (measured). The flag requires
 /// `bInheritHandles`, which needs a HANDLE_LIST (never blanket inheritance), and a list cannot be empty: when the
 /// flag is set and no child end is listed, a NUL handle opened for this spawn is the list. Without the flag and
@@ -612,7 +613,7 @@ pub(crate) fn startup_info(
     child_ends: &BTreeMap<Fd, ChildEnd>,
     table: &crt_fds::FdTable,
     replaced_std_live: bool,
-    pseudoconsole: Option<isize>,
+    pseudoconsole: Option<HPCON>,
 ) -> Result<Startup, Error> {
     // resolve_stdio with the 0/1/2 slot list always resolves all three (None -> inherit).
     let std_handle = |slot: Fd| HANDLE(child_ends[&slot].as_raw_handle());
@@ -732,17 +733,17 @@ fn add_handle_list_or_delete(list: LPPROC_THREAD_ATTRIBUTE_LIST, handles: &[HAND
     }
 }
 
-/// Put the PSEUDOCONSOLE attribute for the `HPCON` `console` into the initialized `list`. On failure as
+/// Put the PSEUDOCONSOLE attribute for `console` into the initialized `list`. On failure as
 /// [`add_handle_list_or_delete`].
-fn add_pseudoconsole_or_delete(list: LPPROC_THREAD_ATTRIBUTE_LIST, console: isize) -> Result<(), Error> {
+fn add_pseudoconsole_or_delete(list: LPPROC_THREAD_ATTRIBUTE_LIST, console: HPCON) -> Result<(), Error> {
     // SAFETY: `list` is initialized; this attribute's value is the `HPCON` itself, not a pointer to it. It is open by
     // the promise of `Command::pseudoconsole`.
     unsafe {
         add_attribute_or_delete(
             list,
             PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-            console as *const core::ffi::c_void,
-            size_of::<isize>(),
+            console.0 as *const core::ffi::c_void,
+            size_of::<HPCON>(),
         )
     }
 }
@@ -780,7 +781,7 @@ struct AttributeList {
 }
 
 impl AttributeList {
-    fn build(handles: &[HANDLE], pseudoconsole: Option<isize>) -> Result<AttributeList, Error> {
+    fn build(handles: &[HANDLE], pseudoconsole: Option<HPCON>) -> Result<AttributeList, Error> {
         let count = 1 + u32::from(pseudoconsole.is_some());
         let mut size: usize = 0;
         // Sizing call: returns ERROR_INSUFFICIENT_BUFFER and writes the required byte count.
