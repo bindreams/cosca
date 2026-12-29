@@ -31,7 +31,7 @@ use windows::Win32::System::Threading::{
 use crate::containment::mechanism::Members;
 use crate::containment::tree_kill::{Settled, Unnamed};
 use crate::error::{io_context, win32_io_error};
-use crate::identity::{ProcessId, SpawnKernel};
+use crate::identity::{windows_exit_look, Look, ProcessId, SpawnKernel};
 
 /// Owns the Job Object handle. `KILL_ON_JOB_CLOSE` means the whole process tree
 /// is terminated when this handle is closed (by `Drop`, unless [`disarm`](JobHandle::disarm)ed).
@@ -1997,7 +1997,7 @@ pub(crate) struct ThreadHandle {
 }
 
 impl ThreadHandle {
-    /// `handle` is the thread `tid` of the process `pid`, with `THREAD_SUSPEND_RESUME`.
+    /// `handle` is the thread `tid` of the process `pid`, with `THREAD_SUSPEND_RESUME` and `SYNCHRONIZE`.
     pub(crate) fn new(handle: OwnedHandle, tid: u32, pid: u32) -> ThreadHandle {
         ThreadHandle { handle, tid, pid }
     }
@@ -2013,15 +2013,30 @@ impl ThreadHandle {
         HANDLE(self.handle.as_raw_handle())
     }
 
-    /// Resume the thread once, whatever its suspend count, and answer the count it had.
+    /// Resume the thread once, whatever its suspend count, and answer the count it had. An error for a thread
+    /// that has ended, which `ResumeThread` answers with a count of 0 and no failure: something else killed
+    /// the child, or resumed it and it finished.
     fn resume(&self) -> io::Result<u32> {
-        resume_thread(self).map_err(|e| {
-            let ThreadHandle { tid, pid, .. } = self;
+        let ThreadHandle { tid, pid, .. } = self;
+        let previous = resume_thread(self).map_err(|e| {
             io_context(
                 format!("ResumeThread failed for thread {tid} of pid {pid}"),
                 win32_io_error(e),
             )
-        })
+        })?;
+        if previous != 0 {
+            return Ok(previous);
+        }
+        match windows_exit_look(self.raw(), true) {
+            Ok(Look::Running) => Ok(previous),
+            Ok(Look::Exited) => Err(io::Error::other(format!(
+                "the child ended before it was resumed: thread {tid} of pid {pid} had ended"
+            ))),
+            Err(e) => Err(io_context(
+                format!("WaitForSingleObject failed for thread {tid} of pid {pid}, whose previous suspend count was 0"),
+                win32_io_error(e),
+            )),
+        }
     }
 
     /// Release a frozen child: resume the thread, which must have been suspended exactly once. An error for any
@@ -2038,7 +2053,7 @@ impl ThreadHandle {
                 // A debugger, an EDR agent or the caller's own tooling suspended it in the window.
                 "the thread is still suspended"
             } else {
-                "the thread was not suspended, so the child had already run"
+                "something else resumed it (the program may be running) or is ending it"
             }
         )))
     }
@@ -2108,10 +2123,10 @@ pub(crate) enum JobEnd {
 /// have run, or whose state cannot be read, fails as one that may have started: what the proof saw is
 /// in the error's detail, and the failed assignment stays its source, with a failed read and a failed
 /// undo of the proof's suspend beside it.
-/// Returns `Err` when resume fails: a frozen child is unacceptable. The resume failure is the
-/// cause, with a failed assignment (not `strict`) as its peer. The job, if there is one, is killed and
-/// closed; a refused kill is the `cleanup`. The caller sends the root nothing unless there was no job
-/// ([`JobEnd`]).
+/// Returns `Err` when resume fails: a frozen child is unacceptable. A child that ended before the resume
+/// fails it too ([`ThreadHandle::resume`]). The resume failure is the cause, with a failed assignment (not
+/// `strict`) as its peer. The job, if there is one, is killed and closed; a refused kill is the `cleanup`.
+/// The caller sends the root nothing unless there was no job ([`JobEnd`]).
 pub(crate) fn attach_job(
     proc_handle: std::os::windows::io::RawHandle,
     thread: Option<ThreadHandle>,

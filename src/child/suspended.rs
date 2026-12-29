@@ -298,10 +298,10 @@ impl SuspendedChild {
     /// [`Error::MayHaveStarted`] when the resume failed or only partly happened (a thread that
     /// something else also suspended stays suspended), or, on Windows, when the command had
     /// `kill_on_drop(false)` and the job refused the disarm (the cause is then [`Error::Io`]). The
-    /// child is then torn down and the error's `fate` says how. On Windows and macOS, a child killed
-    /// by something else *before* the call is this error too, on macOS only one that had already
-    /// exited when the `SIGCONT` was sent: a kill still in flight may give `Ok`, and shows in
-    /// [`Child::wait`]. On macOS the resume also fails when the send failed.
+    /// child is then torn down and the error's `fate` says how. On Windows and macOS, a child that
+    /// something else killed is this error too if it had already exited when it was resumed: a kill
+    /// still in flight may give `Ok`, and shows in [`Child::wait`]. On macOS the resume also fails when
+    /// the send failed.
     ///
     /// On Linux, a program that did not start is the error [`spawn`](Command::spawn) gives for it: the
     /// `execve`'s error (the file is missing or cannot be started), or a child that ended before its

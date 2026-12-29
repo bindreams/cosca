@@ -5,7 +5,7 @@ use std::os::windows::io::OwnedHandle;
 
 use crate::test_child::{let_member_exit, spawn_job_member, spawn_job_with_two_members};
 
-/// A handle with suspend and query rights on the initial thread of the live process `pid`: its thread that was
+/// A handle with suspend, query and wait rights on the initial thread of the live process `pid`: its thread that was
 /// created first. Panics when two were created at the same clock reading.
 pub(crate) fn open_initial_thread(pid: u32) -> OwnedHandle {
     let mut threads: Vec<_> = super::thread_entries()
@@ -31,10 +31,12 @@ fn open_thread_of(pid: u32, tid: u32) -> Option<(u64, OwnedHandle)> {
     use windows::Win32::Foundation::{FILETIME, HANDLE};
     use windows::Win32::System::Threading::{
         GetProcessIdOfThread, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
+        THREAD_SYNCHRONIZE,
     };
 
+    let rights = THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE;
     // SAFETY: a plain open, whose handle is owned below.
-    let opened = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, false, tid) }.ok()?;
+    let opened = unsafe { OpenThread(rights, false, tid) }.ok()?;
     // SAFETY: just opened, and owned by nothing else.
     let thread = unsafe { OwnedHandle::from_raw_handle(opened.0) };
     let handle = HANDLE(thread.as_raw_handle());
@@ -2654,7 +2656,8 @@ fn release_fails_naming_the_count_when_the_initial_thread_was_not_suspended_once
     for (suspended_twice, said) in [
         (
             false,
-            "the previous suspend count was 0, not 1: the thread was not suspended, so the child had already run",
+            "the previous suspend count was 0, not 1: something else resumed it (the program may be running) or is \
+             ending it",
         ),
         (
             true,
@@ -2683,6 +2686,43 @@ fn release_fails_naming_the_count_when_the_initial_thread_was_not_suspended_once
         );
         assert_eq!(crate::error::first_os_code(&err), None, "no OS call failed: {err:?}");
     }
+}
+
+/// A thread is looked at only when its previous count is 0: a resume that found it suspended needs no right
+/// to wait on it.
+///
+/// Mutant: the thread is looked at for every count.
+#[skuld::test]
+fn a_resume_of_a_suspended_thread_does_not_wait_on_it() {
+    let child = crate::test_frozen::spawn_suspended_blocker();
+
+    crate::test_frozen::kept_thread_without_synchronize(&child)
+        .release()
+        .expect("the thread was suspended once");
+}
+
+/// A resume that found a count of 0 and cannot look at the thread is an error: the thread may have ended.
+///
+/// Mutant: a failed look is read as a live thread.
+#[skuld::test]
+fn a_resume_whose_look_at_the_thread_fails_is_an_error() {
+    let child = crate::test_frozen::spawn_suspended_blocker();
+    let thread = crate::test_frozen::InitialThread::of(child.id());
+    assert_eq!(thread.release_one(), 1, "frozen until now");
+
+    let err = crate::test_frozen::kept_thread_without_synchronize(&child)
+        .resume()
+        .expect_err("the handle cannot be waited on");
+
+    assert_eq!(crate::error::first_os_code(&err), Some(ERROR_ACCESS_DENIED), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "WaitForSingleObject failed for thread {} of pid {}, whose previous suspend count was 0",
+            thread.tid(),
+            child.id()
+        )
+    );
 }
 
 /// A failed `ResumeThread` reaches the caller with its Win32 code and the kind that code classifies to, and the

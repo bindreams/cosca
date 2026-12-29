@@ -381,6 +381,42 @@ fn a_best_effort_spawn_whose_job_assignment_fails_degrades_to_a_tree_walk_and_wa
     assert!(warns[0].contains(&os_text), "the warn carries the OS error: {warns:?}");
 }
 
+/// A child that something else ended between its create and the attach fails the spawn, and no warning says
+/// a tree walk took it over. Windows refuses to assign an ended process to a job: `BestEffort` goes on to
+/// the resume, which finds the child ended, and `Strongest` fails at the assignment.
+///
+/// Mutant: the thread is not looked at, so the resume of an ended child succeeds.
+#[skuld::test]
+fn a_contained_spawn_whose_child_ended_before_the_resume_fails() {
+    crate::log_capture::install();
+    for (mode, says) in [
+        (ContainMode::BestEffort, "the child ended before it was resumed"),
+        (ContainMode::Strongest, "the child could not be put in its Job Object"),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("ran");
+        let watch = ChildWatch::arm_then(|pid| Remote::open(pid).end());
+        let mark = crate::log_capture::mark();
+
+        let spawned = writes_marker(&marker, mode).spawn();
+
+        let Err(error) = spawned else {
+            panic!("{mode:?}: the child ended before it was resumed");
+        };
+        let which = format!("{mode:?}: {error:?}");
+        assert!(matches!(error, Error::MayHaveStarted { .. }), "{which}");
+        let said = crate::error::said(&error);
+        assert!(said.contains(says), "{mode:?}: {said}");
+        assert_eq!(
+            crate::log_capture::warns_since(mark, "tree walk"),
+            Vec::<String>::new(),
+            "{which}"
+        );
+        assert!(watch.into_child().is_dead_now(), "{which}");
+        assert!(!marker.exists(), "the program ran: {which}");
+    }
+}
+
 /// `spawn_suspended` keeps its answer: a failed assignment is a `Containment` cause inside
 /// `MayHaveStarted`, with the child's fate.
 #[skuld::test]

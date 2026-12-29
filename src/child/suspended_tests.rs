@@ -1117,10 +1117,18 @@ mod on_windows {
 
     /// Something else killed the frozen process. The process is observed dead (its handle is
     /// signalled) before `resume`, so the answer is not a race with the kill: an error with a fate,
-    /// and no hang.
+    /// and no hang. The error says the child ended before the resume, not that it had run.
+    ///
+    /// Mutant: the ended thread's count of 0 is read as another party's resume.
     #[skuld::test]
     fn resume_after_an_external_kill_is_may_have_started_with_a_fate() {
         let frozen = blocker().spawn_suspended().expect("spawn suspended");
+        let thread = InitialThread::of(frozen.pid());
+        let ended = format!(
+            "the child ended before it was resumed: thread {} of pid {} had ended",
+            thread.tid(),
+            frozen.pid()
+        );
         // Opened while `frozen` holds the process, so the pid cannot name anything else.
         // SAFETY: plain Win32 calls; the handle is closed below.
         let victim: HANDLE = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, frozen.pid()) }
@@ -1135,6 +1143,9 @@ mod on_windows {
 
         let err = frozen.resume().expect_err("a dead child cannot be resumed");
 
+        assert!(matches!(err, Error::MayHaveStarted { .. }), "{err:?}");
+        let said = crate::error::said(&err);
+        assert!(said.contains(&ended), "{said}");
         let fate = err
             .fate()
             .unwrap_or_else(|| panic!("expected MayHaveStarted, got {err:?}"));
