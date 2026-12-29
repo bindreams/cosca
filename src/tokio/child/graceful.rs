@@ -9,7 +9,7 @@ use crate::child::graceful::shutdown::Waits;
 #[cfg(unix)]
 use crate::child::graceful::HoldersShutdown;
 use crate::containment::dispatch::Swept;
-use crate::containment::TreeDrain;
+use crate::containment::drain_edge::EdgeVerdict;
 use crate::error::Error;
 use crate::stop::{ClockKind, Deadline, StopTarget, StopWaits};
 use crate::tokio::stop::AsyncDriver;
@@ -375,7 +375,7 @@ impl Waits for Child {
         self.inner.stop.run_async(target).await
     }
 
-    async fn tree_drained(&self, grace: Duration, deadline: Option<Deadline>) -> Result<TreeDrain, Error> {
+    async fn tree_drained(&self, grace: Duration, deadline: Option<Deadline>) -> Result<EdgeVerdict, Error> {
         self.inner
             .tree
             .require_drain_edge()?

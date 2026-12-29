@@ -222,3 +222,54 @@ async fn async_a_treewalk_request_is_promoted_to_the_fd_marker_which_drains() {
     );
     _ = child.wait().await;
 }
+
+/// Async twin of `wait_tree_says_that_a_running_root_dropped_its_marker`.
+///
+/// Mutant: an async wait answers the edge's verdict, not the one that says what the drain showed of the root.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+async fn async_wait_tree_says_that_a_running_root_dropped_its_marker() {
+    use crate::containment::TreeDrain;
+
+    let (inner, writer) = crate::test_child::held_unmarked_root();
+    let mut child = super::Child::from_sync(inner);
+    let answers = [
+        child.wait_tree().await,
+        child.wait_tree_timeout(Duration::MAX).await,
+        child.wait_tree_timeout(Duration::ZERO).await,
+    ];
+    let running = child.try_wait();
+    drop(writer);
+    let status = child.wait().await.expect("reap the root");
+    let after = child.wait_tree().await;
+
+    for answer in answers {
+        assert_eq!(answer.expect("the marker closed"), TreeDrain::RootUnmarked);
+    }
+    assert!(matches!(running, Ok(None)), "the root ran on: {running:?}");
+    assert!(status.success(), "nothing was sent to the root: {status:?}");
+    assert_eq!(after.expect("the root exited"), TreeDrain::AllMarkersClosed);
+}
+
+/// Async twin of `wait_tree_after_a_kill_of_a_root_that_dropped_its_marker_waits_for_its_exit`.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+async fn async_wait_tree_after_a_kill_of_a_root_that_dropped_its_marker_waits_for_its_exit() {
+    use crate::containment::TreeDrain;
+
+    let (inner, writer) = crate::test_child::held_unmarked_root();
+    let mut child = super::Child::from_sync(inner);
+    let before = child.wait_tree().await;
+    let killed = child.send_kill_tree();
+    drop(writer);
+    let after = child.wait_tree().await;
+    let reported = child.try_wait();
+
+    assert_eq!(before.expect("the marker closed"), TreeDrain::RootUnmarked);
+    killed.expect("send_kill_tree");
+    assert_eq!(after.expect("the killed root exits"), TreeDrain::AllMarkersClosed);
+    let status = reported
+        .expect("look at the root")
+        .expect("the root's exit is reported");
+    crate::test_child::assert_killed("the root", status);
+}

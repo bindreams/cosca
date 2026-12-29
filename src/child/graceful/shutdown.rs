@@ -15,8 +15,8 @@ use super::{take_forced_sweep, Child, SignalTreeCooperativelyOutcome};
 use crate::child::owned::ChildWaitOutcome;
 use crate::child::RootSeen;
 use crate::containment::dispatch::Swept;
+use crate::containment::drain_edge::EdgeVerdict;
 use crate::containment::treewalk::WalkToken;
-use crate::containment::TreeDrain;
 use crate::error::Error;
 use crate::identity::ProcessId;
 #[cfg(target_os = "macos")]
@@ -34,9 +34,9 @@ pub(crate) trait Waits: StopWaits {
     /// Runs the child's stop action on `target`: the sync driver calls it, the async driver awaits it.
     async fn stop(&self, target: &StopTarget<'_>) -> Result<(), Error>;
 
-    /// Until every member of the tree has exited (not reaped), or `grace`, cut to `deadline`, is over: the
-    /// public `wait_tree_timeout`, through the tree's drain edge, or `Unsupported` where the mechanism has none.
-    async fn tree_drained(&self, grace: Duration, deadline: Option<Deadline>) -> Result<TreeDrain, Error>;
+    /// Until the tree's drain edge answers, or `grace`, cut to `deadline`, is over; `Unsupported` where the
+    /// mechanism has no edge. It waits for the edge alone, and says nothing of the root.
+    async fn tree_drained(&self, grace: Duration, deadline: Option<Deadline>) -> Result<EdgeVerdict, Error>;
 
     /// The sweep's answer once every member its kill reached has exited, or `deadline` has passed.
     async fn sweep(&self, swept: Swept<'_>, deadline: Option<Deadline>) -> Result<(), Error>;
@@ -118,7 +118,7 @@ impl Waits for BlockingDriver<'_> {
         self.0.stop.run(target)
     }
 
-    async fn tree_drained(&self, grace: Duration, deadline: Option<Deadline>) -> Result<TreeDrain, Error> {
+    async fn tree_drained(&self, grace: Duration, deadline: Option<Deadline>) -> Result<EdgeVerdict, Error> {
         crate::os_process::drive::enter()?;
         self.0
             .tree

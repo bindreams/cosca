@@ -4077,8 +4077,9 @@ fn wait_drained_is_unsupported_without_a_marker() {
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn wait_drained_reports_members_remain_then_all_markers_closed() {
+    use crate::containment::drain_edge::EdgeVerdict;
     use crate::containment::fdmarker::{pipe_handle_of, Marker, PreparedMarker};
-    use crate::containment::{Mechanism, Tree, TreeDrain};
+    use crate::containment::{Mechanism, Tree};
     use std::os::fd::{AsFd, OwnedFd};
 
     // A real holder in a separate process, mirroring marker_eof_tests.rs's
@@ -4110,7 +4111,7 @@ fn wait_drained_reports_members_remain_then_all_markers_closed() {
     assert_eq!(
         edge.wait(Some(std::time::Instant::now()))
             .expect("bounded wait while the holder is alive"),
-        TreeDrain::MembersRemain
+        EdgeVerdict::MembersRemain
     );
 
     drop(stdin); // cat's stdin EOFs, so cat exits, closing its inherited marker write end
@@ -4118,7 +4119,7 @@ fn wait_drained_reports_members_remain_then_all_markers_closed() {
 
     assert_eq!(
         edge.wait(None).expect("unbounded wait after the holder exits"),
-        TreeDrain::AllMarkersClosed
+        EdgeVerdict::AllMarkersClosed
     );
 }
 

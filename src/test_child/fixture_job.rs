@@ -3,8 +3,8 @@
 use std::io::Write;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 
+use crate::containment::drain_edge::EdgeVerdict;
 use crate::containment::windows::{assign_to_kill_on_close_job, JobHandle};
-use crate::containment::TreeDrain;
 use crate::identity::{spawn_kernel, HostKernel};
 
 /// A Job Object a fixture holds its process tree in, apart from any job the test makes. Dropped, it
@@ -44,7 +44,7 @@ impl Drop for FixtureJob {
         }
         match crate::containment::windows::wait_drained_raw(&self.0, None) {
             Ok(drain) => debug_assert!(
-                panicking || drain == TreeDrain::AllMembersExited,
+                panicking || drain == EdgeVerdict::AllMembersExited,
                 "the fixture's job drains: {drain:?}"
             ),
             Err(e) => {

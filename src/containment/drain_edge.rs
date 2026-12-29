@@ -10,7 +10,7 @@ use crate::error::Error;
 
 /// A tree's own kernel edge for "every member has exited", borrowed from the tree that owns the
 /// resource it watches for the child's whole life (a marker's read end must, to keep its pipe's
-/// identity from being reissued). Both waits report the [`TreeDrain`] verdict.
+/// identity from being reissued). Both waits report an [`EdgeVerdict`].
 pub(crate) enum DrainEdge<'a> {
     /// The leaf's own watch of `cgroup.events`.
     #[cfg(target_os = "linux")]
@@ -23,10 +23,57 @@ pub(crate) enum DrainEdge<'a> {
     Marker(&'a crate::containment::fdmarker::Marker),
 }
 
+/// What a [`DrainEdge`] can answer of its tree. It says nothing of the root, which only the root's owner can look
+/// at: [`tree_drain`](Self::tree_drain) makes a wait's public answer of the two. Each variant is what the
+/// [`TreeDrain`] of its name says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EdgeVerdict {
+    #[cfg_attr(
+        target_os = "macos",
+        allow(dead_code, reason = "macOS has no edge over a kernel-owned membership")
+    )]
+    AllMembersExited,
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(dead_code, reason = "only macOS's marker edge answers it")
+    )]
+    AllMarkersClosed,
+    MembersRemain,
+}
+
+impl EdgeVerdict {
+    /// Whether this verdict is, on its own with no corroboration, positive kernel-confirmed
+    /// proof the whole tree exited — strong enough that a hard sweep afterward would be pure
+    /// overhead and can be skipped. Only `AllMembersExited` qualifies; see [`TreeDrain`]
+    /// for why `AllMarkersClosed` does not. Named for the decision, not the mechanism, and matched
+    /// exhaustively (no wildcard) so adding a future variant is a compile error HERE — the one place this
+    /// decision is made — rather than a silent default at every call site that would otherwise need its
+    /// own copy of this match.
+    pub(crate) fn permits_skipping_sweep(self) -> bool {
+        match self {
+            EdgeVerdict::AllMembersExited => true,
+            EdgeVerdict::AllMarkersClosed | EdgeVerdict::MembersRemain => false,
+        }
+    }
+
+    /// The public answer of a wait whose edge gave this verdict. `root_shown`: the root ended with what drained
+    /// ([`DrainEdge::showed_root`]). A root that was not shown runs outside it: a marker's drain then says nothing
+    /// of the tree, and a kernel-owned membership's still holds for every process in the tree, which the root has
+    /// left.
+    pub(crate) fn tree_drain(self, root_shown: bool) -> TreeDrain {
+        match self {
+            EdgeVerdict::AllMembersExited => TreeDrain::AllMembersExited,
+            EdgeVerdict::AllMarkersClosed if root_shown => TreeDrain::AllMarkersClosed,
+            EdgeVerdict::AllMarkersClosed => TreeDrain::RootUnmarked,
+            EdgeVerdict::MembersRemain => TreeDrain::MembersRemain,
+        }
+    }
+}
+
 impl DrainEdge<'_> {
     /// Block until every member of the tree has EXITED (not reaped), or until `deadline` (`None`: for
     /// ever): `MembersRemain` at expiry.
-    pub(crate) fn wait(&self, deadline: Option<Instant>) -> Result<TreeDrain, Error> {
+    pub(crate) fn wait(&self, deadline: Option<Instant>) -> Result<EdgeVerdict, Error> {
         self.wait_past(deadline, &Settled::default())
     }
 
@@ -38,7 +85,7 @@ impl DrainEdge<'_> {
         not(windows),
         allow(unused_variables, reason = "only a Job's edge reads what a wait settled")
     )]
-    pub(crate) fn wait_past(&self, deadline: Option<Instant>, settled: &Settled) -> Result<TreeDrain, Error> {
+    pub(crate) fn wait_past(&self, deadline: Option<Instant>, settled: &Settled) -> Result<EdgeVerdict, Error> {
         let verdict = match self {
             #[cfg(target_os = "linux")]
             DrainEdge::Cgroup(leaf) => leaf.wait_drained(deadline),
@@ -52,30 +99,30 @@ impl DrainEdge<'_> {
     }
 
     /// The verdict this edge reports once its tree drains: a cgroup's and a Job's membership is the
-    /// kernel's ([`AllMembersExited`](TreeDrain::AllMembersExited)), a marker's EOF is advisory
-    /// ([`AllMarkersClosed`](TreeDrain::AllMarkersClosed)).
-    fn drained_verdict(&self) -> TreeDrain {
+    /// kernel's ([`AllMembersExited`](EdgeVerdict::AllMembersExited)), a marker's EOF is advisory
+    /// ([`AllMarkersClosed`](EdgeVerdict::AllMarkersClosed)).
+    fn drained_verdict(&self) -> EdgeVerdict {
         match self {
             #[cfg(target_os = "linux")]
-            DrainEdge::Cgroup(_) => TreeDrain::AllMembersExited,
+            DrainEdge::Cgroup(_) => EdgeVerdict::AllMembersExited,
             #[cfg(windows)]
-            DrainEdge::Job(_) => TreeDrain::AllMembersExited,
+            DrainEdge::Job(_) => EdgeVerdict::AllMembersExited,
             #[cfg(target_os = "macos")]
-            DrainEdge::Marker(_) => TreeDrain::AllMarkersClosed,
+            DrainEdge::Marker(_) => EdgeVerdict::AllMarkersClosed,
         }
     }
 
     /// A drain this edge reports is its [`drained_verdict`](Self::drained_verdict).
-    fn assert_drained_verdict(&self, verdict: &Result<TreeDrain, Error>) {
+    fn assert_drained_verdict(&self, verdict: &Result<EdgeVerdict, Error>) {
         debug_assert!(
-            !matches!(verdict, Ok(v) if *v != TreeDrain::MembersRemain && *v != self.drained_verdict()),
+            !matches!(verdict, Ok(v) if *v != EdgeVerdict::MembersRemain && *v != self.drained_verdict()),
             "the edge reported {verdict:?}, not its drained verdict {:?}",
             self.drained_verdict()
         );
     }
 
     /// Whether this edge's drain is the kernel's own count saying that no process is left in the tree, as its verdict
-    /// says ([`TreeDrain::permits_skipping_sweep`]). It does not say that a member's own exit shows yet: a cgroup leaf
+    /// says ([`EdgeVerdict::permits_skipping_sweep`]). It does not say that a member's own exit shows yet: a cgroup leaf
     /// can read empty before it does.
     pub(crate) fn proves_empty(&self) -> bool {
         self.drained_verdict().permits_skipping_sweep()
@@ -110,7 +157,7 @@ impl DrainEdge<'_> {
     /// have no pollable handle). `deadline` is on tokio's clock
     /// ([`deadline_from`](crate::tokio::wait::deadline_from)).
     #[cfg(feature = "tokio")]
-    pub(crate) async fn wait_async(&self, deadline: Option<Instant>) -> Result<TreeDrain, Error> {
+    pub(crate) async fn wait_async(&self, deadline: Option<Instant>) -> Result<EdgeVerdict, Error> {
         self.wait_async_past(deadline, &Settled::default()).await
     }
 
@@ -124,7 +171,7 @@ impl DrainEdge<'_> {
         &self,
         deadline: Option<Instant>,
         settled: &Settled,
-    ) -> Result<TreeDrain, Error> {
+    ) -> Result<EdgeVerdict, Error> {
         let verdict = match self {
             #[cfg(target_os = "linux")]
             DrainEdge::Cgroup(leaf) => cgroup_wait_tree_drained(leaf, deadline).await,
@@ -156,7 +203,7 @@ pub(crate) async fn wait_tree_drained(read_end: std::os::fd::BorrowedFd<'_>) -> 
     wait_tree_drained_watched(read_end, None).await
 }
 
-/// Deadline-bounded, [`TreeDrain`]-returning wrapper over [`wait_tree_drained_inner`] — the macOS
+/// Deadline-bounded, [`EdgeVerdict`]-returning wrapper over [`wait_tree_drained_inner`] — the macOS
 /// arm of `tokio::Child::wait_tree`/`wait_tree_timeout`. `Duration::ZERO` delegates to the sync
 /// backend's one-shot, non-blocking probe (safe to call directly from async code).
 ///
@@ -166,19 +213,19 @@ pub(crate) async fn wait_tree_drained(read_end: std::os::fd::BorrowedFd<'_>) -> 
 pub(crate) async fn wait_tree_deadline(
     read_end: std::os::fd::BorrowedFd<'_>,
     deadline: Option<Instant>,
-) -> Result<TreeDrain, Error> {
+) -> Result<EdgeVerdict, Error> {
     use crate::tokio::wait::{arm_at, tokio_now};
     match deadline {
         None => {
             wait_tree_drained(read_end).await?;
-            Ok(TreeDrain::AllMarkersClosed)
+            Ok(EdgeVerdict::AllMarkersClosed)
         }
         Some(at) => {
             if crate::wait::remaining_at(deadline, tokio_now()) == Some(std::time::Duration::ZERO) {
                 return crate::containment::marker_eof::probe(read_end);
             }
             match arm_at(at, wait_tree_drained_inner(read_end, false, None)).await {
-                Some(res) => res.map(|()| TreeDrain::AllMarkersClosed),
+                Some(res) => res.map(|()| EdgeVerdict::AllMarkersClosed),
                 // One final probe, so an EOF already pending is not missed.
                 None => crate::containment::marker_eof::probe(read_end),
             }
@@ -313,7 +360,7 @@ async fn wait_tree_drained_inner(
 pub(crate) async fn cgroup_wait_tree_drained(
     leaf: &crate::containment::cgroup::CgroupLeaf,
     deadline: Option<Instant>,
-) -> Result<TreeDrain, Error> {
+) -> Result<EdgeVerdict, Error> {
     await_leaf_steps(|| leaf.drain_step_on(deadline, crate::tokio::wait::tokio_now)).await
 }
 
@@ -432,7 +479,7 @@ async fn job_wait_tree_drained(
     job: &crate::containment::windows::JobHandle,
     deadline: Option<Instant>,
     settled: &Settled,
-) -> Result<TreeDrain, Error> {
+) -> Result<EdgeVerdict, Error> {
     use crate::containment::tree_kill::wait_for_member_async;
     use crate::containment::windows::{ConfirmStep, ConfirmWalk, Ended, Round};
     use crate::identity::HostKernel;
@@ -455,7 +502,7 @@ async fn job_wait_tree_drained(
                     }
                 };
                 match ended {
-                    Ended::Deadline => return Ok(TreeDrain::MembersRemain),
+                    Ended::Deadline => return Ok(EdgeVerdict::MembersRemain),
                     Ended::Signalled => job.after_signalled(&watch)?,
                 }
             }
@@ -465,7 +512,7 @@ async fn job_wait_tree_drained(
             Round::Answer(drain) => return Ok(drain),
             Round::Confirm => {
                 let Some(count) = job.count_to_confirm()? else {
-                    return Ok(TreeDrain::AllMembersExited);
+                    return Ok(EdgeVerdict::AllMembersExited);
                 };
                 let mut walk = ConfirmWalk::new(job, count, snapshot_members_on_pool(job).await, settled);
                 loop {

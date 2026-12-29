@@ -336,8 +336,8 @@ mod windows {
     use std::time::Duration;
 
     use crate::containment::drain_edge::DrainEdge;
+    use crate::containment::drain_edge::EdgeVerdict;
     use crate::containment::windows::JobHandle;
-    use crate::containment::TreeDrain;
     use crate::os_process::open;
     use crate::test_child::live_blocker as blocker;
     use crate::test_child::{
@@ -434,7 +434,7 @@ mod windows {
                 async { assert!(super::exited_held(&*parked_process, None).await.unwrap()) },
                 async {
                     member_stdin.release();
-                    assert_eq!(drain(&job, None).await, TreeDrain::AllMembersExited);
+                    assert_eq!(drain(&job, None).await, EdgeVerdict::AllMembersExited);
                     parked_stdin.release();
                 },
             );
@@ -515,7 +515,7 @@ mod windows {
         let (_member, job) = spawn_job_member();
         rt.block_on(async {
             let deadline = crate::wait::deadline_from(Duration::from_millis(50)).expect("a finite deadline");
-            assert_eq!(drain(&job, Some(deadline)).await, TreeDrain::MembersRemain);
+            assert_eq!(drain(&job, Some(deadline)).await, EdgeVerdict::MembersRemain);
         });
     }
 
@@ -564,12 +564,12 @@ mod windows {
             "a running member is waited for"
         );
         go.send(()).expect("the writer waits");
-        assert_eq!(wait.await, TreeDrain::AllMembersExited);
+        assert_eq!(wait.await, EdgeVerdict::AllMembersExited);
         writer.join().expect("the writer ended");
     }
 
     /// The async wait over `job`'s members, until `deadline` (on tokio's clock).
-    async fn drain(job: &JobHandle, deadline: Option<std::time::Instant>) -> TreeDrain {
+    async fn drain(job: &JobHandle, deadline: Option<std::time::Instant>) -> EdgeVerdict {
         DrainEdge::Job(job).wait_async(deadline).await.expect("the drain wait")
     }
 
@@ -585,14 +585,14 @@ mod windows {
             "a running member is waited for"
         );
         drop(member.stdin.take());
-        assert_eq!(wait.await, TreeDrain::AllMembersExited);
+        assert_eq!(wait.await, EdgeVerdict::AllMembersExited);
     }
 
     /// An empty job is drained at once, as in the sync wait.
     #[skuld::test]
     async fn a_drain_of_an_empty_job_answers_without_waiting() {
         let job = JobHandle::create_empty_for_test();
-        assert_eq!(drain(&job, None).await, TreeDrain::AllMembersExited);
+        assert_eq!(drain(&job, None).await, EdgeVerdict::AllMembersExited);
     }
 
     /// A deadline already past is the last round: a live member is polled, not waited for, and the
@@ -603,7 +603,7 @@ mod windows {
     async fn a_drain_with_a_deadline_already_past_polls_once() {
         let (_member, job) = spawn_job_member();
         let past = crate::tokio::wait::deadline_from(Duration::ZERO);
-        assert_eq!(drain(&job, past).await, TreeDrain::MembersRemain);
+        assert_eq!(drain(&job, past).await, EdgeVerdict::MembersRemain);
     }
 
     /// A deadline already past on a job whose members have all gone: the last round lists and sees
@@ -616,9 +616,9 @@ mod windows {
     async fn a_drain_with_a_deadline_already_past_sees_a_drained_job() {
         let (mut member, job) = spawn_job_member();
         drop(member.stdin.take());
-        assert_eq!(drain(&job, None).await, TreeDrain::AllMembersExited);
+        assert_eq!(drain(&job, None).await, EdgeVerdict::AllMembersExited);
         let past = crate::tokio::wait::deadline_from(Duration::ZERO);
-        assert_eq!(drain(&job, past).await, TreeDrain::AllMembersExited);
+        assert_eq!(drain(&job, past).await, EdgeVerdict::AllMembersExited);
     }
 
     /// A deadline that passes while a member runs answers `MembersRemain`, and the round waits for it
@@ -650,7 +650,7 @@ mod windows {
         wait_ms_probe::on_second_arm(move || crate::wait::test_clock::advance(left));
         let verdict = wait.await;
         let re_arms = wait_ms_probe::take();
-        assert_eq!(verdict, TreeDrain::MembersRemain);
+        assert_eq!(verdict, EdgeVerdict::MembersRemain);
         let requested: Vec<_> = re_arms.iter().map(|arm| arm.requested).collect();
         assert_eq!(
             requested,
@@ -674,7 +674,7 @@ mod windows {
         let verdict = drain(&job, crate::tokio::wait::deadline_from(Duration::ZERO)).await;
         assert_eq!(
             verdict,
-            TreeDrain::MembersRemain,
+            EdgeVerdict::MembersRemain,
             "the drain answered off the empty listing while a member's process object was unsignalled"
         );
     }
@@ -696,7 +696,7 @@ mod windows {
             "the drain answered off the empty listing while a member runs"
         );
         drop(member.stdin.take());
-        assert_eq!(wait.await, TreeDrain::AllMembersExited);
+        assert_eq!(wait.await, EdgeVerdict::AllMembersExited);
     }
 
     /// A drain that moves from watching its round's members to confirming an empty listing waits for
@@ -740,7 +740,7 @@ mod windows {
                 "the drain answered once the snapshot had run, without waiting for the member it names"
             );
             drop(stdin);
-            assert_eq!(wait.await, TreeDrain::AllMembersExited);
+            assert_eq!(wait.await, EdgeVerdict::AllMembersExited);
         });
     }
 
@@ -755,14 +755,14 @@ mod windows {
 
         let (child, job) = spawn_job_member();
         let_member_exit(child);
-        assert_eq!(drain(&job, None).await, TreeDrain::AllMembersExited);
+        assert_eq!(drain(&job, None).await, EdgeVerdict::AllMembersExited);
         let _second = crate::test_child::spawn_more_blocker_in(&job);
         let _forced = force_job_pid_list(Vec::new());
         let verdict = drain(&job, crate::tokio::wait::deadline_from(Duration::ZERO)).await;
         job.hard_kill().expect("end the member");
         assert_eq!(
             verdict,
-            TreeDrain::MembersRemain,
+            EdgeVerdict::MembersRemain,
             "the drain stood for a member it never confirmed"
         );
     }
@@ -870,7 +870,7 @@ mod windows {
         let verdict = drain(&job, deadline).await;
         assert_eq!(
             verdict,
-            TreeDrain::MembersRemain,
+            EdgeVerdict::MembersRemain,
             "the drain was answered while a member's process object was unsignalled"
         );
     }
@@ -907,7 +907,7 @@ mod windows {
         job.send_kill(None).outcome().into_result().expect("terminate the job");
         let verdict = drain(&job, None).await;
 
-        assert_eq!(verdict, TreeDrain::AllMembersExited);
+        assert_eq!(verdict, EdgeVerdict::AllMembersExited);
         for (pid, handle) in &held {
             // SAFETY: `handle` is open for the call.
             let waited = unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), 0) };
@@ -931,7 +931,7 @@ mod windows {
             );
         }
         drop(member.stdin.take());
-        assert_eq!(drain(&job, None).await, TreeDrain::AllMembersExited);
+        assert_eq!(drain(&job, None).await, EdgeVerdict::AllMembersExited);
     }
 }
 

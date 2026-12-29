@@ -321,7 +321,9 @@ impl Child {
     /// ([`CgroupV2`](crate::Containment::CgroupV2), [`JobObject`](crate::Containment::JobObject),
     /// [`FdMarker`](crate::Containment::FdMarker)), the wait watches the *entire tree* drain. The hard sweep
     /// below is skipped only when a `CgroupV2` or `JobObject` tree drains within `grace`: an `FdMarker` drain
-    /// is advisory, so its sweep always runs. On every other mechanism (`ProcessGroup`, `Session`, `TreeWalk`)
+    /// is advisory, so its sweep always runs. On macOS, a root that closed the marker itself gets no grace of its
+    /// own: the wait ends once no other process holds the marker, and the sweep then kills the root. On every other
+    /// mechanism (`ProcessGroup`, `Session`, `TreeWalk`)
     /// there is no kernel edge to observe descendants draining, so the wait watches the **root only** and the
     /// sweep always runs afterward regardless of what it saw.
     ///
