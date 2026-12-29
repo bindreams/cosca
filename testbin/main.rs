@@ -622,8 +622,27 @@ fn main() {
             // Dropping it would close the grandchild's stdin now.
             std::mem::forget(grandchild);
         }
+        #[cfg(windows)]
+        "print-grandchild-pid" => {
+            // Starts a grandchild that shares stdin, stdout and stderr and prints a line only once
+            // stdin reaches EOF, prints the grandchild's pid, and waits for it.
+            use std::os::windows::process::CommandExt;
+            // Without it the grandchild opens a console window of its own.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let exe = std::env::current_exe().unwrap();
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("print-after-stdin-eof").creation_flags(CREATE_NO_WINDOW);
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "no other thread of this process forks: this mode starts none"
+            )]
+            let mut grandchild = cmd.spawn().unwrap();
+            let line = format!("{}\n", grandchild.id());
+            quiet_io::put_stdout(line.as_bytes(), "print-grandchild-pid: write stdout");
+            grandchild.wait().unwrap();
+        }
         "print-after-stdin-eof" => {
-            // The grandchild of `print-then-leave-grandchild`.
+            // The grandchild of `print-then-leave-grandchild` and of `print-grandchild-pid`.
             let mut buf = [0u8; 64];
             let mut stdin = std::io::stdin().lock();
             while stdin.read(&mut buf).unwrap() > 0 {}

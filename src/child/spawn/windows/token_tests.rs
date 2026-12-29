@@ -1,16 +1,18 @@
 //! Children started with a token of the command's: a copy of this process's own without its privileges, which
 //! needs no account and no privilege. The refusal with `elevate()` is in `elevation/windows_tests.rs`.
 
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpListener;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{SetHandleInformation, ERROR_INVALID_HANDLE, HANDLE, HANDLE_FLAG_INHERIT};
 
+use crate::identity::windows_fixture::drop_se_debug_privilege;
 use crate::stdio::Stdio;
 use crate::test_child::pseudoconsole::{mark, prepare, start, Pseudoconsole, Questions, Report};
-use crate::test_child::token::{own_privileges, without_privileges};
-use crate::test_child::{command, expect_io, mark_with, Console, IDENTITY_READ};
+use crate::test_child::token::{admit_own_account, locking_out_this_process, own_privileges, without_privileges};
+use crate::test_child::{assert_killed, command, expect_io, mark_with, testbin, Console, IDENTITY_READ};
 use crate::test_own_process::{own_process, test_path};
 
 /// What a child with [`without_privileges`] reports: `SeChangeNotifyPrivilege` alone.
@@ -204,4 +206,114 @@ async fn an_async_child_starts_with_the_commands_token() {
     assert!(report.streams.starts_with("other "), "stdin: {}", report.streams);
     assert_eq!(report.release(), "read \n");
     assert!(child.wait().await.expect("reap").success());
+}
+
+// The token's default DACL =====
+
+/// A testbin in `mode` started with `token`, contained if `contain`, with piped stdin and stdout.
+fn piped_testbin(
+    token: OwnedHandle,
+    mode: &str,
+    contain: bool,
+) -> (crate::Child, crate::PipeWriter, BufReader<crate::PipeReader>) {
+    let mut cmd = command(Console::Hidden);
+    cmd.executable(testbin("cosca_testbin")).args(["cosca_testbin", mode]);
+    cmd.stdin(Stdio::pipe()).expect("pipe stdin");
+    cmd.stdout(Stdio::pipe()).expect("pipe stdout");
+    cmd.token(token);
+    if contain {
+        cmd.contain();
+    }
+    let mut child = cmd.spawn().expect("spawn");
+    let stdin = child.stdin().expect("the piped stdin");
+    let stdout = BufReader::new(child.stdout().expect("the piped stdout"));
+    (child, stdin, stdout)
+}
+
+/// A contained child with `token` that has started one process: the child, its pipes, and that process's pid.
+fn contained_tree(token: OwnedHandle) -> (crate::Child, crate::PipeWriter, BufReader<crate::PipeReader>, u32) {
+    let (child, stdin, mut stdout) = piped_testbin(token, "print-grandchild-pid", true);
+    let mut line = String::new();
+    stdout.read_line(&mut line).expect("read the started process's pid");
+    let started = line.trim_end().parse().expect("the started process's pid");
+    (child, stdin, stdout, started)
+}
+
+fn assert_opening_by_id_is_refused(child: &crate::Child) {
+    let opened = crate::Process::open(child.id().expect(IDENTITY_READ));
+    assert!(opened.is_err(), "the child opens by id: {opened:?}");
+}
+
+/// Ends the child's stdin, and asserts that a kill had ended the child and every process on its stdout: one that
+/// the kill missed says `late` there and exits by itself.
+fn assert_all_were_killed(child: crate::Child, stdin: crate::PipeWriter, mut stdout: BufReader<crate::PipeReader>) {
+    drop(stdin);
+    let mut said = String::new();
+    stdout.read_to_string(&mut said).expect("read stdout to its end");
+    assert_eq!(said, "", "a process outlived the kill");
+    assert_killed("the child", child.wait().expect("reap"));
+}
+
+/// Mutant: the job's kill passes over a member it cannot show to be one, and answers `Ok`.
+#[skuld::test]
+fn a_tree_whose_token_locks_this_process_out_is_killed_and_answered_unassessable() {
+    let Some(done) = own_process(
+        test_path!(a_tree_whose_token_locks_this_process_out_is_killed_and_answered_unassessable),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    drop_se_debug_privilege(&done);
+    let (child, stdin, stdout, started) = contained_tree(locking_out_this_process());
+    assert_opening_by_id_is_refused(&child);
+
+    let waited = child.wait_tree_timeout(Duration::ZERO);
+    assert!(
+        matches!(waited, Err(crate::error::Error::Unassessable { .. })),
+        "{waited:?}"
+    );
+    let killed = child.kill_tree();
+    let Err(error @ crate::error::Error::Unassessable { .. }) = &killed else {
+        panic!("{killed:?}");
+    };
+    let named = format!("pid {started} was killed, but its exit cannot be observed");
+    assert!(crate::error::said(error).contains(&named), "{named:?} in {error:?}");
+    assert_all_were_killed(child, stdin, stdout);
+}
+
+/// The way out that the docs of `token` give.
+///
+/// Mutant: the entry is not added.
+#[skuld::test]
+fn a_default_dacl_entry_for_this_processs_account_lets_kill_tree_answer_ok() {
+    let Some(done) = own_process(
+        test_path!(a_default_dacl_entry_for_this_processs_account_lets_kill_tree_answer_ok),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    drop_se_debug_privilege(&done);
+    let token = locking_out_this_process();
+    admit_own_account(&token);
+    let (child, stdin, stdout, _started) = contained_tree(token);
+
+    child.kill_tree().expect("kill_tree");
+    assert_all_were_killed(child, stdin, stdout);
+}
+
+/// Mutant: `kill` or `wait` opens the child by its pid.
+#[skuld::test]
+fn an_uncontained_child_that_locks_this_process_out_is_killed_and_reaped() {
+    let Some(done) = own_process(
+        test_path!(an_uncontained_child_that_locks_this_process_out_is_killed_and_reaped),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    drop_se_debug_privilege(&done);
+    let (child, stdin, stdout) = piped_testbin(locking_out_this_process(), "print-after-stdin-eof", false);
+    assert_opening_by_id_is_refused(&child);
+
+    child.kill().expect("kill");
+    assert_all_were_killed(child, stdin, stdout);
 }

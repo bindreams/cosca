@@ -55,7 +55,7 @@ use super::*;
 use crate::lookup::env::env_of;
 use crate::lookup::lookup_tests::assert_unexamined;
 use crate::lookup::windows::{find_with, Host};
-use crate::test_child::token::{self, open_process_token};
+use crate::test_child::token::{self, open_process_token, CurrentUserSid};
 use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 
@@ -66,10 +66,10 @@ use ::windows::Win32::Security::Authorization::{
     EXPLICIT_ACCESS_W, SE_FILE_OBJECT, TRUSTEE_W,
 };
 use ::windows::Win32::Security::{
-    AdjustTokenPrivileges, DuplicateTokenEx, GetTokenInformation, LookupPrivilegeValueW, SecurityImpersonation,
-    TokenImpersonation, TokenUser, ACL, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, NO_INHERITANCE,
-    PSECURITY_DESCRIPTOR, PSID, SE_BACKUP_NAME, SE_CHANGE_NOTIFY_NAME, SE_PRIVILEGE_REMOVED, SE_RESTORE_NAME,
-    TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    AdjustTokenPrivileges, DuplicateTokenEx, LookupPrivilegeValueW, SecurityImpersonation, TokenImpersonation, ACL,
+    DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, NO_INHERITANCE, PSECURITY_DESCRIPTOR, SE_BACKUP_NAME,
+    SE_CHANGE_NOTIFY_NAME, SE_PRIVILEGE_REMOVED, SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE,
+    TOKEN_IMPERSONATE, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use ::windows::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY, FILE_TRAVERSE};
 use ::windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken, SetThreadToken};
@@ -94,77 +94,6 @@ fn search_tool(dirs: &[&Path], policy: &ErrorPolicy) -> Result<Option<PathBuf>, 
     let path_var = std::env::join_paths(dirs).unwrap();
     find_on(OsStr::new("tool"), &path_var, policy)
 }
-
-/// [`CurrentUserSid`] in its own module so its one field is private to more than just the type:
-/// `lookup_windows_tests` at large — the module this file otherwise is — cannot name `.0`, so it
-/// cannot construct a `CurrentUserSid` around an arbitrary buffer and call [`CurrentUserSid::sid`]
-/// on it. A bare `#[allow]`-free private field on a type defined directly in
-/// `lookup_windows_tests` would NOT have achieved that: Rust field privacy is scoped to the
-/// DEFINING MODULE, and every function in this whole file lives in that same module, so
-/// `CurrentUserSid(vec![]).sid()` compiled there regardless of the field lacking a `pub`.
-mod current_user_sid {
-    use super::*;
-
-    /// This process's own user SID, from its own token — the trustee for the deny ACE.
-    /// `Everyone` would do too, but the current user's SID needs no elevated or domain-joined
-    /// runner to be meaningful, and it is what actually issues the `std::fs::metadata` call in
-    /// the parent module.
-    ///
-    /// Owns the raw `TOKEN_USER` buffer the SID in [`Self::sid`] borrows from, and — see the
-    /// module doc — the field is reachable only from code inside THIS module, [`Self::query`]
-    /// included, so nothing else can construct one around a buffer [`Self::sid`] was not written
-    /// for. [`Self::sid`] itself still asserts the buffer is large enough before reading it: a
-    /// belt-and-suspenders check against a bug in [`Self::query`] itself, not against outside
-    /// code, which the module boundary already rules out.
-    pub(super) struct CurrentUserSid(Vec<u64>);
-
-    impl CurrentUserSid {
-        pub(super) fn query() -> Self {
-            let raw_token = open_process_token(TOKEN_QUERY).expect("OpenProcessToken(TOKEN_QUERY)");
-            // SAFETY: `raw_token` was just opened above and is owned by this function from here
-            // on.
-            let token = unsafe { Owned::new(raw_token) };
-            let mut needed = 0u32;
-            // SAFETY: a null buffer with length 0 is the documented size query; it fails with
-            // ERROR_INSUFFICIENT_BUFFER and writes the required size.
-            _ = unsafe { GetTokenInformation(*token, TokenUser, None, 0, &mut needed) };
-            // u64-backed so the `TOKEN_USER` cast in `Self::sid` is 8-aligned, as `TOKEN_USER`
-            // requires.
-            let mut buf = vec![0u64; (needed as usize).div_ceil(8).max(1)];
-            // SAFETY: `buf` is at least `needed` bytes.
-            unsafe {
-                GetTokenInformation(
-                    *token,
-                    TokenUser,
-                    Some(buf.as_mut_ptr().cast()),
-                    (buf.len() * 8) as u32,
-                    &mut needed,
-                )
-            }
-            .expect("GetTokenInformation(TokenUser)");
-            CurrentUserSid(buf)
-        }
-
-        /// The `PSID` inside the buffer this owns. Borrows from `self` — a raw pointer, so
-        /// nothing in the type system stops it outliving `self`, but every caller in this file
-        /// uses it and drops it well within `self`'s own scope.
-        pub(super) fn sid(&self) -> PSID {
-            // A hard `assert!`, not `debug_assert!`: reading past `self.0` below is undefined
-            // behaviour, not merely a wrong answer, if this does not hold.
-            assert!(
-                self.0.len() * std::mem::size_of::<u64>() >= std::mem::size_of::<TOKEN_USER>(),
-                "CurrentUserSid holds only {} bytes, too few for a TOKEN_USER",
-                self.0.len() * std::mem::size_of::<u64>()
-            );
-            // SAFETY: the assertion above just confirmed `self.0` is at least
-            // `size_of::<TOKEN_USER>()` bytes; `Self::query` is the only constructor, and it
-            // always writes a full `TOKEN_USER` (checked by its own `.expect()`) at the head of
-            // an 8-aligned buffer.
-            unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
-        }
-    }
-}
-use current_user_sid::CurrentUserSid;
 
 /// Report a `Drop` failure without risking a double panic during an unwind: real failures panic
 /// (loud, since nothing else would report this), an unwind-time failure — this `Drop` running
