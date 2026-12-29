@@ -294,11 +294,11 @@ impl Contains for Walker {
 pub(crate) enum KillOutcome {
     /// The signal reached the verified identity.
     Terminated,
-    /// The verified identity's exit has begun or finished ([`Sent::Exited`]): nothing was
+    /// The send found the verified identity's exit begun or finished ([`Sent::Exited`]): nothing was
     /// delivered. A kill treats it as [`Terminated`](KillOutcome::Terminated), its exit being what the kill
     /// asks for and waits on; a cooperative walk's record does not count it as a send that reached a process.
     Exited,
-    /// The pid holds no process, or holds a different one - nothing to kill.
+    /// Nothing to kill: the pid holds no process, or holds a different one, or the process's handle had seen its exit.
     AlreadyGone,
     /// No send was made: the process could not be opened, or proved to be the one meant, for this cause.
     NotOpened(Error),
@@ -313,8 +313,8 @@ impl KillOutcome {
     pub(crate) fn of(sent: Result<Sent, Error>) -> KillOutcome {
         match sent {
             Ok(Sent::Delivered) => KillOutcome::Terminated,
-            Ok(Sent::Exited) => KillOutcome::Exited,
-            Ok(Sent::Gone) => KillOutcome::AlreadyGone,
+            Ok(sent) if sent.reached() => KillOutcome::Exited,
+            Ok(Sent::Exited { .. } | Sent::Gone) => KillOutcome::AlreadyGone,
             Err(refused) => KillOutcome::Refused(refused),
         }
     }

@@ -202,7 +202,7 @@ impl MemberOutcome {
     pub(crate) fn of_kill(pid: RawPid, outcome: KillOutcome) -> MemberOutcome {
         match outcome {
             KillOutcome::Terminated | KillOutcome::Exited => MemberOutcome::Delivered,
-            // Reaped before the send, or its pid names another process.
+            // Reaped before the send, or seen exited by its handle, or its pid names another process.
             KillOutcome::AlreadyGone => MemberOutcome::Ended,
             KillOutcome::Refused(refused) if crate::containment::root::is_refusal(&refused) => {
                 log::debug!("containment::unix::group: SIGKILL to pid {pid} refused: EPERM");

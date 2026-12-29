@@ -50,7 +50,7 @@ fn kill_never_waits() {
     drop(stdin);
     assert_eq!(
         child.signal(Sig::Kill).expect("a refusal under way is no error"),
-        Sent::Exited
+        Sent::Exited { seen: false }
     );
     assert!(
         kernel.all_rows_taken(),

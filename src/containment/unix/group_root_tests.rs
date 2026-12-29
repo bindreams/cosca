@@ -489,6 +489,30 @@ fn a_root_the_rule_saw_exited_had_ended_with_no_further_read() {
     }
 }
 
+/// A root whose exit another wait on its handle records after the pass has read where it is, is sent nothing and had
+/// ended. The fake states the recorded exit; the process it stands for runs, so its place reads as in the group.
+///
+/// Mutant: every root that answers `Exited` was reached.
+#[skuld::test]
+fn a_root_whose_exit_is_recorded_as_the_pass_reads_its_place_had_ended() {
+    use crate::os_process::child::ExitRecord;
+    use crate::os_process::fake::ReapAnswer;
+
+    let (mut child, stdin) = held_root(None);
+    let pid = child.pid();
+    let exit = ExitRecord::Status(std::process::ExitStatus::default());
+    let fake = child.proc.script_over(|f| f.reaps([ReapAnswer::Exited(exit)]));
+    child.proc.wait(None).expect("the exit is recorded");
+
+    let (reach, answer) = pass(&kernel(Listed::Nothing, pid as i32), pid as i32, &child.proc.hold(pid));
+
+    assert_eq!(reach, RootReach::Ended);
+    assert_eq!(fake.signal_calls(), [], "the root was sent nothing");
+    assert!(answer.is_ok(), "{answer:?}");
+    drop(stdin);
+    crate::test_child::wait_until_zombie(pid);
+}
+
 /// A root that refuses its resend, and whose look whether it has exited then fails, is not reached: the answer is the
 /// refusal alone, a plain `Error::Io` cause as the doc of `Error::MemberNotKilled` states, with no `Several`, and the
 /// look's error is one debug line.

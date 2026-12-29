@@ -237,7 +237,7 @@ pub(crate) fn outcome(row: &Row, disposition: Disposition) -> TeardownOutcome {
     let refused = || io::Error::new(io::ErrorKind::PermissionDenied, REFUSED);
     let signal = match row.kill {
         Kill::Delivered => Ok(Sent::Delivered),
-        Kill::Exited => Ok(Sent::Exited),
+        Kill::Exited => Ok(Sent::Exited { seen: false }),
         Kill::Nothing => Ok(Sent::Gone),
         Kill::Refused => Err(refused()),
     };

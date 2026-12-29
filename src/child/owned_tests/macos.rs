@@ -306,7 +306,10 @@ fn kill_signals_a_live_child_through_its_audit_token() {
 fn kill_on_an_own_unreaped_zombie_is_exited() {
     let mut b = Blocker::spawn();
     b.end_child_and_confirm_exit();
-    assert_eq!(b.owned.signal(Sig::Kill).expect("kill"), crate::signal::Sent::Exited);
+    assert_eq!(
+        b.owned.signal(Sig::Kill).expect("kill"),
+        crate::signal::Sent::Exited { seen: false }
+    );
     // The zombie was never consumed: a real wait reaps it, and it ended of its own accord.
     let status = wait_status(&b.owned);
     assert!(status.success(), "{status:?}");

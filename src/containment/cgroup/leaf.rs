@@ -962,7 +962,7 @@ impl CgroupLeaf {
         for pid in pids {
             match self.terminate_member(pid, &subtree, signal) {
                 Ok(crate::signal::Sent::Delivered) => delivered = true,
-                Ok(crate::signal::Sent::Exited | crate::signal::Sent::Gone) => {}
+                Ok(crate::signal::Sent::Exited { .. } | crate::signal::Sent::Gone) => {}
                 Err(Unsignalled::Failed(unsent)) => failed.push(unsent),
                 Err(Unsignalled::Unproven(unsent)) => unproven.push(unsent),
             }
@@ -1265,7 +1265,7 @@ impl CgroupLeaf {
             Ok(false) => {}
             Ok(true) => {
                 log::debug!("cgroup terminate: pid {pid} has exited; not signalled");
-                return Ok(Sent::Exited);
+                return Ok(Sent::Exited { seen: true });
             }
             Err(e) => {
                 return Err(Unsignalled::Unproven(crate::error::Error::of_member(

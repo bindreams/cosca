@@ -563,7 +563,7 @@ fn a_kill_does_not_wait_for_a_stop_that_makes_no_walk() {
 fn a_walk_with_no_root_records_the_root_ended_when_its_kill_made_the_exit_certain() {
     let rows: [(&str, crate::os_process::fake::SignalAnswer, bool); 4] = [
         ("delivered", Ok(Sent::Delivered), true),
-        ("exit begun", Ok(Sent::Exited), true),
+        ("exit begun", Ok(Sent::Exited { seen: false }), true),
         ("gone", Ok(Sent::Gone), false),
         ("refused", Err(std::io::Error::other("refused")), false),
     ];
@@ -581,6 +581,29 @@ fn a_walk_with_no_root_records_the_root_ended_when_its_kill_made_the_exit_certai
         );
         assert_eq!(child.proc.exit().is_certain(), ended, "{row}: the root's record");
     }
+}
+
+/// A root whose exit a wait has recorded is sent nothing after a walk that found no root. No kill reached it, so its
+/// exit is not recorded as certain, and the call does not look for it.
+///
+/// Mutant: an exit recorded before the kill counts as one that the kill found begun.
+#[skuld::test]
+fn a_walk_with_no_root_over_a_recorded_exit_sends_nothing_and_does_not_look_for_it() {
+    use crate::os_process::child::ExitRecord;
+    use crate::os_process::fake::ReapAnswer;
+
+    let exit = ExitRecord::Status(std::process::ExitStatus::default());
+    let root = root_looking([Answer::Exited]).reaps([ReapAnswer::Exited(exit)]);
+    let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
+    let child = child_with(&root, fake.answering_kills([TreeKillOutcome::NoRoot(ABSENT_PID, None)]));
+    child.proc.wait(None).expect("the exit is recorded");
+    let looks = root.looks();
+
+    _ = child.kill_tree();
+
+    assert_eq!(root.signal_calls(), [], "nothing was sent to the root");
+    assert!(!child.proc.exit().is_certain(), "no kill made the exit certain");
+    assert_eq!(root.looks(), looks, "the exit is not looked for again");
 }
 
 /// A skip whose root's number may name another process kills the root alone through its handle, and the
@@ -653,7 +676,7 @@ fn a_kill_that_made_no_walk_keeps_a_calls_list_unless_the_roots_own_kill_failed(
     for (kill, outcome) in kills {
         let answers: [(&str, SignalAnswer, bool); 4] = [
             ("delivered", Ok(Sent::Delivered), true),
-            ("exit begun", Ok(Sent::Exited), true),
+            ("exit begun", Ok(Sent::Exited { seen: false }), true),
             ("gone", Ok(Sent::Gone), true),
             ("refused", Err(std::io::Error::other("refused")), false),
         ];
@@ -875,7 +898,7 @@ fn a_walk_not_made_over_a_front_the_rule_saw_exited_is_not_left_for_a_later_walk
     });
     let root = root_looking([Answer::Err(std::io::ErrorKind::InvalidData)])
         .peeks([Ok(PeekOutcome::Exit(ExitRecord::Status(Default::default())))])
-        .signals([Ok(crate::signal::Sent::Exited)]);
+        .signals([Ok(crate::signal::Sent::Exited { seen: false })]);
     let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
     let child = front_with(&root, fake.answering_kills([unwalked]));
 

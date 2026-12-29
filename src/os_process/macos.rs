@@ -243,7 +243,7 @@ fn send_until_settled(
                         ..
                     } => {
                         log::debug!("{sig} to pid {pid}: refused with EPERM, its exit has begun or finished");
-                        Ok(Sent::Exited)
+                        Ok(Sent::Exited { seen: false })
                     }
                     Held::Other | Held::Gone => {
                         log::debug!(
@@ -270,7 +270,7 @@ fn send_until_settled(
         match read_version(kernel, pid, unique, sig)? {
             Some(now) if now == *idversion => {
                 log::debug!("{sig} to pid {pid}: it has exited and is not reaped yet");
-                return Ok(Sent::Exited);
+                return Ok(Sent::Exited { seen: false });
             }
             // It `exec`ed: the same process under a new version.
             Some(now) => *idversion = now,

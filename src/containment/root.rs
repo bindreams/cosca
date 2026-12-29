@@ -21,8 +21,8 @@ pub(crate) trait Root {
 
     /// Send `sig` to the root through the handle that holds it, the one route a walk sends the root
     /// its own signal by, with no second open of its identity. [`Sent::Gone`] when the root is no
-    /// longer the process held. A foreign [`Process`](crate::Process) whose exit its handle has seen is sent
-    /// nothing: [`Sent::Exited`], reaped since or not.
+    /// longer the process held. A root whose exit its handle has seen is sent nothing: [`Sent::Exited`], reaped since
+    /// or not.
     fn signal(&self, sig: Sig) -> Result<Sent, Error>;
 
     /// Whether the root has exited, reaped or not: one look, with no wait, unless the root's handle, or the
@@ -91,7 +91,7 @@ pub(crate) fn settle_refusal(
                 "pid {pid} refused its signal and is exiting or has exited ({report})",
                 report = crate::error::Report(&refused)
             );
-            Ok(Sent::Exited)
+            Ok(Sent::Exited { seen: false })
         }
         Ok(false) => Err(refused),
         Err(look) => {

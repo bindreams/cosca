@@ -68,10 +68,10 @@ impl<P: OsProcess + ?Sized> OsProcess for ProcessHandle<P> {
     /// A `SIGKILL` that was delivered, or found the exit begun, makes the exit certain.
     fn signal(&self, sig: Sig) -> Result<Sent, Error> {
         if self.exit.is_seen() {
-            return Ok(Sent::Exited);
+            return Ok(Sent::Exited { seen: true });
         }
         let sent = self.os.signal(sig)?;
-        if sig == Sig::Kill && matches!(sent, Sent::Delivered | Sent::Exited) {
+        if sig == Sig::Kill && sent.reached() {
             self.exit.record_certain();
         }
         Ok(sent)
