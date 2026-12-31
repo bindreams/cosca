@@ -107,7 +107,7 @@ if ($vcRuntimeInstalled) {
 # SHA-256 of the exact release asset. Checked before extracting (below) so a corrupted or
 # tampered download is a hard failure, never silently `Expand-Archive`'d. The release tag and
 # checksum share one line so Renovate moves both together.
-$nextestTag = "cargo-nextest-0.9.151"; $nextestSha256 = "ba35ee0ce14ace65cd8c7aaa9613adb7d2644b0fe3866e85131eb4c269786efb"
+$nextestTag = "cargo-nextest-0.9.154"; $nextestSha256 = "5e12f72b603894c6e0a2b2b8c4421e1a3009633ff6ef49be8c85be61f43a9e83"
 $nextestVersion = $nextestTag -replace '^cargo-nextest-', ''
 $installedVersion = if (Get-Command cargo-nextest -ErrorAction SilentlyContinue) {
     ((cargo nextest --version 2>$null) -split " ")[1]
