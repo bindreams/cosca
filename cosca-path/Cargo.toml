@@ -27,11 +27,11 @@ dotenvy = "0.15"
 
 [target.'cfg(windows)'.dependencies]
 # File identity (`Filesystem::same_file`): `GetFileInformationByHandleEx` with `FileIdInfo`.
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 # The conversion tests compare against Win32's own pure string functions.
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Wdk_Storage_FileSystem",
     "Win32_Storage_FileSystem",
     "Win32_System_WindowsProgramming",
